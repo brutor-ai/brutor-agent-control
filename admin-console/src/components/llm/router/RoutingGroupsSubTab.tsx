@@ -35,7 +35,11 @@ import toast from 'react-hot-toast';
 import { TABLE_TH, TABLE_TH_TYPE, TABLE_THEAD } from '../../ui/tableStyles';
 import { failureSentence, errorKind, errorMessage } from '../../../lib/narrow';
 import { modelSaveRefusalText } from '../config/providerConnection';
+import { fallbackRefusalText } from './fallbackTargets';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
+import { useConfigOwnership } from '../../../hooks/useConfigOwnership';
+import { ManagedAsCodeBadge } from '../../common/ManagedAsCode';
+import { useManagedEditGuard } from '../../../hooks/useManagedEditGuard';
 
 // Helper function to get health status icon and color
 const getHealthStatusDisplay = (model: any) => {
@@ -93,6 +97,8 @@ interface RoutingGroupsPanelProps {
 
 const RoutingGroupsSubTab: React.FC<RoutingGroupsPanelProps> = ({ onRefresh, onFormStateChange }) => {
     const { gatewayClient } = useGateway();
+    const ownership = useConfigOwnership('RoutingGroup', gatewayClient);
+    const managed = useManagedEditGuard();
     const [routingGroups, setRoutingGroups] = useState<RoutingGroupListItem[]>([]);
     const [selectedGroup, setSelectedGroup] = useState<RoutingGroup | null>(null);
     const [showForm, setShowForm] = useState(false);
@@ -100,6 +106,7 @@ const RoutingGroupsSubTab: React.FC<RoutingGroupsPanelProps> = ({ onRefresh, onF
     // group, held here while editing, persisted after the group saves.
     const [pendingTiers, setPendingTiers] = useState<RoutingGroupTierAssignment[]>([]);
     const [initialTiers, setInitialTiers] = useState<RoutingGroupTierAssignment[]>([]);
+    const [fallbackModels, setFallbackModels] = useState<{ id: string; name: string; mode?: string; enabled?: boolean; retire_date?: string | null }[]>([]);
     const [formGroupModels, setFormGroupModels] = useState<{ id: string; name: string }[]>([]);
     const [isEditing, setIsEditing] = useState(false);
     const [loading, setLoading] = useState(true);
@@ -156,7 +163,20 @@ const RoutingGroupsSubTab: React.FC<RoutingGroupsPanelProps> = ({ onRefresh, onF
         }
     };
 
+    // The models a fallback list may name. The form opens either way; without
+    // them it offers routing groups only, and the toast says why.
+    const loadFallbackModels = async () => {
+        try {
+            const response = await gatewayClient.listLLMs();
+            setFallbackModels(Object.values(response.models || {}));
+        } catch (error) {
+            setFallbackModels([]);
+            toast.error(failureSentence('Failed to load the models a fallback can name', error));
+        }
+    };
+
     const handleCreate = () => {
+        runBackground(loadFallbackModels(), 'fallback models');
         setSelectedGroup(null);
         setIsEditing(false);
         setFormGroupModels([]);
@@ -171,6 +191,7 @@ const RoutingGroupsSubTab: React.FC<RoutingGroupsPanelProps> = ({ onRefresh, onF
             const fullGroup = await gatewayClient.getRoutingGroup(group.id);
             setSelectedGroup(fullGroup);
             setIsEditing(true);
+            runBackground(loadFallbackModels(), 'fallback models');
 
             // Members and tier map for the complexity-routing editor. Both are
             // best-effort: a failure here must not block editing the group.
@@ -283,7 +304,7 @@ const RoutingGroupsSubTab: React.FC<RoutingGroupsPanelProps> = ({ onRefresh, onF
             await loadRoutingGroups();
             onRefresh?.();
         } catch (error) {
-            toast.error(`Failed to ${isEditing ? 'update' : 'create'} routing group: ${modelSaveRefusalText(error) ?? errorMessage(error)}`);
+            toast.error(`Failed to ${isEditing ? 'update' : 'create'} routing group: ${fallbackRefusalText(error) ?? modelSaveRefusalText(error) ?? errorMessage(error)}`);
             throw error;
         }
     };
@@ -431,6 +452,7 @@ const RoutingGroupsSubTab: React.FC<RoutingGroupsPanelProps> = ({ onRefresh, onF
                                 onSubmit={handleFormSubmit}
                                 onCancel={() => setShowForm(false)}
                                 availableGroups={routingGroups.map(g => ({ id: g.id, name: g.name }))}
+                                availableModels={fallbackModels}
                                 groupModels={formGroupModels}
                                 initialTiers={initialTiers}
                                 onTiersChange={setPendingTiers}
@@ -576,7 +598,10 @@ const RoutingGroupsSubTab: React.FC<RoutingGroupsPanelProps> = ({ onRefresh, onF
 
                                             {/* Name + Description */}
                                             <td className="px-4 py-3">
-                                                <div className="text-sm font-semibold text-default">{group.name}</div>
+                                                <div className="text-sm font-semibold text-default flex items-center gap-2">
+                                                    {group.name}
+                                                    <ManagedAsCodeBadge owner={ownership.ownerOf(group.id)} />
+                                                </div>
                                                 {group.description && (
                                                     <div className="text-xs text-muted truncate max-w-xs">{group.description}</div>
                                                 )}
@@ -639,14 +664,14 @@ const RoutingGroupsSubTab: React.FC<RoutingGroupsPanelProps> = ({ onRefresh, onF
                                             <td className="px-4 py-3 text-right whitespace-nowrap">
                                                 <div className="flex items-center justify-end space-x-1">
                                                     <button
-                                                        onClick={(e) => { e.stopPropagation(); runBackground(handleEdit(group), 'edit group'); }}
+                                                        onClick={(e) => { e.stopPropagation(); managed.guard(ownership.ownerOf(group.id), 'edit', () => runBackground(handleEdit(group), 'edit group')); }}
                                                         className="p-1.5 text-muted hover:text-primary-600 hover:bg-surface-raised rounded transition-colors"
                                                         title="Edit routing group"
                                                     >
                                                         <Edit2 className="w-3.5 h-3.5" />
                                                     </button>
                                                     <button
-                                                        onClick={(e) => { e.stopPropagation(); handleDelete(group); }}
+                                                        onClick={(e) => { e.stopPropagation(); managed.guard(ownership.ownerOf(group.id), 'delete', () => handleDelete(group)); }}
                                                         className="p-1.5 text-muted hover:text-red-600 hover:bg-red-50 rounded transition-colors"
                                                         title="Delete routing group"
                                                     >
@@ -779,6 +804,7 @@ const RoutingGroupsSubTab: React.FC<RoutingGroupsPanelProps> = ({ onRefresh, onF
                         : undefined
                 }
             />
+            {managed.dialog}
         </>
     );
 };

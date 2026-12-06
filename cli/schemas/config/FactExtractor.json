@@ -1,0 +1,217 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docs.brutor.ai/schemas/config/v1/FactExtractor.json",
+  "title": "FactExtractor",
+  "description": "A fact extractor of an AI System: the values its run policies read from one action's result (/v1/admin/ai-systems/{id}/fact-extractors)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "spec"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "ai.brutor/config/v1"
+    },
+    "kind": {
+      "const": "FactExtractor"
+    },
+    "metadata": {
+      "additionalProperties": false,
+      "description": "A configuration document's `metadata`.",
+      "properties": {
+        "name": {
+          "description": "The natural key: unique per tenant and kind",
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]{0,253}[^\\s\\x00-\\x1f\\x7f])?$",
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "labels": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Labels, kept with the resource's ownership and written back by an export. The `ai.brutor/` prefix is reserved: only `ai.brutor/generated-by` (`<tool>[/<version>]`, or `<Kind>/<name>` of the provider document a document was expanded from) may be set.",
+          "title": "Labels"
+        },
+        "stack": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The stack the document belongs to",
+          "title": "Stack"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "ConfigMetadata",
+      "type": "object"
+    },
+    "spec": {
+      "additionalProperties": false,
+      "description": "A fact extractor of an AI System; `metadata.name` is its name in the system.",
+      "properties": {
+        "systemRef": {
+          "$ref": "#/$defs/NameRef",
+          "description": "The AI System, by name"
+        },
+        "action": {
+          "description": "The exact canonical action whose result is read: mcp:<server>/<tool>, skill:<name> or a2a:<card>",
+          "maxLength": 512,
+          "minLength": 1,
+          "title": "Action",
+          "type": "string"
+        },
+        "phase": {
+          "description": "The outcome read",
+          "enum": [
+            "response",
+            "error"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
+        "facts": {
+          "description": "The facts read, 1 to 16",
+          "items": {
+            "$ref": "#/$defs/FactSpec"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "title": "Facts",
+          "type": "array"
+        }
+      },
+      "required": [
+        "systemRef",
+        "action",
+        "phase",
+        "facts"
+      ],
+      "title": "FactExtractorSpec",
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "FactSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "The fact's name, as rules read it",
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "path": {
+          "description": "A JSON Pointer into the result",
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        },
+        "type": {
+          "description": "string, integer, number, boolean or timestamp",
+          "enum": [
+            "string",
+            "integer",
+            "number",
+            "boolean",
+            "timestamp"
+          ],
+          "title": "Type",
+          "type": "string"
+        },
+        "sensitive": {
+          "default": false,
+          "description": "Never shown in clear (records, tests, the console)",
+          "title": "Sensitive",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "path",
+        "type"
+      ],
+      "title": "FactSpec",
+      "type": "object"
+    },
+    "NameRef": {
+      "additionalProperties": false,
+      "description": "A reference to another resource, by its name.",
+      "properties": {
+        "name": {
+          "maxLength": 255,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "NameRef",
+      "type": "object"
+    }
+  },
+  "examples": [
+    {
+      "apiVersion": "ai.brutor/config/v1",
+      "kind": "FactExtractor",
+      "metadata": {
+        "name": "kyc"
+      },
+      "spec": {
+        "systemRef": {
+          "name": "refund-agent"
+        },
+        "action": "mcp:crm/verify_identity",
+        "phase": "response",
+        "facts": [
+          {
+            "name": "verified",
+            "path": "/verified",
+            "type": "boolean"
+          },
+          {
+            "name": "customer_id",
+            "path": "/customer_id",
+            "type": "string",
+            "sensitive": true
+          }
+        ]
+      }
+    }
+  ]
+}

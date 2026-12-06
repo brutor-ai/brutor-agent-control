@@ -69,12 +69,12 @@ def test_the_built_in_lists_have_these_sizes():
     """So that an entry cannot leave both editions unnoticed: Community here,
     Enterprise in `test_the_extension_has_these_entries`."""
     assert {kind: len(entries) for kind, entries in _builtin_lists().items()} == {
-        "routers": 101,
+        "routers": 103,
         "startup": 22,
         "shutdown": 3,
         "install_seed": 10,
         "tenant_provisioning": 16,
-        "permissions": 140,
+        "permissions": 141,
         "principals": 3,
         "identity_protocols": 2,
     }

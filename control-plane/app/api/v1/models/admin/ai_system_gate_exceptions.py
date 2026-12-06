@@ -16,6 +16,8 @@ from typing import List, Literal, Optional
 from pydantic import ConfigDict, Field
 from app.core.model_base import BrutorModel
 
+from app.api.v1.pagination import OffsetPage
+
 
 class GateExceptionCreate(BrutorModel):
     """`POST /admin/ai-systems/{ai_system_id}/gate-exceptions`."""
@@ -51,9 +53,8 @@ class GateException(BrutorModel):
     revoked_by: Optional[str] = None
 
 
-class GateExceptionList(BrutorModel):
+class GateExceptionList(OffsetPage):
     items: List[GateException]
-    total: int
 
 
 __all__ = ["GateException", "GateExceptionCreate", "GateExceptionList"]

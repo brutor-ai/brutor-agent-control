@@ -29,6 +29,7 @@ per rule, each guarding the CLASS of bug:
 
 from __future__ import annotations
 
+from tests.contract_actors import person
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
@@ -748,8 +749,8 @@ class TestContracts:
         try:
             for sid in (follow, pinned):
                 c, _ = contracts.mint(s, s.get(ResourceGroup, sid), created_by="t")
-                contracts.approve(s, c, approved_by="approver")
-                contracts.promote(s, c)
+                contracts.approve(s, c, approver=person("approver"))
+                contracts.promote(s, c, promoter=person("promoter"))
             s.commit()
             assert not contracts.is_config_drifted(s, s.get(ResourceGroup, follow))
         finally:

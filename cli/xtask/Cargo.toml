@@ -1,0 +1,38 @@
+[package]
+name = "xtask"
+description = "Brutor CLI build tasks: the API client generator and its coverage ledger (`cargo xtask codegen [--check]`), the reference docs generator (`cargo xtask docs [--check]`), and the brutor-cli Agent Skill generator (`cargo xtask skill [--check]`)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The schemas of the bound operations become Rust types through typify
+# (JSON Schema in, Rust types out); its input model is schemars 0.8's.
+typify-impl = "0.10.2"
+typespace = "0.1.4"
+schemars = "0.8.22"
+proc-macro2 = "1"
+quote = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+# The docs read the environment-variable registry from its Rust source.
+syn = { version = "3", default-features = false, features = ["full", "parsing"] }
+hex = "0.4"
+# The document digest servers report on /version: SHA-256 of the canonical
+# JSON text (RFC 8785), the core's own implementation.
+brutor-evidence = { path = "../../core-gateway/crates/brutor-evidence" }
+# The docs' table from an HTTP refusal to an exit code is the CLI's own
+# mapping, run (`brutor_cli::error::CliCode::for_status`, `REFUSAL_EXITS`).
+brutor-cli = { path = "../crates/brutor-cli" }
+
+[dev-dependencies]
+tempfile = "3"

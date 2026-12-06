@@ -271,3 +271,46 @@ class TestCapabilityEdits:
         caps = _row(h, vs)["capabilities"]
         assert set(caps["mappings"]["resources"]) == {"file:///up2-t1"}
         assert set(caps["mappings"]["prompts"]) == {"p-up2-t1"}
+
+
+class TestNames:
+    """A virtual server's name is unique in its tenant: groups and
+    configuration documents name it (`virtualServerRef`)."""
+
+    def test_a_second_server_of_a_name_is_refused_in_the_tenant_only(self, h):
+        first = _vs(h)
+        name = _row(h, first)["name"]
+        r = h.client.post(BASE, json={"name": name, "description": "d", "capabilities": _caps()},
+                          headers=h.headers("t1"))
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "name_taken", r.text
+        # Another tenant's server may have the name.
+        r = h.client.post(BASE, json={"name": name, "description": "d", "capabilities": _caps("up-t2")},
+                          headers=h.headers("t2"))
+        assert r.status_code in (200, 201), r.text
+
+    def test_a_rename_onto_a_taken_name_is_refused_and_onto_its_own_is_not(self, h):
+        first, second = _vs(h), _vs(h)
+        taken = _row(h, first)["name"]
+        r = h.client.patch(f"{BASE}/{second}", json={"name": taken}, headers=h.headers("t1"))
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "name_taken", r.text
+        assert _row(h, second)["name"] != taken
+        r = h.client.patch(f"{BASE}/{first}", json={"name": taken, "description": "again"}, headers=h.headers("t1"))
+        assert r.status_code == 200, r.text
+
+    def test_a_name_taken_meanwhile_is_the_same_refusal_and_stores_nothing(self, h, monkeypatch):
+        # Another session takes the name between the check and the insert: the
+        # unique index refuses it, the answer is the same 409 and nothing of
+        # the refused create is stored.
+        from app.services.mcp.server import virtual_server_manager as manager
+
+        first = _vs(h)
+        taken = _row(h, first)["name"]
+        monkeypatch.setattr(manager, "refuse_taken_name", lambda *a, **k: None)
+        r = h.client.post(BASE, json={"name": taken, "description": "d", "capabilities": _caps()},
+                          headers=h.headers("t1"))
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "name_taken", r.text
+        s = h.Factory()
+        try:
+            assert s.query(VirtualServer).filter_by(tenant_id="t1", name=taken).count() == 1
+        finally:
+            s.close()

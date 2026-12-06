@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Loan screening request",
+  "type": "object",
+  "required": ["application_id", "amount"],
+  "additionalProperties": false,
+  "properties": {
+    "application_id": {"type": "string", "minLength": 1, "maxLength": 64},
+    "amount": {"type": "number", "exclusiveMinimum": 0}
+  }
+}

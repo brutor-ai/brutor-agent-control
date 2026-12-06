@@ -23,6 +23,8 @@ import LLModelNotServedBadge from './LLModelNotServedBadge';
 import { ProviderLogo } from './providerLogos';
 import LLModelStatsModal from './LLModelStatsModal';
 import GroupTreeDisplay from '../../common/GroupTreeDisplay';
+import { ManagedAsCodeBadge } from '../../common/ManagedAsCode';
+import type { OwnedResource } from '../../../lib/configOwnership';
 
 interface LLModelListItemProps {
     model: LLModelConfig;
@@ -40,6 +42,8 @@ interface LLModelListItemProps {
      * LLModelTab's selectedModelId state.
      */
     isFocused?: boolean;
+    /** The configuration stack that owns the model (managed as code), or undefined. */
+    managedBy?: OwnedResource;
 }
 
 const LLModelListItem: React.FC<LLModelListItemProps> = ({
@@ -52,6 +56,7 @@ const LLModelListItem: React.FC<LLModelListItemProps> = ({
                                                              onNavigateToRoutingGroup,
                                                              isTesting,
                                                              isFocused = false,
+                                                             managedBy,
                                                          }) => {
     const [showMenu, setShowMenu] = useState(false);
     const [showStats, setShowStats] = useState(false);
@@ -117,6 +122,7 @@ const LLModelListItem: React.FC<LLModelListItemProps> = ({
                                 <h3 className="font-semibold text-default truncate" title={model.name}>
                                     {model.name}
                                 </h3>
+                                <ManagedAsCodeBadge owner={managedBy} />
                                 <LLModelStatusBadge status={healthStatus} />
                                 <LLModelNotServedBadge model={model} />
                                 <LLModelProbeTypeBadge probeType={model.health_status?.probe_type} />

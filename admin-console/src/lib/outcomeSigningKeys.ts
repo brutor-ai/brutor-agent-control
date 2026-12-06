@@ -20,25 +20,16 @@
  * echoed.
  */
 
+import type { components } from './generated/control-plane-api';
 import { getArray, getString, isRecord, parseJson } from './narrow';
 
 export const MAX_OUTCOME_SIGNING_KEYS = 8;
 
-/** One public key of the set, as stored. */
-export interface SigningKey {
-    kty: 'OKP' | 'EC';
-    crv: 'Ed25519' | 'P-256';
-    kid: string;
-    x: string;
-    y?: string;
-    alg?: 'EdDSA' | 'ES256';
-    use?: 'sig';
-}
+/** The stored set, as the Control Plane's contract states it. */
+export type OutcomeSigningJwks = NonNullable<components['schemas']['AgentCardCreateRequest']['outcome_signing_jwks']>;
 
-/** The stored set. */
-export type OutcomeSigningJwks = {
-    keys: SigningKey[];
-};
+/** One public key of the set: an Ed25519 key or a P-256 key. */
+export type SigningKey = OutcomeSigningJwks['keys'][number];
 
 /** What the form refuses, in the Control Plane's words: `field` and `problem` as its 422 carries them. */
 export interface SigningKeysProblem {
@@ -121,11 +112,11 @@ function checkKey(raw: unknown, index: number): SigningKey | SigningKeysProblem 
         if (!y) return bad('y');
         if (!onP256(toBig(x), toBig(y))) return problem(field, 'not_a_public_key', `${field} is not a public key of its curve`);
     }
-    const key: SigningKey = { kty: type.kty, crv: type.crv, kid, x: raw.x as string };
-    if (type.kty === 'EC') key.y = raw.y as string;
-    if ('alg' in raw) key.alg = type.alg;
-    if ('use' in raw) key.use = 'sig';
-    return key;
+    const use = 'use' in raw ? { use: 'sig' as const } : {};
+    if (type.kty === 'EC') {
+        return { kty: 'EC', crv: 'P-256', kid, x: raw.x as string, y: raw.y as string, ...('alg' in raw ? { alg: 'ES256' as const } : {}), ...use };
+    }
+    return { kty: 'OKP', crv: 'Ed25519', kid, x: raw.x as string, ...('alg' in raw ? { alg: 'EdDSA' as const } : {}), ...use };
 }
 
 function isProblem(v: SigningKey | SigningKeysProblem): v is SigningKeysProblem {

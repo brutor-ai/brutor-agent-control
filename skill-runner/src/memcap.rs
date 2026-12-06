@@ -343,12 +343,7 @@ fn facts() -> Result<Facts, String> {
     let mountinfo = read(Path::new("/proc/self/mountinfo"))?;
     let mount = cgroup2_mount(&mountinfo).ok_or("no cgroup2 file system is mounted")?;
     if mount.read_only {
-        return Err(format!(
-            "the cgroup file system at {} is read-only (a container's is, unless the runtime \
-             makes it writable, e.g. Docker --security-opt writable-cgroups=true, and the \
-             container's cgroup is delegated to the runner's user)",
-            mount.mount_point.display()
-        ));
+        return Err(read_only_reason(&mount.mount_point));
     }
     let own = cgroup_dir(&mount, path).ok_or_else(|| {
         format!(
@@ -549,6 +544,35 @@ fn detect() -> Result<PathBuf, String> {
     Ok(parent)
 }
 
+/// What the runner logs at its start when each process is capped on its own.
+const RLIMIT_MESSAGE: &str = "script memory: no delegated cgroup v2 subtree; each process is \
+     capped (RLIMIT_DATA, the limit plus allowance_mib) and the runner sums them every 20 ms, \
+     so a burst shorter than that can pass the limit";
+
+/// The words of the reason [`read_only_reason`] gives, by which
+/// [`rlimit_is_expected`] knows it.
+const READ_ONLY_MARK: &str = "is read-only (a container's is, unless the runtime makes it writable";
+
+/// Why a read-only cgroup file system at `mount_point` delegates nothing.
+fn read_only_reason(mount_point: &Path) -> String {
+    format!(
+        "the cgroup file system at {} {READ_ONLY_MARK}, e.g. Docker --security-opt \
+         writable-cgroups=true, and the container's cgroup is delegated to the runner's user)",
+        mount_point.display()
+    )
+}
+
+/// Whether the rlimit mechanism is the design rather than a surprise: in a
+/// container whose cgroup file system is read-only (Docker's and Compose's
+/// default, which the packages keep: a writable one needs a runtime option
+/// and a delegated cgroup) each process is capped by RLIMIT_DATA and the
+/// runner's 20 ms readings, as documented, so the runner says so at INFO.
+/// Every other reason (no cgroup v2, a delegation that was meant and did not
+/// work) is a WARN: the operator may have expected the kernel's cap.
+pub fn rlimit_is_expected(why: &str) -> bool {
+    why.contains(READ_ONLY_MARK)
+}
+
 static DELEGATED: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
 
 /// The native backend's finding, made at the first call and logged:
@@ -566,13 +590,19 @@ pub fn delegated() -> &'static Result<PathBuf, String> {
                 cgroup = %dir.display(),
                 "script memory: the kernel caps each sandbox at its limit (cgroup v2 memory.max, no swap)"
             ),
+            // The same facts at either level; the level says whether they
+            // are the design or a surprise (`rlimit_is_expected`).
+            Err(why) if rlimit_is_expected(why) => tracing::info!(
+                mechanism = "rlimit",
+                reason = %why,
+                allowance_mib = crate::memwatch::RESERVATION_ALLOWANCE_MIB,
+                "{RLIMIT_MESSAGE}"
+            ),
             Err(why) => tracing::warn!(
                 mechanism = "rlimit",
                 reason = %why,
                 allowance_mib = crate::memwatch::RESERVATION_ALLOWANCE_MIB,
-                "script memory: no delegated cgroup v2 subtree; each process is capped \
-                 (RLIMIT_DATA, the limit plus allowance_mib) and the runner sums them every \
-                 20 ms, so a burst shorter than that can pass the limit"
+                "{RLIMIT_MESSAGE}"
             ),
         }
         found
@@ -582,6 +612,23 @@ pub fn delegated() -> &'static Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_only_cgroup_file_system_is_the_expected_rlimit_and_nothing_else_is() {
+        let ro = read_only_reason(Path::new("/sys/fs/cgroup"));
+        assert!(ro.contains("/sys/fs/cgroup is read-only"), "{ro}");
+        assert!(ro.contains("writable-cgroups=true"), "the facts stay: {ro}");
+        assert!(rlimit_is_expected(&ro));
+        for other in [
+            "the host has no cgroup v2 hierarchy (cgroup v1 only): the kernel cannot cap a group \
+             of processes the runner can delegate",
+            "no cgroup2 file system is mounted",
+            "memory.max reads max after 1048576",
+            "the sandbox needs Linux",
+        ] {
+            assert!(!rlimit_is_expected(other), "{other}");
+        }
+    }
 
     #[test]
     fn the_unified_path_is_the_0_line() {

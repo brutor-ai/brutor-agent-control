@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GateResult",
+  "description": "The release gate's decision.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "GateResult"
+    },
+    "ai_system_id": {
+      "type": "string",
+      "description": "The AI System."
+    },
+    "passed": {
+      "type": "boolean",
+      "description": "Every condition held: `brutor` exits 0, else 9."
+    },
+    "status": {
+      "type": "string",
+      "description": "The report's assurance status."
+    },
+    "require": {
+      "type": "string",
+      "description": "What the release required."
+    },
+    "period_hours": {
+      "type": "integer",
+      "format": "int64",
+      "description": "The report's period, in hours."
+    },
+    "generated_at": {
+      "type": "string",
+      "description": "When the report the gate decided over was built."
+    },
+    "failures": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/GateCondition"
+      },
+      "description": "The conditions that failed, in order."
+    },
+    "conditions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/GateCondition"
+      },
+      "description": "Every condition evaluated, in order."
+    },
+    "snapshot_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The snapshot captured for the release record (`--snapshot`)."
+    },
+    "certificate_file": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Derived: where `--certificate` wrote the snapshot's Assurance Certificate."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "ai_system_id",
+    "passed",
+    "status",
+    "require",
+    "period_hours",
+    "generated_at",
+    "failures",
+    "conditions"
+  ],
+  "$defs": {
+    "GateCondition": {
+      "type": "object",
+      "properties": {
+        "condition": {
+          "type": "string",
+          "description": "`assurance_status`, `open_unexplained_drift`, `current_contract` or `lifecycle`."
+        },
+        "passed": {
+          "type": "boolean",
+          "description": "Whether it held."
+        },
+        "observed": {
+          "description": "What the report says."
+        },
+        "required": {
+          "description": "What the gate requires."
+        },
+        "detail": {
+          "type": "string",
+          "description": "One sentence, for a person."
+        },
+        "evidence_ref": {
+          "type": "string",
+          "description": "A JSON Pointer into the Assurance Report the gate decided over (the\nsnapshot's, when one was captured)."
+        },
+        "unmet_requirements": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "`lifecycle`: the requirements the move to active does not meet."
+        }
+      },
+      "required": [
+        "condition",
+        "passed",
+        "observed",
+        "required",
+        "detail",
+        "evidence_ref",
+        "unmet_requirements"
+      ],
+      "description": "One condition of the gate, with its evidence."
+    }
+  }
+}

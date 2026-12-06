@@ -8,19 +8,17 @@ Manages resource groups for organizing AI resuorces, such as LLMs and MCPs, into
 
 from datetime import datetime, timedelta, timezone
 from ulid import ULID
-from typing import Any, Dict, Optional, Union, List
+from typing import Dict, Optional, Union, List
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy import or_, and_, text, select, func, case
+from sqlalchemy import or_, and_, text, func, case
 
 from app.core.refusal import Refusal
 from app.database.models.agent_identity import AGENT_BINDINGS_REFUSING_API_KEYS
-from app.services import admin_audit
-from app.constants.outcomes import starter_catalogue
+from app.services import admin_audit, agent_cards
 from app.core.sync_bridge import block_on
 from app.constants.tenant import TenantResourceTypes
-from app.services.tenant.tenant_service import TenantService
 from app.database import get_db
 from app.constants.proxy import ProxyType
 from app.services.utils.authentication_context import AuthenticationContext
@@ -29,13 +27,10 @@ from app.database.models import MCPServer, UsageLog, UsageAlert
 from app.database.models.llm_model import LLModel
 from app.database.models.server_config import ServerConfig
 from app.database.models.agent_skill import AgentSkill
-from app.database.models.ai_asset import LIFECYCLE_PROPOSED
-from app.database.models.resource_group import ResourceGroup, GroupType, DEFAULT_SYSTEM_KIND, SYSTEM_KINDS, resource_group_llm_models, resource_group_server_configs, resource_group_mcp_capabilities, resource_group_llm_governance, restrictive_merge, merge_limit_documents, LimitFamily, _merge_governance_child_first, _governance_restrictive_merge, validate_llm_governance, validate_mcp_governance, validate_skill_governance, _skill_governance_restrictive_merge, _ACCESS_STRICTNESS, _MCP_ACCESS_STRICTNESS, _ENFORCE_STRICTNESS, _SKILL_EXECUTION_STRICTNESS, MEDIA_GOVERNANCE_FIELD_RULES, _media_governance_restrictive_merge
+from app.database.models.resource_group import ResourceGroup, GroupType, resource_group_llm_models, resource_group_server_configs, resource_group_mcp_capabilities, resource_group_llm_governance, restrictive_merge, LimitFamily, _skill_governance_restrictive_merge, _MCP_ACCESS_STRICTNESS
 from app.database.models.resource_group_membership import ResourceGroupMembership
 from app.database.models.end_user import EndUser
-from app.database.models.admin import TenantAdmin
 from app.core.admin_user.admin_principal import AdminPrincipal
-from app.database.models.guardrail_config import GuardrailConfig
 from app.core.admin_user.permissions import Permission
 from app.core.admin_user.dependencies import (
     acting_tenant_id,
@@ -47,13 +42,13 @@ from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.services.usage_limit_enforcer import UsageLimitEnforcer
 from app.services.cache_invalidation import invalidate_proxy_cache
 from app.services import mcp_exec_limits
-from app.services.notifications import notify_group_members_about_resource_change
 from app.core.logging_system import BrutorLogger
+from app.api.v1.pagination import offset_pagination
 from app.api.v1.models.admin.resource_group import (
     A2A_ALLOW_LISTS_RULE,
     A2AGlobalGovernanceResponse,
     GroupAgentCardsRequest,
-    ResourceGroupCreate, ResourceGroupUpdate, ResourceGroupResponse, ResourceGroupListResponse,
+    ResourceGroupCreate, ResourceGroupUpdate, ResourceGroupResponse, ResourceGroupPage,
     ResourceGroupStatsResponse, GroupMembershipAdd, GroupMemberInfo, GroupMemberListResponse,
     GroupHierarchyTree, GroupAncestorPathResponse, GroupAncestorInfo, GroupDescendantsResponse,
     GroupSiblingsResponse, GroupHierarchyInfo, EffectiveLLModelsResponse, EffectiveServerConfigsResponse,
@@ -71,886 +66,34 @@ from app.api.v1.models.admin.resource_group import (
     LLMGlobalGovernanceResponse, MCPGlobalGovernanceResponse,
     SkillGlobalGovernanceResponse, SkillGovernanceResponse,
     LLModelInfo, ServerConfigInfo, GroupAPIKeyUsageResponse,
-    APIKeyCreatedResponse, APIKeyCreate, APIKeyUpdate, GroupAPIKeysResponse, APIKeyRevokeRequest,
+    APIKeyCreatedResponse, APIKeyCreate, APIKeyUpdate, GroupAPIKeysResponse, APIKeyActionResponse, APIKeyRevokeRequest,
     APIKeyRotate, APIKeyRotatedResponse,
-    GroupUsageResponse, UsageSummary, A2AUsageMetrics,
-    AgentCardUsageInfo, AgentCapabilityUsageInfo,
-    GroupAlertResponse, TenantAlertsResponse, AlertAcknowledgeResponse, AddLLMModelToGroupRequest,
+    GroupUsageResponse, UsageSummary, GroupAlertResponse, TenantAlertsResponse, AlertAcknowledgeResponse, AddLLMModelToGroupRequest,
     AddServerConfigToGroupRequest,
     MCPCapabilityInfo, MCPCapabilityFilterResponse, MCPCapabilityFilterUpdate,
     MCPDiscoveredCapability, CapabilityFilterSummary,
-    SiblingLimitInfo, LimitCapacityInfo,
-    ModelLimitInfo, PerModelCapacityInfo,
-    ServerLimitInfo, PerServerCapacityInfo,
-    SkillLimitInfo, PerSkillCapacityInfo,
     ApprovalWindowUpdate, ApprovalWindowResponse, ApprovalRemindersUpdate,
 )
 from app.api.v1.models.admin.resource_group import GuardrailConfigInfo, EffectiveGuardrailsResponse
 from app.api.v1.models.admin.resource_group import IdentityFloorPreview
-from app.services import identity_floor_change
 
 import copy
 from app.middleware.trusted_proxies import client_ip
 
 
-def _compute_inherited_limits(group: ResourceGroup, attr: str) -> Optional[dict]:
-    """
-    Compute the inherited floor for a limit field by merging all ancestor limits
-    (excluding the group itself) by the rule of their family
-    (`merge_limit_documents`). Returns None if no ancestors have limits.
-    """
-    ancestors = group.get_ancestors()  # root → ... → parent (excludes self)
-    return merge_limit_documents(attr, [getattr(ancestor, attr, None) for ancestor in ancestors])
-
-
-def _compute_inherited_governance(group: ResourceGroup, attr_name: str) -> Optional[dict]:
-    """
-    Compute inherited LLM or MCP governance from ancestors only (excluding
-    self). Skill and media governance: `_compute_inherited_skill_governance`,
-    `_compute_inherited_media_governance`.
-    """
-    ancestors = group.get_ancestors()  # root → ... → parent (excludes self)
-    if not ancestors:
-        return None
-
-    effective = None
-    for ancestor in ancestors:
-        gov = getattr(ancestor, attr_name, None)
-        if gov:
-            if effective is None:
-                effective = copy.deepcopy(gov)
-            else:
-                _governance_restrictive_merge(effective, gov)
-    return effective
-
-
-# Fields where a HIGHER value is MORE restrictive (opposite of every other
-# limit). The only case today is `cooldown_seconds` — a longer penalty
-# lockout means callers must wait longer, which is stricter, not looser.
-# Without this set, a parent with cooldown=60 would reject a child with
-# cooldown=120 ("exceeds inherited limit") even though 120s is the more
-# restrictive policy. Applies to both LLM throughput and MCP frequency
-# sections.
-_INVERTED_RESTRICTIVE_FIELDS = {"cooldown_seconds"}
-
-
-def _validate_not_less_restrictive(
-    new_limits: dict,
-    inherited_floor: Optional[dict],
-    path: str = "",
-) -> List[str]:
-    """
-    Validate that new_limits are not less restrictive than the inherited floor.
-    Returns a list of violation messages.
-    """
-    if not inherited_floor:
-        return []
-
-    violations = []
-    for key, floor_val in inherited_floor.items():
-        field_path = f"{path}.{key}" if path else key
-        new_val = new_limits.get(key)
-
-        if new_val is None:
-            continue  # Not setting this field — OK
-
-        if isinstance(floor_val, dict) and isinstance(new_val, dict):
-            violations.extend(_validate_not_less_restrictive(new_val, floor_val, field_path))
-        elif isinstance(floor_val, bool) and isinstance(new_val, bool):
-            # Bool branch MUST run before the int/float branch because
-            # `isinstance(True, int)` is True in Python (bool ⊂ int).
-            # Without this ordering, hard_stop=True parent vs hard_stop=False
-            # child would silently slip through as a numeric comparison
-            # (False=0 > True=1 is false → no violation flagged).
-            if floor_val and not new_val:
-                violations.append(
-                    f"{field_path}: cannot disable — enforced by parent group"
-                )
-        elif isinstance(floor_val, (int, float)) and isinstance(new_val, (int, float)):
-            if key in _INVERTED_RESTRICTIVE_FIELDS:
-                # Higher = more restrictive (cooldown_seconds). A child
-                # with a SHORTER cooldown is less restrictive than its
-                # parent and must be rejected.
-                if new_val < floor_val:
-                    violations.append(
-                        f"{field_path}: value {new_val} is less restrictive than "
-                        f"inherited {floor_val} (longer cooldown = stricter)"
-                    )
-            elif new_val > floor_val:
-                violations.append(
-                    f"{field_path}: value {new_val} exceeds inherited limit {floor_val} from parent"
-                )
-
-    return violations
-
-
-# ── Governance: which fields can be *relaxed*, and what "looser" means ──
-#
-# Limits and governance are both restrictive-merge structures, but the
-# comparison is not the same. A limit is a number where lower is stricter;
-# a governance field can be a number, an enum with its own strictness
-# ordering, a boolean that ANDs, or a list that merges by intersection.
-# The `*_restrictive_merge` functions in `resource_group.py` are the
-# authority on those semantics, and the rule tables below mirror them
-# field for field.
-#
-# Two rules keep this table honest:
-#
-#   1. Only fields the merge actually restricts appear here — refusing a
-#      value the runtime never constrains would be a false alarm. The
-#      skill table lists all five schema fields because the merge now
-#      restricts all five; it previously covered three, which is how the
-#      Python and Rust sides drifted apart.
-#   2. Fields that merge by UNION (blocked_tools, banned_patterns,
-#      banned_argument_patterns, mandatory_fragments, deny_classifications)
-#      are absent too: a child can only ever add to them, so no child
-#      value can be a relaxation.
-
-#: How a field is compared against the value inherited from ancestors.
-_GOV_MIN_WINS = "min_wins"          # lower is stricter
-_GOV_STRICTNESS = "strictness"      # enum with an explicit ordering
-_GOV_BOOL_AND = "bool_and"          # False is stricter; child may not re-enable
-_GOV_LIST_SUBSET = "list_subset"    # merges by intersection; extras are dropped
-
-#: (path, rule, ordering, operator-facing label). `path` is dotted; a
-#: single segment means the governance blob is flat (MCP, skill).
-_GOVERNANCE_RULES: Dict[str, tuple] = {
-    "llm_global_governance": (
-        ("temperature.max", _GOV_MIN_WINS, None, "Max Temperature"),
-        ("temperature.enforce", _GOV_STRICTNESS, _ENFORCE_STRICTNESS, "Temperature Enforce Mode"),
-        ("context_window.max_input_tokens", _GOV_MIN_WINS, None, "Max Input Tokens"),
-        ("context_window.max_output_tokens", _GOV_MIN_WINS, None, "Max Output Tokens"),
-        ("context_window.enforce", _GOV_STRICTNESS, _ENFORCE_STRICTNESS, "Context Window Enforce Mode"),
-        ("tool_use.access", _GOV_STRICTNESS, _ACCESS_STRICTNESS, "Tool Access"),
-        ("tool_use.approval_timeout_seconds", _GOV_MIN_WINS, None, "Approval Timeout"),
-        ("tool_use.max_tool_calls_per_request", _GOV_MIN_WINS, None, "Max Tool Calls per Request"),
-        ("tool_use.max_tool_calls_per_hour", _GOV_MIN_WINS, None, "Max Tool Calls per Hour"),
-        ("tool_use.max_tool_calls_per_day", _GOV_MIN_WINS, None, "Max Tool Calls per Day"),
-        ("tool_use.allowed_tools", _GOV_LIST_SUBSET, None, "Allowed Tools"),
-    ),
-    "mcp_global_governance": (
-        ("default_tool_access", _GOV_STRICTNESS, _MCP_ACCESS_STRICTNESS, "Default Tool Access"),
-        ("default_resource_access", _GOV_STRICTNESS, _MCP_ACCESS_STRICTNESS, "Default Resource Access"),
-        ("default_prompt_access", _GOV_STRICTNESS, _MCP_ACCESS_STRICTNESS, "Default Prompt Access"),
-        ("default_resource_template_access", _GOV_STRICTNESS, _MCP_ACCESS_STRICTNESS, "Default Resource Template Access"),
-        ("approval_timeout_seconds", _GOV_MIN_WINS, None, "Approval Timeout"),
-    ),
-    "skill_global_governance": (
-        ("execution_mode", _GOV_STRICTNESS, _SKILL_EXECUTION_STRICTNESS, "Execution Mode"),
-        ("discovery_enabled", _GOV_BOOL_AND, None, "Skill Discovery"),
-        ("approval_timeout_seconds", _GOV_MIN_WINS, None, "Approval Timeout"),
-        ("max_concurrent_executions", _GOV_MIN_WINS, None, "Max Concurrent Executions"),
-        ("max_tool_calls_per_execution", _GOV_MIN_WINS, None, "Max Tool Calls per Execution"),
-    ),
-}
-
-
-def _compute_inherited_media_governance(group: ResourceGroup) -> Optional[dict]:
-    """Media governance merged across ancestors only (excluding self), as
-    the proxy walks the chain."""
-    return _merge_governance_child_first(
-        [getattr(a, 'media_global_governance', None) for a in group.get_ancestors()],
-        _media_governance_restrictive_merge,
-    )
-
-
-def _compute_inherited_skill_governance(group: ResourceGroup) -> Optional[dict]:
-    """Skill governance merged across ancestors only (excluding self), as
-    the proxy walks the chain."""
-    return _merge_governance_child_first(
-        [getattr(a, 'skill_global_governance', None) for a in group.get_ancestors()],
-        _skill_governance_restrictive_merge,
-    )
-
-
-def _validate_media_governance_not_less_restrictive(
-    new_governance: Optional[dict],
-    inherited_governance: Optional[dict],
-) -> List[str]:
-    """
-    Media governance is a ``{mode: {field: value}}`` document with per-field
-    rules, so it needs its own comparison rather than the flat rule table.
-
-    A child relaxes when it raises a ceiling, lowers the `speed_min` floor,
-    drops a requirement a parent set, or widens a whitelist beyond what the
-    parent allows (whitelists intersect, so the extra entries never apply).
-    """
-    if not new_governance or not inherited_governance:
-        return []
-
-    violations: List[str] = []
-    for mode, inherited_fields in inherited_governance.items():
-        new_fields = new_governance.get(mode)
-        if not isinstance(new_fields, dict) or not isinstance(inherited_fields, dict):
-            continue
-        for field, floor_val in inherited_fields.items():
-            rule = MEDIA_GOVERNANCE_FIELD_RULES.get(field)
-            if rule is None or field not in new_fields:
-                continue
-            new_val = new_fields[field]
-            if new_val is None or floor_val is None:
-                continue
-            label = f"{mode}.{field}"
-
-            if rule == 'whitelist':
-                if isinstance(new_val, list) and isinstance(floor_val, list) and floor_val:
-                    extra = [x for x in new_val if x not in floor_val]
-                    if extra:
-                        violations.append(
-                            f"{label}: {', '.join(str(e) for e in extra)} "
-                            f"not permitted by the inherited policy"
-                        )
-            elif rule == 'bool_or':
-                if floor_val is True and new_val is False:
-                    violations.append(f"{label}: cannot switch off — required by a parent group")
-            elif isinstance(new_val, bool) or isinstance(floor_val, bool):
-                continue
-            elif isinstance(new_val, (int, float)) and isinstance(floor_val, (int, float)):
-                if rule == 'ceiling' and new_val > floor_val:
-                    violations.append(
-                        f"{label}: {new_val} is looser than the inherited maximum of {floor_val}"
-                    )
-                elif rule == 'floor' and new_val < floor_val:
-                    violations.append(
-                        f"{label}: {new_val} is looser than the inherited minimum of {floor_val}"
-                    )
-    return violations
-
-
-def _dotted_get(blob: Optional[dict], path: str):
-    """Read a dotted path out of a governance blob, or None."""
-    node: Any = blob
-    for segment in path.split("."):
-        if not isinstance(node, dict):
-            return None
-        node = node.get(segment)
-    return node
-
-
-def _validate_governance_not_less_restrictive(
-    new_governance: Optional[dict],
-    inherited_governance: Optional[dict],
-    attr_name: str,
-) -> List[str]:
-    """
-    Validate that `new_governance` does not relax any value this group
-    inherits from its ancestors. Returns operator-readable violations.
-
-    Governance is min-wins at runtime, so a looser child value changes
-    nothing about enforcement — which is exactly why it must be refused
-    rather than stored. A saved policy the runtime discards is a false
-    record: it reads like a decision on the group's page, it travels into
-    exports and sealed contracts, and it silently becomes real the day an
-    ancestor relaxes its own value. The console shows the inherited
-    ceiling on every field, so a refusal here is always actionable.
-    """
-    if not new_governance or not inherited_governance:
-        return []
-
-    violations: List[str] = []
-    for path, rule, ordering, label in _GOVERNANCE_RULES.get(attr_name, ()):
-        new_val = _dotted_get(new_governance, path)
-        floor_val = _dotted_get(inherited_governance, path)
-        if new_val is None or floor_val is None:
-            continue
-
-        if rule == _GOV_MIN_WINS:
-            # bool is a subclass of int in Python — never compare one here.
-            if isinstance(new_val, bool) or isinstance(floor_val, bool):
-                continue
-            if not isinstance(new_val, (int, float)) or not isinstance(floor_val, (int, float)):
-                continue
-            if new_val > floor_val:
-                violations.append(
-                    f"{label}: {new_val} is looser than the inherited maximum of {floor_val}"
-                )
-
-        elif rule == _GOV_STRICTNESS:
-            if ordering.rank(new_val) < ordering.rank(floor_val):
-                violations.append(
-                    f"{label}: '{new_val}' is looser than the inherited '{floor_val}'"
-                )
-
-        elif rule == _GOV_BOOL_AND:
-            if floor_val is False and new_val is True:
-                violations.append(
-                    f"{label}: cannot re-enable — disabled by a parent group"
-                )
-
-        elif rule == _GOV_LIST_SUBSET:
-            if isinstance(new_val, list) and isinstance(floor_val, list):
-                extra = sorted(set(new_val) - set(floor_val))
-                if extra:
-                    violations.append(
-                        f"{label}: {', '.join(str(e) for e in extra)} "
-                        f"not allowed by the inherited policy"
-                    )
-
-    return violations
-
-
-# Fields that are policy flags / wait-times, not summable budget quantities.
-# `cooldown_seconds` lives here because cooldowns don't *allocate* — each
-# scope owns its own lockout; summing siblings' cooldowns against the parent
-# is meaningless.
-_NON_SUMMABLE_FIELDS = {
-    "hard_stop",
-    "daily_warning_percent",
-    "monthly_warning_percent",
-    "cooldown_seconds",
-}
-
-
-def _resolve_budget_holder(
-    group: ResourceGroup,
-    attr_name: str,
-    db: Session,
-) -> Optional[tuple]:
-    """
-    The group whose budget this group draws on, and the other groups drawing
-    on it. Returns ``(holder, sharers)`` or ``None`` when no ancestor sets
-    limits.
-
-    The holder is the nearest ancestor that actually sets limits, not simply
-    the immediate parent: estates commonly set a budget once at the
-    organisation and leave the departments between it and an AI system
-    unset. Anchoring on the parent meant both the capacity display and the
-    sibling-sum check went silent at exactly the depth operators configure.
-
-    The sharers are the holder's direct children minus the one on this
-    group's own path — that child *is* this group's branch, so counting its
-    allocation as somebody else's claim would double-book the branch
-    against itself.
-
-    `_compute_capacity_info` (what the console shows) and
-    `_validate_siblings_sum` (what the API refuses) both resolve through
-    here, so the warning an operator sees while typing is a faithful
-    prediction of the refusal they would get on save.
-    """
-    ancestors = group.get_ancestors()  # root → ... → parent (excludes self)
-    if not ancestors:
-        return None
-
-    holder = None
-    for candidate in reversed(ancestors):  # nearest first
-        if getattr(candidate, attr_name, None):
-            holder = candidate
-            break
-    if holder is None:
-        return None
-
-    path_ids = {a.id for a in ancestors} | {group.id}
-    children = db.query(ResourceGroup).filter(
-        ResourceGroup.parent_group_id == holder.id,
-        ResourceGroup.tenant_id == group.tenant_id,
-        ResourceGroup.is_active == True,
-    ).all()
-    sharers = [c for c in children if c.id not in path_ids]
-    return holder, sharers
-
-
-def _validate_siblings_sum(
-    group: ResourceGroup,
-    new_limits: dict,
-    attr_name: str,
-    db: Session,
-) -> List[str]:
-    """
-    Validate that this group's proposed limits plus every other group
-    drawing on the same budget do not exceed that budget, for any summable
-    numeric metric.
-
-    Only summable budget fields are checked (amounts, counts), not policy
-    flags (`hard_stop`, warning percents) or per-scope wait times
-    (`cooldown_seconds`), which do not allocate.
-    """
-    resolved = _resolve_budget_holder(group, attr_name, db)
-    if resolved is None:
-        return []
-    holder, sharers = resolved
-
-    holder_limits = getattr(holder, attr_name, None)
-    if not holder_limits:
-        return []
-
-    sharer_limits_list = [getattr(s, attr_name, None) for s in sharers]
-    return _check_sibling_sum_against_parent(
-        new_limits, sharer_limits_list, holder_limits
-    )
-
-
-def _check_sibling_sum_against_parent(
-    new_limits: dict,
-    sibling_limits_list: List[Optional[dict]],
-    parent_limits: dict,
-    path: str = "",
-) -> List[str]:
-    """
-    Recursively check that sum of new_limits + siblings doesn't exceed parent
-    for any numeric budget field.
-    """
-    violations = []
-
-    for key, parent_val in parent_limits.items():
-        if key in _NON_SUMMABLE_FIELDS:
-            continue
-
-        field_path = f"{path}.{key}" if path else key
-        new_val = new_limits.get(key)
-
-        if isinstance(parent_val, dict):
-            # Recurse into nested objects
-            if isinstance(new_val, dict):
-                sibling_sub = [
-                    (s.get(key) if isinstance(s, dict) and s else None)
-                    for s in sibling_limits_list
-                ]
-                violations.extend(_check_sibling_sum_against_parent(
-                    new_val, sibling_sub, parent_val, field_path
-                ))
-        elif isinstance(parent_val, (int, float)) and isinstance(new_val, (int, float)):
-            if parent_val <= 0:
-                continue  # Parent has no limit for this metric
-
-            # Sum this group's proposed value + all siblings' values
-            sibling_sum = 0
-            for s_limits in sibling_limits_list:
-                if isinstance(s_limits, dict):
-                    s_val = s_limits.get(key)
-                    if isinstance(s_val, (int, float)):
-                        sibling_sum += s_val
-
-            total = new_val + sibling_sum
-            if total > parent_val:
-                violations.append(
-                    f"{field_path}: sum of child limits ({total}) exceeds parent limit ({parent_val})"
-                )
-
-    return violations
-
-
-def _require_readable_mcp_limits(limits: Optional[Dict[str, Any]]) -> None:
-    """Refuse (400) an MCP limits document the gateway could not read: it
-    would refuse every call of the group to the server."""
-    is_valid, error_message = ResourceGroup.validate_mcp_limits_structure(limits)
-    if not is_valid:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid MCP limits: {error_message}")
-
-
-def _reject_item_limits_above_group(
-    new_limits: Optional[dict],
-    effective_group_limits: Optional[dict],
-    item_label: str,
-) -> None:
-    """
-    Refuse a per-item limit looser than the group's effective ceiling.
-
-    A per-model, per-server or per-skill limit merges with the group's own
-    limits most-restrictive-wins, so a per-item value above the group's
-    ceiling never applies. Storing it anyway leaves a number on the item's
-    dialog that the runtime discards, and turns real the day the group is
-    relaxed — the same failure the group-wide endpoints have refused since
-    they shipped, one level further down.
-
-    Over-*allocation* between items is deliberately not refused here: the
-    per-item dialogs warn when the sum exceeds the group's budget, but
-    sharing one pool between several models is a normal arrangement and the
-    group ceiling still binds at request time.
-    """
-    violations = _validate_not_less_restrictive(new_limits or {}, effective_group_limits)
-    if violations:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"Cannot set {item_label} limits looser than the group's effective "
-                f"limits: {'; '.join(violations)}"
-            ),
-        )
-
-
-def _reject_item_governance_above_group(
-    new_governance: Optional[dict],
-    effective_group_governance: Optional[dict],
-    attr_name: str,
-    item_label: str,
-) -> None:
-    """
-    Refuse per-item governance looser than the group's effective policy.
-
-    Same reasoning as `_reject_item_limits_above_group`, applied to the
-    policy documents, using the same rule table the group-wide endpoints
-    use so the two levels cannot disagree about what "looser" means.
-    """
-    relaxations = _validate_governance_not_less_restrictive(
-        new_governance, effective_group_governance, attr_name
-    )
-    if relaxations:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"Cannot set {item_label} governance looser than the group's effective "
-                f"policy: {'; '.join(relaxations)}"
-            ),
-        )
-
-
-# =========================================================================
-# CAPACITY INFO HELPERS (sibling allocation data)
-# =========================================================================
-
-_SKIP_SUM_FIELDS = {
-    "hard_stop",
-    "daily_warning_percent",
-    "monthly_warning_percent",
-    # Cooldowns aren't allocations — each scope owns its own lockout time.
-    # The capacity view sums child *allocations* against the parent's
-    # ceiling; summing cooldowns produces a nonsense "available" number.
-    "cooldown_seconds",
-}
-
-
-def _compute_capacity_info(
-    group: ResourceGroup,
-    attr_name: str,
-    db: Session,
-) -> Optional[LimitCapacityInfo]:
-    """
-    The budget this group draws on, what the other groups drawing on it have
-    claimed, and what is left. Resolves the holder and the sharers through
-    `_resolve_budget_holder`, the same way `_validate_siblings_sum` does, so
-    the console cannot show one arithmetic while the API enforces another.
-    """
-    resolved = _resolve_budget_holder(group, attr_name, db)
-    if resolved is None:
-        return None
-    holder, sharers = resolved
-
-    parent_limits = getattr(holder, attr_name, None)
-
-    sibling_infos = [
-        SiblingLimitInfo(
-            group_id=s.id,
-            group_name=s.display_name or s.name,
-            limits=getattr(s, attr_name, None),
-        )
-        for s in sharers
-    ]
-
-    sibling_total = _sum_numeric_limits([getattr(s, attr_name, None) for s in sharers])
-    available = _subtract_limits(parent_limits, sibling_total) if sibling_total else parent_limits
-
-    return LimitCapacityInfo(
-        parent_limit=parent_limits,
-        parent_name=holder.display_name or holder.name,
-        parent_is_immediate=(holder.id == group.parent_group_id),
-        siblings=sibling_infos,
-        sibling_total=sibling_total,
-        available=available,
-    )
-
-
-def _sum_numeric_limits(limits_list: list) -> Optional[dict]:
-    """Sum numeric values across a list of limit dicts, recursively."""
-    result = {}
-    for limits in limits_list:
-        if not isinstance(limits, dict):
-            continue
-        _add_limits(result, limits)
-    return result if result else None
-
-
-def _add_limits(target: dict, source: dict) -> None:
-    """Add numeric values from source into target, recursively."""
-    for key, val in source.items():
-        if key in _SKIP_SUM_FIELDS:
-            continue
-        if isinstance(val, dict):
-            if key not in target:
-                target[key] = {}
-            if isinstance(target[key], dict):
-                _add_limits(target[key], val)
-        elif isinstance(val, (int, float)):
-            target[key] = target.get(key, 0) + val
-
-
-def _subtract_limits(parent: dict, sibling_total: dict) -> dict:
-    """Subtract sibling_total from parent to get available capacity."""
-    result = {}
-    for key, parent_val in parent.items():
-        if key in _SKIP_SUM_FIELDS:
-            continue
-        sib_val = sibling_total.get(key)
-        if isinstance(parent_val, dict):
-            if isinstance(sib_val, dict):
-                result[key] = _subtract_limits(parent_val, sib_val)
-            else:
-                result[key] = parent_val
-        elif isinstance(parent_val, (int, float)):
-            if isinstance(sib_val, (int, float)):
-                result[key] = max(0, parent_val - sib_val)
-            else:
-                result[key] = parent_val
-    return result
-
-
-def _names_by_id(db: Session, model, tenant_id: str, ids) -> dict:
-    """`{id: name}` for one tenant's rows, in one round trip.
-
-    The three capacity helpers below each walked an association table and
-    resolved one display name per row with its own SELECT — a group with 40
-    bound models was 41 queries to answer a question one `IN` clause
-    answers. Missing ids are simply absent; callers fall back to the id.
-    """
-    ids = [i for i in dict.fromkeys(ids) if i]
-    if not ids:
-        return {}
-    return {
-        row_id: name
-        for row_id, name in db.query(model.id, model.name).filter(
-            model.id.in_(ids), model.tenant_id == tenant_id
-        )
-    }
-
-
-def _compute_per_model_capacity_info(
-    group: ResourceGroup,
-    model_id: str,
-    db: Session,
-) -> Optional[PerModelCapacityInfo]:
-    """Compute capacity for a per-model limit: group global - other models' allocations."""
-    from app.database.models.llm_model import LLModel
-
-    effective_global = group.get_effective_llm_limits()
-    if not effective_global:
-        return None
-
-    # Get all other models in this group with per-model limits
-    rows = db.execute(
-        resource_group_llm_models.select().where(
-            resource_group_llm_models.c.resource_group_id == group.id,
-            resource_group_llm_models.c.llm_model_id != model_id,
-        )
-    ).fetchall()
-
-    other_models = []
-    other_limits_list = []
-    names = _names_by_id(
-        db, LLModel, group.tenant_id,
-        [r.llm_model_id for r in rows if r.limits],
-    )
-    for row in rows:
-        if row.limits:
-            model_name = names.get(row.llm_model_id, row.llm_model_id)
-            other_models.append(ModelLimitInfo(
-                llm_model_id=row.llm_model_id,
-                llm_model_name=model_name,
-                limits=row.limits,
-            ))
-            other_limits_list.append(row.limits)
-
-    if not other_limits_list and not effective_global:
-        return None
-
-    other_total = _sum_numeric_limits(other_limits_list)
-    available = _subtract_limits(effective_global, other_total) if other_total else effective_global
-
-    return PerModelCapacityInfo(
-        group_global_limit=effective_global,
-        group_name=group.display_name or group.name,
-        other_models=other_models,
-        other_models_total=other_total,
-        available=available,
-    )
-
-
-def _compute_per_server_capacity_info(
-    group: ResourceGroup,
-    server_config_id: str,
-    db: Session,
-) -> Optional[PerServerCapacityInfo]:
-    """Compute capacity for a per-server limit: group global MCP - other servers' allocations."""
-    effective_global = group.get_effective_mcp_limits()
-    if not effective_global:
-        return None
-
-    rows = db.execute(
-        resource_group_server_configs.select().where(
-            resource_group_server_configs.c.resource_group_id == group.id,
-            resource_group_server_configs.c.server_config_id != server_config_id,
-        )
-    ).fetchall()
-
-    from app.database.models.server_config import ServerConfig
-
-    other_servers = []
-    other_limits_list = []
-    names = _names_by_id(
-        db, ServerConfig, group.tenant_id,
-        [r.server_config_id for r in rows if r.limits],
-    )
-    for row in rows:
-        if row.limits:
-            name = names.get(row.server_config_id, row.server_config_id)
-            other_servers.append(ServerLimitInfo(
-                server_config_id=row.server_config_id,
-                server_name=name,
-                limits=row.limits,
-            ))
-            other_limits_list.append(row.limits)
-
-    if not other_limits_list and not effective_global:
-        return None
-
-    other_total = _sum_numeric_limits(other_limits_list)
-    available = _subtract_limits(effective_global, other_total) if other_total else effective_global
-
-    return PerServerCapacityInfo(
-        group_global_limit=effective_global,
-        group_name=group.display_name or group.name,
-        other_servers=other_servers,
-        other_servers_total=other_total,
-        available=available,
-    )
-
-
-def _compute_per_skill_capacity_info(
-    group: ResourceGroup,
-    skill_id: str,
-    db: Session,
-) -> Optional[PerSkillCapacityInfo]:
-    """Compute capacity for a per-skill limit: group global skill - other skills' allocations."""
-    effective_global = group.get_effective_skill_limits()
-    if not effective_global:
-        return None
-
-    from app.database.models.agent_skill import AgentSkill, resource_group_agent_skills
-
-    rows = db.execute(
-        resource_group_agent_skills.select().where(
-            resource_group_agent_skills.c.resource_group_id == group.id,
-            resource_group_agent_skills.c.agent_skill_id != skill_id,
-        )
-    ).fetchall()
-
-    other_skills = []
-    other_limits_list = []
-    names = _names_by_id(
-        db, AgentSkill, group.tenant_id,
-        [r.agent_skill_id for r in rows if r.limits],
-    )
-    for row in rows:
-        if row.limits:
-            name = names.get(row.agent_skill_id, row.agent_skill_id)
-            other_skills.append(SkillLimitInfo(
-                agent_skill_id=row.agent_skill_id,
-                skill_name=name,
-                limits=row.limits,
-            ))
-            other_limits_list.append(row.limits)
-
-    if not other_limits_list and not effective_global:
-        return None
-
-    other_total = _sum_numeric_limits(other_limits_list)
-    available = _subtract_limits(effective_global, other_total) if other_total else effective_global
-
-    return PerSkillCapacityInfo(
-        group_global_limit=effective_global,
-        group_name=group.display_name or group.name,
-        other_skills=other_skills,
-        other_skills_total=other_total,
-        available=available,
-    )
-
-
-def _compute_inherited_model_governance(group: ResourceGroup, model_id: str, db: Session) -> Optional[dict]:
-    """
-    Compute the inherited governance floor for a specific model from ancestors
-    (excluding the group itself). Queries resource_group_llm_governance at each level.
-    Uses governance-specific restrictive merge.
-    """
-    ancestors = group.get_ancestors()  # root → ... → parent (excludes self)
-    if not ancestors:
-        return None
-
-    effective = None
-    for ancestor in ancestors:
-        row = db.execute(
-            resource_group_llm_governance.select().where(
-                and_(
-                    resource_group_llm_governance.c.resource_group_id == ancestor.id,
-                    resource_group_llm_governance.c.llm_model_id == model_id,
-                )
-            )
-        ).fetchone()
-        if row and row.governance:
-            gov = row.governance if isinstance(row.governance, dict) else {}
-            if effective is None:
-                effective = copy.deepcopy(gov)
-            else:
-                _governance_restrictive_merge(effective, gov)
-    return effective
-
-
-def _compute_effective_model_governance(group: ResourceGroup, model_id: str, db: Session) -> Optional[dict]:
-    """
-    Compute effective governance for a specific model by walking
-    the full ancestor chain (root → ... → self) and applying restrictive merge.
-
-    The effective governance is: governance_restrictive_merge(effective_global_from_hierarchy, per_model_from_hierarchy)
-    - First, compute the group's effective llm_global_governance (ceiling)
-    - Then, merge per-model governance from ancestors (tightens within that ceiling)
-    """
-    # Step 1: Get effective global LLM governance from group hierarchy (ceiling)
-    effective_global = group.get_effective_llm_governance()
-
-    # Step 2: Walk ancestor chain for per-model governance
-    chain = group.get_ancestors(include_self=True)  # root → ... → self
-    per_model_effective = None
-    for g in chain:
-        row = db.execute(
-            resource_group_llm_governance.select().where(
-                and_(
-                    resource_group_llm_governance.c.resource_group_id == g.id,
-                    resource_group_llm_governance.c.llm_model_id == model_id,
-                )
-            )
-        ).fetchone()
-        if row and row.governance:
-            gov = row.governance if isinstance(row.governance, dict) else {}
-            if per_model_effective is None:
-                per_model_effective = copy.deepcopy(gov)
-            else:
-                _governance_restrictive_merge(per_model_effective, gov)
-
-    # Step 3: Merge global ceiling with per-model governance
-    if effective_global and per_model_effective:
-        result = copy.deepcopy(effective_global)
-        _governance_restrictive_merge(result, per_model_effective)
-        return result
-    elif effective_global:
-        return effective_global
-    elif per_model_effective:
-        return per_model_effective
-    return None
-
-
-def _validated_client_systems(
-    db: Session, tenant_id: str, group_id: Optional[str], ids: Optional[List[str]]
-) -> Optional[List[str]]:
-    """`intended_client_systems` → 422 unless every id is an AI
-    System in the tenant other than this group."""
-    from app.services.ai_system_composition import (
-        DependencyValidationError,
-        validate_intended_client_systems,
-    )
-
-    try:
-        return validate_intended_client_systems(
-            db, tenant_id=tenant_id, group_id=group_id, ids=ids
-        )
-    except DependencyValidationError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+from app.services import resource_groups as groups_service  # noqa: E402
+from app.services.resource_groups import (  # noqa: E402
+    _compute_capacity_info,
+    _compute_effective_model_governance,
+    _compute_inherited_governance,
+    _compute_inherited_limits,
+    _compute_inherited_media_governance,
+    _compute_inherited_model_governance,
+    _compute_inherited_skill_governance,
+    _compute_per_model_capacity_info,
+    _compute_per_server_capacity_info,
+    _compute_per_skill_capacity_info,
+)
 
 
 def _acting_tenant(request: Request, admin_and_type: tuple = Depends(get_current_admin)) -> str:
@@ -959,6 +102,17 @@ def _acting_tenant(request: Request, admin_and_type: tuple = Depends(get_current
     return acting_tenant_id(request, admin_and_type[0])
 
 
+def _group_page(matching, limit: int, offset: int, *, include_stats: bool = False) -> ResourceGroupPage:
+    """One page of the groups `matching` selects: `total` counts every match,
+    the order is the stable `(name, id)`."""
+    total = matching.count()
+    groups = matching.order_by(ResourceGroup.name, ResourceGroup.id).offset(offset).limit(limit).all()
+    return ResourceGroupPage(
+        groups=[ResourceGroupResponse(**g.to_dict(include_stats=include_stats)) for g in groups],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
 def _usage_alert_page(query, limit: int, offset: int):
     """One page of usage alerts and the counts of every alert `query` matches.
 
@@ -1000,7 +154,11 @@ def create_resource_groups_router(
     # BASIC CRUD ENDPOINTS
     # =========================================================================
 
-    @router.get("", response_model=ResourceGroupListResponse)
+    @router.get(
+        "",
+        response_model=ResourceGroupPage,
+        openapi_extra=offset_pagination(items="groups", limit_max=100),
+    )
     def list_resource_groups(
         request: Request,
         include_stats: bool = Query(False, description="Include member and config counts"),
@@ -1015,8 +173,8 @@ def create_resource_groups_router(
             max_length=255,
             description="A case-insensitive part of the group's name, display name or ID (a search, not a pattern)",
         ),
-        page: int = Query(1, ge=1, description="Page number"),
-        page_size: int = Query(50, ge=1, le=100, description="Page size"),
+        limit: int = Query(50, ge=1, le=100, description="Groups per page"),
+        offset: int = Query(0, ge=0, description="Matching groups to skip"),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         admin: AdminPrincipal = Depends(require_permission(Permission.RESOURCE_GROUP_READ))
@@ -1036,7 +194,7 @@ def create_resource_groups_router(
         admin_type_value = admin_type.value if hasattr(admin_type, 'value') else str(admin_type)
 
         if not admin_tenant_id:
-            return ResourceGroupListResponse(groups=[], total=0)
+            return ResourceGroupPage(groups=[], total=0, limit=limit, offset=offset)
 
         try:
             # Build query with tenant scope
@@ -1069,8 +227,12 @@ def create_resource_groups_router(
             total = query.count()
 
             # Apply pagination
-            offset = (page - 1) * page_size
-            groups = query.order_by(ResourceGroup.hierarchy_level, ResourceGroup.name).offset(offset).limit(page_size).all()
+            groups = (
+                query.order_by(ResourceGroup.hierarchy_level, ResourceGroup.name, ResourceGroup.id)
+                .offset(offset)
+                .limit(limit)
+                .all()
+            )
 
             logger.debug("Resource groups listed", context={
                 "admin_id": admin_id,
@@ -1078,7 +240,7 @@ def create_resource_groups_router(
                 "tenant_id": admin_tenant_id,
                 "group_count": len(groups),
                 "total": total,
-                "page": page
+                "offset": offset
             })
 
             # Convert to response format
@@ -1092,9 +254,11 @@ def create_resource_groups_router(
                 )
                 group_responses.append(ResourceGroupResponse(**group_dict))
 
-            return ResourceGroupListResponse(
+            return ResourceGroupPage(
                 groups=group_responses,
-                total=total
+                total=total,
+                limit=limit,
+                offset=offset,
             )
 
         except Exception as e:
@@ -1252,170 +416,10 @@ def create_resource_groups_router(
         """
         admin, admin_type = admin_and_type
         admin_tenant_id = acting_tenant_id(request, admin)
-        admin_id = admin.id
 
         try:
-            # Verify parent group exists if specified
-            if group_data.parent_group_id:
-                parent_group = db.query(ResourceGroup).filter(
-                    ResourceGroup.id == group_data.parent_group_id,
-                    ResourceGroup.tenant_id == admin_tenant_id
-                ).first()
-
-                if not parent_group:
-                    raise HTTPException(
-                        status_code=status.HTTP_404_NOT_FOUND,
-                        detail=f"Parent group '{group_data.parent_group_id}' not found"
-                    )
-
-                # Calculate hierarchy info
-                hierarchy_level = parent_group.hierarchy_level + 1
-                if parent_group.hierarchy_path:
-                    hierarchy_path = f"{parent_group.hierarchy_path}/{group_data.name}"
-                else:
-                    hierarchy_path = f"{parent_group.name}/{group_data.name}"
-            else:
-                hierarchy_level = 0
-                hierarchy_path = group_data.name
-
-            # An AI System's lifecycle stage is gated.
-            # PATCH already refuses to move it (see update_resource_group);
-            # without this, POST was the back door: a system could be born
-            # `active` with no contract, no approver and no replay, and the
-            # fleet board would report it as governed. Every system starts
-            # at `proposed`; the lifecycle endpoint moves it from there.
-            # Other group types keep `lifecycle_stage` as documentation.
-            if (
-                group_data.group_type == GroupType.AI_SYSTEM
-                and group_data.lifecycle_stage not in (None, LIFECYCLE_PROPOSED)
-            ):
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=(
-                        "An AI System's lifecycle stage is gated on evidence. "
-                        f"Create it as '{LIFECYCLE_PROPOSED}' (or omit "
-                        "lifecycle_stage), then use "
-                        "POST /v1/admin/ai-systems/{id}/lifecycle, which "
-                        "reports what each transition requires and what is "
-                        "missing."
-                    ),
-                )
-
-            # Validate limits if provided
-            if group_data.llm_global_limits:
-                # You can add validation logic here
-                pass
-
-            _require_readable_mcp_limits(group_data.mcp_global_limits)
-
-            # Intended client systems must be AI Systems in this
-            # tenant. Normalised (sorted, de-duplicated) so the contract
-            # closure hashes a set, not the order it was ticked in.
-            group_data.intended_client_systems = _validated_client_systems(
-                db, admin_tenant_id, None, group_data.intended_client_systems
-            )
-
-            # Sibling-name uniqueness. There is no DB unique constraint on
-            # (tenant, parent, name), so it is enforced here: duplicates
-            # would produce identical hierarchy_paths.
-            dup = db.query(ResourceGroup.id).filter(
-                ResourceGroup.tenant_id == admin_tenant_id,
-                ResourceGroup.parent_group_id == group_data.parent_group_id,
-                ResourceGroup.name == group_data.name,
-            ).first()
-            if dup:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="A group with this name already exists in the parent group",
-                )
-
-            # Create new group
-            new_group = ResourceGroup(
-                id=f"group-{ULID()}",
-                tenant_id=admin_tenant_id,
-                name=group_data.name,
-                display_name=group_data.display_name,
-                description=group_data.description,
-                group_type=group_data.group_type or GroupType.CUSTOM,
-                # The request model has already defaulted this
-                # to 'agent' for AI Systems and rejected it for anything else.
-                system_kind=group_data.system_kind.value if group_data.system_kind else None,
-                # A new AI System starts with the editable
-                # starter outcome catalogue (task_completed /
-                # nothing_to_do), approved with its first contract.
-                declared_outcomes=(
-                    starter_catalogue()
-                    if group_data.group_type == GroupType.AI_SYSTEM
-                    else None
-                ),
-                parent_group_id=group_data.parent_group_id,
-                hierarchy_level=hierarchy_level,
-                hierarchy_path=hierarchy_path,
-                icon=group_data.icon,
-                color=group_data.color,
-                # Governance / ownership (AI-System attributes on the RG)
-                owner=group_data.owner,
-                intended_use=group_data.intended_use,
-                intended_client_labels=group_data.intended_client_labels,
-                intended_client_systems=group_data.intended_client_systems,
-                enforce_accepted_callers=bool(group_data.enforce_accepted_callers),
-                lifecycle_stage=group_data.lifecycle_stage,
-                autonomy_level=group_data.autonomy_level,
-                **({'version': group_data.version} if group_data.version else {}),
-                llm_global_limits=group_data.llm_global_limits,
-                mcp_global_limits=group_data.mcp_global_limits,
-                # Compliance posture is set at
-                # group creation when the operator already knows
-                # this group will host (say) a high-risk EU AI Act
-                # application. Otherwise it stays null and is set
-                # later via the Governance → Compliance sub-tab.
-                eu_ai_act_risk_tier=group_data.eu_ai_act_risk_tier,
-                eu_ai_act_role=group_data.eu_ai_act_role,
-                phi_resource=group_data.phi_resource,
-                sensitive_data=bool(group_data.sensitive_data),
-                is_active=group_data.is_active,
-                inherit_resources=group_data.inherit_resources,
-                created_by=admin_id,
-                updated_by=admin_id
-            )
-
-            db.add(new_group)
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, new_group.id, action="create"))
-
-            logger.info("Resource group created", context={
-                "group_id": new_group.id,
-                "group_name": new_group.name,
-                "group_type": new_group.group_type.value if new_group.group_type else None,
-                "tenant_id": admin_tenant_id,
-                "admin_id": admin_id
-            })
-
-            # Audit log
-            audit.log(
-                action="resource_group_create",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-                resource_id=new_group.id,
-                details={
-                    "group_id": new_group.id,
-                    "group_name": new_group.name,
-                    "group_type": new_group.group_type.value if new_group.group_type else None,
-                    "parent_group_id": new_group.parent_group_id
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
+            new_group = groups_service.create(request, db, admin, admin_type, admin_tenant_id, group_data, audit, logger)
             return ResourceGroupResponse(**new_group.to_dict())
-
         except HTTPException:
             raise
         except IntegrityError as e:
@@ -1425,7 +429,8 @@ def create_resource_groups_router(
             })
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="A group with this name already exists in the parent group"
+                detail=groups_service.NAME_TAKEN if groups_service.is_name_conflict(e) else
+                "The group conflicts with one that exists"
             )
         except Exception as e:
             logger.error("Failed to create resource group", context={
@@ -1437,10 +442,16 @@ def create_resource_groups_router(
                 detail="Failed to create resource group"
             )
 
-    @router.get("/roots", response_model=ResourceGroupListResponse)
+    @router.get(
+        "/roots",
+        response_model=ResourceGroupPage,
+        openapi_extra=offset_pagination(items="groups", limit_max=100),
+    )
     def get_root_groups(
         request: Request,
         include_stats: bool = Query(False),
+        limit: int = Query(100, ge=1, le=100, description="Groups per page"),
+        offset: int = Query(0, ge=0, description="Matching groups to skip"),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         admin: AdminPrincipal = Depends(require_permission(Permission.RESOURCE_GROUP_READ))
@@ -1452,20 +463,11 @@ def create_resource_groups_router(
         admin_tenant_id = acting_tenant_id(request, admin)
 
         try:
-            roots = db.query(ResourceGroup).filter(
+            matching = db.query(ResourceGroup).filter(
                 ResourceGroup.tenant_id == admin_tenant_id,
                 ResourceGroup.parent_group_id.is_(None)
-            ).order_by(ResourceGroup.name).all()
-
-            group_responses = []
-            for group in roots:
-                group_dict = group.to_dict(include_stats=include_stats)
-                group_responses.append(ResourceGroupResponse(**group_dict))
-
-            return ResourceGroupListResponse(
-                groups=group_responses,
-                total=len(group_responses)
             )
+            return _group_page(matching, limit, offset, include_stats=include_stats)
 
         except Exception as e:
             logger.error("Failed to get root groups", context={
@@ -1902,11 +904,17 @@ def create_resource_groups_router(
                 detail="Failed to acknowledge usage alert"
             )
 
-    @router.get("/by-type/{group_type}", response_model=ResourceGroupListResponse)
+    @router.get(
+        "/by-type/{group_type}",
+        response_model=ResourceGroupPage,
+        openapi_extra=offset_pagination(items="groups", limit_max=100),
+    )
     def get_groups_by_type(
         group_type: GroupType,
         request: Request,
         include_stats: bool = Query(False),
+        limit: int = Query(100, ge=1, le=100, description="Groups per page"),
+        offset: int = Query(0, ge=0, description="Matching groups to skip"),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         admin: AdminPrincipal = Depends(require_permission(Permission.RESOURCE_GROUP_READ))
@@ -1923,20 +931,11 @@ def create_resource_groups_router(
         admin_tenant_id = acting_tenant_id(request, admin)
 
         try:
-            groups = db.query(ResourceGroup).filter(
+            matching = db.query(ResourceGroup).filter(
                 ResourceGroup.tenant_id == admin_tenant_id,
                 ResourceGroup.group_type == group_type
-            ).order_by(ResourceGroup.name).all()
-
-            group_responses = []
-            for group in groups:
-                group_dict = group.to_dict(include_stats=include_stats)
-                group_responses.append(ResourceGroupResponse(**group_dict))
-
-            return ResourceGroupListResponse(
-                groups=group_responses,
-                total=len(group_responses)
             )
+            return _group_page(matching, limit, offset, include_stats=include_stats)
 
         except Exception as e:
             logger.error("Failed to get groups by type", context={
@@ -1948,13 +947,19 @@ def create_resource_groups_router(
                 detail="Failed to retrieve groups by type"
             )
 
-    @router.get("/search", response_model=ResourceGroupListResponse)
+    @router.get(
+        "/search",
+        response_model=ResourceGroupPage,
+        openapi_extra=offset_pagination(items="groups", limit_max=100),
+    )
     def search_groups(
         request: Request,
         q: str = Query(..., min_length=1, description="Search query"),
         group_type: Optional[GroupType] = Query(None, description="Filter by type"),
         has_members: Optional[bool] = Query(None, description="Filter groups with/without members"),
         has_limits: Optional[bool] = Query(None, description="Filter groups with configured limits"),
+        limit: int = Query(100, ge=1, le=100, description="Groups per page"),
+        offset: int = Query(0, ge=0, description="Matching groups to skip"),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         admin: AdminPrincipal = Depends(require_permission(Permission.RESOURCE_GROUP_READ))
@@ -1984,8 +989,8 @@ def create_resource_groups_router(
             if group_type:
                 query = query.filter(ResourceGroup.group_type == group_type)
 
-            # Execute query
-            groups = query.order_by(ResourceGroup.name).all()
+            # Execute query, in the stable total order the pages are cut from
+            groups = query.order_by(ResourceGroup.name, ResourceGroup.id).all()
 
             # Apply post-query filters
             if has_members is not None:
@@ -2000,15 +1005,13 @@ def create_resource_groups_router(
                 else:
                     groups = [g for g in groups if not g.llm_global_limits and not g.mcp_global_limits and not g.skill_global_limits]
 
-            group_responses = []
-            for group in groups:
-                group_dict = group.to_dict()
-                group_responses.append(ResourceGroupResponse(**group_dict))
-
-            return ResourceGroupListResponse(
-                groups=group_responses,
-                total=len(group_responses)
-            )
+            # `has_members` and `has_limits` are judged on the loaded group, so
+            # the page is cut after them: `total` is every group that matches.
+            total = len(groups)
+            group_responses = [
+                ResourceGroupResponse(**group.to_dict()) for group in groups[offset:offset + limit]
+            ]
+            return ResourceGroupPage(groups=group_responses, total=total, limit=limit, offset=offset)
 
         except Exception as e:
             logger.error("Failed to search groups", context={
@@ -2050,22 +1053,6 @@ def create_resource_groups_router(
         """
         descendants = group.get_descendants(include_self=False)
         return [descendant.id for descendant in descendants]
-
-    def _update_descendant_paths(group: ResourceGroup, db: Session):
-        """
-        Recursively update hierarchy_path for all descendants after a rename or re-parent.
-
-        Walks via parent_group_id relationships so it's immune to stale paths.
-        """
-        children = db.query(ResourceGroup).filter(
-            ResourceGroup.parent_group_id == group.id,
-            ResourceGroup.tenant_id == group.tenant_id
-        ).all()
-
-        for child in children:
-            child.hierarchy_path = f"{group.hierarchy_path}/{child.name}"
-            child.hierarchy_level = group.hierarchy_level + 1
-            _update_descendant_paths(child, db)
 
     def get_inherited_members(group: ResourceGroup, db: Session) -> List[GroupMemberInfo]:
         """
@@ -2221,6 +1208,7 @@ def create_resource_groups_router(
 
     @router.post(
         "/api-keys/{key_id}/enable",
+        response_model=APIKeyActionResponse,
         summary="Enable an API key",
         description="Enable a disabled API key"
     )
@@ -2298,6 +1286,7 @@ def create_resource_groups_router(
 
     @router.post(
         "/api-keys/{key_id}/disable",
+        response_model=APIKeyActionResponse,
         summary="Disable an API key",
         description="Temporarily disable an API key"
     )
@@ -2369,6 +1358,7 @@ def create_resource_groups_router(
 
     @router.post(
         "/api-keys/{key_id}/revoke",
+        response_model=APIKeyActionResponse,
         summary="Revoke an API key",
         description="Permanently revoke an API key (cannot be undone)"
     )
@@ -2676,7 +1666,6 @@ def create_resource_groups_router(
         """Update resource group"""
         admin, admin_type = admin_and_type
         admin_tenant_id = acting_tenant_id(request, admin)
-        admin_id = admin.id
 
         try:
             group = db.query(ResourceGroup).filter(
@@ -2689,446 +1678,14 @@ def create_resource_groups_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"User group '{group_id}' not found"
                 )
-
-            # The credential floor of every group the update can move, as it
-            # stands before it.
-            floor_before = identity_floor_change.snapshot(db, admin_tenant_id, [group.id])
-
-            # Track changes for audit
-            changes = {}
-
-            # Update fields if provided
-            if group_data.name is not None and group_data.name != group.name:
-                changes['name'] = {'old': group.name, 'new': group_data.name}
-                group.name = group_data.name
-
-                # Update hierarchy path if name changed
-                if group.parent_group_id:
-                    parent = db.query(ResourceGroup).get(group.parent_group_id)
-                    if parent.hierarchy_path:
-                        group.hierarchy_path = f"{parent.hierarchy_path}/{group.name}"
-                    else:
-                        group.hierarchy_path = f"{parent.name}/{group.name}"
-                else:
-                    group.hierarchy_path = group.name
-
-                # Cascade: update all descendants' hierarchy_paths
-                _update_descendant_paths(group, db)
-
-            if group_data.display_name is not None:
-                changes['display_name'] = {'old': group.display_name, 'new': group_data.display_name}
-                group.display_name = group_data.display_name
-
-            if group_data.description is not None:
-                group.description = group_data.description
-
-            if group_data.group_type is not None:
-                changes['group_type'] = {
-                    'old': group.group_type.value if group.group_type else None,
-                    'new': group_data.group_type.value
-                }
-                group.group_type = group_data.group_type
-
-            if group_data.icon is not None:
-                group.icon = group_data.icon
-
-            if group_data.color is not None:
-                group.color = group_data.color
-
-            if group_data.llm_global_limits is not None:
-                changes['llm_global_limits_updated'] = True
-                group.llm_global_limits = group_data.llm_global_limits
-
-            if group_data.mcp_global_limits is not None:
-                _require_readable_mcp_limits(group_data.mcp_global_limits)
-                changes['mcp_global_limits_updated'] = True
-                group.mcp_global_limits = group_data.mcp_global_limits
-
-            if group_data.is_active is not None:
-                changes['is_active'] = {'old': group.is_active, 'new': group_data.is_active}
-                group.is_active = group_data.is_active
-
-            if group_data.inherit_resources is not None:
-                changes['inherit_resources'] = {'old': group.inherit_resources, 'new': group_data.inherit_resources}
-                group.inherit_resources = group_data.inherit_resources
-
-            if group_data.skill_global_governance is not None:
-                ok, err = validate_skill_governance(group_data.skill_global_governance)
-                if not ok:
-                    raise HTTPException(status_code=400, detail=f"Invalid skill_global_governance: {err}")
-                changes['skill_global_governance'] = {'old': group.skill_global_governance, 'new': group_data.skill_global_governance}
-                group.skill_global_governance = group_data.skill_global_governance
-
-            # Compliance posture. Use
-            # `model_fields_set` so an explicit `null` is preserved
-            # (the operator clearing the tier or PHI flag must reach
-            # the DB, not be filtered out by the not-None check).
-            if 'eu_ai_act_risk_tier' in group_data.model_fields_set:
-                changes['eu_ai_act_risk_tier'] = {
-                    'old': group.eu_ai_act_risk_tier,
-                    'new': group_data.eu_ai_act_risk_tier,
-                }
-                group.eu_ai_act_risk_tier = group_data.eu_ai_act_risk_tier
-            if 'eu_ai_act_role' in group_data.model_fields_set:
-                changes['eu_ai_act_role'] = {
-                    'old': group.eu_ai_act_role,
-                    'new': group_data.eu_ai_act_role,
-                }
-                group.eu_ai_act_role = group_data.eu_ai_act_role
-            if 'phi_resource' in group_data.model_fields_set:
-                changes['phi_resource'] = {
-                    'old': group.phi_resource,
-                    'new': group_data.phi_resource,
-                }
-                group.phi_resource = group_data.phi_resource
-            if 'sensitive_data' in group_data.model_fields_set:
-                # NOT NULL column: an explicit null clears the flag.
-                new_sensitive = bool(group_data.sensitive_data)
-                changes['sensitive_data'] = {
-                    'old': bool(group.sensitive_data),
-                    'new': new_sensitive,
-                }
-                group.sensitive_data = new_sensitive
-
-            # An AI System's lifecycle stage is gated.
-            #
-            # Without this, the gate is decorative: the evidence requirements
-            # live on POST /v1/admin/ai-systems/{id}/lifecycle, and a plain
-            # PATCH here would set the same column with no contract, no
-            # approver and no check for widened permissions. An ungated path
-            # to a governed field is worse than no gate at all, because the
-            # fleet board would still report the system as approved.
-            #
-            # For every other group type `lifecycle_stage` is documentation
-            # and stays freely editable.
-            if (
-                'lifecycle_stage' in group_data.model_fields_set
-                and group.group_type == GroupType.AI_SYSTEM
-                and group_data.lifecycle_stage != group.lifecycle_stage
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "An AI System's lifecycle stage is gated on evidence. "
-                        f"Use POST /v1/admin/ai-systems/{group.id}/lifecycle, "
-                        "which reports what each transition requires and what "
-                        "is missing."
-                    ),
-                )
-
-            # Governance / ownership (AI-System attributes on the RG).
-            # Use `model_fields_set` so an explicit null clears the field.
-            # Binding the replay suite the promotion gate
-            # consults. Validated rather than trusted: a dangling id would
-            # make the gate refuse every promotion with "suite no longer
-            # exists", which is a confusing way to learn about a typo.
-            if 'replay_suite_id' in group_data.model_fields_set:
-                _suite_id = group_data.replay_suite_id
-                if _suite_id:
-                    from app.database.models.ai_system_replay import (
-                        AISystemReplaySuite,
-                    )
-                    _suite = (
-                        db.query(AISystemReplaySuite)
-                        .filter(
-                            AISystemReplaySuite.id == _suite_id,
-                            AISystemReplaySuite.tenant_id == group.tenant_id,
-                        )
-                        .first()
-                    )
-                    if _suite is None:
-                        raise HTTPException(
-                            status_code=422,
-                            detail=f"Replay suite {_suite_id!r} not found",
-                        )
-                    if _suite.ai_system_id != group.id:
-                        raise HTTPException(
-                            status_code=422,
-                            detail=(
-                                f"Replay suite {_suite.name!r} was built from "
-                                f"{_suite.ai_system_id}'s traffic and cannot "
-                                f"gate {group.id} — its cases are another "
-                                "system's runs."
-                            ),
-                        )
-
-            # Estate rollup exclusion. Server stamps who and when: an
-            # exclusion is an attestation, and an attestation names its author.
-            if 'rollup_exclusion' in group_data.model_fields_set:
-                _excl = group_data.rollup_exclusion
-                _new_excl = None
-                if _excl is not None:
-                    _new_excl = {
-                        "reason": _excl.reason,
-                        "note": _excl.note,
-                        "expires_at": _excl.expires_at.isoformat() if _excl.expires_at else None,
-                        "by": str(admin.id),
-                        "at": datetime.now(timezone.utc).isoformat(),
-                    }
-                changes['rollup_exclusion'] = {'old': group.rollup_exclusion, 'new': _new_excl}
-                group.rollup_exclusion = _new_excl
-
-            if 'intended_client_systems' in group_data.model_fields_set:
-                group_data.intended_client_systems = _validated_client_systems(
-                    db, admin_tenant_id, group.id, group_data.intended_client_systems
-                )
-
-            for _gov_field in (
-                'owner', 'intended_use', 'intended_client_labels',
-                'intended_client_systems', 'lifecycle_stage',
-                'autonomy_level', 'version', 'replay_suite_id',
-            ):
-                if _gov_field in group_data.model_fields_set:
-                    changes[_gov_field] = {
-                        'old': getattr(group, _gov_field),
-                        'new': getattr(group_data, _gov_field),
-                    }
-                    setattr(group, _gov_field, getattr(group_data, _gov_field))
-
-            # Accepted-caller enforcement is a property of a
-            # SERVICE, and only an AI System is called as one. Checked against
-            # the MERGED group type (a PATCH may carry only this field).
-            if 'enforce_accepted_callers' in group_data.model_fields_set:
-                _enforce = bool(group_data.enforce_accepted_callers)
-                if _enforce and group.group_type != GroupType.AI_SYSTEM:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=(
-                            "enforce_accepted_callers is only valid on an AI System "
-                            f"(this group is {getattr(group.group_type, 'value', group.group_type)!r})"
-                        ),
-                    )
-                if bool(group.enforce_accepted_callers) != _enforce:
-                    changes['enforce_accepted_callers'] = {
-                        'old': bool(group.enforce_accepted_callers), 'new': _enforce,
-                    }
-                    group.enforce_accepted_callers = _enforce
-
-            # Whether this system's basis deviations as a delegate count in
-            # its own health. A health setting, not a promise: no contract
-            # version; audited with before and after; the health is scored
-            # again under the new setting below, so the stored verdict
-            # always says what it was scored under.
-            _rescore_health = False
-            if 'delegate_basis_health' in group_data.model_fields_set:
-                _on = bool(group_data.delegate_basis_health)
-                if _on and group.group_type != GroupType.AI_SYSTEM:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=(
-                            "delegate_basis_health is only valid on an AI System "
-                            f"(this group is {getattr(group.group_type, 'value', group.group_type)!r})"
-                        ),
-                    )
-                if bool(group.delegate_basis_health) != _on:
-                    changes['delegate_basis_health'] = {
-                        'old': bool(group.delegate_basis_health), 'new': _on,
-                    }
-                    group.delegate_basis_health = _on
-                    _rescore_health = True
-
-            # Refusing undeclared skill versions is a promise of the
-            # AI System's contract: only an AI System has one.
-            if 'enforce_declared_skills' in group_data.model_fields_set:
-                _enforce_skills = bool(group_data.enforce_declared_skills)
-                if _enforce_skills and group.group_type != GroupType.AI_SYSTEM:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=(
-                            "enforce_declared_skills is only valid on an AI System "
-                            f"(this group is {getattr(group.group_type, 'value', group.group_type)!r})"
-                        ),
-                    )
-                if bool(group.enforce_declared_skills) != _enforce_skills:
-                    changes['enforce_declared_skills'] = {
-                        'old': bool(group.enforce_declared_skills), 'new': _enforce_skills,
-                    }
-                    group.enforce_declared_skills = _enforce_skills
-
-            # AI System kind. Applied after group_type above so
-            # the coupling check below sees the merged state.
-            if 'system_kind' in group_data.model_fields_set:
-                _new_kind = (
-                    group_data.system_kind.value if group_data.system_kind else None
-                )
-                changes['system_kind'] = {'old': group.system_kind, 'new': _new_kind}
-                group.system_kind = _new_kind
-
-            # A run's idle window and how long a dispatched A2A step waits
-            # for its task's terminal state: per AI System, an explicit null
-            # restores the platform default.
-            for _run_field in ('run_idle_timeout_seconds', 'a2a_pending_timeout_seconds'):
-                if _run_field in group_data.model_fields_set:
-                    _new = getattr(group_data, _run_field)
-                    if getattr(group, _run_field) != _new:
-                        changes[_run_field] = {'old': getattr(group, _run_field), 'new': _new}
-                        setattr(group, _run_field, _new)
-
-            # A PATCH can break the group_type/system_kind coupling in ways
-            # neither request model can see on its own, because an omitted
-            # field means "leave unchanged" and only the merged object knows
-            # the result. Reconcile it here so the model's flush hook never
-            # has to raise (which would surface as a 500).
-            if 'group_type' in group_data.model_fields_set or 'system_kind' in group_data.model_fields_set:
-                _is_ai_system = group.group_type == GroupType.AI_SYSTEM
-                if _is_ai_system and not group.system_kind:
-                    # Promoted to AI System with no kind stated — default it,
-                    # consistent with create and the flush hook.
-                    group.system_kind = DEFAULT_SYSTEM_KIND
-                    changes['system_kind'] = {'old': None, 'new': DEFAULT_SYSTEM_KIND}
-                elif not _is_ai_system and group.system_kind:
-                    # Demoted away from AI System. The stored kind is now
-                    # definitionally meaningless, so clear it rather than 422
-                    # the operator for not having sent `system_kind: null`
-                    # alongside the demotion. Audited via `changes`, and the
-                    # genuinely wrong case — a kind supplied *together with* a
-                    # non-AI-System group_type — is already a 422 from the
-                    # request model before we reach here.
-                    changes['system_kind'] = {'old': group.system_kind, 'new': None}
-                    group.system_kind = None
-                if not _is_ai_system and group.enforce_accepted_callers:
-                    # Demoted away from AI System: nothing calls it as a
-                    # service any more, so the enforcement flag goes with it
-                    # (audited), like system_kind above.
-                    changes['enforce_accepted_callers'] = {'old': True, 'new': False}
-                    group.enforce_accepted_callers = False
-
-                # Backstop: any combination the two branches above failed to
-                # normalise is a bug, and 422 beats a 500 from the flush hook.
-                _ok, _err = group.validate_system_kind()
-                if not _ok:
-                    raise HTTPException(status_code=422, detail=_err)
-
-            if group_data.a2a_global_limits is not None:
-                # Empty dict is a valid "clear the limits" signal; both
-                # None (not supplied) and {} need to round-trip cleanly.
-                from app.database.models.resource_group import validate_a2a_limits
-                ok, err = validate_a2a_limits(group_data.a2a_global_limits)
-                if not ok:
-                    raise HTTPException(status_code=400, detail=f"Invalid a2a_global_limits: {err}")
-                changes['a2a_global_limits_updated'] = True
-                group.a2a_global_limits = group_data.a2a_global_limits or None
-
-            if group_data.a2a_global_governance is not None:
-                from app.database.models.resource_group import validate_a2a_governance
-                ok, err = validate_a2a_governance(group_data.a2a_global_governance)
-                if not ok:
-                    raise HTTPException(status_code=400, detail=f"Invalid a2a_global_governance: {err}")
-                changes['a2a_global_governance_updated'] = True
-                group.a2a_global_governance = group_data.a2a_global_governance or None
-
-            # Handle parent change
-            if group_data.parent_group_id is not None:
-                if group_data.parent_group_id != group.parent_group_id:
-                    # Verify new parent exists
-                    if group_data.parent_group_id:
-                        new_parent = db.query(ResourceGroup).filter(
-                            ResourceGroup.id == group_data.parent_group_id,
-                            ResourceGroup.tenant_id == admin_tenant_id
-                        ).first()
-
-                        if not new_parent:
-                            raise HTTPException(
-                                status_code=status.HTTP_404_NOT_FOUND,
-                                detail=f"Parent group '{group_data.parent_group_id}' not found"
-                            )
-
-                        # Check for circular reference
-                        if new_parent.id == group.id or group in new_parent.get_ancestors():
-                            raise HTTPException(
-                                status_code=status.HTTP_400_BAD_REQUEST,
-                                detail="Cannot create circular group hierarchy"
-                            )
-
-                        group.hierarchy_level = new_parent.hierarchy_level + 1
-                        if new_parent.hierarchy_path:
-                            group.hierarchy_path = f"{new_parent.hierarchy_path}/{group.name}"
-                        else:
-                            group.hierarchy_path = f"{new_parent.name}/{group.name}"
-                    else:
-                        # Moving to root
-                        group.hierarchy_level = 0
-                        group.hierarchy_path = group.name
-
-                    changes['parent_group_id'] = {
-                        'old': group.parent_group_id,
-                        'new': group_data.parent_group_id
-                    }
-                    group.parent_group_id = group_data.parent_group_id
-
-                    # Cascade: update all descendants' hierarchy_paths
-                    _update_descendant_paths(group, db)
-
-            group.updated_by = admin_id
-            db.flush()
-
-            # What the update did to the credential floor of AI Systems in
-            # production: computed the same way for a dry run, which then
-            # rolls back and answers with it alone.
-            floor_changes = identity_floor_change.changes(
-                db, admin_tenant_id, floor_before, identity_floor_change.snapshot(db, admin_tenant_id, [group.id])
-            )
+            result = groups_service.update(request, db, admin, admin_type, admin_tenant_id, group, group_data, audit, logger, dry_run=dry_run)
             if dry_run:
+                # The service rolled its savepoint back; the request writes
+                # nothing at all, as a dry run always has.
                 db.rollback()
-                return IdentityFloorPreview(identity_floor_change=floor_changes)
-            identity_floor_change.raise_findings(
-                db, admin_tenant_id, floor_changes, cause=f"resource group {group_id} was changed"
-            )
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            logger.info("Resource group updated", context={
-                "group_id": group_id,
-                "changes": changes,
-                "tenant_id": admin_tenant_id,
-                "admin_id": admin_id
-            })
-
-            audit.log(
-                action="resource_group_update",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-                resource_id=group_id,
-                details={
-                    "group_id": group_id,
-                    "group_name": group.name,
-                    "changes": changes,
-                    "identity_floor_change": floor_changes,
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            if _rescore_health:
-                # In a savepoint: a health computation that fails leaves the
-                # setting saved and the stored verdict to the next sweep.
-                from app.services.ai_system_assurance import upsert_health
-
-                try:
-                    with db.begin_nested():
-                        upsert_health(db, group)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Health not rescored after a delegate_basis_health change", context={
-                        "group_id": group_id, "error": str(exc),
-                    })
-
-            # Invalidate enforcer cache so new limits take effect immediately
-            usage_limit_enforcer.invalidate_group(admin_tenant_id, group_id)
-
-            # include_limits=True so the response echoes the just-saved
-            # limits/governance (incl. a2a/media) — otherwise the admin UI's
-            # form reload showed null and the edit appeared to vanish.
-            return ResourceGroupResponse(
-                **group.to_dict(include_limits=True),
-                identity_floor_change=floor_changes,
-            )
-
+            else:
+                usage_limit_enforcer.invalidate_group(admin_tenant_id, group_id)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -3155,7 +1712,6 @@ def create_resource_groups_router(
         """
         admin, admin_type = admin_and_type
         admin_tenant_id = acting_tenant_id(request, admin)
-        admin_id = admin.id
 
         try:
             group = db.query(ResourceGroup).filter(
@@ -3168,56 +1724,8 @@ def create_resource_groups_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Resource group '{group_id}' not found"
                 )
-
-            # Prevent deletion of system groups (e.g. Default)
-            if getattr(group, 'is_system', False):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=f"Cannot delete system resource group '{group.name}'. "
-                           f"System groups are managed by the platform."
-                )
-
-            group_name = group.name
-            child_count = len(list(group.children))
-            member_count = group.members.count()
-
-            db.delete(group)
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="delete"))
-
-            logger.info("Resource group deleted", context={
-                "group_id": group_id,
-                "group_name": group_name,
-                "child_count": child_count,
-                "member_count": member_count,
-                "tenant_id": admin_tenant_id,
-                "admin_id": admin_id
-            })
-
-            audit.log(
-                action="resource_group_delete",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-                resource_id=group_id,
-                details={
-                    "group_id": group_id,
-                    "group_name": group_name,
-                    "child_count": child_count,
-                    "member_count": member_count
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            return None
-
+            result = groups_service.delete(request, db, admin, admin_type, admin_tenant_id, group, audit, logger)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -3555,6 +2063,7 @@ def create_resource_groups_router(
             # visibility, bind it directly to this group.
             # `chain` is ordered root→…→self; deeper index == closer to self.
             portal_visible_map: dict = {}
+            via_map: dict = {}
             chain_ids = [g.id for g in chain]
             depth = {gid: i for i, gid in enumerate(chain_ids)}
             best_depth: dict = {}
@@ -3567,6 +2076,7 @@ def create_resource_groups_router(
                 if row.llm_model_id not in best_depth or d >= best_depth[row.llm_model_id]:
                     best_depth[row.llm_model_id] = d
                     portal_visible_map[row.llm_model_id] = bool(row.portal_visible)
+                    via_map[row.llm_model_id] = row.bound_via_routing_group_id
 
             def _model_info(m, is_inherited: bool) -> LLModelInfo:
                 return LLModelInfo(
@@ -3581,6 +2091,7 @@ def create_resource_groups_router(
                     has_governance=m.id in governance_model_ids,
                     has_limits=m.id in limits_model_ids,
                     portal_visible=portal_visible_map.get(m.id),
+                    bound_via_routing_group=via_map.get(m.id),
                 )
 
             return EffectiveLLModelsResponse(
@@ -4061,86 +2572,8 @@ def create_resource_groups_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Resource group '{group_id}' not found"
                 )
-
-            # Verify model exists
-            model = db.query(LLModel).filter(
-                LLModel.id == body.llm_model_id,
-                LLModel.tenant_id == admin_tenant_id
-            ).first()
-
-            if not model:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"LLM model '{body.llm_model_id}' not found"
-                )
-
-            # Check for existing association
-            existing = db.execute(
-                resource_group_llm_models.select().where(
-                    resource_group_llm_models.c.resource_group_id == group_id,
-                    resource_group_llm_models.c.llm_model_id == body.llm_model_id
-                )
-            ).first()
-
-            if existing:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=f"Model '{model.name}' is already assigned to group '{group.name}'"
-                )
-
-            # Portal visibility default: one rule with a change preview's
-            # binding (app/services/model_binding_defaults.py).
-            from app.services.model_binding_defaults import portal_visible_for
-
-            portal_visible = portal_visible_for(
-                db, group, model, getattr(body, "portal_visible", None)
-            )
-
-            # Insert association
-            db.execute(
-                resource_group_llm_models.insert().values(
-                    resource_group_id=group_id,
-                    llm_model_id=body.llm_model_id,
-                    created_by=str(admin.id),
-                    portal_visible=portal_visible,
-                )
-            )
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "model", admin_tenant_id, body.llm_model_id, action="update"))
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            logger.info("LLM model added to group", context={
-                "group_id": group_id,
-                "group_name": group.name,
-                "model_id": body.llm_model_id,
-                "model_name": model.name,
-                "tenant_id": admin_tenant_id
-            })
-
-            audit.log(
-                action="resource_group_add_llm_model",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type="resource_group",
-                resource_id=group_id,
-                details={
-                    "group_id": group_id,
-                    "group_name": group.name,
-                    "model_id": body.llm_model_id,
-                    "model_name": model.name
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            return {"status": "added", "group_id": group_id, "llm_model_id": body.llm_model_id}
-
+            result = groups_service.add_model(request, db, admin, admin_type, admin_tenant_id, group, body, audit, logger)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -4185,62 +2618,8 @@ def create_resource_groups_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Resource group '{group_id}' not found"
                 )
-
-            # Find the association
-            existing = db.execute(
-                resource_group_llm_models.select().where(
-                    resource_group_llm_models.c.resource_group_id == group_id,
-                    resource_group_llm_models.c.llm_model_id == model_id
-                )
-            ).first()
-
-            if not existing:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Model '{model_id}' is not directly assigned to group '{group.name}'"
-                )
-
-            # Delete the association
-            db.execute(
-                resource_group_llm_models.delete().where(
-                    resource_group_llm_models.c.resource_group_id == group_id,
-                    resource_group_llm_models.c.llm_model_id == model_id
-                )
-            )
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "model", admin_tenant_id, model_id, action="update"))
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            logger.info("LLM model removed from group", context={
-                "group_id": group_id,
-                "group_name": group.name,
-                "model_id": model_id,
-                "tenant_id": admin_tenant_id
-            })
-
-            audit.log(
-                action="resource_group_remove_llm_model",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type="resource_group",
-                resource_id=group_id,
-                details={
-                    "group_id": group_id,
-                    "group_name": group.name,
-                    "model_id": model_id
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            return None
-
+            result = groups_service.remove_model(request, db, admin, admin_type, admin_tenant_id, group, model_id, audit, logger)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -4286,89 +2665,8 @@ def create_resource_groups_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Resource group '{group_id}' not found"
                 )
-
-            # Verify server config exists
-            config = db.query(ServerConfig).filter(
-                ServerConfig.id == body.server_config_id,
-                ServerConfig.tenant_id == admin_tenant_id
-            ).first()
-
-            if not config:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Server config '{body.server_config_id}' not found"
-                )
-
-            # Check for existing association
-            existing = db.execute(
-                resource_group_server_configs.select().where(
-                    resource_group_server_configs.c.resource_group_id == group_id,
-                    resource_group_server_configs.c.server_config_id == body.server_config_id
-                )
-            ).first()
-
-            if existing:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=f"Server config '{config.name}' is already assigned to group '{group.name}'"
-                )
-
-            # Insert association
-            db.execute(
-                resource_group_server_configs.insert().values(
-                    resource_group_id=group_id,
-                    server_config_id=body.server_config_id,
-                    created_by=str(admin.id)
-                )
-            )
-            db.flush()
-
-            notify_group_members_about_resource_change(
-                db=db,
-                tenant_id=admin_tenant_id,
-                group_ids=[group_id],
-                resource_kind="mcp_server",
-                resource_id=body.server_config_id,
-                resource_name=config.name,
-                action="added",
-                actor_username=admin.username,
-                logger=logger,
-            )
-
-            block_on(invalidate_proxy_cache(request, "mcp_server", admin_tenant_id, body.server_config_id, action="update"))
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            logger.info("Server config added to group", context={
-                "group_id": group_id,
-                "group_name": group.name,
-                "server_config_id": body.server_config_id,
-                "server_name": config.name,
-                "tenant_id": admin_tenant_id
-            })
-
-            audit.log(
-                action="resource_group_add_server_config",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type="resource_group",
-                resource_id=group_id,
-                details={
-                    "group_id": group_id,
-                    "group_name": group.name,
-                    "server_config_id": body.server_config_id,
-                    "server_name": config.name
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            return {"status": "added", "group_id": group_id, "server_config_id": body.server_config_id}
-
+            result = groups_service.add_server_config(request, db, admin, admin_type, admin_tenant_id, group, body, audit, logger)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -4413,82 +2711,8 @@ def create_resource_groups_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Resource group '{group_id}' not found"
                 )
-
-            # Find the association
-            existing = db.execute(
-                resource_group_server_configs.select().where(
-                    resource_group_server_configs.c.resource_group_id == group_id,
-                    resource_group_server_configs.c.server_config_id == config_id
-                )
-            ).first()
-
-            if not existing:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Server config '{config_id}' is not directly assigned to group '{group.name}'"
-                )
-
-            # Resolve the server config name for the notification body
-            # before we lose the association.
-            removed_config = db.query(ServerConfig).filter(
-                ServerConfig.id == config_id,
-                ServerConfig.tenant_id == admin_tenant_id,
-            ).first()
-            removed_config_name = removed_config.name if removed_config else config_id
-
-            # Delete the association
-            db.execute(
-                resource_group_server_configs.delete().where(
-                    resource_group_server_configs.c.resource_group_id == group_id,
-                    resource_group_server_configs.c.server_config_id == config_id
-                )
-            )
-            db.flush()
-
-            notify_group_members_about_resource_change(
-                db=db,
-                tenant_id=admin_tenant_id,
-                group_ids=[group_id],
-                resource_kind="mcp_server",
-                resource_id=config_id,
-                resource_name=removed_config_name,
-                action="removed",
-                actor_username=admin.username,
-                logger=logger,
-            )
-
-            block_on(invalidate_proxy_cache(request, "mcp_server", admin_tenant_id, config_id, action="update"))
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            logger.info("Server config removed from group", context={
-                "group_id": group_id,
-                "group_name": group.name,
-                "config_id": config_id,
-                "tenant_id": admin_tenant_id
-            })
-
-            audit.log(
-                action="resource_group_remove_server_config",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type="resource_group",
-                resource_id=group_id,
-                details={
-                    "group_id": group_id,
-                    "group_name": group.name,
-                    "config_id": config_id
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            return None
-
+            result = groups_service.remove_server_config(request, db, admin, admin_type, admin_tenant_id, group, config_id, audit, logger)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -4704,161 +2928,8 @@ def create_resource_groups_router(
             ).first()
             if not group:
                 raise HTTPException(status_code=404, detail=f"Resource group '{group_id}' not found")
-
-            config = db.query(ServerConfig).filter(
-                ServerConfig.id == config_id,
-                ServerConfig.tenant_id == admin_tenant_id
-            ).first()
-            if not config:
-                raise HTTPException(status_code=404, detail=f"Server config '{config_id}' not found")
-
-            # Verify group has this server config assigned (direct or inherited)
-            effective_configs = group.get_effective_server_configs()
-            if not any(c.id == config_id for c in effective_configs):
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"Server config '{config.name}' is not accessible by group '{group.name}'"
-                )
-
-            # Validate capability types
-            valid_types = {"tool", "resource", "prompt", "resource_template"}
-            for cap in body.capabilities:
-                if cap.capability_type not in valid_types:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=f"Invalid capability_type '{cap.capability_type}'. Must be one of: {', '.join(valid_types)}"
-                    )
-
-            # Validate access values
-            valid_access = {'enabled', 'approval_required', 'disabled'}
-            for cap in body.capabilities:
-                if cap.access not in valid_access:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=f"Invalid access value '{cap.access}'. Must be one of: {', '.join(valid_access)}"
-                    )
-
-            # Check inherited restrictive access — cannot relax parent's access level
-            # Strictness: enabled(0) < approval_required(1) < disabled(2);
-            # an access the gateway does not know reads as disabled.
-            inherited_access_map = {}  # (cap_type, cap_name) → most restrictive access from ancestors
-            for ancestor in group.get_ancestors():
-                ancestor_rows = db.execute(
-                    resource_group_mcp_capabilities.select().where(
-                        resource_group_mcp_capabilities.c.resource_group_id == ancestor.id,
-                        resource_group_mcp_capabilities.c.server_config_id == config_id,
-                    )
-                ).fetchall()
-                for arow in ancestor_rows:
-                    key = (arow.capability_type, arow.capability_name)
-                    if key in inherited_access_map:
-                        # Keep the most restrictive
-                        if _MCP_ACCESS_STRICTNESS.rank(arow.access) > _MCP_ACCESS_STRICTNESS.rank(inherited_access_map[key]):
-                            inherited_access_map[key] = arow.access
-                    else:
-                        inherited_access_map[key] = arow.access
-
-            violations = []
-            for cap in body.capabilities:
-                key = (cap.capability_type, cap.capability_name)
-                if key in inherited_access_map:
-                    parent_access = inherited_access_map[key]
-                    if _MCP_ACCESS_STRICTNESS.rank(cap.access) < _MCP_ACCESS_STRICTNESS.rank(parent_access):
-                        violations.append(
-                            f"{cap.capability_type}:{cap.capability_name} "
-                            f"(tried '{cap.access}', parent requires '{parent_access}')"
-                        )
-            if violations:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Cannot set access less restrictive than parent group: {', '.join(violations)}"
-                )
-
-            # Delete all existing filters for this group+server
-            db.execute(
-                resource_group_mcp_capabilities.delete().where(
-                    resource_group_mcp_capabilities.c.resource_group_id == group_id,
-                    resource_group_mcp_capabilities.c.server_config_id == config_id
-                )
-            )
-
-            # Insert new filters
-            now = datetime.now(timezone.utc)
-            for cap in body.capabilities:
-                db.execute(
-                    resource_group_mcp_capabilities.insert().values(
-                        tenant_id=admin_tenant_id,
-                        resource_group_id=group_id,
-                        server_config_id=config_id,
-                        capability_type=cap.capability_type,
-                        capability_name=cap.capability_name,
-                        access=cap.access,
-                        approval_timeout_seconds=cap.approval_timeout_seconds,
-                        created_at=now,
-                        updated_at=now,
-                        created_by=str(admin.id)
-                    )
-                )
-
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            logger.info("MCP capability filters updated", context={
-                "group_id": group_id,
-                "group_name": group.name,
-                "server_config_id": config_id,
-                "server_name": config.name,
-                "capability_count": len(body.capabilities),
-                "tenant_id": admin_tenant_id
-            })
-
-            audit.log(
-                action="resource_group_update_mcp_capabilities",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type="resource_group",
-                resource_id=group_id,
-                details={
-                    "group_id": group_id,
-                    "group_name": group.name,
-                    "server_config_id": config_id,
-                    "server_name": config.name,
-                    "capability_count": len(body.capabilities),
-                    "enabled_count": sum(1 for c in body.capabilities if c.access == 'enabled'),
-                    "approval_required_count": sum(1 for c in body.capabilities if c.access == 'approval_required'),
-                    "disabled_count": sum(1 for c in body.capabilities if c.access == 'disabled')
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            # Return updated state
-            capabilities = [
-                MCPCapabilityInfo(
-                    capability_type=cap.capability_type,
-                    capability_name=cap.capability_name,
-                    access=cap.access,
-                    approval_timeout_seconds=cap.approval_timeout_seconds,
-                )
-                for cap in body.capabilities
-            ]
-
-            return MCPCapabilityFilterResponse(
-                group_id=group.id,
-                group_name=group.name,
-                server_config_id=config.id,
-                server_config_name=config.name,
-                capabilities=capabilities,
-                total=len(capabilities),
-                has_filters=len(capabilities) > 0
-            )
-
+            result = groups_service.set_capability_filters(request, db, admin, admin_type, admin_tenant_id, group, config_id, body, audit, logger)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -4893,48 +2964,8 @@ def create_resource_groups_router(
             ).first()
             if not group:
                 raise HTTPException(status_code=404, detail=f"Resource group '{group_id}' not found")
-
-            result = db.execute(
-                resource_group_mcp_capabilities.delete().where(
-                    resource_group_mcp_capabilities.c.resource_group_id == group_id,
-                    resource_group_mcp_capabilities.c.server_config_id == config_id
-                )
-            )
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            logger.info("MCP capability filters cleared", context={
-                "group_id": group_id,
-                "group_name": group.name,
-                "config_id": config_id,
-                "deleted_count": result.rowcount,
-                "tenant_id": admin_tenant_id
-            })
-
-            audit.log(
-                action="resource_group_clear_mcp_capabilities",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type="resource_group",
-                resource_id=group_id,
-                details={
-                    "group_id": group_id,
-                    "group_name": group.name,
-                    "config_id": config_id,
-                    "deleted_count": result.rowcount
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            return None
-
+            result = groups_service.clear_capability_filters(request, db, admin, admin_type, admin_tenant_id, group, config_id, audit, logger)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -5085,73 +3116,9 @@ def create_resource_groups_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"User group '{group_id}' not found"
                 )
-
-            # Validate limits structure
-            group.llm_global_limits = limits_data.llm_global_limits
-            is_valid, error_message = group.validate_llm_limits()
-            if not is_valid:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Invalid LLM limits: {error_message}"
-                )
-
-            # Validate against inherited floor — cannot set less restrictive
-            inherited_floor = _compute_inherited_limits(group, 'llm_global_limits')
-            violations = _validate_not_less_restrictive(limits_data.llm_global_limits, inherited_floor)
-            if violations:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Cannot set less restrictive than inherited limits: {'; '.join(violations)}"
-                )
-
-            # Validate sibling sum does not exceed parent
-            sibling_violations = _validate_siblings_sum(group, limits_data.llm_global_limits, 'llm_global_limits', db)
-            if sibling_violations:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Sibling limits exceed parent capacity: {'; '.join(sibling_violations)}"
-                )
-
-            old_limits = group.llm_global_limits
-            group.llm_global_limits = limits_data.llm_global_limits
-            group.updated_by = admin.id
-
-            db.flush()
-            db.refresh(group)
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_update_llm_global_limits",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-                resource_id=group.id,
-                details={
-                    "group_name": group.name,
-                    "old_limits": old_limits,
-                    "new_limits": group.llm_global_limits
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
+            result = groups_service.set_llm_global_limits(request, db, admin, admin_type, admin_tenant_id, group, limits_data, audit, logger)
             usage_limit_enforcer.invalidate_group(admin_tenant_id, group_id)
-
-            return LLMGlobalLimitsResponse(
-                group_id=group.id,
-                group_name=group.name,
-                llm_global_limits=group.llm_global_limits,
-                effective_llm_limits=group.get_effective_llm_limits() or None,
-                inherited_llm_limits=inherited_floor,
-                capacity=_compute_capacity_info(group, 'llm_global_limits', db),
-            )
-
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -5247,73 +3214,9 @@ def create_resource_groups_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"User group '{group_id}' not found"
                 )
-
-            # Validate limits structure
-            group.mcp_global_limits = limits_data.mcp_global_limits
-            is_valid, error_message = group.validate_mcp_limits()
-            if not is_valid:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Invalid MCP limits: {error_message}"
-                )
-
-            # Validate against inherited floor — cannot set less restrictive
-            inherited_floor = _compute_inherited_limits(group, 'mcp_global_limits')
-            violations = _validate_not_less_restrictive(limits_data.mcp_global_limits, inherited_floor)
-            if violations:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Cannot set less restrictive than inherited limits: {'; '.join(violations)}"
-                )
-
-            # Validate sibling sum does not exceed parent
-            sibling_violations = _validate_siblings_sum(group, limits_data.mcp_global_limits, 'mcp_global_limits', db)
-            if sibling_violations:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Sibling limits exceed parent capacity: {'; '.join(sibling_violations)}"
-                )
-
-            old_limits = group.mcp_global_limits
-            group.mcp_global_limits = limits_data.mcp_global_limits
-            group.updated_by = admin.id
-
-            db.flush()
-            db.refresh(group)
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_update_mcp_global_limits",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-                resource_id=group.id,
-                details={
-                    "group_name": group.name,
-                    "old_limits": old_limits,
-                    "new_limits": group.mcp_global_limits
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
+            result = groups_service.set_mcp_global_limits(request, db, admin, admin_type, admin_tenant_id, group, limits_data, audit, logger)
             usage_limit_enforcer.invalidate_group(admin_tenant_id, group_id)
-
-            return MCPGlobalLimitsResponse(
-                group_id=group.id,
-                group_name=group.name,
-                mcp_global_limits=group.mcp_global_limits,
-                effective_mcp_limits=group.get_effective_mcp_limits() or None,
-                inherited_mcp_limits=inherited_floor,
-                capacity=_compute_capacity_info(group, 'mcp_global_limits', db),
-            )
-
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -5400,72 +3303,9 @@ def create_resource_groups_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"User group '{group_id}' not found"
                 )
-
-            # Validate limits structure
-            group.skill_global_limits = limits_data.skill_global_limits
-            is_valid, error_message = group.validate_skill_limits()
-            if not is_valid:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Invalid skill limits: {error_message}"
-                )
-
-            inherited_floor = _compute_inherited_limits(group, 'skill_global_limits')
-            violations = _validate_not_less_restrictive(limits_data.skill_global_limits, inherited_floor)
-            if violations:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Cannot set less restrictive than inherited limits: {'; '.join(violations)}"
-                )
-
-            # Validate sibling sum does not exceed parent
-            sibling_violations = _validate_siblings_sum(group, limits_data.skill_global_limits, 'skill_global_limits', db)
-            if sibling_violations:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Sibling limits exceed parent capacity: {'; '.join(sibling_violations)}"
-                )
-
-            old_limits = group.skill_global_limits
-            group.skill_global_limits = limits_data.skill_global_limits
-            group.updated_by = admin.id
-
-            db.flush()
-            db.refresh(group)
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_update_skill_global_limits",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-                resource_id=group.id,
-                details={
-                    "group_name": group.name,
-                    "old_limits": old_limits,
-                    "new_limits": group.skill_global_limits
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
+            result = groups_service.set_skill_global_limits(request, db, admin, admin_type, admin_tenant_id, group, limits_data, audit, logger)
             usage_limit_enforcer.invalidate_group(admin_tenant_id, group_id)
-
-            return SkillGlobalLimitsResponse(
-                group_id=group.id,
-                group_name=group.name,
-                skill_global_limits=group.skill_global_limits,
-                effective_skill_limits=group.get_effective_skill_limits() or None,
-                inherited_skill_limits=inherited_floor,
-                capacity=_compute_capacity_info(group, 'skill_global_limits', db),
-            )
-
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -5559,70 +3399,8 @@ def create_resource_groups_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"User group '{group_id}' not found"
                 )
-
-            # Validate governance structure
-            is_valid, error_message = validate_llm_governance(governance_data.governance)
-            if not is_valid:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Invalid LLM governance: {error_message}"
-                )
-
-            # A child may only tighten what it inherits. Governance is
-            # min-wins at runtime, so a looser value would change nothing
-            # today and quietly become real the day an ancestor relaxes —
-            # refuse it here, the way the limits endpoints already do.
-            relaxations = _validate_governance_not_less_restrictive(
-                governance_data.governance,
-                _compute_inherited_governance(group, 'llm_global_governance'),
-                'llm_global_governance',
-            )
-            if relaxations:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=(
-                        "Cannot set governance looser than the policy inherited from "
-                        "parent groups: " + "; ".join(relaxations)
-                    ),
-                )
-
-            old_governance = group.llm_global_governance
-            group.llm_global_governance = governance_data.governance
-            group.updated_by = admin.id
-
-            db.flush()
-            db.refresh(group)
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_update_llm_global_governance",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-                resource_id=group.id,
-                details={
-                    "group_name": group.name,
-                    "old_governance": old_governance,
-                    "new_governance": group.llm_global_governance
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            return LLMGlobalGovernanceResponse(
-                group_id=group.id,
-                group_name=group.name,
-                llm_global_governance=group.llm_global_governance,
-                effective_llm_governance=group.get_effective_llm_governance() or None,
-                inherited_llm_governance=_compute_inherited_governance(group, 'llm_global_governance'),
-            )
-
+            result = groups_service.set_llm_global_governance(request, db, admin, admin_type, admin_tenant_id, group, governance_data, audit, logger)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -5660,30 +3438,8 @@ def create_resource_groups_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"User group '{group_id}' not found"
                 )
-
-            group.llm_global_governance = None
-            group.updated_by = admin.id
-
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_delete_llm_global_governance",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-                resource_id=group.id,
-                details={"group_name": group.name},
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
+            result = groups_service.clear_llm_global_governance(request, db, admin, admin_type, admin_tenant_id, group, audit, logger)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -5778,70 +3534,8 @@ def create_resource_groups_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"User group '{group_id}' not found"
                 )
-
-            # Validate governance structure
-            is_valid, error_message = validate_mcp_governance(governance_data.governance)
-            if not is_valid:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Invalid MCP governance: {error_message}"
-                )
-
-            # A child may only tighten what it inherits. Governance is
-            # min-wins at runtime, so a looser value would change nothing
-            # today and quietly become real the day an ancestor relaxes —
-            # refuse it here, the way the limits endpoints already do.
-            relaxations = _validate_governance_not_less_restrictive(
-                governance_data.governance,
-                _compute_inherited_governance(group, 'mcp_global_governance'),
-                'mcp_global_governance',
-            )
-            if relaxations:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=(
-                        "Cannot set governance looser than the policy inherited from "
-                        "parent groups: " + "; ".join(relaxations)
-                    ),
-                )
-
-            old_governance = group.mcp_global_governance
-            group.mcp_global_governance = governance_data.governance
-            group.updated_by = admin.id
-
-            db.flush()
-            db.refresh(group)
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_update_mcp_global_governance",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-                resource_id=group.id,
-                details={
-                    "group_name": group.name,
-                    "old_governance": old_governance,
-                    "new_governance": group.mcp_global_governance
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            return MCPGlobalGovernanceResponse(
-                group_id=group.id,
-                group_name=group.name,
-                mcp_global_governance=group.mcp_global_governance,
-                effective_mcp_governance=group.get_effective_mcp_governance() or None,
-                inherited_mcp_governance=_compute_inherited_governance(group, 'mcp_global_governance'),
-            )
-
+            result = groups_service.set_mcp_global_governance(request, db, admin, admin_type, admin_tenant_id, group, governance_data, audit, logger)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -5879,30 +3573,8 @@ def create_resource_groups_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"User group '{group_id}' not found"
                 )
-
-            group.mcp_global_governance = None
-            group.updated_by = admin.id
-
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_delete_mcp_global_governance",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-                resource_id=group.id,
-                details={"group_name": group.name},
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
+            result = groups_service.clear_mcp_global_governance(request, db, admin, admin_type, admin_tenant_id, group, audit, logger)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -6117,70 +3789,8 @@ def create_resource_groups_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"User group '{group_id}' not found"
                 )
-
-            # Validate governance structure
-            is_valid, error_message = validate_skill_governance(governance_data.governance)
-            if not is_valid:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Invalid skill governance: {error_message}"
-                )
-
-            # A child may only tighten what it inherits. Governance is
-            # min-wins at runtime, so a looser value would change nothing
-            # today and quietly become real the day an ancestor relaxes —
-            # refuse it here, the way the limits endpoints already do.
-            relaxations = _validate_governance_not_less_restrictive(
-                governance_data.governance,
-                _compute_inherited_skill_governance(group),
-                'skill_global_governance',
-            )
-            if relaxations:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=(
-                        "Cannot set governance looser than the policy inherited from "
-                        "parent groups: " + "; ".join(relaxations)
-                    ),
-                )
-
-            old_governance = group.skill_global_governance
-            group.skill_global_governance = governance_data.governance
-            group.updated_by = admin.id
-
-            db.flush()
-            db.refresh(group)
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_update_skill_global_governance",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-                resource_id=group.id,
-                details={
-                    "group_name": group.name,
-                    "old_governance": old_governance,
-                    "new_governance": group.skill_global_governance
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            return SkillGlobalGovernanceResponse(
-                group_id=group.id,
-                group_name=group.name,
-                skill_global_governance=group.skill_global_governance,
-                effective_skill_governance=group.get_effective_skill_governance() or None,
-                inherited_skill_governance=_compute_inherited_skill_governance(group),
-            )
-
+            result = groups_service.set_skill_global_governance(request, db, admin, admin_type, admin_tenant_id, group, governance_data, audit, logger)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -6218,30 +3828,8 @@ def create_resource_groups_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"User group '{group_id}' not found"
                 )
-
-            group.skill_global_governance = None
-            group.updated_by = admin.id
-
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_delete_skill_global_governance",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-                resource_id=group.id,
-                details={"group_name": group.name},
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
+            result = groups_service.clear_skill_global_governance(request, db, admin, admin_type, admin_tenant_id, group, audit, logger)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -6352,68 +3940,9 @@ def create_resource_groups_router(
             ).first()
             if not group:
                 raise HTTPException(status_code=404, detail=f"Group '{group_id}' not found")
-
-            from app.database.models.llm_model import LLModel
-            model = db.query(LLModel).filter(LLModel.id == model_id, LLModel.tenant_id == admin_tenant_id).first()
-            if not model:
-                raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
-
-            row = db.execute(
-                resource_group_llm_models.select().where(
-                    resource_group_llm_models.c.resource_group_id == group_id,
-                    resource_group_llm_models.c.llm_model_id == model_id,
-                )
-            ).first()
-            if not row:
-                raise HTTPException(status_code=404, detail=f"Model '{model_id}' is not assigned to group '{group_id}'")
-
-            # A per-item value above the group's ceiling is discarded by the
-            # restrictive merge, so it must not be stored.
-            _reject_item_limits_above_group(
-                limits_data.limits, group.get_effective_llm_limits() or None, "per-model"
-            )
-
-            db.execute(
-                resource_group_llm_models.update().where(
-                    resource_group_llm_models.c.resource_group_id == group_id,
-                    resource_group_llm_models.c.llm_model_id == model_id,
-                ).values(limits=limits_data.limits)
-            )
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_update_llm_model_limits",
-                admin=admin, admin_type=admin_type, tenant_id=admin_tenant_id,
-                success=True, resource_type=TenantResourceTypes.RESOURCE_GROUPS.value, resource_id=group.id,
-                details={"group_name": group.name, "model_id": model_id, "model_name": model.name, "limits": limits_data.limits},
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method, request_path=str(request.url.path), db=db
-            )
-
+            result = groups_service.set_model_limits(request, db, admin, admin_type, admin_tenant_id, group, model_id, limits_data, audit, logger)
             usage_limit_enforcer.invalidate_group(admin_tenant_id, group_id)
-
-            effective_global = group.get_effective_llm_limits() or None
-            effective = None
-            if effective_global and limits_data.limits:
-                effective = copy.deepcopy(effective_global)
-                effective = restrictive_merge(effective, limits_data.limits, LimitFamily.LLM)
-            elif limits_data.limits:
-                effective = copy.deepcopy(limits_data.limits)
-            elif effective_global:
-                effective = copy.deepcopy(effective_global)
-
-            return LLMModelLimitsResponse(
-                group_id=group.id, group_name=group.name,
-                llm_model_id=model.id, llm_model_name=model.name,
-                limits=limits_data.limits,
-                effective_global_limits=effective_global, effective_limits=effective,
-                portal_visible=bool(row.portal_visible) if row is not None else None,
-                capacity=_compute_per_model_capacity_info(group, model_id, db),
-            )
-
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -6448,49 +3977,8 @@ def create_resource_groups_router(
             ).first()
             if not group:
                 raise HTTPException(status_code=404, detail=f"Group '{group_id}' not found")
-
-            from app.database.models.llm_model import LLModel
-            model = db.query(LLModel).filter(LLModel.id == model_id, LLModel.tenant_id == admin_tenant_id).first()
-            if not model:
-                raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
-
-            row = db.execute(
-                resource_group_llm_models.select().where(
-                    resource_group_llm_models.c.resource_group_id == group_id,
-                    resource_group_llm_models.c.llm_model_id == model_id,
-                )
-            ).first()
-            if not row:
-                raise HTTPException(status_code=404, detail=f"Model '{model_id}' is not assigned to group '{group_id}'")
-
-            db.execute(
-                resource_group_llm_models.update().where(
-                    resource_group_llm_models.c.resource_group_id == group_id,
-                    resource_group_llm_models.c.llm_model_id == model_id,
-                ).values(portal_visible=body.portal_visible)
-            )
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_update_llm_model_portal_visibility",
-                admin=admin, admin_type=admin_type, tenant_id=admin_tenant_id,
-                success=True, resource_type=TenantResourceTypes.RESOURCE_GROUPS.value, resource_id=group.id,
-                details={"group_name": group.name, "model_id": model_id, "model_name": model.name, "portal_visible": body.portal_visible},
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method, request_path=str(request.url.path), db=db
-            )
-
-            return LLMModelLimitsResponse(
-                group_id=group.id, group_name=group.name,
-                llm_model_id=model.id, llm_model_name=model.name,
-                limits=row.limits,
-                portal_visible=body.portal_visible,
-                capacity=_compute_per_model_capacity_info(group, model_id, db),
-            )
-
+            result = groups_service.set_model_portal_visibility(request, db, admin, admin_type, admin_tenant_id, group, model_id, body, audit, logger)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -6518,29 +4006,9 @@ def create_resource_groups_router(
             ).first()
             if not group:
                 raise HTTPException(status_code=404, detail=f"Group '{group_id}' not found")
-
-            db.execute(
-                resource_group_llm_models.update().where(
-                    resource_group_llm_models.c.resource_group_id == group_id,
-                    resource_group_llm_models.c.llm_model_id == model_id,
-                ).values(limits=None)
-            )
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_clear_llm_model_limits",
-                admin=admin, admin_type=admin_type, tenant_id=admin_tenant_id,
-                success=True, resource_type=TenantResourceTypes.RESOURCE_GROUPS.value, resource_id=group.id,
-                details={"group_name": group.name, "model_id": model_id},
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method, request_path=str(request.url.path), db=db
-            )
-
+            result = groups_service.clear_model_limits(request, db, admin, admin_type, admin_tenant_id, group, model_id, audit, logger)
             usage_limit_enforcer.invalidate_group(admin_tenant_id, group_id)
-
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -6642,72 +4110,9 @@ def create_resource_groups_router(
             ).first()
             if not group:
                 raise HTTPException(status_code=404, detail=f"Group '{group_id}' not found")
-
-            from app.database.models.server_config import ServerConfig
-            server = db.query(ServerConfig).filter(ServerConfig.id == server_id, ServerConfig.tenant_id == admin_tenant_id).first()
-            if not server:
-                raise HTTPException(status_code=404, detail=f"Server '{server_id}' not found")
-
-            row = db.execute(
-                resource_group_server_configs.select().where(
-                    resource_group_server_configs.c.resource_group_id == group_id,
-                    resource_group_server_configs.c.server_config_id == server_id,
-                )
-            ).first()
-            if not row:
-                raise HTTPException(status_code=404, detail=f"Server '{server_id}' is not assigned to group '{group_id}'")
-
-            # Validate the per-server limits structure (execution / data /
-            # frequency / per_tool). ItemLimitsUpdate.limits is an untyped
-            # dict, so this is the only structural gate before persistence.
-            _require_readable_mcp_limits(limits_data.limits)
-
-            # A per-item value above the group's ceiling is discarded by the
-            # restrictive merge, so it must not be stored.
-            _reject_item_limits_above_group(
-                limits_data.limits, group.get_effective_mcp_limits() or None, "per-server"
-            )
-
-            db.execute(
-                resource_group_server_configs.update().where(
-                    resource_group_server_configs.c.resource_group_id == group_id,
-                    resource_group_server_configs.c.server_config_id == server_id,
-                ).values(limits=limits_data.limits)
-            )
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_update_mcp_server_limits",
-                admin=admin, admin_type=admin_type, tenant_id=admin_tenant_id,
-                success=True, resource_type=TenantResourceTypes.RESOURCE_GROUPS.value, resource_id=group.id,
-                details={"group_name": group.name, "server_id": server_id, "server_name": server.name, "limits": limits_data.limits},
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method, request_path=str(request.url.path), db=db
-            )
-
+            result = groups_service.set_server_limits(request, db, admin, admin_type, admin_tenant_id, group, server_id, limits_data, audit, logger)
             usage_limit_enforcer.invalidate_group(admin_tenant_id, group_id)
-
-            effective_global = group.get_effective_mcp_limits() or None
-            effective = None
-            if effective_global and limits_data.limits:
-                effective = copy.deepcopy(effective_global)
-                effective = restrictive_merge(effective, limits_data.limits, LimitFamily.MCP)
-            elif limits_data.limits:
-                effective = copy.deepcopy(limits_data.limits)
-            elif effective_global:
-                effective = copy.deepcopy(effective_global)
-
-            return MCPServerLimitsResponse(
-                group_id=group.id, group_name=group.name,
-                server_config_id=server.id, server_config_name=server.name,
-                limits=limits_data.limits,
-                effective_global_limits=effective_global, effective_limits=effective,
-                capacity=_compute_per_server_capacity_info(group, server_id, db),
-            )
-
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -6735,29 +4140,9 @@ def create_resource_groups_router(
             ).first()
             if not group:
                 raise HTTPException(status_code=404, detail=f"Group '{group_id}' not found")
-
-            db.execute(
-                resource_group_server_configs.update().where(
-                    resource_group_server_configs.c.resource_group_id == group_id,
-                    resource_group_server_configs.c.server_config_id == server_id,
-                ).values(limits=None)
-            )
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_clear_mcp_server_limits",
-                admin=admin, admin_type=admin_type, tenant_id=admin_tenant_id,
-                success=True, resource_type=TenantResourceTypes.RESOURCE_GROUPS.value, resource_id=group.id,
-                details={"group_name": group.name, "server_id": server_id},
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method, request_path=str(request.url.path), db=db
-            )
-
+            result = groups_service.clear_server_limits(request, db, admin, admin_type, admin_tenant_id, group, server_id, audit, logger)
             usage_limit_enforcer.invalidate_group(admin_tenant_id, group_id)
-
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -6852,67 +4237,9 @@ def create_resource_groups_router(
             ).first()
             if not group:
                 raise HTTPException(status_code=404, detail=f"Group '{group_id}' not found")
-
-            from app.database.models.agent_skill import AgentSkill, resource_group_agent_skills
-            skill = db.query(AgentSkill).filter(AgentSkill.id == skill_id, AgentSkill.tenant_id == admin_tenant_id).first()
-            if not skill:
-                raise HTTPException(status_code=404, detail=f"Skill '{skill_id}' not found")
-
-            row = db.execute(
-                resource_group_agent_skills.select().where(
-                    resource_group_agent_skills.c.resource_group_id == group_id,
-                    resource_group_agent_skills.c.agent_skill_id == skill_id,
-                )
-            ).first()
-            if not row:
-                raise HTTPException(status_code=404, detail=f"Skill '{skill_id}' is not assigned to group '{group_id}'")
-
-            # A per-item value above the group's ceiling is discarded by the
-            # restrictive merge, so it must not be stored.
-            _reject_item_limits_above_group(
-                limits_data.limits, group.get_effective_skill_limits() or None, "per-skill"
-            )
-
-            db.execute(
-                resource_group_agent_skills.update().where(
-                    resource_group_agent_skills.c.resource_group_id == group_id,
-                    resource_group_agent_skills.c.agent_skill_id == skill_id,
-                ).values(limits=limits_data.limits)
-            )
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_update_agent_skill_limits",
-                admin=admin, admin_type=admin_type, tenant_id=admin_tenant_id,
-                success=True, resource_type=TenantResourceTypes.RESOURCE_GROUPS.value, resource_id=group.id,
-                details={"group_name": group.name, "skill_id": skill_id, "skill_name": skill.name, "limits": limits_data.limits},
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method, request_path=str(request.url.path), db=db
-            )
-
+            result = groups_service.set_skill_limits(request, db, admin, admin_type, admin_tenant_id, group, skill_id, limits_data, audit, logger)
             usage_limit_enforcer.invalidate_group(admin_tenant_id, group_id)
-
-            effective_global = group.get_effective_skill_limits() or None
-            effective = None
-            if effective_global and limits_data.limits:
-                effective = copy.deepcopy(effective_global)
-                effective = restrictive_merge(effective, limits_data.limits, LimitFamily.SKILL)
-            elif limits_data.limits:
-                effective = copy.deepcopy(limits_data.limits)
-            elif effective_global:
-                effective = copy.deepcopy(effective_global)
-
-            return SkillItemLimitsResponse(
-                group_id=group.id, group_name=group.name,
-                agent_skill_id=skill.id, agent_skill_name=skill.name,
-                limits=limits_data.limits,
-                effective_global_limits=effective_global, effective_limits=effective,
-                capacity=_compute_per_skill_capacity_info(group, skill_id, db),
-            )
-
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -6940,30 +4267,9 @@ def create_resource_groups_router(
             ).first()
             if not group:
                 raise HTTPException(status_code=404, detail=f"Group '{group_id}' not found")
-
-            from app.database.models.agent_skill import resource_group_agent_skills
-            db.execute(
-                resource_group_agent_skills.update().where(
-                    resource_group_agent_skills.c.resource_group_id == group_id,
-                    resource_group_agent_skills.c.agent_skill_id == skill_id,
-                ).values(limits=None)
-            )
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_clear_agent_skill_limits",
-                admin=admin, admin_type=admin_type, tenant_id=admin_tenant_id,
-                success=True, resource_type=TenantResourceTypes.RESOURCE_GROUPS.value, resource_id=group.id,
-                details={"group_name": group.name, "skill_id": skill_id},
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method, request_path=str(request.url.path), db=db
-            )
-
+            result = groups_service.clear_skill_limits(request, db, admin, admin_type, admin_tenant_id, group, skill_id, audit, logger)
             usage_limit_enforcer.invalidate_group(admin_tenant_id, group_id)
-
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -7063,101 +4369,8 @@ def create_resource_groups_router(
             ).first()
             if not group:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Resource group '{group_id}' not found")
-
-            model = db.query(LLModel).filter(LLModel.id == model_id, LLModel.tenant_id == admin_tenant_id).first()
-            if not model:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"LLM model '{model_id}' not found")
-
-            # Validate governance structure
-            is_valid, error_message = validate_llm_governance(governance_data.governance)
-            if not is_valid:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid LLM governance: {error_message}")
-
-            # A per-item policy looser than the group's effective policy is
-            # discarded by the restrictive merge, so it must not be stored.
-            _reject_item_governance_above_group(
-                governance_data.governance,
-                group.get_effective_llm_governance() or None,
-                'llm_global_governance',
-                'per-model',
-            )
-
-            # Upsert: check if row exists
-            existing = db.execute(
-                resource_group_llm_governance.select().where(
-                    and_(
-                        resource_group_llm_governance.c.resource_group_id == group_id,
-                        resource_group_llm_governance.c.llm_model_id == model_id,
-                    )
-                )
-            ).fetchone()
-
-            now = datetime.now(timezone.utc)
-            if existing:
-                old_governance = existing.governance
-                db.execute(
-                    resource_group_llm_governance.update().where(
-                        resource_group_llm_governance.c.id == existing.id
-                    ).values(
-                        governance=governance_data.governance,
-                        updated_at=now,
-                    )
-                )
-            else:
-                old_governance = None
-                db.execute(
-                    resource_group_llm_governance.insert().values(
-                        id=f"rglg-{ULID()}",
-                        tenant_id=admin_tenant_id,
-                        resource_group_id=group_id,
-                        llm_model_id=model_id,
-                        governance=governance_data.governance,
-                        created_at=now,
-                        updated_at=now,
-                        created_by=admin.id,
-                    )
-                )
-
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_update_llm_model_governance",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-                resource_id=group.id,
-                details={
-                    "group_name": group.name,
-                    "llm_model_id": model_id,
-                    "llm_model_name": model.name,
-                    "old_governance": old_governance,
-                    "new_governance": governance_data.governance,
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            inherited_gov = _compute_inherited_model_governance(group, model_id, db)
-            effective_gov = _compute_effective_model_governance(group, model_id, db)
-
-            return LLMModelGovernanceResponse(
-                group_id=group.id,
-                group_name=group.name,
-                llm_model_id=model.id,
-                llm_model_name=model.name,
-                governance=governance_data.governance,
-                effective_governance=effective_gov,
-                inherited_governance=inherited_gov,
-                has_governance=True,
-            )
-
+            result = groups_service.set_model_governance(request, db, admin, admin_type, admin_tenant_id, group, model_id, governance_data, audit, logger)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -7192,40 +4405,8 @@ def create_resource_groups_router(
             ).first()
             if not group:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Resource group '{group_id}' not found")
-
-            result = db.execute(
-                resource_group_llm_governance.delete().where(
-                    and_(
-                        resource_group_llm_governance.c.resource_group_id == group_id,
-                        resource_group_llm_governance.c.llm_model_id == model_id,
-                    )
-                )
-            )
-
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_delete_llm_model_governance",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-                resource_id=group.id,
-                details={
-                    "group_name": group.name,
-                    "llm_model_id": model_id,
-                    "rows_deleted": result.rowcount,
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
+            result = groups_service.clear_model_governance(request, db, admin, admin_type, admin_tenant_id, group, model_id, audit, logger)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -7342,92 +4523,8 @@ def create_resource_groups_router(
             ).first()
             if not group:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Resource group '{group_id}' not found")
-
-            from app.database.models.agent_skill import AgentSkill, resource_group_agent_skills
-            skill = db.query(AgentSkill).filter(AgentSkill.id == skill_id, AgentSkill.tenant_id == admin_tenant_id).first()
-            if not skill:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Agent skill '{skill_id}' not found")
-
-            # Validate governance structure
-            is_valid, error_message = validate_skill_governance(governance_data.governance)
-            if not is_valid:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid skill governance: {error_message}")
-
-            # A per-item policy looser than the group's effective policy is
-            # discarded by the restrictive merge, so it must not be stored.
-            _reject_item_governance_above_group(
-                governance_data.governance,
-                group.get_effective_skill_governance() or None,
-                'skill_global_governance',
-                'per-skill',
-            )
-
-            # Must be a direct association (not inherited)
-            row = db.execute(
-                resource_group_agent_skills.select().where(
-                    resource_group_agent_skills.c.resource_group_id == group_id,
-                    resource_group_agent_skills.c.agent_skill_id == skill_id,
-                )
-            ).first()
-            if not row:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Skill '{skill_id}' is not directly assigned to group '{group_id}'")
-
-            old_governance = row.governance
-            db.execute(
-                resource_group_agent_skills.update().where(
-                    resource_group_agent_skills.c.resource_group_id == group_id,
-                    resource_group_agent_skills.c.agent_skill_id == skill_id,
-                ).values(governance=governance_data.governance)
-            )
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "skill", admin_tenant_id, skill_id, action="update"))
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_update_agent_skill_governance",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-                resource_id=group.id,
-                details={
-                    "group_name": group.name,
-                    "skill_id": skill_id,
-                    "skill_name": skill.name,
-                    "old_governance": old_governance,
-                    "new_governance": governance_data.governance,
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            effective_global = group.get_effective_skill_governance() or None
-            effective = None
-            if effective_global and governance_data.governance:
-                effective = _skill_governance_restrictive_merge(
-                    copy.deepcopy(governance_data.governance), effective_global
-                )
-            elif governance_data.governance:
-                effective = copy.deepcopy(governance_data.governance)
-            elif effective_global:
-                effective = copy.deepcopy(effective_global)
-
-            return SkillGovernanceResponse(
-                group_id=group.id,
-                group_name=group.name,
-                agent_skill_id=skill.id,
-                agent_skill_name=skill.name,
-                governance=governance_data.governance,
-                effective_global_governance=effective_global,
-                effective_governance=effective,
-                has_governance=True,
-            )
-
+            result = groups_service.set_skill_governance(request, db, admin, admin_type, admin_tenant_id, group, skill_id, governance_data, audit, logger)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -7462,38 +4559,8 @@ def create_resource_groups_router(
             ).first()
             if not group:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Resource group '{group_id}' not found")
-
-            from app.database.models.agent_skill import resource_group_agent_skills
-            db.execute(
-                resource_group_agent_skills.update().where(
-                    resource_group_agent_skills.c.resource_group_id == group_id,
-                    resource_group_agent_skills.c.agent_skill_id == skill_id,
-                ).values(governance=None)
-            )
-            db.flush()
-
-            block_on(invalidate_proxy_cache(request, "skill", admin_tenant_id, skill_id, action="update"))
-            block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
-
-            audit.log(
-                action="resource_group_delete_agent_skill_governance",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-                resource_id=group.id,
-                details={
-                    "group_name": group.name,
-                    "skill_id": skill_id,
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
+            result = groups_service.clear_skill_governance(request, db, admin, admin_type, admin_tenant_id, group, skill_id, audit, logger)
+            return result
         except HTTPException:
             raise
         except Exception as e:
@@ -8523,7 +5590,6 @@ def create_resource_groups_router(
         """
         admin, admin_type = admin_and_type
         admin_tenant_id = acting_tenant_id(request, admin)
-        admin_id = admin.id
 
         try:
             group = db.query(ResourceGroup).filter(
@@ -8662,11 +5728,14 @@ def create_resource_groups_router(
         "/{group_id}/api-keys",
         response_model=GroupAPIKeysResponse,
         summary="List API keys for a resource group",
-        description="Get all API keys scoped to this resource group"
+        description="Get the API keys scoped to this resource group, oldest first",
+        openapi_extra=offset_pagination(items="keys", limit_max=500),
     )
     def get_group_api_keys(
             group_id: str,
             request: Request,
+            limit: int = Query(500, ge=1, le=500, description="Keys per page"),
+            offset: int = Query(0, ge=0, description="Matching keys to skip"),
             db: Session = Depends(get_db),
             admin_and_type: tuple = Depends(get_current_admin),
             admin: AdminPrincipal = Depends(require_permission(Permission.RESOURCE_GROUP_READ))
@@ -8693,11 +5762,13 @@ def create_resource_groups_router(
                 )
 
             # Get all non-revoked keys for this group
-            keys = db.query(APIKey).filter(
+            keys_query = db.query(APIKey).filter(
                 APIKey.group_id == group_id,
                 APIKey.tenant_id == admin_tenant_id,
                 APIKey.revoked == False
-            ).all()
+            )
+            total = keys_query.count()
+            keys = keys_query.order_by(APIKey.created_at, APIKey.id).offset(offset).limit(limit).all()
 
             # Convert to summary dicts and add access_mode
             resolution = _key_resolution(db, admin_tenant_id, group_id)
@@ -8733,7 +5804,9 @@ def create_resource_groups_router(
                 group_name=group.name,
                 group_type=group.group_type.value if group.group_type else None,
                 keys=keys_data,
-                total=len(keys_data)
+                total=total,
+                limit=limit,
+                offset=offset,
             )
 
         except HTTPException:
@@ -8817,7 +5890,7 @@ def create_resource_groups_router(
             return identity_policy.normalize_allowed_cidrs(value)
         except identity_policy.InvalidAllowedCidrs as invalid:
             raise Refusal(
-                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
                 "allowed_cidrs_invalid",
                 (
                     "allowed_cidrs must be 1 to 20 distinct CIDRs in network form "
@@ -9295,65 +6368,16 @@ def create_resource_groups_router(
         Body: {"agent_card_ids": ["id1", "id2", ...]}
         """
         admin_obj, _admin_type = admin_and_type
-
-        card_ids = [str(c) for c in body.agent_card_ids]
-
         group = db.query(ResourceGroup).filter(
             ResourceGroup.id == group_id,
             ResourceGroup.tenant_id == admin_tenant_id,
         ).first()
         if not group:
             raise HTTPException(status_code=404, detail="Group not found")
-
-        if card_ids:
-            from app.database.models.agent_card import AgentCard
-            cards = db.query(AgentCard).filter(
-                AgentCard.id.in_(card_ids),
-                AgentCard.tenant_id == admin_tenant_id,
-            ).all()
-            found = {c.id for c in cards}
-            missing = set(card_ids) - found
-            if missing:
-                raise HTTPException(
-                    400,
-                    f"Agent cards not found in tenant: {', '.join(sorted(missing))}",
-                )
-            group.agent_cards = cards
-        else:
-            group.agent_cards = []
-
+        ids = agent_cards.set_group_cards(request, db, admin_obj, _admin_type, admin_tenant_id, group,
+                                          body.agent_card_ids, audit)
         db.commit()
-        db.refresh(group)
-
-        audit.log(
-            action="resource_group_set_agent_cards",
-            admin=admin_obj,
-            admin_type=_admin_type,
-            tenant_id=admin_tenant_id,
-            success=True,
-            resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-            resource_id=group.id,
-            details={
-                "group_name": group.name,
-                "agent_card_ids": sorted(card_ids),
-                "agent_card_count": len(card_ids),
-            },
-            ip_address=client_ip(request),
-            user_agent=request.headers.get('user-agent'),
-            request_method=request.method,
-            request_path=str(request.url.path),
-            db=db
-        )
-
-        # Mirrors the card-side `PUT /agent-cards/{id}/resource-groups`: the
-        # binding feeds `EffectiveGroupData.effective_agent_card_ids` in the
-        # proxy, so without a publish the A2A authorisation check keeps using
-        # the pre-change set until the group cache's TTL lapses.
-        block_on(invalidate_proxy_cache(
-            request, "resource_group", admin_tenant_id, group.id, action="update"
-        ))
-
-        return {"group_id": group.id, "agent_card_ids": sorted(card_ids)}
+        return {"group_id": group.id, "agent_card_ids": ids}
 
     @router.get("/{group_id}/a2a-global-limits")
     def get_group_a2a_limits(
@@ -9482,55 +6506,10 @@ def create_resource_groups_router(
         ).first()
         if not group:
             raise HTTPException(404, f"Resource group '{group_id}' not found")
-        # A child may only tighten what it inherits — the proxy merges media
-        # limits across the chain, so a looser value here would be discarded.
-        inherited_floor = _compute_inherited_limits(group, 'media_global_limits')
-        violations = _validate_not_less_restrictive(update.media_global_limits, inherited_floor)
-        if violations:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Cannot set less restrictive than inherited limits: {'; '.join(violations)}"
-            )
-        sibling_violations = _validate_siblings_sum(
-            group, update.media_global_limits, 'media_global_limits', db
-        )
-        if sibling_violations:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Sibling limits exceed parent capacity: {'; '.join(sibling_violations)}"
-            )
-
-        old_limits = group.media_global_limits
-        group.media_global_limits = update.media_global_limits
+        result = groups_service.set_media_global_limits(request, db, admin, admin_type, acting_tenant_id(request, admin), group, update, audit, logger)
         db.commit()
-        db.refresh(group)
-        audit.log(
-            action="resource_group_update_media_global_limits",
-            admin=admin,
-            admin_type=admin_type,
-            tenant_id=acting_tenant_id(request, admin),
-            success=True,
-            resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-            resource_id=group.id,
-            details={
-                "group_name": group.name,
-                "old_limits": old_limits,
-                "new_limits": group.media_global_limits,
-            },
-            ip_address=client_ip(request),
-            user_agent=request.headers.get('user-agent'),
-            request_method=request.method,
-            request_path=str(request.url.path),
-            db=db
-        )
-        return MediaGlobalLimitsResponse(
-            group_id=group.id,
-            group_name=group.name,
-            media_global_limits=group.media_global_limits,
-            effective_media_limits=group.get_effective_media_limits() or None,
-            inherited_media_limits=_compute_inherited_limits(group, 'media_global_limits'),
-            capacity=_compute_capacity_info(group, 'media_global_limits', db),
-        )
+        return result
+
 
     @router.get(
         "/{group_id}/media-global-governance",
@@ -9582,50 +6561,10 @@ def create_resource_groups_router(
         ).first()
         if not group:
             raise HTTPException(404, f"Resource group '{group_id}' not found")
-        # Same rule as every other policy surface: tighten, never loosen.
-        relaxations = _validate_media_governance_not_less_restrictive(
-            update.media_global_governance,
-            _compute_inherited_media_governance(group),
-        )
-        if relaxations:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(
-                    "Cannot set governance looser than the policy inherited from "
-                    "parent groups: " + "; ".join(relaxations)
-                ),
-            )
-
-        old_governance = group.media_global_governance
-        group.media_global_governance = update.media_global_governance
+        result = groups_service.set_media_global_governance(request, db, admin, admin_type, acting_tenant_id(request, admin), group, update, audit, logger)
         db.commit()
-        db.refresh(group)
-        audit.log(
-            action="resource_group_update_media_global_governance",
-            admin=admin,
-            admin_type=admin_type,
-            tenant_id=acting_tenant_id(request, admin),
-            success=True,
-            resource_type=TenantResourceTypes.RESOURCE_GROUPS.value,
-            resource_id=group.id,
-            details={
-                "group_name": group.name,
-                "old_governance": old_governance,
-                "new_governance": group.media_global_governance,
-            },
-            ip_address=client_ip(request),
-            user_agent=request.headers.get('user-agent'),
-            request_method=request.method,
-            request_path=str(request.url.path),
-            db=db
-        )
-        return MediaGlobalGovernanceResponse(
-            group_id=group.id,
-            group_name=group.name,
-            media_global_governance=group.media_global_governance,
-            effective_media_governance=group.get_effective_media_governance() or None,
-            inherited_media_governance=_compute_inherited_media_governance(group),
-        )
+        return result
+
 
     # =========================================================================
     # GLOBAL API KEY MANAGEMENT (not group-specific)

@@ -38,6 +38,69 @@ export const SESSION_COOKIE_REFUSED =
     'You signed in, but this browser did not keep the session cookie. The Admin Console and the Control Plane ' +
     'must be on the same site and the Control Plane reached over HTTPS (http://localhost is the one exception).';
 
+/** A loopback host as a URL writes it: `localhost` or a name under it, 127.0.0.0/8, `[::1]`. */
+function isLoopbackHost(hostname: string): boolean {
+    const host = hostname.toLowerCase();
+    return host === 'localhost' || host.endsWith('.localhost') || /^127(\.\d{1,3}){3}$/.test(host) || host === '[::1]';
+}
+
+/**
+ * What the console says when the browser cannot reach the Control Plane at
+ * all (the request itself fails, no answer). A browser reports a stopped
+ * Control Plane and one that refused this page's origin (CORS) the same
+ * way, so the text names both. A console open under another loopback name
+ * than the Control Plane's (http://127.0.0.1:3002 against
+ * http://localhost:5050) is a different site to the browser: the
+ * Control Plane does not list it, and its session cookie would not be sent,
+ * so the text says which address to open instead.
+ */
+export function controlPlaneUnreachableText(controlPlaneUrl: string, pageOrigin: string): string {
+    if (!URL.canParse(controlPlaneUrl)) {
+        return `Network error: the Admin Console could not reach the Control Plane at ${controlPlaneUrl}.`;
+    }
+    const controlPlane = new URL(controlPlaneUrl);
+    const page = URL.canParse(pageOrigin) ? new URL(pageOrigin) : null;
+    const cp = controlPlane.origin;
+    if (
+        page &&
+        page.hostname !== controlPlane.hostname &&
+        isLoopbackHost(page.hostname) &&
+        isLoopbackHost(controlPlane.hostname)
+    ) {
+        const open = `${page.protocol}//${controlPlane.host.replace(/:\d+$/, '')}${page.port ? `:${page.port}` : ''}`;
+        return (
+            `This page is open at ${page.origin}, but the Control Plane is at ${cp}, and a browser treats ` +
+            `${page.hostname} and ${controlPlane.hostname} as different sites: the Control Plane refuses this page ` +
+            `and would not get its session cookie. Open ${open} instead.`
+        );
+    }
+    const at = page ? ` (${page.origin})` : '';
+    return (
+        `Network error: the Admin Console could not reach the Control Plane at ${cp}. Either the Control Plane ` +
+        `is not running, or it refused this page's address${at}: the address the Admin Console is opened at ` +
+        'must be listed in the Control Plane\'s BRUTOR_CORS_ORIGINS.'
+    );
+}
+
+/**
+ * `error` is `fetch`'s rejection of a request that never got an answer (no
+ * server, a refused CORS check, a dropped connection): a TypeError with the
+ * browser's own words, Chrome's "Failed to fetch", Firefox's "NetworkError
+ * when attempting to fetch resource." or Safari's "Load failed". Any other
+ * TypeError is a fault of the page, not of the network. (The User Portal's
+ * client holds the same rule.)
+ */
+export function isFetchFailure(error: unknown): boolean {
+    if (!(error instanceof TypeError)) return false;
+    const said = error.message;
+    return said.includes('fetch') || said.includes('NetworkError') || said === 'Load failed';
+}
+
+/** The origin of the page the console runs in, or '' outside a browser. */
+function pageOrigin(): string {
+    return typeof window === 'undefined' ? '' : window.location.origin;
+}
+
 /** The codes of the Control Plane's refusals of a request without a live session. */
 export const SESSION_REFUSALS: readonly string[] = ['session_required', 'session_ended'];
 
@@ -746,9 +809,9 @@ export class GatewayApiBase {
                         408,
                         'TIMEOUT'
                     );
-                } else if (error instanceof TypeError && error.message.includes('fetch')) {
+                } else if (isFetchFailure(error)) {
                     normalized = new GatewayAPIError(
-                        'Network error: Unable to connect to gateway server',
+                        controlPlaneUnreachableText(this.baseUrl, pageOrigin()),
                         0,
                         'NETWORK_ERROR'
                     );

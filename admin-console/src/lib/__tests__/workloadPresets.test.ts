@@ -253,7 +253,7 @@ describe('pinned claims', () => {
         const rows = claimRowsOf(stored);
         expect(rows).toEqual([
             { name: 'repository', type: 'string', value: 'acme/loans' },
-            { name: 'repository_id', type: 'number', value: '123' },
+            { name: 'repository_id', type: 'integer', value: '123' },
             { name: 'ref_protected', type: 'boolean', value: 'true' },
         ]);
         expect(claimsFromRows(rows)).toEqual({ claims: stored, problems: [] });
@@ -268,9 +268,9 @@ describe('pinned claims', () => {
 
     it('only turns the rows into the JSON the Control Plane judges: a value that is not of its type, or a name entered twice, cannot be sent', () => {
         const problems = (rows: Parameters<typeof claimsFromRows>[0]) => claimsFromRows(rows).problems;
-        expect(problems([{ name: 'a', type: 'number', value: 'twelve' }])[0]).toMatch(/number/);
-        expect(problems([{ name: 'a', type: 'number', value: '' }])[0]).toMatch(/number/);
-        expect(problems([{ name: 'a', type: 'number', value: '1e400' }])[0]).toMatch(/number/);
+        expect(problems([{ name: 'a', type: 'integer', value: 'twelve' }])[0]).toMatch(/number/);
+        expect(problems([{ name: 'a', type: 'integer', value: '' }])[0]).toMatch(/number/);
+        expect(problems([{ name: 'a', type: 'integer', value: '1e400' }])[0]).toMatch(/number/);
         expect(problems([{ name: 'a', type: 'boolean', value: 'yes' }])[0]).toMatch(/true or false/);
         expect(problems([{ name: 'a', type: 'string', value: '1' }, { name: 'a', type: 'string', value: '2' }])[0]).toMatch(/twice/);
     });
@@ -280,7 +280,7 @@ describe('pinned claims', () => {
         // names, the lengths and the count are judged by the server alone.
         const sent = (rows: Parameters<typeof claimsFromRows>[0]) => claimsFromRows(rows);
         expect(sent([{ name: 'environment', type: 'string', value: '' }])).toEqual({ claims: { environment: '' }, problems: [] });
-        expect(sent([{ name: 'exp', type: 'number', value: '1' }])).toEqual({ claims: { exp: 1 }, problems: [] });
+        expect(sent([{ name: 'exp', type: 'integer', value: '1' }])).toEqual({ claims: { exp: 1 }, problems: [] });
         expect(sent([{ name: 'x'.repeat(129), type: 'string', value: 'x'.repeat(1025) }]).problems).toEqual([]);
         expect(sent(Array.from({ length: 21 }, (_, i) => ({ name: `c${i}`, type: 'string' as const, value: 'v' }))).problems).toEqual([]);
         expect(sent([{ name: '', type: 'string', value: 'v' }])).toEqual({ claims: { '': 'v' }, problems: [] });
@@ -289,7 +289,7 @@ describe('pinned claims', () => {
 
     it('keeps "123" and 123 apart', () => {
         expect(claimsFromRows([{ name: 'id', type: 'string', value: '123' }]).claims).toEqual({ id: '123' });
-        expect(claimsFromRows([{ name: 'id', type: 'number', value: '123' }]).claims).toEqual({ id: 123 });
+        expect(claimsFromRows([{ name: 'id', type: 'integer', value: '123' }]).claims).toEqual({ id: 123 });
     });
 
     it('pre-fills what Entra and GitHub Actions identities pin, the Entra tenant from the issuer', () => {

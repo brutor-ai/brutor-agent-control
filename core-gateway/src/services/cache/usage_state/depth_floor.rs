@@ -452,7 +452,15 @@ mod tests {
     use super::*;
 
     const T: &str = "t1";
-    const NOW: i64 = 1_796_126_400_000;
+    /// The tests' "now": the real clock, read once per process. A fixed
+    /// instant would not do: the in-memory store's release reads the real
+    /// clock (`now_epoch_ms`), so bindings made at a fixed past instant
+    /// lapse there once a day has gone by, and the tests went red a day
+    /// after the instant was written.
+    fn now() -> i64 {
+        static NOW: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        *NOW.get_or_init(super::super::now_epoch_ms)
+    }
     const DAY: u64 = 86_400;
 
     fn store() -> UsageState {
@@ -467,11 +475,11 @@ mod tests {
     async fn no_binding_is_floor_zero() {
         let us = store();
         assert_eq!(
-            step(&us, "agent:c", "r1", FloorBinding::Refresh, NOW).await,
+            step(&us, "agent:c", "r1", FloorBinding::Refresh, now()).await,
             0
         );
         assert_eq!(
-            step(&us, "agent:c", "", FloorBinding::ReadOnly, NOW).await,
+            step(&us, "agent:c", "", FloorBinding::ReadOnly, now()).await,
             0
         );
     }
@@ -480,20 +488,20 @@ mod tests {
     async fn a_binding_is_the_floor_in_every_run_until_it_lapses() {
         let us = store();
         assert_eq!(
-            step(&us, "agent:c", "r1", FloorBinding::Bind(2), NOW).await,
+            step(&us, "agent:c", "r1", FloorBinding::Bind(2), now()).await,
             2
         );
         // Another run of the same principal: the floor holds there too.
         assert_eq!(
-            step(&us, "agent:c", "r9", FloorBinding::Refresh, NOW).await,
+            step(&us, "agent:c", "r9", FloorBinding::Refresh, now()).await,
             2
         );
         // Another principal is not bound.
         assert_eq!(
-            step(&us, "agent:d", "r1", FloorBinding::Refresh, NOW).await,
+            step(&us, "agent:d", "r1", FloorBinding::Refresh, now()).await,
             0
         );
-        let later = NOW + (DAY as i64) * 1000;
+        let later = now() + (DAY as i64) * 1000;
         assert_eq!(
             step(&us, "agent:c", "r9", FloorBinding::Refresh, later).await,
             0
@@ -503,20 +511,20 @@ mod tests {
     #[tokio::test]
     async fn the_largest_live_binding_wins_and_a_depth_is_never_lowered() {
         let us = store();
-        step(&us, "agent:c", "r1", FloorBinding::Bind(2), NOW).await;
-        step(&us, "agent:c", "r2", FloorBinding::Bind(4), NOW).await;
+        step(&us, "agent:c", "r1", FloorBinding::Bind(2), now()).await;
+        step(&us, "agent:c", "r2", FloorBinding::Bind(4), now()).await;
         assert_eq!(
-            step(&us, "agent:c", "", FloorBinding::ReadOnly, NOW).await,
+            step(&us, "agent:c", "", FloorBinding::ReadOnly, now()).await,
             4
         );
         // Binding r2 again at a smaller depth keeps 4.
         assert_eq!(
-            step(&us, "agent:c", "r2", FloorBinding::Bind(1), NOW).await,
+            step(&us, "agent:c", "r2", FloorBinding::Bind(1), now()).await,
             4
         );
         us.release_depth_floors(T, "r2").await.unwrap();
         assert_eq!(
-            step(&us, "agent:c", "", FloorBinding::ReadOnly, NOW).await,
+            step(&us, "agent:c", "", FloorBinding::ReadOnly, now()).await,
             2
         );
     }
@@ -524,8 +532,8 @@ mod tests {
     #[tokio::test]
     async fn a_step_in_the_run_refreshes_its_binding_and_only_that() {
         let us = store();
-        step(&us, "agent:c", "r1", FloorBinding::Bind(2), NOW).await;
-        let half = NOW + (DAY as i64) * 500;
+        step(&us, "agent:c", "r1", FloorBinding::Bind(2), now()).await;
+        let half = now() + (DAY as i64) * 500;
         step(&us, "agent:c", "r1", FloorBinding::Refresh, half).await;
         let (_, exp) = us
             .depth_floor_binding(T, "agent:c", "r1", half)
@@ -555,16 +563,16 @@ mod tests {
     #[tokio::test]
     async fn release_drops_every_principal_bound_in_the_run() {
         let us = store();
-        step(&us, "agent:b", "r1", FloorBinding::Bind(1), NOW).await;
-        step(&us, "agent:c", "r1", FloorBinding::Bind(2), NOW).await;
-        step(&us, "agent:c", "r2", FloorBinding::Bind(1), NOW).await;
+        step(&us, "agent:b", "r1", FloorBinding::Bind(1), now()).await;
+        step(&us, "agent:c", "r1", FloorBinding::Bind(2), now()).await;
+        step(&us, "agent:c", "r2", FloorBinding::Bind(1), now()).await;
         assert_eq!(us.release_depth_floors(T, "r1").await.unwrap(), 2);
         assert_eq!(
-            step(&us, "agent:b", "", FloorBinding::ReadOnly, NOW).await,
+            step(&us, "agent:b", "", FloorBinding::ReadOnly, now()).await,
             0
         );
         assert_eq!(
-            step(&us, "agent:c", "", FloorBinding::ReadOnly, NOW).await,
+            step(&us, "agent:c", "", FloorBinding::ReadOnly, now()).await,
             1
         );
         assert_eq!(us.release_depth_floors(T, "r1").await.unwrap(), 0);
@@ -573,11 +581,11 @@ mod tests {
     #[tokio::test]
     async fn the_tenant_is_part_of_every_key() {
         let us = store();
-        us.depth_floor_step("t1", "agent:c", "r1", FloorBinding::Bind(3), DAY, NOW)
+        us.depth_floor_step("t1", "agent:c", "r1", FloorBinding::Bind(3), DAY, now())
             .await
             .unwrap();
         let other = us
-            .depth_floor_step("t2", "agent:c", "", FloorBinding::ReadOnly, DAY, NOW)
+            .depth_floor_step("t2", "agent:c", "", FloorBinding::ReadOnly, DAY, now())
             .await
             .unwrap();
         assert_eq!(other, 0);
@@ -598,33 +606,33 @@ mod tests {
             dims,
             shape: Shape::count(),
         };
-        let refused = us.admit_at(&adm(vec![full, bind(3)]), NOW).await.unwrap();
+        let refused = us.admit_at(&adm(vec![full, bind(3)]), now()).await.unwrap();
         assert!(
             matches!(refused, Verdict::Refused { dim: 0, .. }),
             "{refused:?}"
         );
         assert_eq!(
-            step(&us, "agent:c", "", FloorBinding::ReadOnly, NOW).await,
+            step(&us, "agent:c", "", FloorBinding::ReadOnly, now()).await,
             0
         );
         assert_eq!(
-            us.depth_floor_binding(T, "agent:c", "r1", NOW)
+            us.depth_floor_binding(T, "agent:c", "r1", now())
                 .await
                 .unwrap(),
             None
         );
 
         let open = Dim::counter("k:open".into(), Some(10), DAY, Measure::One);
-        let admitted = us.admit_at(&adm(vec![open, bind(3)]), NOW).await.unwrap();
+        let admitted = us.admit_at(&adm(vec![open, bind(3)]), now()).await.unwrap();
         assert!(matches!(admitted, Verdict::Admitted { .. }), "{admitted:?}");
         assert_eq!(
-            step(&us, "agent:c", "", FloorBinding::ReadOnly, NOW).await,
+            step(&us, "agent:c", "", FloorBinding::ReadOnly, now()).await,
             3
         );
         // A shallower admitted binding never lowers it.
-        us.admit_at(&adm(vec![bind(2)]), NOW).await.unwrap();
+        us.admit_at(&adm(vec![bind(2)]), now()).await.unwrap();
         assert_eq!(
-            us.depth_floor_binding(T, "agent:c", "r1", NOW)
+            us.depth_floor_binding(T, "agent:c", "r1", now())
                 .await
                 .unwrap()
                 .map(|b| b.0),
@@ -632,7 +640,7 @@ mod tests {
         );
         assert_eq!(us.release_depth_floors(T, "r1").await.unwrap(), 1);
         assert_eq!(
-            step(&us, "agent:c", "", FloorBinding::ReadOnly, NOW).await,
+            step(&us, "agent:c", "", FloorBinding::ReadOnly, now()).await,
             0
         );
     }

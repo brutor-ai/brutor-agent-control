@@ -67,13 +67,13 @@ interface FieldHelp {
 
 const SECTION_HELP: Record<string, FieldHelp> = {
     throughput: {
-        title: 'Throughput — short-window rate ceilings',
+        title: 'Throughput — the rate limits of LLM calls',
         algorithm:
-            'Token-bucket enforcement on requests-per-minute, input-tokens-per-minute, output-tokens-per-minute, and USD-per-minute. ITPM/OTPM/$ are charged POST-response from the upstream\'s actual billed token counts and cost — no estimation error. All four buckets are checked on every call; the strictest applicable bucket trips first. cooldown_seconds is a penalty lockout armed after any bucket exhaustion.',
+            'Token buckets on requests, input tokens, output tokens and USD per minute, and fixed windows on requests per hour (clock hour) and per day (UTC day). The token and USD buckets are charged at admission with what the call can use and trued up from the billed counts afterwards. Every limit is checked on every call; the strictest applicable one refuses first. cooldown_seconds is a penalty lockout armed when a per-minute bucket is exhausted; a spent hour or day refuses until its window rolls over.',
         whenToUse:
             'Always set RPM as the floor of protection against runaway agents. ITPM binds for RAG / long-context workloads (one big prompt can blow the day\'s budget). OTPM binds for long-form generation and agent loops. $/min is the absolute cost ceiling; the daily $ budget is the cumulative one.',
         example:
-            'RPM 60 + Burst 10 → 10 quick calls then 1/sec. ITPM 100k + tokens_burst 200k → can spike one 200k-token call then refills at ~1.6k tokens/sec. Cooldown 60 → after any trip, the next 60s reject all calls.',
+            'RPM 60 + Burst 10 → 10 quick calls then 1/sec. Requests / hour 1000 → the 1001st call in a clock hour is refused until the next hour. ITPM 100k + tokens_burst 200k → can spike one 200k-token call then refills at ~1.6k tokens/sec. Cooldown 60 → after a per-minute trip, the next 60s reject all calls.',
     },
     concurrency: {
         title: 'Concurrency — simultaneous in-flight cap',
@@ -376,6 +376,8 @@ const LLMLimitsForm: React.FC<Props> = ({
                 </div>
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
                     <Field label="Requests / min" section="throughput" field="max_requests_per_minute" />
+                    <Field label="Requests / hour" section="throughput" field="max_requests_per_hour" />
+                    <Field label="Requests / day" section="throughput" field="max_requests_per_day" />
                     <Field label="Input tokens / min" section="throughput" field="max_input_tokens_per_minute" />
                     <Field label="Output tokens / min" section="throughput" field="max_output_tokens_per_minute" />
                     <Field label="USD / min" section="throughput" field="max_usd_per_minute" step="0.01" />

@@ -571,9 +571,12 @@ def test_each_operation_is_audited_under_its_routes_action():
     from app.services.ai_system_change_ops import AUDIT_ACTIONS, OPS
 
     assert set(AUDIT_ACTIONS) == set(OPS)
+    # The routes' writes, and the services the resource-group and agent-identity routes (and the
+    # configuration kinds) write through.
     routes = "".join(
-        (APP / "api" / "v1" / "endpoints" / "admin" / f).read_text(encoding="utf-8")
-        for f in ("resource_groups.py", "agent_identities.py")
+        (APP / f).read_text(encoding="utf-8")
+        for f in ("api/v1/endpoints/admin/resource_groups.py", "api/v1/endpoints/admin/agent_identities.py",
+                  "services/resource_groups.py", "services/agent_identities.py")
     )
     for op, action in AUDIT_ACTIONS.items():
         assert f'"{action}"' in routes, f"{op}: no route records {action!r}"

@@ -1,0 +1,295 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docs.brutor.ai/schemas/config/v1/Provider.json",
+  "title": "Provider",
+  "description": "An LLM provider of the tenant, by its key (/v1/admin/providers)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "spec"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "ai.brutor/config/v1"
+    },
+    "kind": {
+      "const": "Provider"
+    },
+    "metadata": {
+      "additionalProperties": false,
+      "description": "A configuration document's `metadata`.",
+      "properties": {
+        "name": {
+          "description": "The natural key: unique per tenant and kind",
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]{0,253}[^\\s\\x00-\\x1f\\x7f])?$",
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "labels": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Labels, kept with the resource's ownership and written back by an export. The `ai.brutor/` prefix is reserved: only `ai.brutor/generated-by` (`<tool>[/<version>]`, or `<Kind>/<name>` of the provider document a document was expanded from) may be set.",
+          "title": "Labels"
+        },
+        "stack": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The stack the document belongs to",
+          "title": "Stack"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "ConfigMetadata",
+      "type": "object"
+    },
+    "spec": {
+      "additionalProperties": false,
+      "description": "A tenant LLM provider; `metadata.name` is its key.",
+      "properties": {
+        "displayName": {
+          "description": "Human-readable name for the admin UI",
+          "maxLength": 255,
+          "minLength": 1,
+          "title": "Displayname",
+          "type": "string"
+        },
+        "category": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Loose grouping for the admin UI. One of: ['audio', 'chat', 'embeddings', 'image', 'internal', 'self_hosted', 'video'].",
+          "title": "Category"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "maxLength": 32,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Geographic region this provider serves from (us-east-1, eu-west-1, …), or 'global' for no specific commitment. Read by the residency check in the Rust proxy to decide which providers a tenant may route to, so leaving it unset is a governance decision, not a cosmetic one.",
+          "title": "Region"
+        },
+        "developerUrl": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Developerurl"
+        },
+        "apiKeyUrl": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Apikeyurl"
+        },
+        "pricingUrl": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pricingurl"
+        },
+        "modelCatalogUrl": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Human-facing docs page about the provider's models (click-out anchor in the admin UI). Not called by the proxy. NOT to be confused with modelsApiUrl.",
+          "title": "Modelcatalogurl"
+        },
+        "modelsApiUrl": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Provider's machine-callable /models API endpoint (e.g. https://api.openai.com/v1/models). Used by the proxy's catalog-probe health check; NULL falls back to a real-inference probe. NOT a docs link — see modelCatalogUrl for that.",
+          "title": "Modelsapiurl"
+        },
+        "iconUrl": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Iconurl"
+        },
+        "defaultApiUrl": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Defaultapiurl"
+        },
+        "defaultAuthType": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Default auth type the admin UI will pre-select on the new-model form. One of: ['api_key', 'aws_iam', 'azure_ad', 'gcp_service_account', 'none', 'oauth2'].",
+          "title": "Defaultauthtype"
+        },
+        "additionalDropParams": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Provider-wide drop list applied at runtime to every model under this provider. Unioned with the model row's own additionalDropParams before the proxy strips the request body.",
+          "title": "Additionaldropparams"
+        },
+        "notes": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Notes"
+        },
+        "metadata": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "description": "Metadata the operator keeps on the provider. Never read by the product; at most 64 members in each object, 4 levels deep and 16 KiB serialized; member names 1 to 128 characters, none named like a credential.",
+              "maxProperties": 64,
+              "propertyNames": {
+                "maxLength": 128,
+                "minLength": 1
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Metadata"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether the provider is enabled. Disabling a provider stops its models: the gateway serves no model of a disabled provider (direct calls, routing-group members and fallbacks alike), whatever each model's own switch says.",
+          "title": "Enabled",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "displayName"
+      ],
+      "title": "ProviderSpec",
+      "type": "object"
+    }
+  },
+  "$defs": {},
+  "examples": [
+    {
+      "apiVersion": "ai.brutor/config/v1",
+      "kind": "Provider",
+      "metadata": {
+        "name": "vllm-internal"
+      },
+      "spec": {
+        "displayName": "Internal vLLM",
+        "notes": "The vLLM cluster of the platform team",
+        "category": "self_hosted",
+        "defaultApiUrl": "https://vllm.internal.example.com/v1"
+      }
+    }
+  ]
+}

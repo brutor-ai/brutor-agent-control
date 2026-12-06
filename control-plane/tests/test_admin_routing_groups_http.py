@@ -333,7 +333,7 @@ def test_create_saves_every_field_it_accepts(h):
         "default_fallbacks": [other],
         "max_fallbacks": 4,
         "complexity_floor_tier": "medium",
-        "complexity_config": {"tier_boundaries": {"simple_medium": 0.2}},
+        "complexity_config": {"boundaries": {"simple_max": 0.2}},  # the scorer overrides the gateway reads
     }
     gid = _group(h, **sent)
     s = h.Factory()

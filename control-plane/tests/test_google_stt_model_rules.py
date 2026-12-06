@@ -8,7 +8,7 @@ mode `audio_transcription`) as the control plane saves it.
 The gateway transcribes short audio (about a minute, 10 MB) synchronously,
 with the model's API key or its Google service account. Longer audio is
 recognised from Cloud Storage: the gateway uploads it to the model's staging
-bucket (`model_metadata.gcs_staging_bucket`), which takes the service
+bucket (`gcs_staging_bucket` of `provider_config`), which takes the service
 account only (`auth_type: gcp_service_account`, the `gcp_credentials_json`
 of `provider_config`). Every other route refuses a Google row that
 authenticates with a service account (`provider_auth_unsupported`):
@@ -263,38 +263,51 @@ BAD_BUCKETS = [
 ]
 
 
+def _config(h, model_id):
+    stored, _, _ = _row(h, model_id)
+    return json.loads(h.cipher.decrypt(stored)) if stored else None
+
+
 @pytest.mark.parametrize("bucket", GOOD_BUCKETS)
-def test_a_staging_bucket_name_is_saved_in_the_metadata(h, bucket):
-    r = _create(h, model_metadata={"team": "voice", "gcs_staging_bucket": bucket})
+def test_a_staging_bucket_name_is_saved_in_the_provider_config(h, bucket):
+    r = _create(h, provider_config={"gcp_credentials_json": SA, "gcs_staging_bucket": bucket})
     assert r.status_code == 201, r.text
-    assert _row(h, r.json()["model"]["id"])[1] == {"team": "voice", "gcs_staging_bucket": bucket}
+    mid = r.json()["model"]["id"]
+    assert _config(h, mid) == {"gcp_credentials_json": SA, "gcs_staging_bucket": bucket}
+    assert r.json()["model"]["gcs_staging_bucket"] == bucket
 
 
 @pytest.mark.parametrize("bucket", BAD_BUCKETS)
 def test_a_staging_bucket_that_is_no_bucket_name_is_refused_on_create(h, bucket):
-    _refused(_create(h, model_metadata={"gcs_staging_bucket": bucket}), "gcs_staging_bucket")
+    _refused(_create(h, provider_config={"gcp_credentials_json": SA, "gcs_staging_bucket": bucket}),
+             "gcs_staging_bucket")
     assert _count(h) == 0
 
 
-@pytest.mark.parametrize("bucket", ["Bad", "bucket/o/x", 7, None, ["b"]])
+@pytest.mark.parametrize("bucket", ["Bad", "bucket/o/x", 7, ["b"]])
 def test_a_staging_bucket_that_is_no_bucket_name_is_refused_on_update(h, bucket):
-    mid = _create(h, model_metadata={"gcs_staging_bucket": "good-bucket"}).json()["model"]["id"]
-    _refused(_patch(h, mid, model_metadata={"gcs_staging_bucket": bucket}), "gcs_staging_bucket")
-    assert _row(h, mid)[1] == {"gcs_staging_bucket": "good-bucket"}
+    mid = _create(h, provider_config={"gcp_credentials_json": SA, "gcs_staging_bucket": "good-bucket"}).json()["model"]["id"]
+    _refused(_patch(h, mid, provider_config={"gcs_staging_bucket": bucket}), "gcs_staging_bucket")
+    assert _config(h, mid) == {"gcp_credentials_json": SA, "gcs_staging_bucket": "good-bucket"}
 
 
-def test_the_staging_bucket_is_checked_on_every_row(h):
-    # Only a Google Speech-to-Text row reads it, but a value that is no
-    # bucket name is refused wherever it is.
-    r = _create(h, "openai", mode="chat", auth_type="api_key", provider_config=None, api_key="sk-x",
-                model_name="gpt-5", model_metadata={"gcs_staging_bucket": "x/../y"})
-    _refused(r, "gcs_staging_bucket")
+def test_a_staging_bucket_is_refused_on_a_row_that_stages_no_audio(h):
+    r = _create(h, "openai", mode="chat", auth_type="api_key", provider_config={"gcs_staging_bucket": "brutor-stt"},
+                api_key="sk-x", model_name="gpt-5")
+    _refused(r, "gcs_staging_bucket", "Speech-to-Text")
+
+
+def test_the_operator_metadata_is_never_the_staging_bucket(h):
+    # The metadata is the operator's own: the gateway never reads it, so a
+    # bucket written there is no bucket of the model.
+    r = _create(h, model_metadata={"gcs_staging_bucket": "brutor-stt"})
+    assert r.status_code == 201, r.text
+    assert r.json()["model"]["gcs_staging_bucket"] is None
 
 
 def test_a_staging_bucket_works_with_the_api_key_too(h):
     # Long audio then still needs the service account; the gateway says so.
-    r = _create(h, auth_type="api_key", provider_config=None, api_key=API_KEY,
-                model_metadata={"gcs_staging_bucket": "brutor-stt"})
+    r = _create(h, auth_type="api_key", provider_config={"gcs_staging_bucket": "brutor-stt"}, api_key=API_KEY)
     assert r.status_code == 201, r.text
 
 

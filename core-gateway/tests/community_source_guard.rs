@@ -13,9 +13,10 @@
 //! writes. It is strict: every file under `src/`, production code and unit
 //! tests alike, with no file allowed to declare or re-export such a module.
 //!
-//! The one allow-listed file is `src/services/edition_guard.rs`, for the
-//! table rule only: it is the Enterprise-data check, which must name the tables to count
-//! their rows.
+//! Two files are allow-listed, for the table rule only: `src/services/edition_guard.rs`,
+//! the Enterprise-data check, which must name the tables to count their rows; and
+//! `src/services/edition.rs`, which names the Enterprise feature ids, one of which
+//! (`batch_jobs`) equals a table name (an owner-approved exception).
 //!
 //! Proven against the shapes it forbids
 //! ([`the_scan_catches_the_shapes_it_forbids`]).
@@ -28,12 +29,18 @@ use std::path::{Path, PathBuf};
 
 use brutor_gateway_core::services::edition_guard::ENTERPRISE_ONLY_TABLES;
 
-/// The one Community file that names Enterprise-only tables, and why.
-const TABLE_ALLOW_LIST: &[(&str, &str)] = &[(
-    "src/services/edition_guard.rs",
-    "the Enterprise-data check: counts the rows of each Enterprise-only table before a Community \
-     gateway starts on a database",
-)];
+/// The Community files that name Enterprise-only tables, and why.
+const TABLE_ALLOW_LIST: &[(&str, &str)] = &[
+    (
+        "src/services/edition_guard.rs",
+        "the Enterprise-data check: counts the rows of each Enterprise-only table before a Community \
+         gateway starts on a database",
+    ),
+    (
+        "src/services/edition.rs",
+        "names Enterprise feature ids, one of which equals a table name",
+    ),
+];
 
 /// Ways of naming one of those modules, or a type only they define.
 const NAMES: &[&str] = &[

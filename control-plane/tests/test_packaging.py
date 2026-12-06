@@ -143,7 +143,9 @@ def _instructions(dockerfile: str) -> list:
 
 def test_the_root_dockerfile_builds_the_community_image():
     instructions = _instructions(_dockerfile())
-    assert instructions[-1] == 'CMD ["gunicorn", "app.app:create_app", "--config", "gunicorn.conf.py"]'
+    # `module:factory()`: gunicorn calls the factory (the bare name would be
+    # served as the application object itself).
+    assert instructions[-1] == 'CMD ["gunicorn", "app.app:create_app()", "--config", "gunicorn.conf.py"]'
     text = "\n".join(instructions)
     assert "enterprise" not in text.lower()
     # The sources stay: no bytecode-only step.

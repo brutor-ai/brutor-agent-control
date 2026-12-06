@@ -138,7 +138,7 @@ class TestTheContractDocumentValidates:
         return standards.contract_document(contract, sys)
 
     def test_the_spec_version_is_1_1(self):
-        assert standards.CONTRACT_SPEC_VERSION == "1.1"
+        assert standards.CONTRACT_SPEC_VERSION == "1.2"
 
     def test_a_contract_with_a_skill_validates(self, db):
         sys = make_system(db)

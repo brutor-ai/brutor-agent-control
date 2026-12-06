@@ -263,8 +263,9 @@ class MCPServer(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         # Multi-tenant queries - most common access pattern
         Index('ix_mcp_servers_tenant_enabled', 'tenant_id', 'enabled'),
 
-        # Server lookup by name within tenant
-        Index('ix_mcp_servers_tenant_name', 'tenant_id', 'name'),
+        # A server's name is its natural key (configuration as code names
+        # servers by it): one per tenant.
+        Index('uq_mcp_servers_tenant_name', 'tenant_id', 'name', unique=True),
 
         # Health monitoring queries
         Index('ix_mcp_servers_health_status', 'tenant_id', 'health_status', 'enabled'),

@@ -29,6 +29,7 @@ from pydantic import Field
 from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
+from app.core.operation_permissions import PUBLIC
 from app.core.refusal import Refusal
 from app.database import get_db
 from app.services import issuer_keys as ik
@@ -72,12 +73,13 @@ JWK_SET_MEDIA_TYPE = "application/jwk-set+json"
 def create_issuers_router() -> APIRouter:
     router = APIRouter(prefix="/issuers", tags=["Token issuers"])
 
-    @router.get("", response_model=PublishedIssuers, summary="The control plane's token issuers")
+    @router.get("", response_model=PublishedIssuers, summary="The control plane's token issuers", openapi_extra=PUBLIC)
     def published_issuers() -> PublishedIssuers:
         return PublishedIssuers(issuers=[PublishedIssuer(**i.describe()) for i in ik.installed_issuers()])
 
     @router.get("/{issuer}/jwks.json", response_model=JwkSet, summary="A token issuer's JWK Set",
-                responses={200: {"content": {JWK_SET_MEDIA_TYPE: {}}}})
+                responses={200: {"content": {JWK_SET_MEDIA_TYPE: {}}}},
+                openapi_extra=PUBLIC)
     def issuer_jwks(
         request: Request,
         issuer: str = Path(..., description="The issuer: admin-session, sign-in, or portal-session where the "

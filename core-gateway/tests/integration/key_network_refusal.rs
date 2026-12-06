@@ -58,9 +58,10 @@ pub(crate) async fn system_refusing(
     classes: serde_json::Value,
 ) {
     common::seed_resource_group(pool, id, T).await;
+    common::make_ai_system_in_stage(pool, id, None, "approved").await;
     sqlx::query(
-        "UPDATE resource_groups SET group_type = 'AI_SYSTEM', lifecycle_stage = 'approved', \
-         display_name = 'Claims Triage', identity_policy = $2 WHERE id = $1",
+        "UPDATE resource_groups SET display_name = 'Claims Triage', identity_policy = $2 \
+         WHERE id = $1",
     )
     .bind(id)
     .bind(json!({

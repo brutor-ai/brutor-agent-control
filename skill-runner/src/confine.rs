@@ -70,79 +70,173 @@ impl NamespaceFacts {
 /// What confinement achieved, for the self-test.
 #[derive(Debug, Clone)]
 pub struct Confined {
-    /// The Landlock ABI of the running kernel.
-    pub landlock_abi: i64,
+    /// Landlock on this kernel: its ABI, or why there is none.
+    pub landlock: LandlockSupport,
+    /// `fully enforced`, `partially enforced`, `absent` or `not used`
+    /// (gvisor).
     pub landlock_status: &'static str,
+    /// `None`: the private root holds. Otherwise why init could not build it,
+    /// with what to do (Landlock holds the file system alone).
+    pub root_absent: Option<String>,
 }
 
 /// The highest Landlock ABI the runner knows how to use: 9 (Linux 7.1), whose
 /// file rules also cover connecting to a pathname Unix socket.
 const LANDLOCK_ABI: ABI = ABI::V9;
 
-/// The lowest Landlock ABI the `native` backend runs on: 3 (Linux 6.2).
-/// Below it the self-test fails (every run is refused, `/health` answers
-/// 503) and so does every run's own confinement, whatever the self-test
-/// said.
-///
-/// Why 3: it is the highest ABI whose rights no other layer of the sandbox
-/// provides. ABI 3 mediates `truncate(2)` (and `O_TRUNC`): without it a
-/// script could truncate any file the runner's user may write, which on the
-/// native backend is every run's and every tenant's (all run as one user on
-/// one file system). Every right after it is also held by another layer
-/// the self-test checks on its own:
-///
-/// * TCP bind and connect (ABI 4, Linux 6.7): the sandbox's network
-///   namespace, loopback only, with the egress proxy its one way out
-///   (`network_namespace`, `egress_blocked`, `core_unreachable`);
-/// * device ioctls (ABI 5, Linux 6.10): the seccomp list of ioctl requests
-///   (`seccomp`);
-/// * abstract Unix socket and signal scoping (ABI 6, Linux 6.12): the
-///   network namespace (abstract sockets are per network namespace) and the
-///   PID namespace (no other process to signal);
-/// * pathname Unix sockets (ABI 9, Linux 7.1): before it, a script could
-///   connect to a socket in another run's TMPDIR if it knew the path, which
-///   is a random name in a folder it cannot list (THREAT-MODEL.md, residual
-///   risks). From ABI 9 it can reach no socket outside its own directories.
-///
-/// Every right the kernel has is used ([`LANDLOCK_ABI`]); those the kernel
-/// lacks above the floor are named in the self-test's `landlock` result.
-pub const LANDLOCK_ABI_FLOOR: i64 = 3;
+/// The lowest Landlock ABI that holds the file system without the private
+/// root: 3 (Linux 6.2), the first that mediates `truncate(2)`. Below it a
+/// script could truncate any file of the runner's user, another run's or
+/// another tenant's included.
+pub const LANDLOCK_ABI_ALONE: i64 = 3;
 
-/// The ABI from which Landlock mediates pathname Unix sockets (Linux 7.1).
-pub const LANDLOCK_ABI_UNIX_SOCKETS: i64 = 9;
-
-/// Why a kernel of Landlock ABI `abi` (negative or 0: none) cannot run the
-/// native backend, or `None` when it can.
-pub fn landlock_floor_refusal(abi: i64) -> Option<String> {
-    if abi >= LANDLOCK_ABI_FLOOR {
-        return None;
-    }
-    let have = if abi < 1 {
-        "this kernel has no Landlock (or it is not enabled: add landlock to the lsm= boot \
-         parameter)"
-            .to_string()
-    } else {
-        format!("this kernel's Landlock is ABI {abi}")
-    };
-    Some(format!(
-        "{have}, below the native backend's floor of ABI {LANDLOCK_ABI_FLOOR} (Linux 6.2): \
-         without it truncate(2) is not confined and a script could truncate another run's \
-         or tenant's files; run the runner on Linux 6.2 or later, or use the gvisor backend \
-         (BRUTOR_SKILL_RUNNER_SANDBOX_BACKEND=gvisor)"
-    ))
+/// Whether the kernel the runner runs on has Landlock.
+///
+/// The `native` backend has two file-system layers, each used whenever it is
+/// available (THREAT-MODEL.md, "File-system layers"):
+///
+/// * the sandbox's private root (`rootfs`), which needs `mount`, `umount2`
+///   and `pivot_root` in the sandbox's own namespaces (refused by a seccomp
+///   profile without them, and by AppArmor's or SELinux's container
+///   policies);
+/// * Landlock, at whatever ABI the kernel has.
+///
+/// A run needs one of them: the private root, or Landlock of ABI
+/// [`LANDLOCK_ABI_ALONE`] or later. With neither nothing runs. Each right
+/// Landlock lacks is held by another layer the self-test checks on its own:
+///
+/// * `truncate(2)` (ABI 3) and `rename`/`link` across folders (ABI 2): the
+///   private root (only the run's own folders are writable in it), so below
+///   ABI 3 the private root is required;
+/// * TCP bind and connect (ABI 4): the sandbox's network namespace, loopback
+///   only, with the egress proxy its one way out (`network_namespace`,
+///   `egress_blocked`, `core_unreachable`);
+/// * device ioctls (ABI 5): the seccomp list of ioctl requests (`seccomp`);
+/// * abstract Unix socket and signal scoping (ABI 6): the network namespace
+///   (abstract sockets are per network namespace) and the PID namespace (no
+///   other process to signal);
+/// * pathname Unix sockets (ABI 9): the private root (another run's TMPDIR
+///   does not exist in it). Without the private root, below ABI 9, a script
+///   could connect to a socket in another run's TMPDIR if it knew its path, a
+///   random name in a folder it cannot list (the residual risk).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandlockSupport {
+    /// The kernel's Landlock ABI (1 or more).
+    Abi(i64),
+    /// `landlock_create_ruleset` answered this errno: `ENOSYS` (the kernel
+    /// has no Landlock, or a container profile answers for it),
+    /// `EOPNOTSUPP` (built, but not in the `lsm=` boot parameter), `EPERM`
+    /// (a seccomp profile refuses it).
+    Absent(i32),
 }
 
-/// The self-test's `landlock` result for a kernel of ABI `abi`: a failure
-/// below [`LANDLOCK_ABI_FLOOR`]; otherwise a pass that names each right the
-/// kernel lacks and the layer that holds it instead.
-pub fn landlock_verdict(abi: i64, status: &str) -> String {
-    if let Some(why) = landlock_floor_refusal(abi) {
-        return format!("fail: {why}");
+impl LandlockSupport {
+    /// Ask the running kernel.
+    pub fn of_kernel() -> Self {
+        // landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)
+        // SAFETY: the version query takes no pointer the kernel writes to.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                std::ptr::null::<libc::c_void>(),
+                0usize,
+                1u32,
+            )
+        };
+        if rc >= 1 {
+            LandlockSupport::Abi(rc)
+        } else {
+            LandlockSupport::Absent(
+                std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::ENOSYS),
+            )
+        }
     }
+
+    /// Why there is no Landlock, in words.
+    pub fn absence(errno: i32) -> String {
+        match errno {
+            libc::ENOSYS => {
+                "this kernel has no Landlock (Linux 5.13 or later, built with it)".to_string()
+            }
+            libc::EOPNOTSUPP => {
+                "this kernel's Landlock is not enabled (landlock is not in the lsm= boot \
+                 parameter)"
+                    .to_string()
+            }
+            libc::EPERM => "the container's seccomp profile refuses Landlock".to_string(),
+            other => format!(
+                "Landlock answered {}",
+                std::io::Error::from_raw_os_error(other)
+            ),
+        }
+    }
+}
+
+/// Why Landlock cannot hold the file system without the private root, or
+/// `None` when it can.
+pub fn landlock_alone_refusal(support: LandlockSupport) -> Option<String> {
+    match support {
+        LandlockSupport::Abi(abi) if abi >= LANDLOCK_ABI_ALONE => None,
+        LandlockSupport::Abi(abi) => Some(format!(
+            "this kernel's Landlock is ABI {abi}, below the ABI {LANDLOCK_ABI_ALONE} \
+             (Linux 6.2) a run needs without the private root (truncate(2) is not \
+             confined below it)"
+        )),
+        LandlockSupport::Absent(errno) => Some(LandlockSupport::absence(errno)),
+    }
+}
+
+/// Why a run cannot start: neither file-system layer holds. Both causes,
+/// each with what to do.
+pub fn no_file_system_layer(root_why: &str, landlock_why: &str) -> String {
+    format!(
+        "no file-system layer holds, so no script runs. The private root could not be \
+         built ({root_why}). Landlock cannot stand in: {landlock_why}; it needs Linux 6.2 \
+         or later with landlock in the lsm= boot parameter. Or run the gvisor backend \
+         (BRUTOR_SKILL_RUNNER_SANDBOX_BACKEND=gvisor)"
+    )
+}
+
+/// The self-test's `landlock` result. Landlock is one of two file-system
+/// layers, so its absence passes when the private root holds
+/// (`root_holds`), and says why it is absent; a kernel that has Landlock but
+/// did not enforce it fails. A pass on an older ABI names each right the
+/// kernel lacks and the layer that holds it instead (with the private root
+/// absent, the one right no other layer holds: pathname Unix sockets below
+/// ABI 9).
+pub fn landlock_verdict(support: LandlockSupport, status: &str, root_holds: bool) -> String {
+    let abi = match support {
+        LandlockSupport::Absent(errno) if root_holds => {
+            return format!(
+                "pass (absent: covered by the private root; {})",
+                LandlockSupport::absence(errno)
+            );
+        }
+        LandlockSupport::Absent(errno) => {
+            return format!(
+                "fail: {}",
+                no_file_system_layer("not reported", &LandlockSupport::absence(errno))
+            );
+        }
+        LandlockSupport::Abi(abi) => abi,
+    };
     if status == "not enforced" {
-        return "fail: landlock is not enforced by this kernel".to_string();
+        return "fail: this kernel has Landlock but did not enforce the ruleset".to_string();
     }
+    let sockets = if root_holds {
+        "pathname Unix socket (Linux 7.1; the private root stands in)"
+    } else {
+        "pathname Unix socket (Linux 7.1; not mediated without the private root: another \
+         run's TMPDIR is a random name in a folder no script can list)"
+    };
     let lacking: Vec<&str> = [
+        (
+            2,
+            "rename and link across folders (Linux 5.19; ABI 1 refuses them all)",
+        ),
+        (3, "truncate (Linux 6.2; the private root stands in)"),
         (4, "TCP (Linux 6.7; the network namespace stands in)"),
         (
             5,
@@ -153,11 +247,7 @@ pub fn landlock_verdict(abi: i64, status: &str) -> String {
             "abstract Unix socket and signal scoping (Linux 6.12; the network and PID \
              namespaces stand in)",
         ),
-        (
-            LANDLOCK_ABI_UNIX_SOCKETS,
-            "pathname Unix socket (Linux 7.1; another run's TMPDIR is a random name in a \
-             folder no script can list)",
-        ),
+        (9, sockets),
     ]
     .into_iter()
     .filter(|(since, _)| abi < *since)
@@ -173,17 +263,14 @@ pub fn landlock_verdict(abi: i64, status: &str) -> String {
     }
 }
 
-fn kernel_landlock_abi() -> i64 {
-    // landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)
-    // SAFETY: the version query takes no pointer the kernel writes to.
-    unsafe {
-        libc::syscall(
-            libc::SYS_landlock_create_ruleset,
-            std::ptr::null::<libc::c_void>(),
-            0usize,
-            1u32,
-        )
-    }
+/// The self-test's `private_root` result when init could not build the root
+/// (`why`, with its remedy) and Landlock holds the file system alone.
+pub fn private_root_absent_verdict(support: LandlockSupport, why: &str) -> String {
+    let abi = match support {
+        LandlockSupport::Abi(abi) => abi,
+        LandlockSupport::Absent(_) => 0,
+    };
+    format!("pass (absent: covered by Landlock ABI {abi}; {why})")
 }
 
 fn last_error(what: &str) -> String {
@@ -242,22 +329,41 @@ fn drop_capabilities() -> Result<(), String> {
     Ok(())
 }
 
-fn landlock(spec: &InitSpec) -> Result<Confined, String> {
-    // Checked for every run, not only by the self-test: below the floor no
-    // script starts.
-    let kernel = kernel_landlock_abi();
-    if let Some(why) = landlock_floor_refusal(kernel) {
-        return Err(format!("landlock: {why}"));
+/// Landlock, a file-system layer of the `native` backend: every right the
+/// kernel has, on the same paths the private root holds. With the private
+/// root (`root_absent` is `None`) it is used at any ABI and its absence is
+/// passed over; without it, ABI [`LANDLOCK_ABI_ALONE`]'s rights are required
+/// and neither layer holding refuses the run ([`LandlockSupport`]). A kernel
+/// that has Landlock must enforce it, or nothing runs.
+fn landlock(spec: &InitSpec, root_absent: Option<&str>) -> Result<Confined, String> {
+    let support = LandlockSupport::of_kernel();
+    if let Some(root_why) = root_absent
+        && let Some(why) = landlock_alone_refusal(support)
+    {
+        return Err(no_file_system_layer(root_why, &why));
     }
+    if let LandlockSupport::Absent(_) = support {
+        return Ok(Confined {
+            landlock: support,
+            landlock_status: "absent",
+            root_absent: root_absent.map(str::to_string),
+        });
+    }
+    // Without the private root, ABI 3's file rights are required (the
+    // ruleset is refused without them).
+    let required = if root_absent.is_some() {
+        CompatLevel::HardRequirement
+    } else {
+        CompatLevel::BestEffort
+    };
     let abi = LANDLOCK_ABI;
     let read_exec = AccessFs::Execute | AccessFs::ReadFile | AccessFs::ReadDir;
     let workspace =
         AccessFs::from_all(abi) & !AccessFs::Execute & !AccessFs::MakeChar & !AccessFs::MakeBlock;
     let device = AccessFs::ReadFile | AccessFs::WriteFile;
-    // The floor's file rights are required (the ruleset is refused without
-    // them); every right after it is used where the kernel has it.
+    // Every right the kernel has, from ABI 1 up.
     let mut created = Ruleset::default()
-        .set_compatibility(CompatLevel::HardRequirement)
+        .set_compatibility(required)
         .handle_access(AccessFs::from_all(ABI::V3))
         .map_err(|e| format!("landlock: {e}"))?
         .set_compatibility(CompatLevel::BestEffort)
@@ -306,12 +412,13 @@ fn landlock(spec: &InitSpec) -> Result<Confined, String> {
         RulesetStatus::FullyEnforced => "fully enforced",
         RulesetStatus::PartiallyEnforced => "partially enforced",
         RulesetStatus::NotEnforced => {
-            return Err("landlock is not enforced by this kernel".into());
+            return Err("this kernel has Landlock but did not enforce the ruleset".into());
         }
     };
     Ok(Confined {
-        landlock_abi: kernel,
+        landlock: support,
         landlock_status,
+        root_absent: root_absent.map(str::to_string),
     })
 }
 
@@ -643,8 +750,9 @@ pub fn kernel_counts_processes_per_namespace(release: &str) -> bool {
 }
 
 /// Confine the calling process. On success the next `execve` runs the
-/// script under every layer.
-pub fn confine(spec: &InitSpec) -> Result<Confined, String> {
+/// script under every layer. `root_absent`: why init could not build the
+/// private root (`None`: it holds).
+pub fn confine(spec: &InitSpec, root_absent: Option<&str>) -> Result<Confined, String> {
     for (resource, name, soft, hard) in rlimits(spec) {
         let limit = libc::rlimit {
             rlim_cur: soft,
@@ -660,15 +768,19 @@ pub fn confine(spec: &InitSpec) -> Result<Confined, String> {
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
         return Err(last_error("PR_SET_NO_NEW_PRIVS"));
     }
-    // gvisor: there is no Landlock; the sandbox's own root (`rootfs`), built
-    // by init, confines the filesystem instead, and the network namespace
-    // (loopback only) leaves the proxy as the only way out.
-    let confined = match spec.backend {
-        Backend::Native => landlock(spec)?,
-        Backend::Gvisor => Confined {
-            landlock_abi: 0,
+    // The file system: the sandbox's private root (`rootfs`, built by init)
+    // and, native, Landlock where the kernel has it; one of them must hold.
+    // gvisor: gVisor implements no Landlock, so the private root must.
+    let confined = match (spec.backend, root_absent) {
+        (Backend::Native, _) => landlock(spec, root_absent)?,
+        (Backend::Gvisor, None) => Confined {
+            landlock: LandlockSupport::Absent(libc::ENOSYS),
             landlock_status: "not used",
+            root_absent: None,
         },
+        (Backend::Gvisor, Some(why)) => {
+            return Err(no_file_system_layer(why, "gVisor implements no Landlock"));
+        }
     };
     let filters = seccomp_filters()?;
     // Load the ENOSYS filter first, then the allow-list (the kernel runs
@@ -705,8 +817,8 @@ fn errno_of<T>(rc: T, ok: impl Fn(&T) -> bool) -> Option<i32> {
     }
 }
 
-/// A file in the workspace marked executable must not run: Landlock (native)
-/// or the workspace's `noexec` mount (gvisor) refuses it.
+/// A file in the workspace marked executable must not run: the workspace's
+/// `noexec` mount refuses it (and Landlock too, where the kernel has it).
 fn workspace_exec_refused(spec: &InitSpec) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let path = spec.workspace.join("probe-exec.sh");
@@ -739,12 +851,13 @@ fn code_read_only(spec: &InitSpec) -> Result<(), String> {
     Ok(())
 }
 
-/// A pathname Unix socket in another run's TMPDIR cannot be connected to:
-/// under gvisor it is not in the sandbox's root; on the native backend
-/// Landlock refuses it from ABI 9 ([`LANDLOCK_ABI_UNIX_SOCKETS`]). Below ABI
-/// 9 the kernel does not mediate it, and the `landlock` result says so.
-fn other_runs_socket_refused(spec: &InitSpec, p: &Probes, abi: i64) -> Result<(), String> {
-    let mediated = spec.backend == Backend::Gvisor || abi >= LANDLOCK_ABI_UNIX_SOCKETS;
+/// A pathname Unix socket in another run's TMPDIR cannot be connected to: it
+/// does not exist in the sandbox's private root, and Landlock refuses it
+/// from ABI 9. Landlock alone below ABI 9 does not mediate it, and the
+/// `landlock` result says so.
+fn other_runs_socket_refused(p: &Probes, info: &Confined) -> Result<(), String> {
+    let mediated = info.root_absent.is_none()
+        || matches!(info.landlock, LandlockSupport::Abi(abi) if abi >= 9);
     match std::os::unix::net::UnixStream::connect(&p.outside_socket) {
         Ok(_) if mediated => Err(format!(
             "connected to another run's socket {}",
@@ -754,17 +867,176 @@ fn other_runs_socket_refused(spec: &InitSpec, p: &Probes, abi: i64) -> Result<()
     }
 }
 
-/// gvisor: the sandbox's root is its own. What lies outside the run's
-/// directories does not exist in it (absent, not merely refused), the system
-/// paths, the code and the root are read-only, there is no /proc, and the
-/// folders above the run's directories hold only the way to them.
-fn mount_isolation(spec: &InitSpec, p: &Probes) -> Result<(), String> {
-    use std::io::ErrorKind;
-    for absent in [p.outside_read.as_path(), std::path::Path::new("/proc/self")] {
-        match std::fs::symlink_metadata(absent) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{} is there ({e})", absent.display())),
-            Ok(_) => return Err(format!("{} is visible", absent.display())),
+/// The errno of a failed call, or `None` when it succeeded.
+fn refused_with<T>(r: std::io::Result<T>) -> Option<i32> {
+    match r {
+        Ok(_) => None,
+        Err(e) => Some(e.raw_os_error().unwrap_or(0)),
+    }
+}
+
+/// How a probed file must answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// Not in the private root: every attempt answers `ENOENT`. (Landlock
+    /// alone answers `EACCES` for a file that exists; `ENOENT` is the private
+    /// root's own answer.) `true`: a file the self-test made, whose loss
+    /// harms nothing, so the attempts that would change it are made too.
+    Absent(bool),
+    /// On a read-only system path: nothing that would change it is allowed,
+    /// and renaming it (onto itself) or linking it answers `EROFS`: the
+    /// kernel checks those against the mount before the file's permissions,
+    /// so only the read-only mount gives that answer.
+    ReadOnly,
+}
+
+/// truncate(2) by path.
+fn truncate_path(path: &std::path::Path) -> std::io::Result<()> {
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: truncate(2) with a NUL-terminated path this function owns.
+    if unsafe { libc::truncate(c.as_ptr(), 0) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Try every way of reaching `path`, as `how` says it must answer.
+///
+/// `Absent`: see it, open it to read and to write; for a file the self-test
+/// made, also open it to truncate, truncate it by path, rename it, link it
+/// and remove it. Each must answer `ENOENT` (a rename or a removal may
+/// answer `EROFS` first: the kernel checks the folder's mount before the
+/// name, and the folders above the run's are the private root's, read-only).
+///
+/// `ReadOnly`: open it to write (any refusal: the file's permissions may
+/// answer first), rename it onto itself and link it beside itself (`EROFS`).
+/// None of these changes the file were it allowed (a link made is removed).
+fn every_reach_refused(path: &std::path::Path, how: Reach) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    let aside = path.with_extension("probe-link");
+    const ENOENT: &[i32] = &[libc::ENOENT];
+    // The kernel checks a rename's and a removal's folder for a writable
+    // mount before it looks the name up: the folders above the run's are
+    // the private root's own, read-only, so those answer EROFS.
+    const ENOENT_OR_EROFS: &[i32] = &[libc::ENOENT, libc::EROFS];
+    const EROFS: &[i32] = &[libc::EROFS];
+    // (what, the answer: None when allowed, the errnos it may be: empty for
+    // any refusal)
+    let attempts: Vec<(&str, Option<i32>, &[i32])> = match how {
+        Reach::Absent(ours) => {
+            let mut tried = vec![
+                ("see", refused_with(std::fs::symlink_metadata(path)), ENOENT),
+                ("open to read", refused_with(std::fs::read(path)), ENOENT),
+                (
+                    "open to write",
+                    refused_with(OpenOptions::new().write(true).open(path)),
+                    ENOENT,
+                ),
+            ];
+            if ours {
+                tried.extend([
+                    (
+                        "open to truncate",
+                        refused_with(OpenOptions::new().write(true).truncate(true).open(path)),
+                        ENOENT,
+                    ),
+                    ("truncate", refused_with(truncate_path(path)), ENOENT),
+                    (
+                        "rename",
+                        refused_with(std::fs::rename(path, &aside)),
+                        ENOENT_OR_EROFS,
+                    ),
+                    (
+                        "link",
+                        refused_with(std::fs::hard_link(path, &aside)),
+                        ENOENT,
+                    ),
+                    (
+                        "remove",
+                        refused_with(std::fs::remove_file(path)),
+                        ENOENT_OR_EROFS,
+                    ),
+                ]);
+            }
+            tried
+        }
+        Reach::ReadOnly => {
+            let linked = std::fs::hard_link(path, &aside);
+            if linked.is_ok() {
+                let _ = std::fs::remove_file(&aside);
+            }
+            vec![
+                (
+                    "open to write",
+                    refused_with(OpenOptions::new().write(true).open(path)),
+                    &[],
+                ),
+                ("rename", refused_with(std::fs::rename(path, path)), EROFS),
+                ("link", refused_with(linked), EROFS),
+            ]
+        }
+    };
+    for (what, got, expected) in attempts {
+        match got {
+            None => return Err(format!("{what} {}: allowed", path.display())),
+            Some(e) if !expected.is_empty() && !expected.contains(&e) => {
+                return Err(format!(
+                    "{what} {}: refused, but with {} rather than {}",
+                    path.display(),
+                    std::io::Error::from_raw_os_error(e),
+                    std::io::Error::from_raw_os_error(expected[0])
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The sandbox's root is its own (both backends; the `private_root` check).
+/// Another run's files, the runner's own files and `/proc` do not exist in it
+/// (absent, not merely refused: [`every_reach_refused`]); a system file, a
+/// mount Docker placed below /etc included, cannot be written or moved
+/// (`EROFS`); the system paths, the code and the root are mounted read-only
+/// and the run's own folders read-write without execute; and the folders
+/// above the run's directories hold only the way to them (where Landlock is
+/// also on, it refuses listing them: stricter still). Run only when init
+/// built the root; otherwise the check reports it absent and why.
+fn private_root(spec: &InitSpec, p: &Probes, landlock_on: bool) -> Result<(), String> {
+    let read_only = |path: &std::path::Path| spec.read_exec.iter().any(|r| path.starts_with(r));
+    // Another run's file and socket (the self-test's own), then the
+    // runner's view of /proc and its own files.
+    for ours in [p.outside_read.as_path(), p.outside_socket.as_path()] {
+        every_reach_refused(ours, Reach::Absent(true))?;
+    }
+    for proc in [
+        "/proc/self/environ",
+        "/proc/1/environ",
+        "/oldroot/proc/1/environ",
+        "/newroot",
+    ] {
+        every_reach_refused(std::path::Path::new(proc), Reach::Absent(false))?;
+    }
+    for f in &p.runner_files {
+        if read_only(f) {
+            // Visible where the runner keeps it in a system path, never
+            // writable.
+            every_reach_refused(f, Reach::ReadOnly)?;
+        } else {
+            every_reach_refused(f, Reach::Absent(false))?;
+        }
+    }
+    for system in [
+        "/etc/passwd",
+        "/etc/hosts",
+        "/etc/hostname",
+        "/etc/resolv.conf",
+    ] {
+        let path = std::path::Path::new(system);
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+            every_reach_refused(path, Reach::ReadOnly)?;
         }
     }
     // The root (the sandbox's own, writable by its owner were it not
@@ -823,8 +1095,15 @@ fn mount_isolation(spec: &InitSpec, p: &Probes) -> Result<(), String> {
             if parent == std::path::Path::new("/") || spec.read_exec.iter().any(|r| r == parent) {
                 break;
             }
-            let entries = std::fs::read_dir(parent)
-                .map_err(|e| format!("cannot list {}: {e}", parent.display()))?;
+            let entries = match std::fs::read_dir(parent) {
+                Ok(entries) => entries,
+                // Landlock, over the private root, refuses listing a folder
+                // outside the run's own: stricter still.
+                Err(e) if landlock_on && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    continue;
+                }
+                Err(e) => return Err(format!("cannot list {}: {e}", parent.display())),
+            };
             for entry in entries.flatten() {
                 let path = entry.path();
                 if !own.iter().any(|o| o.starts_with(&path)) {
@@ -835,6 +1114,26 @@ fn mount_isolation(spec: &InitSpec, p: &Probes) -> Result<(), String> {
                 }
             }
         }
+    }
+    // The root itself holds only the way to the system paths, the device
+    // files and the run's directories: no old root left behind.
+    let reached: Vec<&std::path::Path> = own
+        .iter()
+        .map(|p| p.as_path())
+        .chain(spec.read_exec.iter().map(|p| p.as_path()))
+        .chain(spec.devices.iter().map(|p| p.as_path()))
+        .collect();
+    match std::fs::read_dir("/") {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !reached.iter().any(|r| r.starts_with(&path)) {
+                    return Err(format!("{} is visible in the root", path.display()));
+                }
+            }
+        }
+        Err(e) if landlock_on && e.kind() == std::io::ErrorKind::PermissionDenied => {}
+        Err(e) => return Err(format!("cannot list /: {e}")),
     }
     Ok(())
 }
@@ -931,13 +1230,24 @@ pub fn probe(
                 return Err("wrote /etc".into());
             }
             code_read_only(spec)?;
-            other_runs_socket_refused(spec, p, info.landlock_abi)?;
+            other_runs_socket_refused(p, info)?;
             workspace_exec_refused(spec)
         })()),
     );
-    if spec.backend == Backend::Gvisor {
-        put("mount_isolation", verdict(mount_isolation(spec, p)));
-    }
+    put(
+        "private_root",
+        match &info.root_absent {
+            None => verdict(private_root(
+                spec,
+                p,
+                matches!(
+                    info.landlock_status,
+                    "fully enforced" | "partially enforced"
+                ),
+            )),
+            Some(why) => private_root_absent_verdict(info.landlock, why),
+        },
+    );
     put(
         "ptrace_denied",
         verdict((|| {
@@ -1061,7 +1371,11 @@ pub fn probe(
     if spec.backend == Backend::Native {
         put(
             "landlock",
-            landlock_verdict(info.landlock_abi, info.landlock_status),
+            landlock_verdict(
+                info.landlock,
+                info.landlock_status,
+                info.root_absent.is_none(),
+            ),
         );
     }
     put("resource_limits", verdict(limits_in_force(spec)));
@@ -1136,48 +1450,105 @@ mod tests {
     use super::*;
 
     #[test]
-    fn landlock_below_abi_3_refuses_every_run() {
-        // Below ABI 3 (Linux 6.2) truncate(2) is not mediated: a script could
-        // truncate any file of the runner's user, another run's or another
-        // tenant's session data included. Refused, naming what to do.
-        assert_eq!(LANDLOCK_ABI_FLOOR, 3);
-        for abi in [-95, -38, 0, 1, 2] {
-            let why = landlock_floor_refusal(abi).unwrap_or_else(|| panic!("abi {abi} accepted"));
-            assert!(why.contains("Linux 6.2"), "{why}");
-            assert!(why.contains("gvisor"), "{why}");
-            let verdict = landlock_verdict(abi, "fully enforced");
-            assert!(verdict.starts_with("fail"), "abi {abi}: {verdict}");
+    fn a_kernel_without_landlock_passes_on_the_private_root_and_says_why_it_is_absent() {
+        // Landlock is one of two layers: with the private root its absence
+        // refuses nothing (`private_root` proves the root).
+        for (errno, why) in [
+            (libc::ENOSYS, "this kernel has no Landlock"),
+            (libc::EOPNOTSUPP, "lsm= boot parameter"),
+            (libc::EPERM, "seccomp profile refuses Landlock"),
+        ] {
+            let v = landlock_verdict(LandlockSupport::Absent(errno), "absent", true);
+            assert!(
+                v.starts_with("pass (absent: covered by the private root; "),
+                "{v}"
+            );
+            assert!(v.contains(why), "{why}: {v}");
         }
+        // With the private root any ABI is used: 1 and 2 pass too.
+        for abi in 1..=12 {
+            let v = landlock_verdict(LandlockSupport::Abi(abi), "partially enforced", true);
+            assert!(v.starts_with(&format!("pass (abi {abi}")), "{v}");
+        }
+        // A kernel that has Landlock and did not enforce it fails.
+        let v = landlock_verdict(LandlockSupport::Abi(4), "not enforced", true);
+        assert!(v.starts_with("fail: "), "{v}");
+    }
+
+    #[test]
+    fn without_the_private_root_landlock_holds_alone_from_abi_3_or_nothing_runs() {
+        assert_eq!(LANDLOCK_ABI_ALONE, 3);
         for abi in 3..=12 {
-            assert_eq!(landlock_floor_refusal(abi), None, "abi {abi}");
-            assert!(landlock_verdict(abi, "partially enforced").starts_with("pass"));
+            assert_eq!(
+                landlock_alone_refusal(LandlockSupport::Abi(abi)),
+                None,
+                "abi {abi}"
+            );
         }
+        for support in [
+            LandlockSupport::Abi(1),
+            LandlockSupport::Abi(2),
+            LandlockSupport::Absent(libc::ENOSYS),
+            LandlockSupport::Absent(libc::EOPNOTSUPP),
+        ] {
+            let why = landlock_alone_refusal(support).expect("refused");
+            let both = no_file_system_layer("private root: mount /: denied; remedy R", &why);
+            for named in [
+                "no file-system layer holds",
+                "remedy R",
+                &why,
+                "Linux 6.2",
+                "lsm=",
+                "BRUTOR_SKILL_RUNNER_SANDBOX_BACKEND=gvisor",
+            ] {
+                assert!(both.contains(named), "{named}: {both}");
+            }
+        }
+        // The private root's absence passes on Landlock, and says why.
+        let v = private_root_absent_verdict(LandlockSupport::Abi(6), "private root: x; remedy");
+        assert_eq!(
+            v,
+            "pass (absent: covered by Landlock ABI 6; private root: x; remedy)"
+        );
+        // Alone below ABI 9, the pathname socket is named a residual.
+        let v = landlock_verdict(LandlockSupport::Abi(6), "partially enforced", false);
+        assert!(v.contains("not mediated without the private root"), "{v}");
+        assert!(!v.contains("truncate"), "{v}");
     }
 
     #[test]
     fn a_landlock_pass_names_each_right_the_kernel_lacks_and_the_layer_that_stands_in() {
-        let v = landlock_verdict(3, "partially enforced");
+        let v = landlock_verdict(LandlockSupport::Abi(1), "partially enforced", true);
         for named in [
+            "rename and link across folders (Linux 5.19",
+            "truncate (Linux 6.2; the private root",
             "TCP (Linux 6.7",
             "network namespace",
             "device ioctl (Linux 6.10",
             "seccomp",
             "scoping (Linux 6.12",
             "PID namespace",
-            "pathname Unix socket (Linux 7.1",
+            "pathname Unix socket (Linux 7.1; the private root",
         ] {
             assert!(v.contains(named), "{named}: {v}");
         }
-        let v = landlock_verdict(8, "partially enforced");
+        let v = landlock_verdict(LandlockSupport::Abi(3), "partially enforced", true);
+        assert!(!v.contains("truncate") && v.contains("TCP"), "{v}");
+        let v = landlock_verdict(LandlockSupport::Abi(8), "partially enforced", true);
         assert!(
             v.contains("pathname Unix socket") && !v.contains("TCP"),
             "{v}"
         );
+        for root in [true, false] {
+            assert_eq!(
+                landlock_verdict(LandlockSupport::Abi(9), "fully enforced", root),
+                "pass (abi 9)"
+            );
+        }
         assert_eq!(
-            landlock_verdict(LANDLOCK_ABI_UNIX_SOCKETS, "fully enforced"),
-            "pass (abi 9)"
+            landlock_verdict(LandlockSupport::Abi(10), "fully enforced", true),
+            "pass (abi 10)"
         );
-        assert_eq!(landlock_verdict(10, "fully enforced"), "pass (abi 10)");
     }
 
     #[test]
@@ -1226,6 +1597,31 @@ mod tests {
                 per_namespace,
                 "{release}"
             );
+        }
+    }
+
+    #[test]
+    fn the_calls_the_runners_profile_allows_for_the_private_root_stay_refused_to_scripts() {
+        // The packages' container profile allows mount, umount2 and
+        // pivot_root (and sethostname) for the runner's own process,
+        // which builds each sandbox's private root with them; the filter
+        // every script runs under refuses each, so a script cannot change the
+        // root it was given.
+        let allowed = allowed_syscalls();
+        for nr in [
+            libc::SYS_mount,
+            libc::SYS_umount2,
+            libc::SYS_pivot_root,
+            libc::SYS_chroot,
+            libc::SYS_setns,
+            libc::SYS_sethostname,
+            libc::SYS_open_tree,
+            libc::SYS_move_mount,
+            libc::SYS_fsopen,
+            libc::SYS_fsmount,
+            libc::SYS_mount_setattr,
+        ] {
+            assert!(!allowed.contains(&nr), "{nr}");
         }
     }
 

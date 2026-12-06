@@ -462,28 +462,80 @@ fn jwk(key: &PublicKey, status: &str, scope: &str, log_id: Option<&str>) -> serd
     v
 }
 
-/// The retired deployment public keys `env` configures
-/// (`BRUTOR_EVIDENCE_RETIRED_KEYS`: comma-separated kids in hex, Ed25519 or
-/// a P-256 SubjectPublicKeyInfo), in lower case. Verification keeps
-/// trusting them; nothing is signed with them. An entry that is not a key
-/// of either form is refused: the gateway does not start with it
-/// (`config::check`). It used to be dropped, and what that key signed
-/// stopped verifying without a word.
-pub fn retired_kids_from(env: &Env) -> Result<Vec<String>, EnvError> {
+/// A key's validity window on its JWK: `valid_until`, the instant from
+/// which the key signs nothing (it was retired). A verifier accepts a
+/// signature under a key only when what it signs is dated before that
+/// instant. The window has no lower bound: a key may seal records of
+/// actions dated before it was made (backfill, an action in flight across a
+/// rotation). An active key has no `valid_until`.
+fn with_window(
+    mut v: serde_json::Value,
+    valid_until: Option<brutor_time::UtcDateTime>,
+) -> serde_json::Value {
+    if let Some(t) = valid_until {
+        v["valid_until"] =
+            serde_json::json!(t.to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true));
+    }
+    v
+}
+
+/// When a stored key retired at `retired_at` signs nothing more: another
+/// replica may resolve the retired key from its cache for up to
+/// [`TENANT_KEY_TTL_SECS`] after the rotation.
+pub fn stored_key_valid_until(retired_at: brutor_time::UtcDateTime) -> brutor_time::UtcDateTime {
+    retired_at + brutor_time::SignedDuration::from_secs(TENANT_KEY_TTL_SECS as i64)
+}
+
+/// An earlier deployment evidence key: its kid (lower-case hex) and the
+/// instant it stopped signing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetiredKey {
+    pub kid: String,
+    pub retired_at: brutor_time::UtcDateTime,
+}
+
+/// The retired deployment keys `env` configures
+/// (`BRUTOR_EVIDENCE_RETIRED_KEYS`: comma-separated `KID@RETIRED_AT`, the
+/// kid in hex, Ed25519 or a P-256 SubjectPublicKeyInfo, and the RFC 3339
+/// instant the key stopped signing). Verification keeps trusting each for
+/// what it signed before that instant; nothing is signed with them. An
+/// entry that is not of that form is refused: the gateway does not start
+/// with it (`config::check`). A key without its retirement instant would be
+/// trusted for a signature dated any time, which is what a stolen retired
+/// key needs.
+pub fn retired_keys_from(env: &Env) -> Result<Vec<RetiredKey>, EnvError> {
     let var = &env_vars::BRUTOR_EVIDENCE_RETIRED_KEYS;
     env.list(var)
         .into_iter()
-        .map(|kid| {
-            PublicKey::from_kid_hex(&kid.to_ascii_lowercase())
+        .map(|entry| {
+            let bad = || env_vars::invalid(var, var.accepted);
+            let (kid, at) = entry.split_once('@').ok_or_else(bad)?;
+            let kid = PublicKey::from_kid_hex(&kid.trim().to_ascii_lowercase())
                 .map(|k| k.kid_hex())
-                .map_err(|_| env_vars::invalid(var, var.accepted))
+                .map_err(|_| bad())?;
+            let retired_at =
+                brutor_time::UtcDateTime::parse_rfc3339(at.trim()).map_err(|_| bad())?;
+            Ok(RetiredKey { kid, retired_at })
         })
         .collect()
 }
 
+/// The retired deployment kids `env` configures (see [`retired_keys_from`]).
+pub fn retired_kids_from(env: &Env) -> Result<Vec<String>, EnvError> {
+    retired_keys_from(env).map(|keys| keys.into_iter().map(|k| k.kid).collect())
+}
+
+/// Retired deployment keys (`BRUTOR_EVIDENCE_RETIRED_KEYS`).
+pub fn retired_deployment_keys() -> Vec<RetiredKey> {
+    retired_keys_from(&env_vars::process()).unwrap_or_default()
+}
+
 /// Retired deployment public keys (`BRUTOR_EVIDENCE_RETIRED_KEYS`).
 pub fn retired_deployment_kids() -> Vec<String> {
-    retired_kids_from(&env_vars::process()).unwrap_or_default()
+    retired_deployment_keys()
+        .into_iter()
+        .map(|k| k.kid)
+        .collect()
 }
 
 /// Public-key document served at the well-known path: the deployment key
@@ -496,11 +548,14 @@ fn document(extra: Vec<serde_json::Value>) -> serde_json::Value {
     let mut keys: Vec<serde_json::Value> = signing_key()
         .map(|k| vec![jwk(k.public_key(), "active", "deployment", None)])
         .unwrap_or_default();
-    for kid in retired_deployment_kids() {
-        if let Ok(key) = PublicKey::from_kid_hex(&kid)
-            && !keys.iter().any(|k| k["kid"] == kid.as_str())
+    for retired in retired_deployment_keys() {
+        if let Ok(key) = PublicKey::from_kid_hex(&retired.kid)
+            && !keys.iter().any(|k| k["kid"] == retired.kid.as_str())
         {
-            keys.push(jwk(&key, "retired", "deployment", None));
+            keys.push(with_window(
+                jwk(&key, "retired", "deployment", None),
+                Some(retired.retired_at),
+            ));
         }
     }
     for e in extra {
@@ -542,15 +597,18 @@ pub async fn well_known_document_with_tenants(
                 .tenant_id
                 .as_deref()
                 .map(|t| log_ids.get(t).cloned().unwrap_or_else(|| log_id_for(t)));
-            Some(jwk(
-                &key,
-                &r.status,
-                if r.tenant_id.is_some() {
-                    "tenant"
-                } else {
-                    "deployment"
-                },
-                log.as_deref(),
+            Some(with_window(
+                jwk(
+                    &key,
+                    &r.status,
+                    if r.tenant_id.is_some() {
+                        "tenant"
+                    } else {
+                        "deployment"
+                    },
+                    log.as_deref(),
+                ),
+                r.retired_at.map(stored_key_valid_until),
             ))
         })
         .collect();
@@ -562,6 +620,7 @@ pub struct StoredKey {
     pub kid: String,
     pub tenant_id: Option<String>,
     pub status: String,
+    pub retired_at: Option<brutor_time::UtcDateTime>,
 }
 
 /// Every row of `evidence_signing_keys`. A database error is returned:
@@ -569,7 +628,8 @@ pub struct StoredKey {
 /// verification as signed by an untrusted key.
 pub async fn stored_keys(pool: &PgPool) -> Result<Vec<StoredKey>, sqlx::Error> {
     sqlx::query_as::<_, StoredKey>(
-        "SELECT kid, tenant_id, status FROM evidence_signing_keys ORDER BY created_at",
+        "SELECT kid, tenant_id, status, retired_at FROM evidence_signing_keys \
+         ORDER BY created_at",
     )
     .fetch_all(pool)
     .await
@@ -587,6 +647,25 @@ pub async fn trusted_kids(pool: &PgPool) -> Result<std::collections::HashSet<Str
     }
     for r in stored_keys(pool).await? {
         out.insert(r.kid.to_ascii_lowercase());
+    }
+    Ok(out)
+}
+
+/// The window of every retired kid: the instant from which it signs
+/// nothing (a retired deployment key's configured retirement; a stored
+/// key's retirement plus the cache a replica may still sign from). The
+/// verifier refuses what such a kid signs dated at or after it.
+pub async fn key_valid_until(
+    pool: &PgPool,
+) -> Result<BTreeMap<String, brutor_time::UtcDateTime>, sqlx::Error> {
+    let mut out: BTreeMap<String, brutor_time::UtcDateTime> = retired_deployment_keys()
+        .into_iter()
+        .map(|k| (k.kid, k.retired_at))
+        .collect();
+    for r in stored_keys(pool).await? {
+        if let Some(at) = r.retired_at {
+            out.insert(r.kid.to_ascii_lowercase(), stored_key_valid_until(at));
+        }
     }
     Ok(out)
 }
@@ -1837,15 +1916,55 @@ mod tests {
         let ed = LocalKey::ed25519(&[2u8; 32]).public_key().kid_hex();
         let e = env(&[(
             "BRUTOR_EVIDENCE_RETIRED_KEYS",
-            &format!("{},{ed}", spki.to_uppercase()),
+            &format!(
+                "{}@2026-11-01T00:00:00Z, {ed}@2026-11-20T09:30:00+01:00",
+                spki.to_uppercase()
+            ),
         )]);
-        assert_eq!(retired_kids_from(&e).unwrap(), vec![spki.clone(), ed]);
+        assert_eq!(
+            retired_kids_from(&e).unwrap(),
+            vec![spki.clone(), ed.clone()]
+        );
+        let keys = retired_keys_from(&e).unwrap();
+        assert_eq!(
+            keys[1]
+                .retired_at
+                .to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true),
+            "2026-11-20T08:30:00.000Z"
+        );
+        // A retired key without the instant it stopped signing, or with one
+        // that is not an instant, is refused: it would be trusted for a
+        // signature dated any time.
+        for bad in [ed.clone(), format!("{ed}@"), format!("{ed}@2026-11-20")] {
+            let e = env(&[("BRUTOR_EVIDENCE_RETIRED_KEYS", &bad)]);
+            assert!(retired_kids_from(&e).is_err(), "{bad}");
+        }
+        // The document carries the window: valid_until on a retired key.
+        let w = with_window(
+            jwk(
+                &PublicKey::from_kid_hex(&ed).unwrap(),
+                "retired",
+                "deployment",
+                None,
+            ),
+            Some(keys[1].retired_at),
+        );
+        assert_eq!(w["valid_until"], "2026-11-20T08:30:00.000Z");
+        // A stored key's window covers a replica's cached resolution.
+        assert_eq!(
+            stored_key_valid_until(keys[1].retired_at)
+                .to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true),
+            "2026-11-20T08:31:00.000Z"
+        );
         // A compressed point is no kid.
         let PublicKey::P256(vk) = p.public_key() else {
             unreachable!()
         };
         let compressed = hex::encode(vk.to_sec1_point(true).as_bytes());
-        let e = env(&[("BRUTOR_EVIDENCE_RETIRED_KEYS", &compressed)]);
+        let e = env(&[(
+            "BRUTOR_EVIDENCE_RETIRED_KEYS",
+            &format!("{compressed}@2026-11-01T00:00:00Z"),
+        )]);
         assert!(retired_kids_from(&e).is_err());
         // The JWK of a P-256 key is an EC key with its kid and ES256.
         let j = jwk(p.public_key(), "active", "deployment", None);

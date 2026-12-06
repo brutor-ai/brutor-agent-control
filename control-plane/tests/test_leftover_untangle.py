@@ -8,8 +8,8 @@ Enterprise features outside the composition registries.
 * The provider-catalog seed stamped the Traffic Data Import columns itself;
   it now hands each row to the `LLM_PROVIDER_CATALOG_ROW` behaviour hook.
 * `LLMRouterService` (Community) held the router cache configuration's get
-  and update; they are `RouterCacheConfigService`, in the Enterprise router
-  module that calls them.
+  and update; they are the Enterprise `response_cache` service
+  `router_cache_writes`, which its route and configuration kind call.
 * `resource_groups.py` (Community) served a group's effective KB collections
   and connectors; they are the router `resource_group_knowledge_base`
   (Enterprise), on the same paths.

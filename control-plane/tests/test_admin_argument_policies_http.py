@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Argument policies over HTTP: CRUD, group binding, YAML policy-as-code, tenant
+Argument policies over HTTP: CRUD, group binding, tenant
 isolation and permission denial. The core enforces these at runtime, so a row that
 is wrong here is a control that is wrong everywhere.
 """
@@ -10,14 +10,12 @@ is wrong here is a control that is wrong everywhere.
 from __future__ import annotations
 
 import pytest
-import yaml
 
 from app.api.v1.endpoints.admin.argument_policies import create_argument_policies_router
 from app.core.admin_user.permissions import Permission
 from app.core.logging_system import BrutorLogger
 from app.database.models.admin import TenantAdminAuditLog
 from app.database.models.argument_policy import ArgumentPolicy
-from app.database.models.resource_group import ResourceGroup
 from app.database.models.tenant import Tenant
 from tests.admin_endpoint_harness import build_admin_harness, throwaway_pg_database, patch_at_current_revision
 
@@ -101,13 +99,6 @@ class TestIsolation:
         ids = {x["id"] for x in h.client.get(BASE, headers=h.headers("t1")).json()["policies"]}
         assert mine["id"] in ids and theirs["id"] not in ids
 
-    def test_export_shows_only_the_callers_tenant(self, h):
-        mine, theirs = _policy(h, "t1"), _policy(h, "t2")
-        r = h.client.get(f"{BASE}/export.yaml", headers=h.headers("t1"))
-        assert r.status_code == 200, r.text
-        names = {x["name"] for x in yaml.safe_load(r.text)["policies"]}
-        assert mine["name"] in names and theirs["name"] not in names
-
     def test_binding_another_tenants_group_is_refused(self, h):
         p = _policy(h, "t1")
         r = patch_at_current_revision(h.client, f"{BASE}/{p['id']}/groups", {"group_ids": ["group-default-t2"]}, h.headers("t1"))
@@ -121,16 +112,6 @@ class TestIsolation:
         r = h.client.post(BASE, json=body, headers=h.headers("t1"))
         assert r.status_code == 404
         assert _by_name(h, "t1", body["name"]) is None
-
-    def test_import_cannot_reach_another_tenants_group_or_policy(self, h):
-        foreign = _policy(h, "t2")
-        doc = {"policies": [{**_body(name=foreign["name"], rules=[{"deny_if": "writes"}]), "groups": ["Default"]}]}
-        r = h.client.post(f"{BASE}/import.yaml", content=yaml.safe_dump(doc), headers=h.headers("t1"))
-        assert r.status_code == 200, r.text
-        assert r.json()["created"] == [foreign["name"]]
-        assert _row(h, foreign["id"])["groups"] == []
-        mine = _by_name(h, "t1", foreign["name"])
-        assert _row(h, mine.id)["groups"] == ["group-default-t1"]
 
     def test_the_same_name_may_exist_in_two_tenants(self, h):
         body = _body()
@@ -148,8 +129,6 @@ class TestPermissions:
             ("patch", "/x", {"json": {"enabled": False}}, Permission.ARGUMENT_POLICY_READ),
             ("delete", "/x", {}, Permission.ARGUMENT_POLICY_UPDATE),
             ("patch", "/x/groups", {"json": {"group_ids": []}}, Permission.ARGUMENT_POLICY_READ),
-            ("get", "/export.yaml", {}, Permission.ARGUMENT_POLICY_READ),
-            ("post", "/import.yaml", {"content": "policies: []"}, Permission.ARGUMENT_POLICY_READ),
         ],
     )
     def test_the_wrong_permission_is_403(self, h, method, path, kw, held):
@@ -313,79 +292,3 @@ class TestGroups:
         assert r.status_code == 404
         assert _row(h, p["id"])["groups"] == ["group-default-t1"]
 
-
-class TestPolicyAsCode:
-    def _import(self, h, doc, tenant="t1"):
-        text = doc if isinstance(doc, (str, bytes)) else yaml.safe_dump(doc)
-        return h.client.post(f"{BASE}/import.yaml", content=text, headers=h.headers(tenant))
-
-    def _entry(self, **over) -> dict:
-        body = _body(**over)
-        return {k: v for k, v in body.items() if k != "group_ids"}
-
-    def test_export_then_import_round_trips_to_unchanged(self, h):
-        _policy(h, group_ids=["group-default-t1"], analyzer_config={"dialect": "postgres"})
-        exported = h.client.get(f"{BASE}/export.yaml", headers=h.headers("t1"))
-        assert exported.headers["content-type"].startswith("application/x-yaml")
-        r = self._import(h, exported.text)
-        assert r.status_code == 200, r.text
-        body = r.json()
-        assert (body["created"], body["updated"], body["errors"]) == ([], [], [])
-        assert len(body["unchanged"]) == len(yaml.safe_load(exported.text)["policies"])
-
-    def test_create_then_update_then_unchanged(self, h):
-        entry = self._entry()
-        assert self._import(h, {"policies": [entry]}).json()["created"] == [entry["name"]]
-        assert self._import(h, {"policies": [entry]}).json()["unchanged"] == [entry["name"]]
-        changed = {**entry, "severity": "warn", "enabled": False, "groups": ["Default"]}
-        assert self._import(h, {"policies": [changed]}).json()["updated"] == [entry["name"]]
-        row = _row(h, _by_name(h, "t1", entry["name"]).id)
-        assert (row["severity"], row["enabled"], row["groups"]) == ("warn", False, ["group-default-t1"])
-
-    def test_one_bad_entry_does_not_stop_the_others(self, h):
-        good = self._entry()
-        bad = {**self._entry(), "rules": [{"deny_if": "host_in_private_range"}]}
-        r = self._import(h, {"policies": ["not a mapping", {"name": "no-surface"}, bad, good]})
-        assert r.status_code == 200, r.text
-        body = r.json()
-        assert body["created"] == [good["name"]]
-        assert [e["index"] for e in body["errors"]] == [0, 1, 2]
-        assert _by_name(h, "t1", bad["name"]) is None
-
-    def test_an_unknown_group_is_reported_and_the_policy_still_lands(self, h):
-        entry = {**self._entry(), "groups": ["No Such Group"]}
-        r = self._import(h, {"policies": [entry]})
-        assert r.json()["unresolved_groups"] == ["No Such Group"]
-        assert _by_name(h, "t1", entry["name"]) is not None
-
-    @pytest.mark.parametrize(
-        "text", [": : not yaml [", "- a\n- list", "policies: nope", b"\xff\xfe"],
-    )
-    def test_a_malformed_document_is_400(self, h, text):
-        assert self._import(h, text).status_code == 400
-
-    def test_import_is_audited(self, h):
-        before = _audited(h, "t1", "argument_policy_import")
-        self._import(h, {"policies": []})
-        assert _audited(h, "t1", "argument_policy_import") == before + 1
-
-    def test_the_same_name_twice_in_one_document_does_not_500(self, h):
-        entry = self._entry()
-        r = self._import(h, {"policies": [entry, {**entry, "severity": "warn"}]})
-        assert r.status_code == 200, r.text
-        s = h.Factory()
-        try:
-            assert s.query(ArgumentPolicy).filter_by(tenant_id="t1", name=entry["name"]).count() == 1
-        finally:
-            s.close()
-
-    def test_a_group_import_never_links_a_group_by_name_across_tenants(self, h):
-        def add(s):
-            s.add(ResourceGroup(id="only-in-t2", tenant_id="t2", name="OnlyInT2", hierarchy_level=0,
-                                inherit_resources=True, is_active=True))
-
-        h.seed(add)
-        entry = {**self._entry(), "groups": ["OnlyInT2"]}
-        r = self._import(h, {"policies": [entry]})
-        assert r.json()["unresolved_groups"] == ["OnlyInT2"]
-        assert _row(h, _by_name(h, "t1", entry["name"]).id)["groups"] == []

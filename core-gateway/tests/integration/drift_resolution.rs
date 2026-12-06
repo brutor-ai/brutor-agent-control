@@ -44,17 +44,7 @@ use super::common;
 // ---------------------------------------------------------------------------
 
 async fn seed_system(pool: &PgPool, tenant: &str, id: &str) {
-    sqlx::query(
-        "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, inherit_from_parent, \
-         name, is_active, is_system, group_type, system_kind) \
-         VALUES ($1, $2, 0, true, $1, true, false, 'AI_SYSTEM', 'agent') \
-         ON CONFLICT (id) DO NOTHING",
-    )
-    .bind(id)
-    .bind(tenant)
-    .execute(pool)
-    .await
-    .expect("seed_system");
+    common::seed_ai_system(pool, id, tenant, Some("agent")).await;
 }
 
 /// One completed, intact run. Only `action_count` varies between runs, so

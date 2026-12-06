@@ -437,6 +437,28 @@ class TestNoPathAround:
         assert held["presentability"]["required"] == "workload_pop"
         assert _stage(h, sid) == "deprecated"
 
+    def test_a_dry_run_is_held_by_the_table_too(self, h, monkeypatch):
+        # The check a release runs (`?dry_run=true`) meets the same guard the
+        # move does: a gate that would say yes is not the last word.
+        sid = _system(h, "sys-race-check", tier="high", stage="deprecated")
+        real = gate.evaluate
+
+        def stale(*args, **kwargs):
+            decision = real(*args, **kwargs)
+            decision.allowed = True
+            return decision
+
+        monkeypatch.setattr(gate, "evaluate", stale)
+        r = h.client.post(
+            f"/v1/admin/ai-systems/{sid}/lifecycle?dry_run=true", json={"to_stage": "active"}, headers=h.headers()
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["dry_run"] is True and body["decision"]["allowed"] is False
+        (held,) = [q for q in body["decision"]["unmet"] if q["key"] == gate.REQ_WORKLOAD_IDENTITY]
+        assert held["unmet_reasons"] == [REASON]
+        assert _stage(h, sid) == "deprecated"
+
     def test_promoting_a_contract_moves_no_stage(self):
         # Contract promotion records the stage it happened in and changes
         # none; were it ever to, the flush guard above holds it.

@@ -94,6 +94,7 @@ POST /v1/proxy/llm/responses
 POST /v1/proxy/llm/video/generations
 DELETE /v1/proxy/llm/video/jobs/{job_id}
 GET /v1/proxy/llm/video/jobs/{job_id}
+GET /v1/proxy/mcp
 GET /v1/proxy/mcp/health
 ANY /v1/proxy/mcp/{server_id}
 ANY /v1/proxy/mcp/{server_id}/

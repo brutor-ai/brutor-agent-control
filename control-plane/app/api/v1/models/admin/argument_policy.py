@@ -12,7 +12,9 @@ in the Rust proxy assumes the rule shape is already valid.
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import Field, field_validator, model_validator, ConfigDict
+from pydantic import (ConfigDict, Field, StrictBool, StrictInt, StrictStr, ValidationError, field_validator,
+                      model_validator)
+from app.core import validation_errors
 from app.core.model_base import BrutorModel
 
 from app.services.mcp_targets import policy_target_problem
@@ -179,6 +181,72 @@ _ANALYZER_CONFIG_DESCRIPTION = (
     + ". A limit that is not an integer in its range is refused, never adjusted. A call that several "
     "policies target is analyzed under each policy's own limits and passes only when it fits all of them."
 )
+
+
+# ── the analyzers' settings ──────────────────────────────────────────────
+
+
+#: The SQL dialects the gateway parses with (`sql::dialect_for`).
+SQL_DIALECTS = ("generic", "ansi", "postgres", "postgresql", "mysql", "sqlite", "mssql", "sqlserver", "snowflake")
+
+
+class SqlAnalyzerConfig(BrutorModel):
+    """The sql analyzer's settings: the dialect it parses (generic when none)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dialect: Optional[Literal[SQL_DIALECTS]] = Field(None, description="The SQL dialect (default generic)")
+
+
+class JsonRequiredFields(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
+    required: List[StrictStr] = Field(..., description="Paths of the argument that must be present "
+                                                       "(a missing one trips a schema_invalid rule)")
+
+
+def _limit(key: str) -> Any:
+    return Field(None, ge=1, le=ANALYSIS_LIMIT_CEILINGS[key],
+                 description=f"An integer from 1 to {ANALYSIS_LIMIT_CEILINGS[key]} "
+                             f"(default {ANALYSIS_LIMIT_DEFAULTS[key]})")
+
+
+class JsonAnalyzerConfig(BrutorModel):
+    """The json analyzer's settings: the paths required, whether a quoted
+    number stays a string, and the limits of the analysis."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_: Optional[JsonRequiredFields] = Field(None, alias="schema",
+                                                  description="The argument's required paths")
+    strict_numbers: Optional[StrictBool] = Field(None, description="A quoted number is a string, not a number")
+    max_leaves: Optional[StrictInt] = _limit("max_leaves")
+    max_depth: Optional[StrictInt] = _limit("max_depth")
+    max_array_elements: Optional[StrictInt] = _limit("max_array_elements")
+
+
+#: Each analyzer's settings (`argument_policy::analyze`): the url, shell and
+#: path analyzers read none.
+ANALYZER_CONFIGS: Dict[str, Optional[type]] = {
+    "sql": SqlAnalyzerConfig, "json": JsonAnalyzerConfig, "url": None, "shell": None, "path": None,
+}
+
+
+def analyzer_config_error(analyzer: Optional[str], analyzer_config: Any) -> Optional[str]:
+    """Why `analyzer_config` is not settings the `analyzer` reads: a member
+    it does not read would be ignored, so it is refused."""
+    if analyzer_config in (None, {}) or analyzer not in ANALYZER_CONFIGS:
+        return None
+    model = ANALYZER_CONFIGS[analyzer]
+    if model is None:
+        return f"the {analyzer} analyzer reads no settings: leave analyzer_config empty"
+    try:
+        model.model_validate(analyzer_config)
+    except ValidationError as e:
+        err = validation_errors.problems(e, analyzer_config, model)[0]
+        where = ".".join(str(p) for p in err["loc"])
+        return f"analyzer_config.{where}: {err['msg'].removeprefix('Value error, ')}"
+    return None
 
 
 def analysis_limit_error(analyzer_config: Any) -> Optional[str]:
@@ -525,6 +593,7 @@ def validate_policy_as_stored(
     argument_key: str,
     policy_severity: str,
     surface: Optional[str] = None,
+    analyzer: Optional[str] = None,
 ) -> None:
     """What every path that writes a policy asks of the row as it will be
     stored (create, import, PATCH on the merged row, a bundle entry):
@@ -542,7 +611,7 @@ def validate_policy_as_stored(
     error = approval_on_model_tool_calls_error(surface, rules, policy_severity)
     if error:
         raise ValueError(error)
-    error = analysis_limit_error(analyzer_config)
+    error = analysis_limit_error(analyzer_config) or analyzer_config_error(analyzer, analyzer_config)
     if error:
         raise ValueError(error)
     for i, rule in enumerate(rules):
@@ -639,7 +708,8 @@ class ArgumentPolicyCreateRequest(BrutorModel):
                     f"a non-empty `values` list"
                 )
         validate_policy_as_stored(
-            self.rules, self.analyzer_config, self.argument_key, self.severity, self.surface
+            self.rules, self.analyzer_config, self.argument_key, self.severity, self.surface,
+            analyzer=self.analyzer,
         )
         # An `mcp_input` policy names the server whose tool it judges.
         problem = policy_target_problem(self.surface, self.target)

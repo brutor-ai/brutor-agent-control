@@ -525,9 +525,7 @@ function AISystemCard({ system, onOpen }: { system: AISystemSummary; onOpen: () 
     const highBy = highRiskClassification(effectiveTier, system.compliance_frameworks);
     const highByOtherFramework = highBy !== null && highBy !== effectiveTier;
     const kind = systemKindLabel(system.system_kind) || 'AI System';
-    const stage = system.lifecycle_stage
-        ? LIFECYCLE_STAGE_LABELS[system.lifecycle_stage] ?? system.lifecycle_stage
-        : 'stage not set';
+    const stage = LIFECYCLE_STAGE_LABELS[system.lifecycle_stage] ?? system.lifecycle_stage;
     const kindIcon = createElement(resolveGroupIcon(undefined, GroupType.AI_SYSTEM, system.system_kind), {
         className: 'w-3.5 h-3.5 shrink-0',
     });
@@ -1227,14 +1225,9 @@ function AISystemRow({
                         Ready to retire
                     </Badge>
                 )}
-                {system.lifecycle_stage ? (
-                    <Badge className={LIFECYCLE_CLASSES[system.lifecycle_stage] ?? 'bg-slate-100 text-slate-700'}>
-                        {LIFECYCLE_STAGE_LABELS[system.lifecycle_stage] ??
-                            system.lifecycle_stage}
-                    </Badge>
-                ) : (
-                    <Unset />
-                )}
+                <Badge className={LIFECYCLE_CLASSES[system.lifecycle_stage] ?? 'bg-slate-100 text-slate-700'}>
+                    {LIFECYCLE_STAGE_LABELS[system.lifecycle_stage] ?? system.lifecycle_stage}
+                </Badge>
             </td>
             <td className="px-4 py-3">
                 <RiskCell system={system} />

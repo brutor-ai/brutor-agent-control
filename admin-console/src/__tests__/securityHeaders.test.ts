@@ -360,6 +360,15 @@ describe('the template, as the entrypoint and the Vite servers render it', { tim
         expect(nginxSource).toMatch(/sub_filter_once off;/);
     });
 
+    it('nginx starts without a warning: no user directive, no duplicate MIME type', () => {
+        // The image runs nginx as the user nginx: a `user` directive there
+        // is the "only makes sense if the master process runs with
+        // super-user privileges" warning, and naming text/html, sub_filter's
+        // own type, is the "duplicate MIME type" one.
+        expect(nginxSource).not.toMatch(/^\s*user\s/m);
+        expect(nginxSource).not.toMatch(/^\s*sub_filter_types\s/m);
+    });
+
     it('the Vite servers use the plugin that renders the same template', () => {
         expect(read('vite.config.ts')).toMatch(/contentSecurityPolicy\(\)/);
         expect(PLUGIN_NAME).toBe('brutor:content-security-policy');

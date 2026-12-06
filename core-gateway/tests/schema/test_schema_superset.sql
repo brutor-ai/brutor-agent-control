@@ -39,16 +39,6 @@ EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
 DO $$ BEGIN
-    CREATE TYPE policybundlestatus AS ENUM ('DRAFT', 'VALIDATED', 'ACTIVE', 'SUPERSEDED', 'ROLLED_BACK');
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
-
-DO $$ BEGIN
-    CREATE TYPE policyeventtype AS ENUM ('VALIDATED', 'APPLIED', 'ROLLED_BACK', 'DRY_RUN', 'SUPERSEDED');
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
-
-DO $$ BEGIN
     CREATE TYPE scriptexecutionmode AS ENUM ('SANDBOX', 'TRUSTED', 'DISABLED');
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
@@ -292,6 +282,34 @@ CREATE TABLE IF NOT EXISTS action_records (
     created_at timestamp with time zone DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS admin_device_authorizations (
+    id character varying(50),
+    device_code_sha256 character varying(64),
+    user_code_sha256 character varying(64),
+    client_kind character varying(16),
+    client character varying(128),
+    host_label character varying(128),
+    ip_address character varying(45),
+    user_agent text,
+    requested_scope json,
+    read_only boolean,
+    status character varying(16),
+    interval_seconds integer,
+    created_at timestamp with time zone DEFAULT now(),
+    expires_at timestamp with time zone,
+    last_polled_at timestamp with time zone,
+    decided_at timestamp with time zone,
+    approver_admin_type character varying(32),
+    approver_admin_id character varying(50),
+    approver_tenant_id character varying(255),
+    granted_scope json,
+    session_id character varying(50),
+    issued_at timestamp with time zone,
+    CONSTRAINT ck_admin_device_authorizations_client_kind CHECK (((client_kind)::text = 'cli'::text)),
+    CONSTRAINT ck_admin_device_authorizations_interval CHECK ((interval_seconds > 0)),
+    CONSTRAINT ck_admin_device_authorizations_status CHECK (((status)::text = ANY ((ARRAY['approved'::character varying, 'denied'::character varying, 'expired'::character varying, 'issued'::character varying, 'pending'::character varying])::text[])))
+);
+
 CREATE TABLE IF NOT EXISTS admin_mfa_resets (
     id character varying(36),
     principal character varying(32),
@@ -464,6 +482,8 @@ CREATE TABLE IF NOT EXISTS agent_identities (
     deleted_at timestamp with time zone,
     deleted_by character varying(255),
     credential_binding character varying(16) DEFAULT 'any'::character varying,
+    approved_builds jsonb DEFAULT '[]'::jsonb,
+    CONSTRAINT ck_agent_identities_approved_builds CHECK (((jsonb_typeof(approved_builds) = 'array'::text) AND (jsonb_array_length(approved_builds) <= 64) AND (NOT jsonb_path_exists(approved_builds, '$[*]?(!(@ like_regex "^sha256:[0-9a-f]{64}$"))'::jsonpath)))),
     CONSTRAINT ck_agent_identities_credential_binding CHECK (((credential_binding)::text = ANY ((ARRAY['any'::character varying, 'token'::character varying, 'mtls'::character varying, 'pop'::character varying])::text[]))),
     CONSTRAINT ck_agent_identities_deleted CHECK ((((status)::text = 'deleted'::text) = (deleted_at IS NOT NULL))),
     CONSTRAINT ck_agent_identities_required_claims CHECK (((required_claims IS NULL) OR (jsonb_typeof(required_claims) = 'object'::text)))
@@ -478,6 +498,7 @@ CREATE TABLE IF NOT EXISTS agent_identity_approval_history (
     valid_to timestamp with time zone,
     changed_by character varying(255),
     source character varying(32),
+    approved_builds jsonb DEFAULT '[]'::jsonb,
     CONSTRAINT ck_agent_identity_approval_history_period CHECK (((valid_to IS NULL) OR (valid_to >= valid_from))),
     CONSTRAINT ck_agent_identity_approval_history_source CHECK (((source)::text = ANY ((ARRAY['declaration'::character varying, 'backfill_contract'::character varying, 'backfill_live'::character varying])::text[])))
 );
@@ -917,7 +938,12 @@ CREATE TABLE IF NOT EXISTS ai_system_contracts (
     approved_by character varying(255),
     approved_at timestamp with time zone,
     promoted_at timestamp with time zone,
-    rejection_reason text
+    rejection_reason text,
+    created_by_principal character varying(32),
+    created_by_id character varying(64),
+    approved_by_principal character varying(32),
+    approved_by_id character varying(64),
+    self_approved boolean DEFAULT false
 );
 
 CREATE TABLE IF NOT EXISTS ai_system_data_scopes (
@@ -1940,6 +1966,41 @@ CREATE TABLE IF NOT EXISTS compliance_reports (
     countersignatures jsonb DEFAULT '[]'::jsonb,
     generated_by character varying(255),
     created_at timestamp with time zone DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS config_ownership (
+    id character varying(64),
+    tenant_id character varying(255),
+    kind character varying(64),
+    resource_id character varying(255),
+    name character varying(255),
+    stack character varying(63),
+    applied_digest character varying(71),
+    plan_digest character varying(71),
+    fingerprint_kid character varying(16),
+    labels jsonb,
+    generated_by character varying(128),
+    applied_at timestamp with time zone DEFAULT now(),
+    applied_by character varying(255),
+    channel character varying(20),
+    CONSTRAINT ck_config_ownership_channel CHECK (((channel)::text = ANY ((ARRAY['api_token'::character varying, 'cli'::character varying, 'console'::character varying, 'service_account'::character varying, 'system'::character varying])::text[]))),
+    CONSTRAINT ck_config_ownership_stack CHECK (((stack)::text ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'::text)),
+    CONSTRAINT ck_config_ownership_stack_length CHECK (((length((stack)::text) >= 1) AND (length((stack)::text) <= 63)))
+);
+
+CREATE TABLE IF NOT EXISTS config_stacks (
+    id character varying(64),
+    tenant_id character varying(255),
+    name character varying(63),
+    description text,
+    labels jsonb,
+    prune boolean DEFAULT false,
+    generated_by character varying(128),
+    created_at timestamp with time zone DEFAULT now(),
+    updated_at timestamp with time zone DEFAULT now(),
+    CONSTRAINT ck_config_stacks_description_length CHECK (((description IS NULL) OR (length(description) <= 1024))),
+    CONSTRAINT ck_config_stacks_name CHECK (((name)::text ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'::text)),
+    CONSTRAINT ck_config_stacks_name_length CHECK (((length((name)::text) >= 1) AND (length((name)::text) <= 63)))
 );
 
 CREATE TABLE IF NOT EXISTS cost_rollup_daily (
@@ -3841,42 +3902,43 @@ CREATE TABLE IF NOT EXISTS platform_settings (
     updated_by character varying(255)
 );
 
-CREATE TABLE IF NOT EXISTS policy_bundle_events (
+CREATE TABLE IF NOT EXISTS policy_bundle_versions (
     id character varying(255),
     tenant_id character varying(255),
     bundle_id character varying(255),
-    scope_group_id character varying(255),
-    event_type policyeventtype,
-    diff json,
-    dry_run_result json,
-    admin_id character varying(255),
-    admin_type character varying(20),
-    ip_address character varying(50),
-    created_at timestamp with time zone DEFAULT now()
+    version integer,
+    documents json,
+    documents_digest character varying(80),
+    plan_digest character varying(80),
+    action character varying(16),
+    rollback_of integer,
+    summary json,
+    message text,
+    source character varying(16),
+    source_ref character varying(500),
+    applied_at timestamp with time zone,
+    applied_by character varying(255),
+    channel character varying(32),
+    CONSTRAINT ck_policy_bundle_versions_action CHECK (((action)::text = ANY ((ARRAY['apply'::character varying, 'rollback'::character varying])::text[]))),
+    CONSTRAINT ck_policy_bundle_versions_rollback_of CHECK ((((action)::text = 'rollback'::text) = (rollback_of IS NOT NULL))),
+    CONSTRAINT ck_policy_bundle_versions_source CHECK (((source)::text = ANY ((ARRAY['api'::character varying, 'ci_cd'::character varying, 'admin_ui'::character varying, 'cli'::character varying])::text[]))),
+    CONSTRAINT ck_policy_bundle_versions_version CHECK ((version >= 1))
 );
 
 CREATE TABLE IF NOT EXISTS policy_bundles (
     id character varying(255),
     tenant_id character varying(255),
-    scope_group_id character varying(255),
-    scope_group_path character varying(1000),
-    name character varying(255),
+    name character varying(63),
     description text,
-    version character varying(50),
     labels json,
-    yaml_content text,
-    resolved_config json,
-    status policybundlestatus,
-    is_active boolean,
-    diff_summary json,
-    source character varying(50),
-    source_ref character varying(500),
-    applied_at timestamp with time zone,
-    applied_by character varying(255),
-    rolled_back_at timestamp with time zone,
-    rolled_back_by character varying(255),
+    scope_group_id character varying(255),
+    active_version integer,
+    latest_version integer,
     created_at timestamp with time zone DEFAULT now(),
-    created_by character varying(255)
+    created_by character varying(255),
+    updated_at timestamp with time zone DEFAULT now(),
+    CONSTRAINT ck_policy_bundles_active_version CHECK (((active_version IS NULL) OR ((active_version >= 1) AND (active_version <= latest_version)))),
+    CONSTRAINT ck_policy_bundles_latest_version CHECK ((latest_version >= 0))
 );
 
 CREATE TABLE IF NOT EXISTS policy_templates (
@@ -3885,11 +3947,11 @@ CREATE TABLE IF NOT EXISTS policy_templates (
     description text,
     category character varying(100),
     tags json,
-    yaml_content text,
     is_system boolean,
     tenant_id character varying(255),
     created_at timestamp with time zone DEFAULT now(),
     updated_at timestamp with time zone DEFAULT now(),
+    documents json,
     CONSTRAINT ck_policy_templates_category CHECK (((category)::text = ANY ((ARRAY['compliance'::character varying, 'security'::character varying, 'cost'::character varying, 'development'::character varying])::text[])))
 );
 
@@ -4270,7 +4332,9 @@ CREATE TABLE IF NOT EXISTS resource_group_llm_models (
     created_by character varying(255),
     limits json,
     portal_visible boolean DEFAULT true,
-    auto_bound boolean DEFAULT false
+    auto_bound boolean DEFAULT false,
+    bound_via_routing_group_id character varying(100),
+    CONSTRAINT ck_rg_llm_models_derived CHECK (((bound_via_routing_group_id IS NULL) OR ((auto_bound = false) AND (portal_visible = false))))
 );
 
 CREATE TABLE IF NOT EXISTS resource_group_mcp_capabilities (
@@ -4298,6 +4362,7 @@ CREATE TABLE IF NOT EXISTS resource_group_memberships (
 );
 
 CREATE TABLE IF NOT EXISTS resource_group_prompt_cache_policies (
+    id integer GENERATED BY DEFAULT AS IDENTITY,
     resource_group_id character varying(50),
     prompt_cache_policy_id character varying(50),
     model_id character varying(50)
@@ -4380,6 +4445,7 @@ CREATE TABLE IF NOT EXISTS resource_groups (
     skill_activation character varying(16) DEFAULT 'optional'::character varying,
     skill_activation_ttl_secs integer DEFAULT 1800,
     CONSTRAINT ck_resource_groups_a2a_pending_timeout CHECK (((a2a_pending_timeout_seconds IS NULL) OR ((a2a_pending_timeout_seconds >= 60) AND (a2a_pending_timeout_seconds <= 86400)))),
+    CONSTRAINT ck_resource_groups_ai_system_lifecycle_stage CHECK (((group_type IS NULL) OR (group_type <> 'AI_SYSTEM'::grouptype) OR (lifecycle_stage IS NOT NULL))),
     CONSTRAINT ck_resource_groups_approval_escalation CHECK (((approval_escalation_percent IS NULL) OR ((approval_escalation_percent >= 0) AND (approval_escalation_percent <= 99)))),
     CONSTRAINT ck_resource_groups_approval_escalation_after_reminder CHECK (((approval_reminder_percent IS NULL) OR (approval_escalation_percent IS NULL) OR (approval_reminder_percent = 0) OR (approval_escalation_percent = 0) OR (approval_escalation_percent > approval_reminder_percent))),
     CONSTRAINT ck_resource_groups_approval_reminder CHECK (((approval_reminder_percent IS NULL) OR ((approval_reminder_percent >= 0) AND (approval_reminder_percent <= 99)))),
@@ -4447,8 +4513,10 @@ CREATE TABLE IF NOT EXISTS run_fact_extractors (
     updated_at timestamp with time zone DEFAULT now(),
     created_by character varying(255),
     updated_by character varying(255),
+    name character varying(64),
     CONSTRAINT ck_run_fact_extractors_action CHECK (((action)::text ~ '^(mcp:[^/]+/.+|skill:.+|a2a:.+|host:.+)$'::text)),
     CONSTRAINT ck_run_fact_extractors_facts CHECK (((jsonb_typeof(facts) = 'array'::text) AND ((jsonb_array_length(facts) >= 1) AND (jsonb_array_length(facts) <= 16)))),
+    CONSTRAINT ck_run_fact_extractors_name CHECK (((name)::text ~ '^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$'::text)),
     CONSTRAINT ck_run_fact_extractors_phase CHECK (((phase)::text = ANY ((ARRAY['response'::character varying, 'error'::character varying])::text[]))),
     CONSTRAINT ck_run_fact_extractors_version CHECK ((version >= 1))
 );
@@ -4777,7 +4845,11 @@ CREATE TABLE IF NOT EXISTS system_admin_audit_logs (
     request_path character varying(500),
     success boolean,
     details json,
-    "timestamp" timestamp with time zone DEFAULT now()
+    "timestamp" timestamp with time zone DEFAULT now(),
+    channel character varying(20),
+    client character varying(128),
+    CONSTRAINT ck_system_admin_audit_logs_channel CHECK (((channel)::text = ANY ((ARRAY['api_token'::character varying, 'cli'::character varying, 'console'::character varying, 'service_account'::character varying, 'system'::character varying])::text[]))),
+    CONSTRAINT ck_system_admin_audit_logs_client CHECK (((client)::text ~ '^[A-Za-z0-9._:/;=()+,-]+( [A-Za-z0-9._:/;=()+,-]+)*$'::text))
 );
 
 CREATE TABLE IF NOT EXISTS system_admin_sessions (
@@ -4792,7 +4864,12 @@ CREATE TABLE IF NOT EXISTS system_admin_sessions (
     last_activity timestamp with time zone DEFAULT now(),
     is_active boolean,
     deactivated_at timestamp with time zone,
-    deactivation_reason character varying(100)
+    deactivation_reason character varying(100),
+    kind character varying(16) DEFAULT 'console'::character varying,
+    scope json,
+    client character varying(128),
+    host_label character varying(128),
+    CONSTRAINT ck_system_admin_sessions_kind CHECK (((kind)::text = ANY ((ARRAY['cli'::character varying, 'console'::character varying])::text[])))
 );
 
 CREATE TABLE IF NOT EXISTS system_admins (
@@ -4879,7 +4956,11 @@ CREATE TABLE IF NOT EXISTS tenant_admin_audit_logs (
     request_path character varying(500),
     success boolean,
     details json,
-    "timestamp" timestamp with time zone DEFAULT now()
+    "timestamp" timestamp with time zone DEFAULT now(),
+    channel character varying(20),
+    client character varying(128),
+    CONSTRAINT ck_tenant_admin_audit_logs_channel CHECK (((channel)::text = ANY ((ARRAY['api_token'::character varying, 'cli'::character varying, 'console'::character varying, 'service_account'::character varying, 'system'::character varying])::text[]))),
+    CONSTRAINT ck_tenant_admin_audit_logs_client CHECK (((client)::text ~ '^[A-Za-z0-9._:/;=()+,-]+( [A-Za-z0-9._:/;=()+,-]+)*$'::text))
 );
 
 CREATE TABLE IF NOT EXISTS tenant_admin_sessions (
@@ -4895,7 +4976,12 @@ CREATE TABLE IF NOT EXISTS tenant_admin_sessions (
     last_activity timestamp with time zone DEFAULT now(),
     is_active boolean,
     deactivated_at timestamp with time zone,
-    deactivation_reason character varying(100)
+    deactivation_reason character varying(100),
+    kind character varying(16) DEFAULT 'console'::character varying,
+    scope json,
+    client character varying(128),
+    host_label character varying(128),
+    CONSTRAINT ck_tenant_admin_sessions_kind CHECK (((kind)::text = ANY ((ARRAY['cli'::character varying, 'console'::character varying])::text[])))
 );
 
 CREATE TABLE IF NOT EXISTS tenant_admins (
@@ -5284,6 +5370,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS acs_policy_attachments_pk_ix ON acs_policy_att
 
 CREATE UNIQUE INDEX IF NOT EXISTS action_records_pk_ix ON action_records (record_id);
 
+CREATE UNIQUE INDEX IF NOT EXISTS admin_device_authorizations_pk_ix ON admin_device_authorizations (id);
+
 CREATE UNIQUE INDEX IF NOT EXISTS admin_mfa_resets_pk_ix ON admin_mfa_resets (id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS admin_recovery_codes_pk_ix ON admin_recovery_codes (id);
@@ -5437,6 +5525,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS compliance_incidents_pk_ix ON compliance_incid
 CREATE UNIQUE INDEX IF NOT EXISTS compliance_notice_configs_pk_ix ON compliance_notice_configs (id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS compliance_reports_pk_ix ON compliance_reports (id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS config_ownership_pk_ix ON config_ownership (id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS config_stacks_pk_ix ON config_stacks (id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS cost_rollup_daily_pk_ix ON cost_rollup_daily (id);
 
@@ -5626,7 +5718,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS platform_measurement_changes_pk_ix ON platform
 
 CREATE UNIQUE INDEX IF NOT EXISTS platform_settings_pk_ix ON platform_settings (id);
 
-CREATE UNIQUE INDEX IF NOT EXISTS policy_bundle_events_pk_ix ON policy_bundle_events (id);
+CREATE UNIQUE INDEX IF NOT EXISTS policy_bundle_versions_pk_ix ON policy_bundle_versions (id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS policy_bundles_pk_ix ON policy_bundles (id);
 
@@ -5670,7 +5762,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS resource_group_mcp_capabilities_pk_ix ON resou
 
 CREATE UNIQUE INDEX IF NOT EXISTS resource_group_memberships_pk_ix ON resource_group_memberships (id);
 
-CREATE UNIQUE INDEX IF NOT EXISTS resource_group_prompt_cache_policies_pk_ix ON resource_group_prompt_cache_policies (resource_group_id, prompt_cache_policy_id);
+CREATE UNIQUE INDEX IF NOT EXISTS resource_group_prompt_cache_policies_pk_ix ON resource_group_prompt_cache_policies (id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS resource_group_semantic_policies_pk_ix ON resource_group_semantic_policies (resource_group_id, semantic_policy_id);
 
@@ -5762,6 +5854,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS virtual_servers_pk_ix ON virtual_servers (id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS witnesses_pk_ix ON witnesses (id);
 
+CREATE UNIQUE INDEX IF NOT EXISTS admin_device_authorizations_device_code_sha256_key_ix ON admin_device_authorizations (device_code_sha256);
+
 CREATE UNIQUE INDEX IF NOT EXISTS evidence_logs_tenant_id_key_ix ON evidence_logs (tenant_id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS kb_connector_credentials_connector_id_key_ix ON kb_connector_credentials (connector_id);
@@ -5801,8 +5895,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS uix_docker_deployments_tenant_container_name_i
 CREATE UNIQUE INDEX IF NOT EXISTS uix_docker_deployments_tenant_name_ix ON docker_deployments (tenant_id, deployment_name);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uix_docker_images_tenant_image_id_ix ON docker_images (tenant_id, image_id);
-
-CREATE UNIQUE INDEX IF NOT EXISTS uix_end_user_groups_tenant_parent_name_ix ON resource_groups (tenant_id, parent_group_id, name);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uix_iso42001_coverage_tenant_control_ix ON iso42001_control_coverage (tenant_id, control_id);
 
@@ -5867,6 +5959,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_argument_policies_tenant_name_ix ON argumen
 CREATE UNIQUE INDEX IF NOT EXISTS uq_batch_req_job_custom_id_ix ON batch_requests (batch_job_id, custom_id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_brutor_token_keys_kid_ix ON brutor_token_keys (tenant_id, kid);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_config_ownership_resource_ix ON config_ownership (tenant_id, kind, resource_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_config_stacks_tenant_name_ix ON config_stacks (tenant_id, name);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_currency_rates_effective_ix ON currency_rates (tenant_id, currency, effective_at);
 
@@ -5934,19 +6030,27 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_oauth_facade_clients_scope_ix ON oauth_faca
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_oauth_tokens_tenant_idp_user_server_ix ON oauth_tokens (tenant_id, idp_id, idp_user_id, mcp_server_id);
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_policy_bundle_versions_version_ix ON policy_bundle_versions (bundle_id, version);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_policy_bundles_tenant_name_ix ON policy_bundles (tenant_id, name);
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_policy_template_name_tenant_ix ON policy_templates (name, tenant_id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_prompt_cache_policies_tenant_name_ix ON prompt_cache_policies (tenant_id, name);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_replay_suites_name_ix ON ai_system_replay_suites (tenant_id, ai_system_id, name);
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_resource_groups_tenant_name_ix ON resource_groups (tenant_id, name);
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_response_policies_name_ix ON ai_system_response_policies (tenant_id, ai_system_id, name);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_run_fact_extractors_action_ix ON run_fact_extractors (tenant_id, group_id, action, phase);
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_run_fact_extractors_name_ix ON run_fact_extractors (tenant_id, group_id, name);
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_run_interventions_run_ix ON run_interventions (tenant_id, root_task_id);
 
-CREATE UNIQUE INDEX IF NOT EXISTS uq_server_config_tenant_server_client_name_ix ON server_configs (tenant_id, mcp_server_id, oauth_client_id, name);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_semantic_policies_tenant_name_ix ON semantic_policies (tenant_id, name);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_skill_admission_policy_version_ix ON agent_skill_admission_policies (tenant_id, version);
 
@@ -5979,6 +6083,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS ix_llm_runner_machine_tenant_name ON llm_runne
 CREATE UNIQUE INDEX IF NOT EXISTS ix_mcp_catalog_global_slug ON mcp_catalog_entries (slug) WHERE (tenant_id IS NULL);
 
 CREATE UNIQUE INDEX IF NOT EXISTS ix_scc_tenant_name ON semantic_cache_configs (tenant_id, name);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uix_admin_device_authorizations_pending_user_code ON admin_device_authorizations (user_code_sha256) WHERE ((status)::text = 'pending'::text);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uix_admin_mfa_resets_pending ON admin_mfa_resets (principal, target_admin_id) WHERE ((status)::text = 'pending'::text);
 
@@ -6076,9 +6182,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_keyring_versions_one_bootstrap ON keyring_v
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_keyring_versions_one_staged ON keyring_versions (state) WHERE ((state)::text = 'staged'::text);
 
-CREATE UNIQUE INDEX IF NOT EXISTS uq_ndel_subscription_event ON notification_deliveries (subscription_id, inbox_event_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_llm_model_tenant_name ON llm_model (tenant_id, name);
 
-CREATE UNIQUE INDEX IF NOT EXISTS uq_policy_bundles_active_per_scope ON policy_bundles (tenant_id, scope_group_id) WHERE (is_active = true);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_mcp_servers_tenant_name ON mcp_servers (tenant_id, name);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ndel_subscription_event ON notification_deliveries (subscription_id, inbox_event_id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_portal_signup_tokens_open_invite ON portal_signup_tokens (tenant_id, lower((email)::text)) WHERE (((purpose)::text = 'invite'::text) AND (consumed_at IS NULL) AND (revoked_at IS NULL));
 
@@ -6086,6 +6194,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_portal_signup_tokens_sha256 ON portal_signu
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_proxy_logs_chain_seq ON proxy_logs (chain_id, chain_seq) WHERE (chain_id IS NOT NULL);
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_rgpcp_group_default ON resource_group_prompt_cache_policies (resource_group_id) WHERE (model_id IS NULL);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_rgpcp_group_model ON resource_group_prompt_cache_policies (resource_group_id, model_id) WHERE (model_id IS NOT NULL);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_server_configs_tenant_server_name ON server_configs (tenant_id, mcp_server_id, name);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_server_configs_tenant_vserver_name ON server_configs (tenant_id, virtual_server_id, name);
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_skill_scan_request_pending ON agent_skill_scan_requests (tenant_id, skill_id, content_hash, scanner_id) WHERE ((status)::text = ANY ((ARRAY['queued'::character varying, 'running'::character varying])::text[]));
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_system_alerts_active_dedup ON system_alerts (dedup_key) WHERE ((status)::text = ANY ((ARRAY['active'::character varying, 'acknowledged'::character varying])::text[]));
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_virtual_servers_tenant_name ON virtual_servers (tenant_id, name);

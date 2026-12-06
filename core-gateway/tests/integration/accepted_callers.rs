@@ -38,16 +38,7 @@ const CARD: &str = "card-svc";
 const CARD_NAME: &str = "svc-agent";
 
 async fn seed_system(pool: &PgPool, id: &str) {
-    sqlx::query(
-        "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, inherit_from_parent, \
-         name, is_active, is_system, group_type, system_kind) \
-         VALUES ($1, $2, 0, true, $1, true, false, 'AI_SYSTEM', 'agent')",
-    )
-    .bind(id)
-    .bind(T)
-    .execute(pool)
-    .await
-    .expect("seed system");
+    common::seed_ai_system(pool, id, T, Some("agent")).await;
 }
 
 struct Keys {

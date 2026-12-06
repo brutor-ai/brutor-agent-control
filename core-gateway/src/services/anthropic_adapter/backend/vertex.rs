@@ -350,15 +350,15 @@ pub async fn get_access_token(model: &LlmModel) -> Result<String, String> {
 pub struct VertexBackend;
 
 impl VertexBackend {
-    /// The location, the project and the Vertex model id of a row:
-    /// `provider_config` first, then `model_metadata`. Neither the location
-    /// nor the project has a default (a
-    /// row that named no location was sent to `us-central1`, and one that
-    /// named no project to the project `my-project`, with the row's own
-    /// access token).
-    pub(crate) fn endpoint_parts(model: &LlmModel) -> (Option<String>, Option<String>, String) {
-        // Try provider_config (new UI-based credentials)
-        let (pc_project, pc_location) = model
+    /// The location and the project of a Vertex AI row, as its
+    /// `provider_config` names them (`gcp_location`, `gcp_project_id`);
+    /// `None` for what it does not name. Neither has a default (a row that
+    /// named no location was sent to `us-central1`, and one that named no
+    /// project to the project `my-project`, with the row's own access
+    /// token), and the row's metadata is the operator's own, never read.
+    /// The Vertex model id is the row's `model_name`.
+    pub(crate) fn location_and_project(model: &LlmModel) -> (Option<String>, Option<String>) {
+        let (project, location) = model
             .provider_config
             .as_deref()
             .and_then(|json| {
@@ -366,44 +366,8 @@ impl VertexBackend {
             })
             .map(|c| (c.gcp_project_id, c.gcp_location))
             .unwrap_or((None, None));
-
-        let metadata = model.model_metadata.as_ref().and_then(|m| m.as_object());
-
-        let region = pc_location
-            .or_else(|| {
-                metadata
-                    .and_then(|m| m.get("region"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-            })
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty());
-
-        let project = pc_project
-            .or_else(|| {
-                metadata
-                    .and_then(|m| m.get("project"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-            })
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty());
-
-        let vertex_model = metadata
-            .and_then(|m| m.get("vertex_model"))
-            .and_then(|v| v.as_str())
-            .map(String::from)
-            .unwrap_or_else(|| model.model_name.clone());
-
-        (region, project, vertex_model)
-    }
-
-    /// The location and the project of a Vertex AI row, as configured
-    /// (`provider_config`, then `model_metadata`); `None` for what the row
-    /// does not name.
-    pub(crate) fn location_and_project(model: &LlmModel) -> (Option<String>, Option<String>) {
-        let (location, project, _) = Self::endpoint_parts(model);
-        (location, project)
+        let named = |v: Option<String>| v.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        (named(location), named(project))
     }
 
     /// The URL of a publisher model of a Vertex AI row, without the
@@ -484,8 +448,7 @@ impl VertexBackend {
             if model.api_url.as_deref().is_some_and(|u| !u.is_empty()) {
                 return None;
             }
-            let (_, _, vertex_model) = Self::endpoint_parts(model);
-            Self::publisher_model_url(model, "anthropic", &vertex_model)
+            Self::publisher_model_url(model, "anthropic", &model.model_name)
         } else {
             Self::publisher_model_url(model, "google", &model.model_name)
         };
@@ -512,12 +475,11 @@ impl BackendAdapter for VertexBackend {
             };
         }
 
-        let (_, _, vertex_model) = Self::endpoint_parts(model);
         // A row whose location or project is not a name is refused at
         // dispatch (`providers::dispatch_refusal`). Should one get here, it
         // gets a URL nothing can be sent to.
         let base =
-            Self::publisher_model_url(model, "anthropic", &vertex_model).unwrap_or_else(|_| {
+            Self::publisher_model_url(model, "anthropic", &model.model_name).unwrap_or_else(|_| {
                 format!(
                     "{}://vertex_ai/endpoint-invalid",
                     crate::services::providers::NO_UPSTREAM_SCHEME
@@ -555,8 +517,7 @@ impl BackendAdapter for VertexBackend {
         };
 
         // Set the model name as Vertex expects it
-        let (_, _, vertex_model) = Self::endpoint_parts(model);
-        obj.insert("model".into(), Value::String(vertex_model));
+        obj.insert("model".into(), Value::String(model.model_name.clone()));
 
         // Add anthropic_version to body
         if !obj.contains_key("anthropic_version") {
@@ -605,10 +566,12 @@ impl BackendAdapter for VertexBackend {
 mod tests {
     use super::*;
 
-    fn test_model(model_name: &str, api_url: Option<&str>, metadata: Option<Value>) -> LlmModel {
+    /// A Vertex AI row with its provider settings (`config`: its
+    /// `gcp_location` and `gcp_project_id`).
+    fn test_model(model_name: &str, api_url: Option<&str>, config: Option<Value>) -> LlmModel {
         let mut m = crate::services::llm_adapter::make_test_model("vertex_ai", model_name);
         m.api_url = api_url.map(String::from);
-        m.model_metadata = metadata;
+        m.provider_config = config.map(|c| c.to_string());
         m
     }
 
@@ -618,14 +581,13 @@ mod tests {
     }
 
     #[test]
-    fn messages_url_from_metadata() {
+    fn messages_url_names_the_rows_location_project_and_model() {
         let model = test_model(
-            "claude-sonnet-4-6-20250514",
+            "claude-sonnet-4-6@20250514",
             None,
             Some(json!({
-                "region": "europe-west4",
-                "project": "my-gcp-project",
-                "vertex_model": "claude-sonnet-4-6@20250514"
+                "gcp_location": "europe-west4",
+                "gcp_project_id": "my-gcp-project"
             })),
         );
         let url = VertexBackend.messages_url(&model, false);
@@ -640,7 +602,7 @@ mod tests {
         let model = test_model(
             "claude-sonnet-4-6-20250514",
             None,
-            Some(json!({"region": "us-central1", "project": "p"})),
+            Some(json!({"gcp_location": "us-central1", "gcp_project_id": "p"})),
         );
         let url = VertexBackend.messages_url(&model, true);
         assert!(url.ends_with(":streamRawPredict"));
@@ -704,7 +666,7 @@ mod tests {
     // ── provider_config tests ─────────────────────────────────────────
 
     #[test]
-    fn endpoint_parts_from_provider_config() {
+    fn location_and_project_from_provider_config() {
         let mut model = test_model("claude-sonnet-4-6-20250514", None, None);
         model.provider_config = Some(
             serde_json::json!({
@@ -714,66 +676,48 @@ mod tests {
             .to_string(),
         );
 
-        let (region, project, _vertex_model) = VertexBackend::endpoint_parts(&model);
+        let (region, project) = VertexBackend::location_and_project(&model);
         assert_eq!(region.as_deref(), Some("europe-west4"));
         assert_eq!(project.as_deref(), Some("pc-project"));
     }
 
     #[test]
-    fn endpoint_parts_provider_config_takes_priority_over_metadata() {
+    fn the_provider_config_names_the_location_and_the_project_and_the_row_the_model() {
         let mut model = test_model(
             "claude-sonnet-4-6-20250514",
             None,
-            Some(json!({
-                "region": "us-central1",
-                "project": "metadata-project"
-            })),
+            Some(json!({"gcp_project_id": "pc-project", "gcp_location": "europe-west4"})),
         );
-        model.provider_config = Some(
-            serde_json::json!({
-                "gcp_project_id": "pc-project",
-                "gcp_location": "europe-west4"
-            })
-            .to_string(),
+        assert_eq!(
+            VertexBackend::location_and_project(&model),
+            (Some("europe-west4".into()), Some("pc-project".into()))
         );
-
-        let (region, project, _) = VertexBackend::endpoint_parts(&model);
-        assert_eq!(region.as_deref(), Some("europe-west4"));
-        assert_eq!(project.as_deref(), Some("pc-project"));
-    }
-
-    #[test]
-    fn endpoint_parts_falls_back_to_metadata() {
-        let model = test_model(
-            "claude-sonnet-4-6-20250514",
-            None,
-            Some(json!({
-                "region": "asia-southeast1",
-                "project": "meta-project",
-                "vertex_model": "claude-sonnet-4-6@20250514"
-            })),
+        assert!(
+            VertexBackend
+                .messages_url(&model, false)
+                .contains("/models/claude-sonnet-4-6-20250514:")
         );
-        // No provider_config
-
-        let (region, project, vertex_model) = VertexBackend::endpoint_parts(&model);
-        assert_eq!(region.as_deref(), Some("asia-southeast1"));
-        assert_eq!(project.as_deref(), Some("meta-project"));
-        assert_eq!(vertex_model, "claude-sonnet-4-6@20250514");
+        // A row that names them nowhere names none.
+        model.provider_config = None;
+        assert_eq!(VertexBackend::location_and_project(&model), (None, None));
     }
 
     /// A row that names no project has none. It had `my-project`.
     #[test]
-    fn endpoint_parts_have_no_default_location_and_no_default_project() {
+    fn no_default_location_and_no_default_project() {
         let model = test_model("claude-sonnet-4-6-20250514", None, None);
 
-        let (region, project, vertex_model) = VertexBackend::endpoint_parts(&model);
+        let (region, project) = VertexBackend::location_and_project(&model);
         assert_eq!(region, None, "no default location");
         assert_eq!(project, None);
-        assert_eq!(vertex_model, "claude-sonnet-4-6-20250514");
         for blank in ["", "  "] {
             let mut model = test_model("claude-sonnet-4-6-20250514", None, None);
             model.provider_config = Some(json!({"gcp_project_id": blank}).to_string());
-            assert_eq!(VertexBackend::endpoint_parts(&model).1, None, "{blank:?}");
+            assert_eq!(
+                VertexBackend::location_and_project(&model).1,
+                None,
+                "{blank:?}"
+            );
         }
         assert!(
             VertexBackend::publisher_model_url(&model, "anthropic", "claude-sonnet-4-6")
@@ -996,18 +940,16 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_parts_partial_provider_config() {
-        let mut model = test_model(
+    fn a_partial_provider_config_names_only_what_it_states() {
+        let model = test_model(
             "claude-sonnet-4-6-20250514",
             None,
-            Some(json!({"region": "us-central1", "project": "meta-proj"})),
+            Some(json!({"gcp_location": "me-west1"})),
         );
-        // provider_config with only location, no project
-        model.provider_config = Some(serde_json::json!({"gcp_location": "me-west1"}).to_string());
 
-        let (region, project, _) = VertexBackend::endpoint_parts(&model);
-        assert_eq!(region.as_deref(), Some("me-west1")); // from provider_config
-        assert_eq!(project.as_deref(), Some("meta-proj")); // falls back to metadata
+        let (region, project) = VertexBackend::location_and_project(&model);
+        assert_eq!(region.as_deref(), Some("me-west1"));
+        assert_eq!(project, None);
     }
 
     #[test]

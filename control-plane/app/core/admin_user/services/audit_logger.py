@@ -27,6 +27,7 @@ from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 from app.composition.principals import PRINCIPALS
+from app.core import audit_attribution
 from app.core.admin_user import tenant_principal
 from app.core.logging_system import BrutorLogger
 from app.services import admin_audit
@@ -210,7 +211,8 @@ class UnifiedAdminAuditLogger:
             affected_tenant_id: Tenant affected by system admin action
             details: Optional additional details
             ip_address: Optional IP address
-            user_agent: Optional user agent
+            user_agent: Optional user agent; a request's own wins (it is
+                the header, bounded)
             request_method: Optional HTTP method
             request_path: Optional request path
 
@@ -239,7 +241,13 @@ class UnifiedAdminAuditLogger:
                 # the caller built its details (`app/services/admin_audit`).
                 details=admin_audit.stamp(details, success=success is True),
                 ip_address=ip_address,
-                user_agent=user_agent,
+                # Through which channel and which client
+                # (`app/core/audit_attribution.py`): the request's, taken
+                # now, whatever the caller passed; the system's outside a
+                # request.
+                user_agent=audit_attribution.current_user_agent(user_agent),
+                channel=audit_attribution.current_channel(),
+                client=audit_attribution.current_client(),
                 request_method=request_method,
                 request_path=request_path,
                 timestamp=datetime.now(timezone.utc),

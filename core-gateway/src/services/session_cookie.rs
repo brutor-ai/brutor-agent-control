@@ -37,6 +37,28 @@
 //! extension's cookie that is not a credential (the Portal's second sign-in
 //! step) is a `HostCookie` alone, never registered.
 //!
+//! Two rules keep a browser from dropping the cookie without a word, which
+//! would make a sign-in "succeed" into no session:
+//!
+//! * **The size.** A browser keeps a cookie only when its name and value
+//!   together are at most [`COOKIE_NAME_AND_VALUE_LIMIT`] (4096) bytes
+//!   (RFC 6265bis section 5.6). A larger one is never issued:
+//!   [`HostCookie::setting`] refuses it ([`CookieTooLarge`], answered
+//!   `500 session_cookie_too_large`).
+//! * **Plain-HTTP loopback.** Safari before 27 keeps no `Secure` cookie from
+//!   an `http://` address, loopback included, and so no `__Host-` cookie. A
+//!   page on plain-HTTP loopback (`http://` and the host `localhost`, a name
+//!   under `.localhost`, an address of `127.0.0.0/8` or `[::1]`:
+//!   [`is_loopback_http`]) whose `Origin` is listed in `BRUTOR_CORS_ORIGINS`
+//!   gets the same cookie without `Secure`, under the name without the
+//!   `__Host-` prefix ([`CookieKind::Loopback`]): still `HttpOnly`,
+//!   `SameSite=Strict`, `Path=/`, no `Domain`. The traffic never leaves the
+//!   machine, so `Secure` protects nothing there. That name is read only
+//!   from a request whose `Origin` is a listed plain-HTTP loopback origin;
+//!   anywhere else only the `__Host-` cookie exists. A request that carries
+//!   the `__Host-` cookie is read by it, whatever else it carries. A refusal
+//!   drops the cookie the request presented, with that cookie's attributes.
+//!
 //! A CSRF token is `<kid>.<base64url-nopad(HMAC-SHA256(K, jti))>`, where `K`
 //! is the keyring's `session-csrf` key of version `kid` for the cookie's
 //! context and `jti` is the session token's id: bound to the session, never
@@ -69,12 +91,100 @@ pub const CSRF_FAILED_SENTENCE: &str =
 /// The keyring purpose of every browser session's CSRF key.
 const CSRF_PURPOSE: Purpose = Purpose::SessionCsrf;
 
-/// The attributes of every cookie this module issues or drops.
+/// The attributes of every `__Host-` cookie this module issues or drops.
 const ATTRIBUTES: &str = "Path=/; Secure; HttpOnly; SameSite=Strict";
 
+/// The attributes of every plain-HTTP loopback cookie: [`ATTRIBUTES`]
+/// without `Secure`.
+const LOOPBACK_ATTRIBUTES: &str = "Path=/; HttpOnly; SameSite=Strict";
+
+/// The prefix of every [`HostCookie`] name.
+const HOST_PREFIX: &str = "__Host-";
+
+/// The largest cookie a browser keeps: its name and value together, in
+/// bytes (RFC 6265bis section 5.6). A browser drops a larger one without a
+/// word.
+pub const COOKIE_NAME_AND_VALUE_LIMIT: usize = 4096;
+
+/// The refusal code of a sign-in whose session would not fit in a cookie.
+pub const SESSION_COOKIE_TOO_LARGE: &str = "session_cookie_too_large";
+
+/// The sentence of [`SESSION_COOKIE_TOO_LARGE`].
+pub const SESSION_COOKIE_TOO_LARGE_SENTENCE: &str = "The session does not fit in a browser cookie, so this sign-in cannot complete. Report it: the session token outgrew 4096 bytes.";
+
+/// A cookie that was not issued because a browser would drop it: its name
+/// and value outgrow [`COOKIE_NAME_AND_VALUE_LIMIT`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the cookie {name} would be {bytes} bytes, over the {COOKIE_NAME_AND_VALUE_LIMIT} a browser keeps"
+)]
+pub struct CookieTooLarge {
+    pub name: &'static str,
+    pub bytes: usize,
+}
+
+/// Which of a cookie's two forms a request is answered and read with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CookieKind {
+    /// The `__Host-` cookie: `Secure`. Every request but a listed
+    /// plain-HTTP loopback origin's.
+    Host,
+    /// The cookie without the prefix and without `Secure`, for a page on a
+    /// listed plain-HTTP loopback origin.
+    Loopback,
+}
+
+impl CookieKind {
+    /// The kind a request with `headers` is answered and read with:
+    /// [`Loopback`](Self::Loopback) when its `Origin` is an entry of
+    /// `origins` (`BRUTOR_CORS_ORIGINS`, exact string compare) and is
+    /// plain-HTTP loopback ([`is_loopback_http`]); [`Host`](Self::Host)
+    /// otherwise, a request without `Origin` included.
+    pub fn of(origins: &[String], headers: &HeaderMap) -> Self {
+        let loopback = headers
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|origin| {
+                origins.iter().any(|listed| listed == origin) && is_loopback_http(origin)
+            });
+        if loopback { Self::Loopback } else { Self::Host }
+    }
+}
+
+/// `origin` is plain HTTP on a loopback host: `localhost` or a name under
+/// it, an address of `127.0.0.0/8`, or `[::1]`. `https://` is not, and
+/// neither is a name that merely begins with `localhost`.
+pub fn is_loopback_http(origin: &str) -> bool {
+    let Ok(url) = url::Url::parse(origin) else {
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            let host = host.to_ascii_lowercase();
+            host == "localhost" || host.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    }
+}
+
+/// The cookie a request presents, and the form it came in.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Found<'a> {
+    pub cookie: Presented<'a>,
+    /// The form the cookie came in, or the request is answered with when it
+    /// carries none: a refusal drops this one.
+    pub kind: CookieKind,
+}
+
 /// A `__Host-` cookie's mechanics: find it once in a request, issue it,
-/// drop it. Not a credential: nothing reads it as one unless it is the
-/// cookie of a registered [`SessionCookie`].
+/// drop it, each in the form the request is answered with ([`CookieKind`]).
+/// Not a credential: nothing reads it as one unless it is the cookie of a
+/// registered [`SessionCookie`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostCookie {
     name: &'static str,
@@ -83,7 +193,8 @@ pub struct HostCookie {
 impl HostCookie {
     /// The cookie `name`, which begins with `__Host-` (a browser then holds
     /// it to this host, `Secure` and `Path=/`, and refuses a `Domain`): a
-    /// name without the prefix panics, at compile time in a `const`.
+    /// name without the prefix panics, at compile time in a `const`. Its
+    /// plain-HTTP loopback form is the name without the prefix.
     pub const fn new(name: &'static str) -> Self {
         assert!(
             is_host_prefixed(name),
@@ -92,71 +203,123 @@ impl HostCookie {
         Self { name }
     }
 
+    /// The `__Host-` name.
     pub fn name(&self) -> &'static str {
         self.name
     }
 
-    /// The cookie of the request, from every `Cookie` header it carries.
-    pub fn presented<'a>(&self, headers: &'a HeaderMap) -> Presented<'a> {
-        let mut found = Presented::None;
-        for value in headers.get_all(header::COOKIE) {
-            let Ok(text) = value.to_str() else { continue };
-            for pair in text.split(';') {
-                let Some((name, value)) = pair.trim().split_once('=') else {
-                    continue;
-                };
-                if name != self.name {
-                    continue;
-                }
-                found = match found {
-                    Presented::None => Presented::One(value),
-                    _ => return Presented::Several,
-                };
-            }
+    /// The name of the cookie of `kind`.
+    pub fn name_of(&self, kind: CookieKind) -> &'static str {
+        match kind {
+            CookieKind::Host => self.name,
+            CookieKind::Loopback => &self.name[HOST_PREFIX.len()..],
         }
-        found
     }
 
-    /// The `Set-Cookie` value that issues the cookie with `value` for
-    /// `max_age_secs`, with the attributes of [`clearing`](Self::clearing).
-    /// A `value` that is not a cookie value (the cookie standard's `cookie-octet`s: no
-    /// control character, space, `"`, `,`, `;` or a backslash) would end the
-    /// header or add an attribute of its own: it issues nothing, and the
-    /// answer drops the cookie instead.
-    pub fn setting(&self, value: &str, max_age_secs: u64) -> HeaderValue {
+    /// The cookie of a request with `headers`, from every `Cookie` header it
+    /// carries: the `__Host-` cookie when there is one; else, for a request
+    /// of a listed plain-HTTP loopback origin (`origins`, [`CookieKind::of`]),
+    /// the loopback cookie; else none.
+    pub fn presented<'a>(&self, headers: &'a HeaderMap, origins: &[String]) -> Found<'a> {
+        let host = named(headers, self.name);
+        if host != Presented::None {
+            return Found {
+                cookie: host,
+                kind: CookieKind::Host,
+            };
+        }
+        let kind = CookieKind::of(origins, headers);
+        let cookie = match kind {
+            CookieKind::Host => Presented::None,
+            CookieKind::Loopback => named(headers, self.name_of(kind)),
+        };
+        Found { cookie, kind }
+    }
+
+    /// The `Set-Cookie` value that issues the cookie of `kind` with `value`
+    /// for `max_age_secs`, with the attributes of
+    /// [`clearing`](Self::clearing). A `value` that is not a cookie value
+    /// (the cookie standard's `cookie-octet`s: no control character, space,
+    /// `"`, `,`, `;` or a backslash) would end the header or add an
+    /// attribute of its own: it issues nothing, and the answer drops the
+    /// cookie instead. A cookie whose name and value outgrow
+    /// [`COOKIE_NAME_AND_VALUE_LIMIT`] would be dropped by the browser
+    /// without a word: it is refused ([`CookieTooLarge`]).
+    pub fn setting(
+        &self,
+        value: &str,
+        max_age_secs: u64,
+        kind: CookieKind,
+    ) -> Result<HeaderValue, CookieTooLarge> {
+        let name = self.name_of(kind);
+        let bytes = name.len() + value.len();
+        if bytes > COOKIE_NAME_AND_VALUE_LIMIT {
+            tracing::error!(
+                cookie = name,
+                bytes,
+                "a cookie a browser would drop is not issued"
+            );
+            return Err(CookieTooLarge { name, bytes });
+        }
         if !value.bytes().all(is_cookie_octet) {
             tracing::error!(
-                cookie = self.name,
+                cookie = name,
                 "a cookie value that is not a cookie value is not issued"
             );
-            return self.clearing();
+            return Ok(self.clearing(kind));
         }
-        self.header(value, max_age_secs)
+        Ok(self.header(value, max_age_secs, kind))
     }
 
-    /// The `Set-Cookie` value that makes the browser drop the cookie.
-    pub fn clearing(&self) -> HeaderValue {
-        self.header("", 0)
+    /// The `Set-Cookie` value that makes the browser drop the cookie of
+    /// `kind`.
+    pub fn clearing(&self, kind: CookieKind) -> HeaderValue {
+        self.header("", 0, kind)
     }
 
-    fn header(&self, value: &str, max_age_secs: u64) -> HeaderValue {
+    fn header(&self, value: &str, max_age_secs: u64, kind: CookieKind) -> HeaderValue {
+        let attributes = match kind {
+            CookieKind::Host => ATTRIBUTES,
+            CookieKind::Loopback => LOOPBACK_ATTRIBUTES,
+        };
         HeaderValue::from_str(&format!(
-            "{}={value}; Max-Age={max_age_secs}; {ATTRIBUTES}",
-            self.name
+            "{}={value}; Max-Age={max_age_secs}; {attributes}",
+            self.name_of(kind)
         ))
         .unwrap_or_else(|_| HeaderValue::from_static("invalid=; Max-Age=0"))
     }
 }
 
+/// The cookie `name` of the request, from every `Cookie` header it carries.
+fn named<'a>(headers: &'a HeaderMap, name: &str) -> Presented<'a> {
+    let mut found = Presented::None;
+    for value in headers.get_all(header::COOKIE) {
+        let Ok(text) = value.to_str() else { continue };
+        for pair in text.split(';') {
+            let Some((n, value)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            if n != name {
+                continue;
+            }
+            found = match found {
+                Presented::None => Presented::One(value),
+                _ => return Presented::Several,
+            };
+        }
+    }
+    found
+}
+
 const fn is_host_prefixed(name: &str) -> bool {
-    const PREFIX: &[u8] = b"__Host-";
+    let prefix = HOST_PREFIX.as_bytes();
     let name = name.as_bytes();
-    if name.len() <= PREFIX.len() {
+    if name.len() <= prefix.len() {
         return false;
     }
     let mut i = 0;
-    while i < PREFIX.len() {
-        if name[i] != PREFIX[i] {
+    while i < prefix.len() {
+        if name[i] != prefix[i] {
             return false;
         }
         i += 1;
@@ -232,20 +395,37 @@ impl SessionCookie {
         self.token_type
     }
 
+    /// The installation's listed origins (`BRUTOR_CORS_ORIGINS`).
+    pub fn origins(&self) -> &[String] {
+        &self.origins
+    }
+
+    /// The form a request with `headers` is answered and read with
+    /// ([`CookieKind::of`] over the listed origins).
+    pub fn kind_of(&self, headers: &HeaderMap) -> CookieKind {
+        CookieKind::of(&self.origins, headers)
+    }
+
     /// The cookie of the request ([`HostCookie::presented`]).
-    pub fn presented<'a>(&self, headers: &'a HeaderMap) -> Presented<'a> {
-        self.cookie.presented(headers)
+    pub fn presented<'a>(&self, headers: &'a HeaderMap) -> Found<'a> {
+        self.cookie.presented(headers, &self.origins)
     }
 
-    /// The `Set-Cookie` value that issues the cookie with the session token
-    /// `value` for `max_age_secs` ([`HostCookie::setting`]).
-    pub fn setting(&self, value: &str, max_age_secs: u64) -> HeaderValue {
-        self.cookie.setting(value, max_age_secs)
+    /// The `Set-Cookie` value that issues the cookie of `kind` with the
+    /// session token `value` for `max_age_secs` ([`HostCookie::setting`]).
+    pub fn setting(
+        &self,
+        value: &str,
+        max_age_secs: u64,
+        kind: CookieKind,
+    ) -> Result<HeaderValue, CookieTooLarge> {
+        self.cookie.setting(value, max_age_secs, kind)
     }
 
-    /// The `Set-Cookie` value that makes the browser drop the cookie.
-    pub fn clearing(&self) -> HeaderValue {
-        self.cookie.clearing()
+    /// The `Set-Cookie` value that makes the browser drop the cookie of
+    /// `kind`.
+    pub fn clearing(&self, kind: CookieKind) -> HeaderValue {
+        self.cookie.clearing(kind)
     }
 
     /// Whether a request of `method` with `headers`, authenticated by the
@@ -317,6 +497,11 @@ pub fn csrf_token_holds(
 mod tests {
     use super::*;
 
+    const HOST: CookieKind = CookieKind::Host;
+    const LOOPBACK: CookieKind = CookieKind::Loopback;
+    const LOCAL: &str = "http://localhost:3001";
+    const SECURE_SITE: &str = "https://portal.example";
+
     fn cookie(origins: &[&str]) -> SessionCookie {
         let origins: Vec<String> = origins.iter().map(|o| o.to_string()).collect();
         SessionCookie::new(
@@ -339,24 +524,28 @@ mod tests {
         h
     }
 
+    fn found(cookie: Presented<'_>, kind: CookieKind) -> Found<'_> {
+        Found { cookie, kind }
+    }
+
     #[test]
     fn the_cookie_is_found_once_or_refused_as_ambiguous() {
         let c = cookie(&[]);
-        assert_eq!(c.presented(&headers(&[])), Presented::None);
+        assert_eq!(c.presented(&headers(&[])), found(Presented::None, HOST));
         assert_eq!(
             c.presented(&headers(&[("cookie", "a=1; __Host-test_session=tok; b=2")])),
-            Presented::One("tok")
+            found(Presented::One("tok"), HOST)
         );
         assert_eq!(
             c.presented(&headers(&[("cookie", "__Host-test_session_x=tok")])),
-            Presented::None
+            found(Presented::None, HOST)
         );
         assert_eq!(
             c.presented(&headers(&[
                 ("cookie", "__Host-test_session=one"),
                 ("cookie", "__Host-test_session=two"),
             ])),
-            Presented::Several
+            found(Presented::Several, HOST)
         );
     }
 
@@ -417,14 +606,26 @@ mod tests {
     }
 
     #[test]
+    fn a_loopback_write_has_the_same_origin_and_csrf_rule() {
+        let c = cookie(&[LOCAL]);
+        let token = csrf_token(&c.encryption, b"test", "jti-1").unwrap();
+        let good = headers(&[("origin", LOCAL), (CSRF_HEADER, &token)]);
+        assert!(c.write_allowed(&Method::POST, &good, Some("jti-1")));
+        let no_token = headers(&[("origin", LOCAL)]);
+        assert!(!c.write_allowed(&Method::POST, &no_token, Some("jti-1")));
+        let other = headers(&[("origin", "http://localhost:9999"), (CSRF_HEADER, &token)]);
+        assert!(!c.write_allowed(&Method::POST, &other, Some("jti-1")));
+    }
+
+    #[test]
     fn the_setting_header_issues_the_cookie_with_the_clearing_attributes() {
         let c = cookie(&[]);
-        assert_eq!(c.setting("", 0), c.clearing());
+        assert_eq!(c.setting("", 0, HOST).unwrap(), c.clearing(HOST));
         assert_eq!(
-            c.setting("tok", 3600),
+            c.setting("tok", 3600, HOST).unwrap(),
             "__Host-test_session=tok; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Strict"
         );
-        let text = c.setting("tok", 1);
+        let text = c.setting("tok", 1, HOST).unwrap();
         let text = text.to_str().unwrap();
         assert!(!text.contains("Domain"), "{text}");
         assert!(!text.contains("Expires"), "{text}");
@@ -441,43 +642,82 @@ mod tests {
             "a b",
             "a,b",
         ] {
-            let v = c.setting(bad, 60);
-            let v = v.to_str().unwrap();
-            assert!(
-                v.starts_with("__Host-test_session=; Max-Age=0;"),
-                "{bad}: {v}"
+            for (kind, start) in [
+                (HOST, "__Host-test_session=; Max-Age=0;"),
+                (LOOPBACK, "test_session=; Max-Age=0;"),
+            ] {
+                let v = c.setting(bad, 60, kind).unwrap();
+                let v = v.to_str().unwrap();
+                assert!(v.starts_with(start), "{bad}: {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cookie_a_browser_would_drop_is_never_issued() {
+        // RFC 6265bis 5.6: a browser keeps a cookie whose name and value
+        // together are at most 4096 bytes, and drops a larger one silently.
+        let c = cookie(&[]);
+        for kind in [HOST, LOOPBACK] {
+            let name = c.cookie.name_of(kind);
+            let fits = "a".repeat(COOKIE_NAME_AND_VALUE_LIMIT - name.len());
+            assert!(c.setting(&fits, 60, kind).is_ok(), "{name}");
+            let over = format!("{fits}a");
+            assert_eq!(
+                c.setting(&over, 60, kind),
+                Err(CookieTooLarge {
+                    name,
+                    bytes: COOKIE_NAME_AND_VALUE_LIMIT + 1
+                })
             );
         }
+        const CHALLENGE: HostCookie = HostCookie::new("__Host-test_challenge");
+        assert!(CHALLENGE.setting(&"a".repeat(5000), 60, HOST).is_err());
     }
 
     #[test]
     fn a_host_cookie_has_the_mechanics_and_no_credential() {
         const CHALLENGE: HostCookie = HostCookie::new("__Host-test_challenge");
         assert_eq!(CHALLENGE.name(), "__Host-test_challenge");
+        assert_eq!(CHALLENGE.name_of(LOOPBACK), "test_challenge");
         assert_eq!(
-            CHALLENGE.presented(&headers(&[(
-                "cookie",
-                "__Host-test_session=s; __Host-test_challenge=c"
-            )])),
-            Presented::One("c")
+            CHALLENGE.presented(
+                &headers(&[("cookie", "__Host-test_session=s; __Host-test_challenge=c")]),
+                &[]
+            ),
+            found(Presented::One("c"), HOST)
         );
         assert_eq!(
-            CHALLENGE.presented(&headers(&[(
-                "cookie",
-                "__Host-test_challenge=1; __Host-test_challenge=2"
-            )])),
-            Presented::Several
+            CHALLENGE.presented(
+                &headers(&[("cookie", "__Host-test_challenge=1; __Host-test_challenge=2")]),
+                &[]
+            ),
+            found(Presented::Several, HOST)
         );
-        assert_eq!(CHALLENGE.presented(&headers(&[])), Presented::None);
         assert_eq!(
-            CHALLENGE.clearing(),
+            CHALLENGE.presented(&headers(&[]), &[]),
+            found(Presented::None, HOST)
+        );
+        assert_eq!(
+            CHALLENGE.clearing(HOST),
             "__Host-test_challenge=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict"
         );
         assert_eq!(
-            CHALLENGE.setting("c", 300),
+            CHALLENGE.setting("c", 300, HOST).unwrap(),
             "__Host-test_challenge=c; Max-Age=300; Path=/; Secure; HttpOnly; SameSite=Strict"
         );
-        assert_eq!(CHALLENGE.setting("", 0), CHALLENGE.clearing());
+        assert_eq!(
+            CHALLENGE.setting("", 0, HOST).unwrap(),
+            CHALLENGE.clearing(HOST)
+        );
+        assert_eq!(
+            CHALLENGE.clearing(LOOPBACK),
+            "test_challenge=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"
+        );
+        assert_eq!(
+            CHALLENGE.setting("c", 300, LOOPBACK).unwrap(),
+            "test_challenge=c; Max-Age=300; Path=/; HttpOnly; SameSite=Strict"
+        );
     }
 
     #[test]
@@ -489,24 +729,159 @@ mod tests {
             );
         }
         assert_eq!(HostCookie::new("__Host-x").name(), "__Host-x");
+        assert_eq!(HostCookie::new("__Host-x").name_of(LOOPBACK), "x");
     }
 
     #[test]
     fn a_session_cookie_is_its_host_cookie_and_a_credential() {
-        let c = cookie(&[]);
+        let c = cookie(&[LOCAL]);
         let host = HostCookie::new("__Host-test_session");
         assert_eq!(c.name(), host.name());
-        assert_eq!(c.clearing(), host.clearing());
-        assert_eq!(c.setting("t", 9), host.setting("t", 9));
-        let h = headers(&[("cookie", "__Host-test_session=tok")]);
-        assert_eq!(c.presented(&h), host.presented(&h));
+        for kind in [HOST, LOOPBACK] {
+            assert_eq!(c.clearing(kind), host.clearing(kind));
+            assert_eq!(c.setting("t", 9, kind), host.setting("t", 9, kind));
+        }
+        let origins = [LOCAL.to_string()];
+        for h in [
+            headers(&[("cookie", "__Host-test_session=tok")]),
+            headers(&[("origin", LOCAL), ("cookie", "test_session=tok")]),
+        ] {
+            assert_eq!(c.presented(&h), host.presented(&h, &origins));
+        }
     }
 
     #[test]
     fn the_clearing_header_drops_the_cookie() {
         assert_eq!(
-            cookie(&[]).clearing(),
+            cookie(&[]).clearing(HOST),
             "__Host-test_session=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict"
+        );
+        assert_eq!(
+            cookie(&[]).clearing(LOOPBACK),
+            "test_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"
+        );
+    }
+
+    // ── Plain-HTTP loopback ─────────────────────────────────────────────
+
+    #[test]
+    fn which_origins_are_plain_http_loopback() {
+        for loopback in [
+            "http://localhost",
+            "http://localhost:3001",
+            "http://LOCALHOST:3001",
+            "http://portal.localhost:3001",
+            "http://127.0.0.1:3001",
+            "http://127.0.0.2",
+            "http://127.255.255.254:80",
+            "http://[::1]:3001",
+        ] {
+            assert!(is_loopback_http(loopback), "{loopback}");
+        }
+        for not in [
+            "https://localhost",
+            "https://localhost:3001",
+            "https://127.0.0.1:3001",
+            "http://localhost.example.com",
+            "http://localhostx:3001",
+            "http://notlocalhost",
+            "http://128.0.0.1",
+            "http://10.0.0.1:3001",
+            "http://[::2]",
+            "http://portal.example",
+            "ws://localhost:3001",
+            "null",
+            "",
+            "localhost:3001",
+        ] {
+            assert!(!is_loopback_http(not), "{not}");
+        }
+    }
+
+    #[test]
+    fn the_kind_is_loopback_only_for_a_listed_plain_http_loopback_origin() {
+        let origins: Vec<String> = [LOCAL, SECURE_SITE, "http://portal.example"]
+            .iter()
+            .map(|o| o.to_string())
+            .collect();
+        assert_eq!(
+            CookieKind::of(&origins, &headers(&[("origin", LOCAL)])),
+            LOOPBACK
+        );
+        for h in [
+            headers(&[]),
+            headers(&[("origin", SECURE_SITE)]),
+            headers(&[("origin", "http://portal.example")]),
+            // Loopback, but not listed.
+            headers(&[("origin", "http://localhost:9999")]),
+            headers(&[("origin", "http://127.0.0.1:3001")]),
+        ] {
+            assert_eq!(CookieKind::of(&origins, &h), HOST, "{h:?}");
+        }
+    }
+
+    #[test]
+    fn the_loopback_cookie_is_read_from_a_listed_loopback_origin_only() {
+        let c = cookie(&[LOCAL, SECURE_SITE, "https://localhost"]);
+        let loopback = "test_session=tok";
+        assert_eq!(
+            c.presented(&headers(&[("origin", LOCAL), ("cookie", loopback)])),
+            found(Presented::One("tok"), LOOPBACK)
+        );
+        // An https origin, an unlisted origin, no Origin: the name is ignored.
+        for origin in [
+            Some(SECURE_SITE),
+            Some("https://localhost"),
+            Some("http://localhost:9999"),
+            None,
+        ] {
+            let mut pairs = vec![("cookie", loopback)];
+            if let Some(o) = origin {
+                pairs.push(("origin", o));
+            }
+            assert_eq!(
+                c.presented(&headers(&pairs)),
+                found(Presented::None, HOST),
+                "{origin:?}"
+            );
+        }
+        // Two of the loopback name are ambiguous, as two of the other.
+        assert_eq!(
+            c.presented(&headers(&[
+                ("origin", LOCAL),
+                ("cookie", "test_session=a; test_session=b")
+            ])),
+            found(Presented::Several, LOOPBACK)
+        );
+        // The `__Host-` cookie counts everywhere, and wins over the other.
+        assert_eq!(
+            c.presented(&headers(&[
+                ("origin", LOCAL),
+                ("cookie", "test_session=a; __Host-test_session=h")
+            ])),
+            found(Presented::One("h"), HOST)
+        );
+        // No cookie at all from a loopback origin: answered in its form.
+        assert_eq!(
+            c.presented(&headers(&[("origin", LOCAL)])),
+            found(Presented::None, LOOPBACK)
+        );
+    }
+
+    #[test]
+    fn a_loopback_cookie_has_no_secure_and_no_prefix() {
+        let c = cookie(&[LOCAL]);
+        let kind = c.kind_of(&headers(&[("origin", LOCAL)]));
+        assert_eq!(kind, LOOPBACK);
+        let v = c.setting("tok", 60, kind).unwrap();
+        assert_eq!(
+            v,
+            "test_session=tok; Max-Age=60; Path=/; HttpOnly; SameSite=Strict"
+        );
+        let text = v.to_str().unwrap();
+        assert!(
+            !text.contains("Secure") && !text.contains("Domain"),
+            "{text}"
         );
     }
 }

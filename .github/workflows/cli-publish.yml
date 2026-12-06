@@ -1,0 +1,537 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# The release of the Brutor CLI (cli/), on every v<version> tag of the public
+# repository (a dispatch only from such a tag: the signing identity is the
+# ref the workflow runs from):
+#
+#   0. notices: THIRD_PARTY_LICENSES is the one cargo-about writes from
+#      cli/Cargo.lock at the tag (every release file carries it).
+#   1. build (cli-build.yml): every target with --locked on its native
+#      runner, after the workspace's tests there, the Community build alone
+#      (cli/enterprise deleted): static musl binaries for Linux x64 and arm64,
+#      one universal macOS binary, Windows x64 and arm64. Platform signing
+#      (the Developer ID and notarisation; Authenticode through Azure Key
+#      Vault) runs when the release environment holds its credentials;
+#      without them the binaries are published not platform-signed, with a
+#      warning (cli-build.yml).
+#   2. assets: the archives, the deb, rpm and apk packages (nfpm), the two
+#      installers and the CycloneDX SBOM of cli/Cargo.lock at the tag, with
+#      SHA256SUMS (cli/packaging/package.py); every file signed keyless with
+#      Sigstore (cosign sign-blob, <file>.sigstore.json beside it) and its
+#      SLSA build provenance attested; each bundle verified against this
+#      workflow's identity at the tag, then the installer run on the result
+#      as a user runs it (signature, then provenance).
+#   3. publish: the files attached to the tag's release (created when the tag
+#      has none), never replacing one that is there, and the release notes'
+#      platform-signing section written: which binaries are platform-signed,
+#      and which are not.
+#   4. image: ghcr.io/brutor-ai/brutor, the verified static binaries and the
+#      archives' licence files on a distroless base, signed with its
+#      provenance and SBOM by sign-images.yml; homebrew: the formula `brutor`
+#      of the tap brutor-ai/homebrew-tap; winget: a pull request of BrutorAI.Brutor's
+#      manifests to microsoft/winget-pkgs. Each channel publishes only when
+#      the release environment holds its token, decided once (the job
+#      `channels`, package.py channel): without it the channel's job is
+#      skipped with a warning and the release notes say so; a partial set
+#      fails the release.
+#
+# cosign, syft, nfpm and wingetcreate run as their released binaries, each
+# checked against its sha256 first. The secrets sit in the protected
+# environment `release` and only the jobs that sign or push to another
+# repository enter it. Every name below is fixed here, never taken from the
+# repository a run is in: a run of any other workflow file (the private
+# repository's copy, a fork's) does nothing, since the installers trust this
+# one identity only.
+
+name: CLI publish
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  COSIGN_VERSION: "v3.1.4"
+  # sha256 of cosign-linux-amd64, from the release's cosign_checksums.txt.
+  COSIGN_SHA256: 424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa
+  SYFT_VERSION: "1.56.0"
+  # sha256 of syft_1.56.0_linux_amd64.tar.gz, from the release's checksums file.
+  SYFT_SHA256: 1c2493cfcf52d3367d6cb25780d9190c111c2219c34c820574c43e8bae15c528
+  NFPM_VERSION: "2.49.0"
+  # sha256 of nfpm_2.49.0_Linux_x86_64.tar.gz, from the release's checksums.txt.
+  NFPM_SHA256: 2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7
+  WINGETCREATE_VERSION: "1.28.1.0"
+  # sha256 of wingetcreate.exe, from the release's wingetcreate.exe.txt.
+  WINGETCREATE_SHA256: 63d980ba79e97042395bd6eb5992c2db9e01e9e7a8a22958a95c288f27310413
+  # The signing identity, https://github.com/<CLI_SIGNER>@refs/tags/v<version>:
+  # the repository and workflow packaging/install.sh and install.ps1 pin
+  # (packaging/tests/test_installers.py holds them equal).
+  CLI_REPO: brutor-ai/brutor-agent-control
+  CLI_SIGNER: brutor-ai/brutor-agent-control/.github/workflows/cli-publish.yml
+  CLI_IMAGE: ghcr.io/brutor-ai/brutor
+  HOMEBREW_TAP: brutor-ai/homebrew-tap
+
+jobs:
+  # The Sigstore certificate names the ref the workflow runs from: a run from
+  # a branch would sign as refs/heads/<branch>, and every installer would
+  # (rightly) refuse the release. Stop before any runner time is spent. Only
+  # this workflow file of the public repository (CLI_SIGNER) releases.
+  preflight:
+    if: startsWith(github.workflow_ref, 'brutor-ai/brutor-agent-control/.github/workflows/cli-publish.yml@')
+    timeout-minutes: 5
+    name: The release tag names the CLI's version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The ref is a v<version> tag, and the version is the CLI's and the repository's
+        id: version
+        run: |
+          set -euo pipefail
+          if [[ ! "$GITHUB_REF" =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?)$ ]]; then
+            echo "::error title=Release must run from its tag::$GITHUB_REF is not a v<version> tag; dispatch from the tag: gh workflow run cli-publish.yml --ref v<version>"
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          cli=$(python3 -c 'import tomllib; print(tomllib.load(open("cli/Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          root=$(tr -d '[:space:]' < VERSION)
+          if [ "$version" != "$cli" ] || [ "$version" != "$root" ]; then
+            echo "::error::the tag names $version; cli/Cargo.toml has $cli and VERSION $root"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Signing identity: https://github.com/${CLI_SIGNER}@refs/tags/v${version}"
+
+  # The third-party licences file every release file carries: the one
+  # cargo-about writes from cli/Cargo.lock at the tag, with no crate under a
+  # licence outside cli/about.toml's accepted list.
+  notices:
+    needs: preflight
+    timeout-minutes: 30
+    name: Third-party licences
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain (cli/rust-toolchain.toml) and cargo-about
+        working-directory: cli
+        run: rustup toolchain install && cargo install --locked --features cli cargo-about@0.9.3
+      - name: cli/THIRD_PARTY_LICENSES is current
+        run: cli/scripts/third-party-licenses.sh --check
+
+  # Every target built and tested (cli-build.yml), and platform-signed where
+  # the release environment holds the credentials: the Developer ID and
+  # notarisation, Authenticode. Its outputs say which.
+  build:
+    needs: preflight
+    name: Build (platform-signed when configured)
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/cli-build.yml
+    with:
+      workspace: cli
+      version: ${{ needs.preflight.outputs.version }}
+    secrets: inherit
+
+  assets:
+    needs: [preflight, notices, build]
+    timeout-minutes: 30
+    name: Package, sign, attest and verify the release files
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write        # Sigstore keyless: the job's OIDC token is the signing identity
+      attestations: write    # the SLSA build provenance
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/in
+
+      - name: Install cosign, syft and nfpm (pinned, checksums verified)
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/tools" && mkdir -p "$bin"
+          curl -fsSL -o "$bin/cosign" "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
+          echo "${COSIGN_SHA256}  $bin/cosign" | sha256sum -c -
+          chmod +x "$bin/cosign"
+          curl -fsSL -o "$RUNNER_TEMP/syft.tar.gz" "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          echo "${SYFT_SHA256}  $RUNNER_TEMP/syft.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/syft.tar.gz" -C "$bin" syft
+          curl -fsSL -o "$RUNNER_TEMP/nfpm.tar.gz" "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          echo "${NFPM_SHA256}  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$bin" nfpm
+          echo "$bin" >> "$GITHUB_PATH"
+
+      # The source view of what the binary is built from: every crate the
+      # lock pins, as release/sign/sbom.py writes the platform's SBOMs.
+      - name: The CycloneDX SBOM of cli/Cargo.lock at the tag
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cp cli/Cargo.lock "$work/Cargo.lock"
+          syft scan "dir:$work" --quiet --source-name brutor --source-version "$GITHUB_REF_NAME" \
+            -o "cyclonedx-json=$RUNNER_TEMP/brutor.cdx.json"
+          jq -e --arg v "$GITHUB_REF_NAME" '.bomFormat == "CycloneDX" and (.components | length) > 0
+            and .metadata.component.name == "brutor" and .metadata.component.version == $v' "$RUNNER_TEMP/brutor.cdx.json" >/dev/null
+
+      - name: The archives, the packages, the installers and SHA256SUMS
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" python3 cli/packaging/package.py build \
+            --version "$VERSION" --out "$RUNNER_TEMP/dist" --nfpm "$(command -v nfpm)" --sbom "$RUNNER_TEMP/brutor.cdx.json" \
+            --bin "linux-x64=$RUNNER_TEMP/in/bin-linux-x64/brutor" \
+            --bin "linux-arm64=$RUNNER_TEMP/in/bin-linux-arm64/brutor" \
+            --bin "darwin-universal=$RUNNER_TEMP/in/release-darwin-universal/brutor" \
+            --bin "windows-x64=$RUNNER_TEMP/in/release-windows/bin-windows-x64/brutor.exe" \
+            --bin "windows-arm64=$RUNNER_TEMP/in/release-windows/bin-windows-arm64/brutor.exe"
+          python3 cli/packaging/package.py check --version "$VERSION" --dir "$RUNNER_TEMP/dist"
+
+      - name: Attest the files' build provenance (SLSA)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/dist/*
+
+      - name: Sign every file (keyless)
+        run: |
+          set -euo pipefail
+          for f in "$RUNNER_TEMP"/dist/*; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+          done
+
+      # The identity is this workflow at the tag (CLI_SIGNER): a bundle made by
+      # any other workflow, repository or ref does not verify. The installers
+      # check the same identity.
+      - name: Verify every bundle against this workflow's identity
+        env:
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          identity="https://github.com/${CLI_SIGNER}@refs/tags/v${VERSION}"
+          if [ "https://github.com/${WORKFLOW_REF}" != "$identity" ]; then
+            echo "::error::this run is $WORKFLOW_REF; the installers trust $identity only"
+            exit 1
+          fi
+          for f in "$RUNNER_TEMP"/dist/*; do
+            case "$f" in *.sigstore.json) continue ;; esac
+            cosign verify-blob --bundle "$f.sigstore.json" --certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$f"
+          done
+          python3 cli/packaging/package.py check --version "$VERSION" --dir "$RUNNER_TEMP/dist" --signed
+
+      # The installer, run on the release as a user runs it: Sigstore against
+      # the identity it pins, then the provenance through gh.
+      - name: Install from the release with the installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/dist/install.sh" --dir "$RUNNER_TEMP/installed"
+          test "$("$RUNNER_TEMP/installed/brutor" --version)" = "brutor $VERSION"
+          rm -rf "$RUNNER_TEMP/installed"
+          "$RUNNER_TEMP/dist/install.sh" --verify provenance --dir "$RUNNER_TEMP/installed"
+          test "$("$RUNNER_TEMP/installed/brutor" --version)" = "brutor $VERSION"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-release
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  # Which package channels this release publishes to, decided once per
+  # channel from the credentials the release environment holds (never their
+  # values): all of a channel's, it publishes; none, its job is skipped with
+  # a warning; some, the release fails.
+  channels:
+    needs: preflight
+    timeout-minutes: 5
+    name: The package channels, from the credentials the release environment holds
+    runs-on: ubuntu-24.04
+    environment:
+      name: release
+    outputs:
+      homebrew: ${{ steps.homebrew.outputs.publish }}
+      winget: ${{ steps.winget.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: cli/packaging
+      - name: Homebrew
+        id: homebrew
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: python3 cli/packaging/package.py channel homebrew
+      - name: winget
+        id: winget
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: python3 cli/packaging/package.py channel winget
+
+  # Attaching needs `contents: write`, and only this job has it: the jobs that
+  # hold the OIDC token cannot write to the repository.
+  publish:
+    needs: [preflight, build, assets, channels]
+    timeout-minutes: 15
+    name: Attach the files to the tag's release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      MACOS_SIGNING: ${{ needs.build.outputs.macos_signing }}
+      WINDOWS_SIGNING: ${{ needs.build.outputs.windows_signing }}
+      HOMEBREW_PUBLISH: ${{ needs.channels.outputs.homebrew }}
+      WINGET_PUBLISH: ${{ needs.channels.outputs.winget }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cli-release
+          path: ${{ runner.temp }}/dist
+
+      - name: Install cosign (pinned, checksum verified)
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/tools" && mkdir -p "$bin"
+          curl -fsSL -o "$bin/cosign" "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
+          echo "${COSIGN_SHA256}  $bin/cosign" | sha256sum -c -
+          chmod +x "$bin/cosign"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      # A release file is never replaced: a formula, a manifest or a user's
+      # pinned checksum names its bytes. A repair run attaches only what is missing.
+      - name: Verify every bundle again, then attach the files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          identity="https://github.com/${CLI_SIGNER}@refs/tags/v${VERSION}"
+          python3 cli/packaging/package.py check --version "$VERSION" --dir "$RUNNER_TEMP/dist" --signed
+          for f in "$RUNNER_TEMP"/dist/*; do
+            case "$f" in *.sigstore.json) continue ;; esac
+            cosign verify-blob --bundle "$f.sigstore.json" --certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$f"
+          done
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes ""
+          fi
+          there="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')"
+          upload=()
+          for f in "$RUNNER_TEMP"/dist/*; do
+            grep -qxF "$(basename "$f")" <<<"$there" || upload+=("$f")
+          done
+          if [ "${#upload[@]}" -gt 0 ]; then
+            gh release upload "$GITHUB_REF_NAME" "${upload[@]}"
+          fi
+
+      # What the build and the channels decided, said where a user reads the
+      # release: which binaries are platform-signed, which channels publish (the section is
+      # replaced on a repair run, and the release tooling keeps it).
+      - name: The release notes say how the binaries are platform-signed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view "$GITHUB_REF_NAME" --json body --jq .body > "$RUNNER_TEMP/notes.md"
+          python3 cli/packaging/package.py signing-note --macos "$MACOS_SIGNING" --windows "$WINDOWS_SIGNING" \
+            --homebrew "$HOMEBREW_PUBLISH" --winget "$WINGET_PUBLISH" --body "$RUNNER_TEMP/notes.md" --out "$RUNNER_TEMP/notes-signing.md"
+          gh release edit "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes-signing.md"
+
+  image:
+    needs: [preflight, publish]
+    timeout-minutes: 20
+    name: The CLI image (linux/amd64, linux/arm64)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      images: ${{ steps.push.outputs.images }}
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cli-release
+          path: ${{ runner.temp }}/dist
+
+      - name: Install cosign (pinned, checksum verified)
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/tools" && mkdir -p "$bin"
+          curl -fsSL -o "$bin/cosign" "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
+          echo "${COSIGN_SHA256}  $bin/cosign" | sha256sum -c -
+          chmod +x "$bin/cosign"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      # The binaries and the licence files the image ships are the signed
+      # archives' own: both archives carry the same licence files.
+      - name: The build context, from the verified Linux archives
+        run: |
+          set -euo pipefail
+          identity="https://github.com/${CLI_SIGNER}@refs/tags/v${VERSION}"
+          ctx="$RUNNER_TEMP/ctx" && mkdir -p "$ctx"
+          for pair in x64:amd64 arm64:arm64; do
+            slot="${pair%%:*}" arch="${pair##*:}" top="brutor-${VERSION}-linux-${slot}"
+            a="$RUNNER_TEMP/dist/${top}.tar.gz"
+            cosign verify-blob --bundle "$a.sigstore.json" --certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$a"
+            mkdir -p "$ctx/linux-$arch" "$RUNNER_TEMP/licences-$arch"
+            tar -xzf "$a" -C "$ctx/linux-$arch" --strip-components=1 "$top/brutor"
+            tar -xzf "$a" -C "$RUNNER_TEMP/licences-$arch" --strip-components=1 "$top/LICENSE" "$top/NOTICE" "$top/THIRD_PARTY_LICENSES"
+          done
+          diff -r "$RUNNER_TEMP/licences-amd64" "$RUNNER_TEMP/licences-arm64"
+          cp "$RUNNER_TEMP/licences-amd64"/* "$ctx/"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # No RUN instruction: both platforms are built without emulation.
+      - name: Build and push the image
+        id: push
+        run: |
+          set -euo pipefail
+          image="$CLI_IMAGE"
+          tags=(-t "$image:$VERSION")
+          [[ "$VERSION" == *-* ]] || tags+=(-t "$image:latest")
+          docker buildx build --platform linux/amd64,linux/arm64 -f cli/packaging/Dockerfile \
+            --build-arg "VERSION=$VERSION" --build-arg "REVISION=$GITHUB_SHA" "${tags[@]}" --push "$RUNNER_TEMP/ctx"
+          echo "images=$(jq -nc --arg i "$image:$VERSION" '[$i]')" >> "$GITHUB_OUTPUT"
+
+  # The image by digest: a keyless Sigstore signature, its SLSA build
+  # provenance and its CycloneDX SBOM, attested to the registry and verified;
+  # the SBOM attached to the release.
+  image-sign:
+    needs: [preflight, image]
+    name: Sign and attest the CLI image
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/sign-images.yml
+    with:
+      images: ${{ needs.image.outputs.images }}
+      release: ${{ github.ref_name }}
+
+  # Skipped (not failed) when the release environment has no HOMEBREW_TAP_TOKEN.
+  homebrew:
+    needs: [preflight, publish, channels]
+    if: needs.channels.outputs.homebrew == 'true'
+    timeout-minutes: 15
+    name: The Homebrew formula (tap)
+    runs-on: ubuntu-24.04
+    environment:
+      name: release
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cli-release
+          path: ${{ runner.temp }}/dist
+
+      - name: Write the formula from the release's checksums
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP/dist" && sha256sum -c SHA256SUMS)
+          python3 cli/packaging/package.py homebrew --version "$VERSION" --sums "$RUNNER_TEMP/dist/SHA256SUMS" \
+            --repo "$CLI_REPO" --out "$RUNNER_TEMP/brutor.rb"
+          ruby -c "$RUNNER_TEMP/brutor.rb"
+
+      # A fine-grained token with contents: write on the tap and nothing else.
+      - name: Commit the formula to the tap
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh repo clone "$HOMEBREW_TAP" "$RUNNER_TEMP/tap" -- --depth 1
+          gh auth setup-git
+          mkdir -p "$RUNNER_TEMP/tap/Formula"
+          cp "$RUNNER_TEMP/brutor.rb" "$RUNNER_TEMP/tap/Formula/brutor.rb"
+          cd "$RUNNER_TEMP/tap"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/brutor.rb
+          if git diff --cached --quiet; then echo "the tap already has brutor $VERSION"; exit 0; fi
+          git commit -m "brutor $VERSION"
+          git push origin HEAD
+
+  # Skipped (not failed) when the release environment has no WINGET_TOKEN.
+  winget:
+    needs: [preflight, publish, channels]
+    if: needs.channels.outputs.winget == 'true'
+    timeout-minutes: 20
+    name: The winget manifests (pull request to winget-pkgs)
+    runs-on: windows-2025
+    environment:
+      name: release
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cli-release
+          path: ${{ runner.temp }}/dist
+
+      - name: Write the manifests from the release's checksums
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP/dist" && sha256sum -c SHA256SUMS)
+          python cli/packaging/package.py winget --version "$VERSION" --sums "$RUNNER_TEMP/dist/SHA256SUMS" \
+            --repo "$CLI_REPO" --date "$(date -u +%Y-%m-%d)" --out "$RUNNER_TEMP/winget"
+
+      # A classic token with public_repo of the account that forks winget-pkgs.
+      - name: Submit the manifests (wingetcreate, pinned, checksum verified)
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/wingetcreate.exe" "https://github.com/microsoft/winget-create/releases/download/v${WINGETCREATE_VERSION}/wingetcreate.exe"
+          echo "${WINGETCREATE_SHA256}  $RUNNER_TEMP/wingetcreate.exe" | sha256sum -c -
+          "$RUNNER_TEMP/wingetcreate.exe" submit --token "$WINGET_TOKEN" \
+            --prtitle "New version: BrutorAI.Brutor version $VERSION" "$RUNNER_TEMP/winget"

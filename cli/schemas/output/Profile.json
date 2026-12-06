@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Profile",
+  "description": "One profile.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "Profile"
+    },
+    "name": {
+      "type": "string",
+      "description": "Its name."
+    },
+    "current": {
+      "type": "boolean",
+      "description": "The one used when none is named."
+    },
+    "saved": {
+      "type": "boolean",
+      "description": "Whether the profiles file has it yet."
+    },
+    "control_plane": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The control plane."
+    },
+    "gateway": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The gateway."
+    },
+    "tenant": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The tenant."
+    },
+    "read_only": {
+      "type": "boolean",
+      "description": "Read-only."
+    },
+    "ca_file": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Extra CA certificates."
+    },
+    "credential_storage": {
+      "type": "string",
+      "description": "`keychain` or `file`."
+    },
+    "services": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/ServiceUrl"
+      },
+      "description": "The service URLs, by name, with the variable that overrides each."
+    },
+    "config_providers": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The configuration providers registered with it (`brutor-<name>`)."
+    },
+    "kept_in": {
+      "$ref": "#/$defs/CredentialPlaces",
+      "description": "Where its credentials are kept (never the credentials)."
+    },
+    "config_file": {
+      "type": "string",
+      "description": "The profiles file."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "name",
+    "current",
+    "saved",
+    "read_only",
+    "credential_storage",
+    "services",
+    "config_providers",
+    "kept_in",
+    "config_file"
+  ],
+  "$defs": {
+    "ServiceUrl": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "The URL."
+        },
+        "variable": {
+          "type": "string",
+          "description": "The variable that overrides it and that an external subcommand receives."
+        }
+      },
+      "required": [
+        "url",
+        "variable"
+      ],
+      "description": "A service URL of a profile."
+    },
+    "CredentialPlaces": {
+      "type": "object",
+      "properties": {
+        "admin": {
+          "type": "string",
+          "description": "The admin credential: `keychain`, `file`, `none`, or why it cannot be told."
+        },
+        "runtime": {
+          "type": "string",
+          "description": "The runtime key, the same way."
+        }
+      },
+      "required": [
+        "admin",
+        "runtime"
+      ],
+      "description": "Where each of a profile's credentials is."
+    }
+  }
+}

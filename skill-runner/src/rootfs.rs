@@ -1,11 +1,11 @@
 // Copyright 2026 Brutor AI Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The gvisor backend's filesystem confinement: a root of the sandbox's own.
+//! The sandbox's private root: the file-system confinement of both backends.
 //!
-//! gVisor implements no Landlock, so the native backend's file rules cannot
-//! be applied there. `init` (in its new user and mount namespaces, where it
-//! holds every capability over them and nothing outside) builds instead:
+//! `init` (in its new user and mount namespaces, where it holds every
+//! capability over them and nothing outside) builds, for every run, wherever
+//! the container lets it make mounts in its own namespaces:
 //!
 //! * an empty, memory-backed root;
 //! * the interpreter and library paths (`READ_EXEC_PATHS` that exist), bound
@@ -18,6 +18,16 @@
 //! * the script's data directory, TMPDIR and HOME bound read-write,
 //!   `nosuid`, `nodev`, `noexec`, at their own paths;
 //! * then the root itself read-only.
+//!
+//! On the `native` backend Landlock, where the kernel has it, is a second
+//! layer over the same paths (`confine.rs`), and holds the file system alone
+//! (from ABI 3) where the container refuses the mounts: a seccomp profile
+//! without `mount`, `umount2` and `pivot_root`, or AppArmor's or SELinux's
+//! container policy. gVisor implements no Landlock: there the root is
+//! required.
+//! The script's seccomp filter refuses `mount`, `umount2`, `pivot_root`,
+//! `chroot`, `setns` and new namespaces, so the root it starts in is the
+//! root it ends in.
 //!
 //! Nothing else of the runner's filesystem exists in it: not the other
 //! sessions' workspaces, not the runner's binary, not /proc, not /tmp. The
@@ -247,21 +257,35 @@ fn bind(path: &Path, how: Bind) -> Result<(), String> {
     }
 }
 
+/// Why the private root was not built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootFailure {
+    /// The container refused the first mount, before anything the process
+    /// sees changed: the run may go on under Landlock alone.
+    Refused(String),
+    /// A later step failed, with the process's view part made: nothing runs.
+    Broken(String),
+}
+
 /// Give the calling process (init, in its new user and mount namespaces) a
 /// root that holds only what `spec` names. Its working directory is the
 /// run's code afterwards.
-pub fn isolate(spec: &InitSpec) -> Result<(), String> {
+pub fn isolate(spec: &InitSpec) -> Result<(), RootFailure> {
+    check_layout(spec).map_err(RootFailure::Broken)?;
     // Nothing done here propagates back to the runner's mount namespace.
+    // Refused here (a seccomp profile, AppArmor, SELinux), nothing changed.
     mount(
         None,
         Path::new("/"),
         None,
         libc::MS_REC | libc::MS_PRIVATE,
         None,
-    )?;
+    )
+    .map_err(RootFailure::Refused)?;
     // A tmpfs over the workspace (it exists, it is ours): it becomes the
     // root, the old root is /oldroot, and the workspace's own content is
-    // reachable again as /oldroot/<workspace>.
+    // reachable again as /oldroot/<workspace>. Refused here, still nothing
+    // the process sees has changed.
     let base = &spec.workspace;
     mount(
         Some(Path::new("tmpfs")),
@@ -269,7 +293,14 @@ pub fn isolate(spec: &InitSpec) -> Result<(), String> {
         Some("tmpfs"),
         libc::MS_NOSUID | libc::MS_NODEV,
         Some("mode=0755"),
-    )?;
+    )
+    .map_err(RootFailure::Refused)?;
+    build(spec).map_err(RootFailure::Broken)
+}
+
+/// The rest of [`isolate`], from the tmpfs over the workspace on.
+fn build(spec: &InitSpec) -> Result<(), String> {
+    let base = &spec.workspace;
     chdir(base)?;
     for d in ["newroot", "oldroot"] {
         std::fs::create_dir(d).map_err(|e| format!("{d}: {e}"))?;
@@ -312,6 +343,34 @@ pub fn isolate(spec: &InitSpec) -> Result<(), String> {
     chdir(&spec.code)
 }
 
+/// The run's folders are bound in order, so none may lie inside another: a
+/// writable folder bound over the code's parent would hide its read-only
+/// bind, and the code bound inside a writable folder would make a read-only
+/// window in it. (The runner makes them side by side; this refuses any
+/// other layout before a mount is made.)
+fn check_layout(spec: &InitSpec) -> Result<(), String> {
+    let own: Vec<&Path> = std::iter::once(spec.code.as_path())
+        .chain(std::iter::once(spec.workspace.as_path()))
+        .chain(spec.scratch.iter().map(PathBuf::as_path))
+        .chain(spec.home.iter().map(PathBuf::as_path))
+        .collect();
+    for (i, a) in own.iter().enumerate() {
+        for b in own.iter().skip(i + 1) {
+            if a.starts_with(b) || b.starts_with(a) {
+                return Err(format!(
+                    "the run's folders {} and {} overlap",
+                    a.display(),
+                    b.display()
+                ));
+            }
+        }
+        if spec.read_exec.iter().any(|r| a.starts_with(r)) {
+            return Err(format!("{} lies in a read-only system path", a.display()));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +381,74 @@ mod tests {
         assert_eq!(unescape_mountinfo("/a\\040b"), "/a b");
         assert_eq!(unescape_mountinfo("/a\\134b"), "/a\\b");
         assert_eq!(unescape_mountinfo("/end\\04"), "/end\\04");
+    }
+
+    fn spec(code: &str, workspace: &str, scratch: &str, home: &str) -> InitSpec {
+        InitSpec {
+            code: code.into(),
+            workspace: workspace.into(),
+            scratch: Some(scratch.into()),
+            home: Some(home.into()),
+            uid: 10001,
+            gid: 10001,
+            read_exec: vec!["/usr".into(), "/etc".into()],
+            devices: vec!["/dev/null".into()],
+            backend: crate::sandbox::Backend::Native,
+            mode: crate::sandbox::Mode::ProcessProbe,
+            limits: crate::sandbox::ScriptLimits::DEFAULT,
+        }
+    }
+
+    #[test]
+    fn the_runs_folders_must_lie_side_by_side_outside_the_system_paths() {
+        let ok = spec(
+            "/tmp/w/.run/a/code",
+            "/tmp/w/.run/a/data",
+            "/tmp/w/.tmp/b",
+            "/tmp/w/.tmp/c",
+        );
+        assert_eq!(check_layout(&ok), Ok(()));
+        for (bad, why) in [
+            (
+                spec(
+                    "/tmp/w/.run/a/data/code",
+                    "/tmp/w/.run/a/data",
+                    "/tmp/w/.tmp/b",
+                    "/tmp/w/.tmp/c",
+                ),
+                "overlap",
+            ),
+            (
+                spec(
+                    "/tmp/w/.run/a/code",
+                    "/tmp/w/.run/a",
+                    "/tmp/w/.tmp/b",
+                    "/tmp/w/.tmp/c",
+                ),
+                "overlap",
+            ),
+            (
+                spec(
+                    "/tmp/w/.run/a/code",
+                    "/tmp/w/.run/a/data",
+                    "/tmp/w/.tmp/b",
+                    "/tmp/w/.tmp/b",
+                ),
+                "overlap",
+            ),
+            (
+                spec(
+                    "/usr/lib/x",
+                    "/tmp/w/.run/a/data",
+                    "/tmp/w/.tmp/b",
+                    "/tmp/w/.tmp/c",
+                ),
+                "read-only system path",
+            ),
+        ] {
+            let e = check_layout(&bad).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@
     GET   /v1/admin/ai-systems/{id}/baselines   — what normal looks like
     GET   /v1/admin/ai-systems/{id}/drift       — detected changes
     GET   /v1/admin/drift                       — tenant-wide feed
+    GET   /v1/admin/drift/{id}                  — one finding
     GET   /v1/admin/ai-systems/{id}/baseline-epochs — baseline epochs
     POST  /v1/admin/drift/{id}/ack
     POST  /v1/admin/drift/{id}/resolve          — kind + note REQUIRED
@@ -36,8 +37,10 @@ from typing import List, Optional, Union
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import ConfigDict, Field
 from app.core.model_base import BrutorModel
-from sqlalchemy import case, func
+from sqlalchemy import and_, case, func
 from sqlalchemy.orm import Session
+
+from app.api.v1.pagination import OffsetPage, offset_pagination
 
 from app.core.admin_user.dependencies import get_current_admin, require_permission
 from app.core.admin_user.permissions import Permission
@@ -165,18 +168,15 @@ class DriftResolutionResponse(DriftEventResponse):
     seal: SealStatus
 
 
-class DriftListResponse(BrutorModel):
-    """Drift findings; the counts are over every finding matching."""
-
+class DriftListResponse(OffsetPage):
     events: List[DriftEventResponse]
-    total: int = Field(description="Every finding the filters match, not only this page's.")
-    limit: Optional[int] = Field(None, description="The page size; absent when the answer is every finding.")
-    offset: int = 0
-    open_count: int = 0
+    open_count: int = Field(
+        0, description="Open findings (active or acknowledged) among every match, over all pages"
+    )
     unexplained_count: int = Field(
         0,
         description=(
-            "Open findings the cause ladder could not explain. A high "
+            "Open findings among every match, over all pages, that the cause ladder could not explain. A high "
             "proportion here is a signal about the *detector*, not the "
             "systems — it means alerts are arriving without the context "
             "that makes them actionable."
@@ -312,24 +312,26 @@ def create_ai_system_drift_router(logger: BrutorLogger) -> APIRouter:
                 detail=f"drift_class must be one of {sorted(DRIFT_CLASSES)}",
             )
 
-    def _list_response(q, limit: Optional[int] = None, offset: int = 0) -> DriftListResponse:
-        """The findings `q` matches (one page of them when `limit` is given),
-        and the counts of every finding it matches."""
+    def _list_response(query, limit: int, offset: int) -> DriftListResponse:
+        """One page of the matching findings, newest first (the id breaks a
+        tie of detection times, so pages never overlap), with the counts over
+        every match."""
         is_open = AISystemDriftEvent.status.in_((DRIFT_ACTIVE, DRIFT_ACKNOWLEDGED))
         total, open_count, unexplained = (
-            q.order_by(None)
+            query.order_by(None)
             .with_entities(
                 func.count(AISystemDriftEvent.id),
-                func.count(case((is_open, 1))),
-                func.count(case((is_open & (AISystemDriftEvent.attributed_cause == CAUSE_UNEXPLAINED), 1))),
+                func.coalesce(func.sum(case((is_open, 1), else_=0)), 0),
+                func.coalesce(
+                    func.sum(case((and_(is_open, AISystemDriftEvent.attributed_cause == CAUSE_UNEXPLAINED), 1), else_=0)),
+                    0,
+                ),
             )
             .one()
         )
-        page = q.order_by(AISystemDriftEvent.detected_at.desc(), AISystemDriftEvent.id)
-        if limit is not None:
-            page = page.offset(offset).limit(limit)
+        rows = query.order_by(AISystemDriftEvent.detected_at.desc(), AISystemDriftEvent.id.desc()).offset(offset).limit(limit).all()
         return DriftListResponse(
-            events=[DriftEventResponse(**e.to_dict()) for e in page.all()],
+            events=[DriftEventResponse(**e.to_dict()) for e in rows],
             total=int(total),
             limit=limit,
             offset=offset,
@@ -340,6 +342,7 @@ def create_ai_system_drift_router(logger: BrutorLogger) -> APIRouter:
     @router.get(
         "/admin/ai-systems/{ai_system_id}/drift",
         response_model=DriftListResponse,
+        openapi_extra=offset_pagination(items="events", limit_max=500),
         summary="Drift findings for one AI System",
     )
     def list_system_drift(
@@ -348,6 +351,8 @@ def create_ai_system_drift_router(logger: BrutorLogger) -> APIRouter:
         status: Optional[str] = Query(None),
         drift_class: Optional[str] = Query(None),
         period_hours: int = Query(720, ge=0, le=8760),
+        limit: int = Query(500, ge=1, le=500),
+        offset: int = Query(0, ge=0),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         _perm=Depends(require_permission(Permission.RESOURCE_GROUP_READ)),
@@ -355,11 +360,14 @@ def create_ai_system_drift_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         _validate_filters(status, drift_class)
-        return _list_response(_query(db, resolved, ai_system_id, status, drift_class, period_hours))
+        return _list_response(
+            _query(db, resolved, ai_system_id, status, drift_class, period_hours), limit, offset
+        )
 
     @router.get(
         "/admin/drift",
         response_model=DriftListResponse,
+        openapi_extra=offset_pagination(items="events", limit_max=500),
         summary="Tenant-wide drift feed",
     )
     def list_drift(
@@ -442,6 +450,22 @@ def create_ai_system_drift_router(logger: BrutorLogger) -> APIRouter:
             ),
             seal=seal_status(outcome.seal),
         )
+
+    @router.get(
+        "/admin/drift/{event_id}",
+        response_model=DriftEventResponse,
+        summary="One drift finding, whatever its status or age",
+    )
+    def get_drift_event(
+        event_id: str,
+        tenant_id: Optional[str] = Query(None),
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        _perm=Depends(require_permission(Permission.RESOURCE_GROUP_READ)),
+    ) -> DriftEventResponse:
+        admin, admin_type = admin_and_type
+        resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
+        return DriftEventResponse(**_load(db, resolved, event_id).to_dict())
 
     @router.post(
         "/admin/drift/{event_id}/ack",

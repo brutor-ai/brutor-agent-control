@@ -35,7 +35,7 @@ use brutor_cose::sign1::CoseSign1;
 use brutor_ctlog::TreeHead;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub const BUNDLE_KIND: &str = "ai.brutor/evidence-bundle";
 pub const BUNDLE_VERSION: i64 = 1;
@@ -273,6 +273,13 @@ pub struct VerifyOptions {
     /// so with a `kid_not_pinned` warning (an offline self-consistency
     /// check, not an attribution).
     pub trusted_kids: Option<HashSet<String>>,
+    /// The retired keys' windows: lowercase-hex kid -> the instant from
+    /// which it signs nothing (`valid_until`). A record dated, or a tree
+    /// head issued, at or after it is refused (`signed_after_key_retired`):
+    /// a retired key is trusted for what it signed while it signed, never
+    /// for a signature a holder of it makes later. A kid not listed has no
+    /// upper bound.
+    pub key_valid_until: BTreeMap<String, brutor_time::UtcDateTime>,
     /// The digest the producer sealed (from its `ai.brutor.bundle`
     /// record); a mismatch is an error.
     pub expected_digest: Option<String>,
@@ -319,6 +326,39 @@ fn check_trusted(kid: &[u8], opts: &VerifyOptions) -> Result<(), &'static str> {
         && !trusted.contains(&hex::encode(kid))
     {
         return Err("untrusted_kid");
+    }
+    Ok(())
+}
+
+/// Whether what `kid` signed, dated `dated`, is inside the key's window.
+/// `Err((code, detail))` when it is not, or when the date cannot be read
+/// for a key that has a window.
+fn check_window(
+    kid: &[u8],
+    dated: Option<&str>,
+    opts: &VerifyOptions,
+) -> Result<(), (&'static str, String)> {
+    let kid = hex::encode(kid);
+    let Some(until) = opts.key_valid_until.get(&kid) else {
+        return Ok(());
+    };
+    let Some(at) = dated.and_then(|d| brutor_time::UtcDateTime::parse_rfc3339(d).ok()) else {
+        return Err((
+            "signing_time_unreadable",
+            format!(
+                "signed under retired kid {kid}, with no readable date to compare to its retirement"
+            ),
+        ));
+    };
+    if at >= *until {
+        return Err((
+            "signed_after_key_retired",
+            format!(
+                "dated {} under kid {kid}, which signs nothing from {}",
+                at.to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true),
+                until.to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true)
+            ),
+        ));
     }
     Ok(())
 }
@@ -492,6 +532,10 @@ pub fn verify(bundle: &Value, opts: &VerifyOptions) -> BundleVerification {
         };
         match TreeHead::verify(&raw, &key) {
             Ok((head, signed)) => {
+                if let Err((code, detail)) = check_window(&key.kid(), Some(&head.issued_at), opts) {
+                    cx.push(code, Severity::Error, format!("head {i}: {detail}"));
+                    continue;
+                }
                 if head.log_id != log_id {
                     cx.push(
                         "head_log_mismatch",
@@ -610,7 +654,20 @@ pub fn verify(bundle: &Value, opts: &VerifyOptions) -> BundleVerification {
             }
         };
         let key = match parse_statement(&raw) {
-            Ok((info, _)) => check_trusted(&info.kid, opts).map(|()| info.key),
+            Ok((info, _)) => match check_trusted(&info.kid, opts) {
+                Err(code) => Err(code),
+                Ok(()) => match check_window(
+                    &info.kid,
+                    r.record.get("timestamp").and_then(Value::as_str),
+                    opts,
+                ) {
+                    Ok(()) => Ok(info.key),
+                    Err((code, detail)) => {
+                        cx.push_rec(code, Severity::Error, &rid, detail);
+                        continue;
+                    }
+                },
+            },
             Err(e) => {
                 cx.push_rec(
                     "record_statement_invalid",
@@ -1038,8 +1095,65 @@ mod tests {
     fn trusted(f: &Fixture) -> VerifyOptions {
         VerifyOptions {
             trusted_kids: Some([f.key.public_key().kid_hex()].into_iter().collect()),
-            expected_digest: None,
+            ..VerifyOptions::default()
         }
+    }
+
+    fn retired_until(f: &Fixture, until: &str) -> VerifyOptions {
+        let mut o = trusted(f);
+        o.key_valid_until.insert(
+            f.key.public_key().kid_hex(),
+            brutor_time::UtcDateTime::parse_rfc3339(until).unwrap(),
+        );
+        o
+    }
+
+    #[test]
+    fn a_retired_key_verifies_what_it_signed_before_it_retired() {
+        let f = fixture();
+        let (bundle, _) = build(f.input.clone()).unwrap();
+        let v = verify(&bundle, &retired_until(&f, "2026-09-19T11:00:00Z"));
+        assert!(v.ok, "{:?}", v.findings);
+        assert_eq!(v.records_verified, f.records.len());
+    }
+
+    #[test]
+    fn a_signature_dated_after_the_key_retired_is_refused() {
+        let f = fixture();
+        let (bundle, _) = build(f.input.clone()).unwrap();
+        // The second head (10:15) is issued after; the records (10:00) before.
+        let v = verify(&bundle, &retired_until(&f, "2026-09-19T10:10:00Z"));
+        assert!(!v.ok);
+        assert!(
+            codes(&v).contains(&"signed_after_key_retired"),
+            "{:?}",
+            v.findings
+        );
+        assert_eq!(v.heads_verified, 1);
+        // Retired before every record: none of them counts.
+        let v = verify(&bundle, &retired_until(&f, "2026-09-19T10:00:00Z"));
+        assert_eq!(v.records_verified, 0);
+        let refused = v
+            .findings
+            .iter()
+            .filter(|x| x.code == "signed_after_key_retired" && x.record_id.is_some())
+            .count();
+        assert_eq!(refused, f.records.len());
+        // The instant itself is outside: valid_until is exclusive.
+        let v = verify(&bundle, &retired_until(&f, "2026-09-19T10:15:00.000Z"));
+        assert!(codes(&v).contains(&"signed_after_key_retired"));
+    }
+
+    #[test]
+    fn a_window_on_another_key_does_not_touch_this_one() {
+        let f = fixture();
+        let (bundle, _) = build(f.input.clone()).unwrap();
+        let mut o = trusted(&f);
+        o.key_valid_until.insert(
+            "00".repeat(32),
+            brutor_time::UtcDateTime::parse_rfc3339("2000-01-01T00:00:00Z").unwrap(),
+        );
+        assert!(verify(&bundle, &o).ok);
     }
 
     fn codes(v: &BundleVerification) -> Vec<&'static str> {
@@ -1090,7 +1204,7 @@ mod tests {
         // An unrelated trust set rejects every statement.
         let other = VerifyOptions {
             trusted_kids: Some(["00".repeat(32)].into_iter().collect()),
-            expected_digest: None,
+            ..VerifyOptions::default()
         };
         let v = verify(&bundle, &other);
         assert!(!v.ok);
@@ -1183,7 +1297,7 @@ mod tests {
                     .into_iter()
                     .collect(),
             ),
-            expected_digest: None,
+            ..VerifyOptions::default()
         };
         let v = verify(&bundle, &other);
         assert!(!v.ok);

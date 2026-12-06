@@ -35,6 +35,9 @@ import {
 } from 'lucide-react';
 
 import { useGateway } from '../../../hooks/useGateway';
+import { useConfigOwnership } from '../../../hooks/useConfigOwnership';
+import { ManagedAsCodeBadge } from '../../common/ManagedAsCode';
+import { useManagedEditGuard } from '../../../hooks/useManagedEditGuard';
 import { useLlmProviders } from '../../../hooks/useLlmProviders';
 import type { LlmProviderResponse } from '../../../lib/llmProviderTypes';
 import ProviderIcon from '../config/ProviderIcon';
@@ -65,6 +68,8 @@ const AUTH_LABEL: Record<string, string> = {
 
 const ProvidersTab: React.FC = () => {
     const { gatewayClient } = useGateway();
+    const ownership = useConfigOwnership('Provider', gatewayClient);
+    const managed = useManagedEditGuard();
     const {
         providers,
         loading,
@@ -180,8 +185,9 @@ const ProvidersTab: React.FC = () => {
                 <ProviderModelsView
                     provider={drilldown}
                     onBack={() => setDrilldown(null)}
-                    onEditProvider={p => setEditing(p)}
+                    onEditProvider={p => managed.guard(ownership.ownerOf(p.id), 'edit', () => setEditing(p))}
                 />
+                {managed.dialog}
                 {(creating || editing) && (
                     <LLProviderForm
                         provider={editing}
@@ -283,6 +289,7 @@ const ProvidersTab: React.FC = () => {
                                                     <span className="font-medium text-default">
                                                         {p.display_name}
                                                     </span>
+                                                    <ManagedAsCodeBadge owner={ownership.ownerOf(p.id)} />
                                                     {p.is_system && (
                                                         <span
                                                             title="System provider — cannot be deleted, but can be edited or disabled."
@@ -341,14 +348,14 @@ const ProvidersTab: React.FC = () => {
                                             >
                                                 <div className="flex items-center justify-end gap-1">
                                                     <button
-                                                        onClick={() => setEditing(p)}
+                                                        onClick={() => managed.guard(ownership.ownerOf(p.id), 'edit', () => setEditing(p))}
                                                         className="p-1.5 text-secondary hover:text-default hover:bg-surface-raised rounded transition-colors"
                                                         title="Edit"
                                                     >
                                                         <Edit className="w-4 h-4" />
                                                     </button>
                                                     <button
-                                                        onClick={() => void handleToggleEnabled(p)}
+                                                        onClick={() => managed.guard(ownership.ownerOf(p.id), 'edit', () => void handleToggleEnabled(p))}
                                                         disabled={togglingId === p.id}
                                                         className="p-1.5 text-secondary hover:text-default hover:bg-surface-raised rounded transition-colors disabled:opacity-50"
                                                         title={p.enabled ? 'Disable' : 'Enable'}
@@ -358,10 +365,10 @@ const ProvidersTab: React.FC = () => {
                                                         />
                                                     </button>
                                                     <button
-                                                        onClick={() => {
+                                                        onClick={() => managed.guard(ownership.ownerOf(p.id), 'delete', () => {
                                                             setDeleteError(null);
                                                             setDeleteTarget(p);
-                                                        }}
+                                                        })}
                                                         disabled={!canDelete}
                                                         className="p-1.5 text-red-600 hover:bg-red-50 rounded transition-colors disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent"
                                                         title={
@@ -384,6 +391,8 @@ const ProvidersTab: React.FC = () => {
                     </div>
                 )}
             </div>
+
+            {managed.dialog}
 
             {/* Create / edit modal */}
             {(creating || editing) && (

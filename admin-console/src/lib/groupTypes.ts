@@ -114,6 +114,13 @@ export interface LLModelInfo {
      * owning ancestor group.
      */
     portal_visible?: boolean;
+    /**
+     * The routing group (its id) the model is bound through: the group, or
+     * the ancestor that binds it, binds that routing group and the model is
+     * one of its members. Such a binding follows the routing group: it is not
+     * removed, limited or governed on its own. Null: bound directly.
+     */
+    bound_via_routing_group?: string | null;
 }
 
 export interface AgentSkillInfo {
@@ -164,21 +171,23 @@ export interface GroupStats {
 // ============================================================================
 
 /**
- * LLM short-window rate limits — token bucket + cooldown.
+ * LLM rate limits — token buckets, request windows and a cooldown.
  *
  * Mirrors the primitives every major LLM provider exposes:
  *   - RPM + request_burst → token bucket on request count.
+ *   - requests per hour / per day → fixed windows (clock hour, UTC day).
  *   - ITPM + tokens_burst → token bucket on prompt tokens (Anthropic /
  *     Azure OpenAI naming). Charged POST-response from billed tokens.
  *   - OTPM → token bucket on completion tokens.
  *   - USD/min + usd_burst → spend-rate ceiling, charged post-response.
  *   - cooldown_seconds → penalty lockout after any bucket trip.
  *
- * Rust enforcement: `usage.rs::enforce_llm_rate_limits` +
- * `book_llm_post_response`.
+ * Rust enforcement: `usage.rs::llm_rate_dims` (`throughput_dims`).
  */
 export interface LLMThroughputLimits {
     max_requests_per_minute?: number;
+    max_requests_per_hour?: number;
+    max_requests_per_day?: number;
     max_input_tokens_per_minute?: number;
     max_output_tokens_per_minute?: number;
     max_usd_per_minute?: number;
@@ -228,7 +237,7 @@ export interface LLMGlobalLimits {
         daily_warning_percent?: number;
         monthly_warning_percent?: number;
     };
-    /** Short-window rate + burst + cooldown — see `LLMThroughputLimits`. */
+    /** The rate limits: rates, bursts, request windows, cooldown — see `LLMThroughputLimits`. */
     throughput?: LLMThroughputLimits;
     /** Concurrent in-flight cap — see `LLMConcurrencyLimits`. */
     concurrency?: LLMConcurrencyLimits;
@@ -262,14 +271,8 @@ export type MCPFrequencyLimits = {
  */
 export type MCPGlobalLimits = components['schemas']['McpLimitsDocument'];
 
-export interface SkillGlobalLimits {
-    execution?: {
-        daily_limit?: number;
-        monthly_limit?: number;
-        daily_warning_percent?: number;
-        monthly_warning_percent?: number;
-    };
-}
+/** A skill limits document: the contract's `SkillLimitsDocument` (closed). */
+export type SkillGlobalLimits = components['schemas']['SkillLimitsDocument'];
 
 // ============================================================================
 // CAPACITY TYPES (SIBLING ALLOCATION BREAKDOWN)
@@ -832,6 +835,8 @@ export interface GroupAPIKey {
 export interface GroupAPIKeyListResponse {
     keys: GroupAPIKey[];
     total: number;
+    limit: number;
+    offset: number;
 }
 
 export interface GroupAPIKeyUsageResponse {

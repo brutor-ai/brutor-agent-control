@@ -1404,7 +1404,7 @@ fn elevenlabs_to_openai_shape(el: &Value) -> Value {
 // and 10 MB of inline content. Anything longer is recognised with
 // `speech:longrunningrecognize`, which takes audio longer than a minute only
 // from Cloud Storage: the gateway uploads it to the model's staging bucket
-// (`model_metadata.gcs_staging_bucket`), recognises it from there, polls the
+// (`gcs_staging_bucket` of its `provider_config`), recognises it from there, polls the
 // operation, and deletes the object whatever the outcome. Cloud Storage takes
 // no API key, so that path needs the model's Google service account
 // (`auth_type: gcp_service_account`, the `gcp_credentials_json` of its cloud
@@ -1478,6 +1478,21 @@ struct GoogleStt<'a> {
     poll_interval: Duration,
 }
 
+/// The Cloud Storage bucket long audio is staged in: `gcs_staging_bucket`
+/// of the row's `provider_config`; `None` when it names none (the row's
+/// metadata is the operator's own, never read).
+fn google_staging_bucket(model: &LlmModel) -> Option<String> {
+    model
+        .provider_config
+        .as_deref()
+        .and_then(|json| {
+            serde_json::from_str::<crate::services::cloud_auth::ProviderCredentials>(json).ok()
+        })
+        .and_then(|c| c.gcs_staging_bucket)
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty())
+}
+
 async fn call_google_stt(
     state: &SharedState,
     model: &LlmModel,
@@ -1497,14 +1512,7 @@ async fn call_google_stt(
         model,
         crate::services::providers::ProviderApi::Transcription,
     )?;
-    let staging_bucket = model
-        .model_metadata
-        .as_ref()
-        .and_then(|m| m.get("gcs_staging_bucket"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|b| !b.is_empty())
-        .map(str::to_string);
+    let staging_bucket = google_staging_bucket(model);
 
     let language_code = body.language.clone().unwrap_or_else(|| "en-US".to_string());
 
@@ -1590,7 +1598,7 @@ async fn google_transcribe_long(
         return Err(
             "The audio is longer than Google's synchronous limit (about a minute, 10 MB). \
              Google recognises longer audio only from Cloud Storage: set `gcs_staging_bucket` in \
-             the model's metadata, and authenticate the model with a Google service account."
+             the model's provider_config, and authenticate the model with a Google service account."
                 .to_string(),
         );
     };
@@ -1600,7 +1608,7 @@ async fn google_transcribe_long(
         return Err(
             "The model's `gcs_staging_bucket` is not a Cloud Storage bucket name (3 to 63 \
              lower-case letters, digits, '-', '_' and '.', starting and ending with a letter or \
-             digit). Nothing was sent. Set the bare bucket name in the model's metadata."
+             digit). Nothing was sent. Set the bare bucket name in the model's provider_config."
                 .to_string(),
         );
     }
@@ -2492,6 +2500,19 @@ mod tests {
         );
         // `expect(1)` on the upload, the recognition and the delete is
         // checked when the server is dropped.
+    }
+
+    #[test]
+    fn the_staging_bucket_is_the_provider_configs() {
+        let mut model = crate::services::llm_adapter::make_test_model("google", "latest_long");
+        assert_eq!(google_staging_bucket(&model), None);
+        model.provider_config = Some(json!({"gcs_staging_bucket": " stt-staging "}).to_string());
+        assert_eq!(
+            google_staging_bucket(&model).as_deref(),
+            Some("stt-staging")
+        );
+        model.provider_config = Some(json!({"gcs_staging_bucket": " "}).to_string());
+        assert_eq!(google_staging_bucket(&model), None);
     }
 
     #[tokio::test]

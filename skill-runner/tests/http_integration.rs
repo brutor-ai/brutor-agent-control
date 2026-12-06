@@ -599,6 +599,12 @@ async fn a_verified_request_is_refused_503_while_the_sandbox_is_not_ready() {
         let (code, b) = post(build_router(state.clone()), path, Some(&token), &body).await;
         assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{path}");
         assert_eq!(b["error"], "sandbox_unavailable");
+        // The message names the cause, so the Core Gateway's refusal does.
+        assert_eq!(
+            b["message"],
+            "the runner's sandbox self-test has not passed; nothing runs until it does \
+             (egress_blocked: connected to 1.1.1.1:443)"
+        );
         let failed: BTreeMap<String, String> = serde_json::from_value(b["checks"].clone()).unwrap();
         assert_eq!(failed.keys().collect::<Vec<_>>(), vec!["egress_blocked"]);
     }

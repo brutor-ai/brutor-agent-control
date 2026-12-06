@@ -571,8 +571,6 @@ describe('GatewayApiClient', () => {
         // surface as the raw string "Export failed: 401" while the console
         // stays "logged in".
         const cases: Array<[string, (c: GatewayApiClient) => Promise<unknown>]> = [
-            ['exportArgumentPoliciesYaml', (c) => c.exportArgumentPoliciesYaml()],
-            ['importArgumentPoliciesYaml', (c) => c.importArgumentPoliciesYaml('- name: x')],
             ['downloadComplianceExportCsv', (c) => c.downloadComplianceExportCsv('gdpr/article-30')],
             ['fetchCostFocusCsv', (c) => c.fetchCostFocusCsv({ period_hours: 24 })],
             ['uploadProviderIcon', (c) =>
@@ -593,33 +591,6 @@ describe('GatewayApiClient', () => {
             await call(client).catch(() => undefined)
             const [, init] = vi.mocked(fetch).mock.calls[0]
             expect(init?.credentials).toBe('include')
-        })
-
-        it('exportArgumentPoliciesYaml returns YAML text, not a parsed object', async () => {
-            vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-                new Response('- name: policy-a\n', {
-                    status: 200,
-                    headers: { 'Content-Type': 'application/x-yaml' },
-                })
-            )
-            signedIn()
-            await expect(client.exportArgumentPoliciesYaml()).resolves.toBe('- name: policy-a\n')
-        })
-
-        it('importArgumentPoliciesYaml keeps the caller Content-Type instead of forcing JSON', async () => {
-            // request() must not overwrite a Content-Type the caller set.
-            const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-                new Response(JSON.stringify({ created: [], updated: [], unchanged: [], errors: [], unresolved_groups: [] }), {
-                    status: 200,
-                    headers: { 'Content-Type': 'application/json' },
-                })
-            )
-            signedIn()
-            await client.importArgumentPoliciesYaml('- name: x')
-
-            const [, init] = fetchMock.mock.calls[0]
-            const headers = init?.headers as Record<string, string>
-            expect(headers['Content-Type']).toBe('application/x-yaml')
         })
 
         it('uploadProviderIcon lets the browser set the multipart boundary', async () => {

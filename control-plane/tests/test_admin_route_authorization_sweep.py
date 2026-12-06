@@ -67,6 +67,10 @@ PUBLIC = {
     ("POST", "/v1/admin/users/login/2fa/enroll/verify"),
     ("POST", "/v1/admin/users/system/login"),
     ("POST", "/v1/admin/users/tenant/login"),
+    # The CLI's device sign-in: the client starts and polls with nothing but
+    # the device code (`test_cli_device_sign_in.py`).
+    ("POST", "/v1/admin/auth/device"),
+    ("POST", "/v1/admin/auth/device/token"),
     # Image bytes behind a capability token, or an icon by id.
     ("GET", "/v1/admin/users/tenant/{admin_id}/photo"),
     ("GET", "/v1/admin/end-users/{user_id}/photo"),
@@ -85,6 +89,11 @@ ANY_ADMIN = {
     ("GET", "/v1/admin/users/me"),
     # The caller's own session: its CSRF token and when it ends.
     ("GET", "/v1/admin/session"),
+    # A device sign-in is the approver's own session, granted within the
+    # approver's permissions (`test_cli_device_sign_in.py`).
+    ("GET", "/v1/admin/auth/device/{user_code}"),
+    ("POST", "/v1/admin/auth/device/{user_code}/approve"),
+    ("POST", "/v1/admin/auth/device/{user_code}/deny"),
     ("GET", "/v1/admin/users/me/2fa/status"),
     ("POST", "/v1/admin/users/me/2fa/disable"),
     ("POST", "/v1/admin/users/me/2fa/setup"),

@@ -216,3 +216,23 @@ describe('LLModelForm and a stored setting the Control Plane refuses', () => {
         expect(sent.tenant_governance).toEqual(STORED_KEPT.llm_governance);
     });
 });
+
+// A media model's tenant-wide policy is its mode's flat field map: the
+// gateway folds it into the group's media governance as `{mode: fields}`,
+// so a document keyed by the mode would never be read.
+describe('LLModelForm and a media model\'s tenant-wide policy', () => {
+    it('shows the stored fields and saves them flat, not under the mode', async () => {
+        const { onSave } = renderForm({
+            mode: 'audio_speech', model_name: 'tts-test',
+            tenant_governance: { voice_whitelist: ['alloy'], max_input_characters: 4000 },
+        });
+        tab(/Policies/);
+        const voices = screen.getByPlaceholderText<HTMLInputElement>('alloy, echo, fable');
+        expect(voices.value).toMatch(/^alloy$/);
+        fireEvent.change(voices, { target: { value: 'alloy, echo' } });
+        fireEvent.click(screen.getByRole('button', { name: /Save Model/ }));
+        await waitFor(() => expect(onSave).toHaveBeenCalled());
+        const sent = (onSave.mock.calls[0] as unknown as [Record<string, unknown>])[0];
+        expect(sent.tenant_governance).toEqual({ voice_whitelist: ['alloy', 'echo'], max_input_characters: 4000 });
+    });
+});

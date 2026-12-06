@@ -229,3 +229,16 @@ describe('GroupLLModelsTableView — actions', () => {
         expect(within(rowFor('Claude Opus')).getByTitle('Configure governance')).toBeInTheDocument();
     });
 });
+
+describe('GroupLLModelsTableView — a member bound through a routing group', () => {
+    it('says which routing group binds it and offers no write of its own', () => {
+        renderTable([model({ bound_via_routing_group: 'support-pool' }), model({ id: 'm-2', name: 'Direct one' })],
+            { onConfigureGovernance: vi.fn(), onConfigureLimits: vi.fn() });
+        const derived = within(rowFor('Claude Opus'));
+        expect(derived.getByText('Via routing group support-pool')).toBeInTheDocument();
+        expect(derived.queryByTitle('Remove model')).toBeNull();
+        expect(derived.queryByTitle('Configure governance')).toBeNull();
+        expect(derived.queryByTitle('Configure per-model limits')).toBeNull();
+        expect(within(rowFor('Direct one')).getByTitle('Remove model')).toBeInTheDocument();
+    });
+});

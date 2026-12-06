@@ -33,6 +33,7 @@ per rule, each guarding the CLASS of bug:
 from __future__ import annotations
 
 import hashlib
+from tests.contract_actors import person
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
@@ -396,8 +397,8 @@ class TestContract:
         s = session(h)
         try:
             c, _ = mint(s, s.get(ResourceGroup, sid), created_by="t")
-            approve(s, c, approved_by="approver")
-            promote(s, c, lifecycle_stage="active")
+            approve(s, c, approver=person("approver"))
+            promote(s, c, promoter=person("promoter"), lifecycle_stage="active")
             s.commit()
             assert is_config_drifted(s, s.get(ResourceGroup, sid)) is False
         finally:
@@ -973,6 +974,10 @@ _DESCRIPTIVE = {
     "services/ai_system_composition.py",
     "services/ai_system_composite_compliance.py",
     "api/v1/endpoints/admin/agent_identities.py",
+    # The writes of an identity the admin API and configuration as code share,
+    # and the configuration kind that states the declaration in files.
+    "services/agent_identities.py",
+    "services/config_as_code/kinds/agent_identity.py",
     "api/v1/models/admin/agent_identity.py",
     "api/v1/models/admin/ai_system_composition.py",
     "api/v1/models/admin/ai_system_run.py",

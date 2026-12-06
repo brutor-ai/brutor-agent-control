@@ -1233,3 +1233,101 @@ def key_network_class_decision(
     if not ranges_usable(classification):
         return unverified
     return refused if network_class in refused_classes else allowed
+
+
+# --- the write (the REST endpoint's and configuration as code's) -------------
+
+#: The audit action of a group's identity policy write.
+AUDIT_ACTION = "resource_group.identity_policy.update"
+
+
+def normalize_policy(policy: Any) -> Optional[Dict[str, Any]]:
+    """An explicit identity policy as it is stored (every field with its
+    value; None clears). A dict is validated as the admin API's body is;
+    a validation error is raised as pydantic raises it."""
+    if policy is None:
+        return None
+    from app.api.v1.models.admin.identity_policy import IdentityPolicyModel
+
+    if not isinstance(policy, IdentityPolicyModel):
+        policy = IdentityPolicyModel.model_validate(policy)
+    return policy.model_dump()
+
+
+def refuse_unknown_issuers(db: Any, tenant_id: str, issuers: Optional[Sequence[str]]) -> None:
+    """422 `identity_policy_unknown_issuer` when `issuers` names an identity
+    provider that is not a workload issuer of the tenant."""
+    unknown = unknown_issuers(db, tenant_id, issuers)
+    if unknown:
+        raise Refusal(
+            422,
+            "identity_policy_unknown_issuer",
+            "allowed_issuers names identity providers that are not workload issuers of this tenant",
+            issuers=unknown,
+        )
+
+
+def check_group_policy(db: Any, tenant_id: str, chain: Sequence[Any], policy: Optional[Mapping[str, Any]]) -> None:
+    """The save-time checks of a group's explicit `policy` (stored form):
+    its issuers are workload issuers of the tenant (422
+    `identity_policy_unknown_issuer`), and it relaxes nothing the group
+    inherits (422 `identity_policy_below_floor`, every field named).
+
+    `chain` is the group's chain, root first, the group last: for a stored
+    group `group_chain(group)`; for a group not created yet, its parent's
+    chain and a transient group (not added to the session) with the
+    attributes it will have (`group_type`, `lifecycle_stage`,
+    `eu_ai_act_risk_tier`, `system_kind`; any id)."""
+    if policy is None:
+        return
+    refuse_unknown_issuers(db, tenant_id, policy.get("allowed_issuers"))
+    groups = list(chain)
+    names = {g.id: g.name for g in groups}
+    floor = resolve_chain(db, tenant_id, groups, without_own_policy=True)
+    refused = looser_fields(policy, floor["effective"])
+    if refused:
+        sources = named_sources(floor["sources"], names)
+        problems = [
+            {"field": field, "requested": policy[field], "floor": floor["effective"][field], "source": sources[field]}
+            for field in refused
+        ]
+        raise Refusal(
+            422,
+            "identity_policy_below_floor",
+            "The policy relaxes what this group inherits: " + ", ".join(refused),
+            problems=problems,
+        )
+
+
+def set_group_policy(request: Any, db: Any, admin: Any, admin_type: Any, tenant_id: str, group: Any,
+                     policy: Any, audit: Any, logger: Any) -> Optional[Dict[str, Any]]:
+    """Store the group's explicit identity policy (None clears it) after its
+    save-time checks, audited, the gateway told at the commit. The caller
+    commits. Answers the stored policy."""
+    from app.core.sync_bridge import block_on
+    from app.middleware.trusted_proxies import client_ip
+    from app.services.cache_invalidation import invalidate_proxy_cache
+
+    new = normalize_policy(policy)
+    check_group_policy(db, tenant_id, group_chain(group), new)
+    before = group.identity_policy
+    group.identity_policy = new
+    db.flush()
+    block_on(invalidate_proxy_cache(request, "resource_group", tenant_id, group.id, action="update"))
+    audit.log(
+        action=AUDIT_ACTION,
+        admin=admin,
+        admin_type=admin_type,
+        tenant_id=tenant_id,
+        success=True,
+        resource_type="resource_group",
+        resource_id=group.id,
+        details={"group_name": group.name, "before": before, "after": new},
+        ip_address=client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        request_method=request.method,
+        request_path=str(request.url.path),
+        db=db,
+    )
+    logger.info("Identity policy updated", context={"group_id": group.id, "cleared": new is None})
+    return new

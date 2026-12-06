@@ -336,6 +336,6 @@ def test_server_list_response_keeps_annotations_and_spec_fields(db, contract):
     db.flush()
     mgr = MCPServerManager(BrutorLogger("test-mcp-tool-snapshot"))
     payload = ServerListResponse(
-        servers={server.id: mgr.to_response(server, idp_name=None)}, total=1,
+        servers={server.id: mgr.to_response(server, idp_name=None)}, total=1, limit=50, offset=0,
     ).model_dump(mode="json")
     assert payload["servers"][server.id]["capabilities"]["tools"] == _stored(contract)

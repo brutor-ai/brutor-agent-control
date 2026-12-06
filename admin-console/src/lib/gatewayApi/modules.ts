@@ -54,6 +54,7 @@ import { IdentityApi } from './identity';
 import { KeyringApi } from './keyring';
 import { IntegrationsApi } from './integrations';
 import { RunPoliciesApi } from './runPolicies';
+import { ConfigApi } from './config';
 
 /** A class whose prototype methods are installed on the client. */
 export type ApiMixin = abstract new (...args: never[]) => GatewayApiBase;
@@ -102,6 +103,7 @@ export const BUILTIN_API_MODULES = [
     { name: 'integrations', feature: null, mixin: IntegrationsApi },
     { name: 'currencyRates', feature: null, mixin: CurrencyRatesApi },
     { name: 'runPolicies', feature: null, mixin: RunPoliciesApi },
+    { name: 'config', feature: null, mixin: ConfigApi },
 ] as const satisfies readonly ApiModuleSpec[];
 
 type UnionToIntersection<U> = (U extends unknown ? (x: U) => void : never) extends (x: infer I) => void ? I : never;

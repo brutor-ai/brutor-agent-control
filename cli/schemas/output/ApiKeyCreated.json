@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApiKeyCreated",
+  "description": "A new API key: the server's answer without its secret, which the CLI\nwrites once as `key_value` (or keeps in the keychain with `--for-me`).",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "ApiKeyCreated"
+    },
+    "key_value": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The key's secret (`sk_brutor_api_…`), shown once: present only on\nthe one document written to a terminal or to an explicit `--output`;\nabsent with `--for-me`. It cannot be read again.",
+      "writeOnly": true
+    },
+    "stored": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "With `--for-me`: where the key was kept (`keychain`, or the\ncredentials file with `--insecure-file-storage`); else null."
+    },
+    "profile": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "With `--for-me`: the profile whose runtime key it now is; else null."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind"
+  ],
+  "additionalProperties": true
+}

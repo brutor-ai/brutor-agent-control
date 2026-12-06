@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "McpServerList",
+  "description": "A list document: `items`, and the cursor of the next page (`null` on the last).",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "McpServerList"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/McpServerItem"
+      },
+      "description": "The items of this page."
+    },
+    "next": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The cursor of the next page, `null` on the last."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "items"
+  ],
+  "$defs": {
+    "McpServerItem": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "A configured MCP server in a list, as the server sent it."
+    }
+  }
+}

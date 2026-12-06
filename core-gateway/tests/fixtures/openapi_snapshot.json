@@ -88,6 +88,25 @@
         ],
         "type": "object"
       },
+      "ApiDocument": {
+        "description": "The API document the composition serves.",
+        "properties": {
+          "document": {
+            "description": "`core-community` or `core-enterprise`.",
+            "type": "string"
+          },
+          "sha256": {
+            "description": "SHA-256 (lowercase hex) of the RFC 8785 (JCS) text of the OpenAPI\ndocument this gateway serves, without `info.version`.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "document",
+          "sha256"
+        ],
+        "type": "object"
+      },
       "AuthInfoResponse": {
         "description": "How to reach the gateway before a credential: its edition.",
         "properties": {
@@ -98,6 +117,26 @@
         },
         "required": [
           "edition"
+        ],
+        "type": "object"
+      },
+      "Capability": {
+        "description": "One Enterprise feature, as `GET /v1/version` reports it.",
+        "properties": {
+          "available": {
+            "description": "The process is composed of the feature: its routes, state and tasks\nare here.",
+            "type": "boolean"
+          },
+          "licensed": {
+            "description": "The licence grants the feature; null in a composition without a\nlicence (the Community Edition).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "available"
         ],
         "type": "object"
       },
@@ -553,6 +592,253 @@
         ],
         "type": "object"
       },
+      "McpAuthHint": {
+        "additionalProperties": false,
+        "description": "How a client authenticates to the governed URL.",
+        "properties": {
+          "header": {
+            "description": "The header the gateway credential (a runtime API key) is sent in:\n`Authorization`, as `Bearer <key>`.",
+            "type": "string"
+          },
+          "resource_metadata": {
+            "description": "The route's RFC 9728 protected-resource metadata, where an MCP\nclient finds the gateway's authorization server for the server\n(MCP servers with per-user OAuth only).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scheme": {
+            "description": "The scheme of that header's value (`Bearer`).",
+            "type": "string"
+          },
+          "user_oauth": {
+            "description": "The upstream needs the person's own OAuth token, which the gateway\nholds once they have connected it (an MCP server with per-user OAuth,\nor a Virtual MCP server with such a member). Calls before that are\nrefused with the server's authorization challenge.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "header",
+          "scheme",
+          "user_oauth"
+        ],
+        "type": "object"
+      },
+      "McpCapabilityCounts": {
+        "additionalProperties": false,
+        "description": "How many of each capability a call of the caller's is served on the\nserver (at once, or after the approval it asks for), as the route's own\nlists answer the caller.",
+        "properties": {
+          "prompts": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resource_templates": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resources": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tools": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tools",
+          "resources",
+          "prompts",
+          "resource_templates"
+        ],
+        "type": "object"
+      },
+      "McpServerEntry": {
+        "additionalProperties": false,
+        "description": "One server the caller may use.",
+        "properties": {
+          "auth": {
+            "$ref": "#/components/schemas/McpAuthHint"
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/McpCapabilityCounts"
+          },
+          "description": {
+            "description": "What it is for, when the administrator wrote it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The server's id (the last segment of its URL).",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/McpServerKind"
+          },
+          "name": {
+            "description": "Its name.",
+            "type": "string"
+          },
+          "skills_extension": {
+            "description": "The server answers the MCP Skills extension (`skills/list`,\n`skills/get`, `resources/read` of `skill://` URIs, protocol\nrevision 2026-07-28): the Agent Skills server of a tenant that\nswitched the extension on.",
+            "type": "boolean"
+          },
+          "system": {
+            "description": "One of the gateway's own servers (Agent Skills, search, ...).",
+            "type": "boolean"
+          },
+          "transport": {
+            "$ref": "#/components/schemas/McpTransport"
+          },
+          "url": {
+            "description": "The governed URL an MCP client is configured with.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "system",
+          "url",
+          "transport",
+          "auth",
+          "capabilities",
+          "skills_extension"
+        ],
+        "type": "object"
+      },
+      "McpServerKind": {
+        "description": "The kind of a listed server.",
+        "enum": [
+          "mcp",
+          "virtual"
+        ],
+        "type": "string"
+      },
+      "McpServerList": {
+        "additionalProperties": false,
+        "description": "A page of the servers the caller may use.",
+        "properties": {
+          "limit": {
+            "description": "The most servers this page holds.",
+            "format": "int64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "description": "How many servers come before this page.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "servers": {
+            "description": "The page's servers, in the order of their name then id.",
+            "items": {
+              "$ref": "#/components/schemas/McpServerEntry"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "Every server the caller may use, over all pages.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "servers",
+          "total",
+          "limit",
+          "offset"
+        ],
+        "type": "object"
+      },
+      "McpTransport": {
+        "description": "The MCP transport a client speaks to the governed URL.",
+        "enum": [
+          "streamable_http"
+        ],
+        "type": "string"
+      },
+      "ModelList": {
+        "additionalProperties": false,
+        "description": "The model list: a page of the models the caller may call.",
+        "properties": {
+          "data": {
+            "description": "The page's models, in the order of their name then id.",
+            "items": {
+              "$ref": "#/components/schemas/ModelObject"
+            },
+            "type": "array"
+          },
+          "limit": {
+            "description": "The most models this page holds.",
+            "format": "int64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "object": {
+            "description": "Always `list`.",
+            "type": "string"
+          },
+          "offset": {
+            "description": "How many models come before this page.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "description": "Every model the caller may call, over all pages.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "object",
+          "data",
+          "total",
+          "limit",
+          "offset"
+        ],
+        "type": "object"
+      },
+      "ModelObject": {
+        "additionalProperties": false,
+        "description": "A model as the OpenAI `/v1/models` answer shows it (the list's items and\nthe retrieval answer).",
+        "properties": {
+          "created": {
+            "description": "When the model was created, Unix seconds (0 when unknown).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "description": "The name a call names the model by.",
+            "type": "string"
+          },
+          "object": {
+            "description": "Always `model`.",
+            "type": "string"
+          },
+          "owned_by": {
+            "description": "The provider's slug.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "object",
+          "created",
+          "owned_by"
+        ],
+        "type": "object"
+      },
       "OpenRunRequest": {
         "additionalProperties": false,
         "description": "The body of `POST /v1/runs`: no member.",
@@ -766,6 +1052,137 @@
         ],
         "type": "object"
       },
+      "SkillCatalog": {
+        "additionalProperties": false,
+        "description": "The skill catalog: a page of the skills the caller may execute.",
+        "properties": {
+          "group_id": {
+            "description": "The group the catalog is scoped to.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "group_name": {
+            "description": "That group's name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "description": "The most skills this page holds.",
+            "format": "int64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "description": "How many skills come before this page.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skills": {
+            "description": "The page's skills, in the order of their name then id.",
+            "items": {
+              "$ref": "#/components/schemas/SkillCatalogEntry"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "Every skill that matches, over all pages.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "skills",
+          "total",
+          "limit",
+          "offset"
+        ],
+        "type": "object"
+      },
+      "SkillCatalogEntry": {
+        "additionalProperties": false,
+        "description": "A skill's catalog entry (Progressive Disclosure Level 1).",
+        "properties": {
+          "approval_required": {
+            "type": "boolean"
+          },
+          "category": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "compatibility": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "execution_count": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "icon_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "license": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SkillPrice"
+              }
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "description",
+          "version",
+          "status",
+          "tags",
+          "approval_required",
+          "execution_count"
+        ],
+        "type": "object"
+      },
       "SkillExecuteRequest": {
         "properties": {
           "activation": {
@@ -905,6 +1322,76 @@
         ],
         "type": "object"
       },
+      "SkillListPrice": {
+        "additionalProperties": false,
+        "description": "What a skill's invocation is charged in, when it was declared in another\ncurrency than US dollars.",
+        "properties": {
+          "amount": {
+            "description": "The declared amount, a decimal string.",
+            "type": "string"
+          },
+          "currency": {
+            "description": "The currency it was declared in.",
+            "type": "string"
+          },
+          "usd_per_unit": {
+            "description": "US dollars per unit of that currency, a decimal string.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "currency",
+          "amount",
+          "usd_per_unit"
+        ],
+        "type": "object"
+      },
+      "SkillPrice": {
+        "additionalProperties": false,
+        "description": "The price a skill's invocation is charged (absent: no price declared).",
+        "properties": {
+          "amount": {
+            "description": "The charge in US dollars, a decimal string.",
+            "type": "string"
+          },
+          "amount_micros": {
+            "description": "The charge in millionths of a US dollar.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "charge_on": {
+            "description": "When it is charged: `dispatch` or `success`.",
+            "type": "string"
+          },
+          "currency": {
+            "description": "Always `USD`: what is charged.",
+            "type": "string"
+          },
+          "list": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SkillListPrice",
+                "description": "What it was declared as, when not US dollars."
+              }
+            ]
+          },
+          "per": {
+            "description": "The unit it is per (`invocation`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "currency",
+          "amount",
+          "amount_micros",
+          "per",
+          "charge_on"
+        ],
+        "type": "object"
+      },
       "TokenExchangeError": {
         "description": "A refused exchange (RFC 6749 §5.2, plus `brutor_code`).",
         "properties": {
@@ -1010,13 +1497,38 @@
         "type": "object"
       },
       "VersionResponse": {
-        "description": "Version/info response.",
+        "description": "What the gateway is: its version, its edition, its API and its\ncapabilities.",
         "properties": {
+          "api": {
+            "$ref": "#/components/schemas/ApiDocument"
+          },
           "edition": {
             "description": "Which edition answers: `community` or `enterprise`. What the process\nis composed of (`services::edition::Composition`), not a build flag.",
             "type": "string"
           },
-          "features": {},
+          "entitlements": {
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "description": "The licence's entitlements by name, in a composition whose licence\ngrants them (absent in the Community Edition).",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "features": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Capability"
+            },
+            "description": "Every Enterprise feature of the edition boundary, by id, whether or\nnot this gateway is composed of it: `available` when it is,\n`licensed` as the licence grants it (null without a licence).",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
           "runtime": {
             "type": "string"
           },
@@ -1025,6 +1537,16 @@
           },
           "version": {
             "type": "string"
+          },
+          "withheld": {
+            "description": "The extensions left out because the licence does not grant their\nentitlement (absent in the Community Edition).",
+            "items": {
+              "$ref": "#/components/schemas/Withheld"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1032,7 +1554,24 @@
           "version",
           "runtime",
           "edition",
+          "api",
           "features"
+        ],
+        "type": "object"
+      },
+      "Withheld": {
+        "description": "An extension left out for want of an entitlement.",
+        "properties": {
+          "entitlement": {
+            "type": "string"
+          },
+          "extension": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entitlement",
+          "extension"
         ],
         "type": "object"
       }
@@ -1260,7 +1799,7 @@
     },
     "/health": {
       "get": {
-        "description": "Public: `{\"status\": \"healthy\"}` or `degraded`, for probes. Sent with the platform service key or a system administrator's session it also answers the detail: `criticals`, `components` (database, Redis, limits store, extensions, audit and evidence signing, keyring), `trust_bundles`, `stats` and, when forwarded certificates are on, the self-test. Any other credential is refused (403), one that does not verify is 401.",
+        "description": "Public: `{\"status\": \"healthy\"}` or `degraded`, for probes. Sent with the platform service key or a system administrator's session it also answers the detail: `criticals`, `components` (database, Redis, limits store, extensions, audit and evidence signing, keyring, and `skill_runner`: the skill runner's state, `ready`, `unavailable` (its sandbox self-test fails: Agent Skill scripts are refused, the cause names the remedy), `unreachable` or `not_configured`, asked live), `trust_bundles`, `stats` and, when forwarded certificates are on, the self-test. Any other credential is refused (403), one that does not verify is 401.",
         "operationId": "health",
         "responses": {
           "200": {
@@ -2064,16 +2603,48 @@
     },
     "/v1/proxy/llm/models": {
       "get": {
-        "description": "Returns the list of models available to the authenticated user based on their resource group assignments. Compatible with the OpenAI GET /v1/models endpoint.",
+        "description": "Returns the list of models available to the authenticated user based on their resource group assignments, in the order of their name then id. Compatible with the OpenAI GET /v1/models endpoint, which ignores the paging: `limit` (1 to 1000, default 1000) and `offset` choose a page, and `total` counts every model the caller may call.",
         "operationId": "list_models",
+        "parameters": [
+          {
+            "description": "The most items one page holds (1 to 1000, default 1000).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 1000,
+              "format": "int64",
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "How many matching items come before the page (0 or more, default 0).",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ModelList"
+                }
               }
             },
             "description": "List of available models"
+          },
+          "400": {
+            "description": "`limit` outside 1 to 1000 or `offset` below 0"
           },
           "401": {
             "description": "Authentication required"
@@ -2090,7 +2661,12 @@
         "summary": "List available models (OpenAI-compatible)",
         "tags": [
           "LLM"
-        ]
+        ],
+        "x-brutor-pagination": {
+          "items": "data",
+          "limit_max": 1000,
+          "style": "offset"
+        }
       }
     },
     "/v1/proxy/llm/models/{model_id}": {
@@ -2176,6 +2752,77 @@
         "tags": [
           "LLM"
         ]
+      }
+    },
+    "/v1/proxy/mcp": {
+      "get": {
+        "description": "The MCP servers and Virtual MCP servers whose governed route serves the caller, decided by the route's own gates (an enabled server, the tenant's switches, the outbound policy and data residency, and a group of the caller's that grants it), each with the URL an MCP client is configured with, how it authenticates there, and how many tools, resources, prompts and resource templates a call of the caller's is served (read in every group that grants the server: what one of them allows is served). In the order of name then id; `limit` (1 to 1000, default 1000) and `offset` choose a page, and `total` counts every server.",
+        "operationId": "list_servers",
+        "parameters": [
+          {
+            "description": "The most items one page holds (1 to 1000, default 1000).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 1000,
+              "format": "int64",
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "How many matching items come before the page (0 or more, default 0).",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpServerList"
+                }
+              }
+            },
+            "description": "The servers"
+          },
+          "400": {
+            "description": "`limit` outside 1 to 1000 or `offset` below 0"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "503": {
+            "description": "The server list could not be read"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "List the MCP servers this credential may use",
+        "tags": [
+          "MCP"
+        ],
+        "x-brutor-pagination": {
+          "items": "servers",
+          "limit_max": 1000,
+          "style": "offset"
+        }
       }
     },
     "/v1/proxy/mcp/{server_id}": {
@@ -2861,16 +3508,80 @@
     },
     "/v1/proxy/skills/catalog": {
       "get": {
-        "description": "Lightweight catalog for skill discovery (Progressive Disclosure Level 1). Returns published, enabled skills accessible to the authenticated user's group. ~50-100 tokens per entry — designed for agent context injection.",
+        "description": "Lightweight catalog for skill discovery (Progressive Disclosure Level 1). Returns published, enabled skills accessible to the authenticated user's group. ~50-100 tokens per entry — designed for agent context injection. In the order of name then id; `limit` (1 to 1000, default 1000) and `offset` choose a page, and `total` counts every skill that matches.",
         "operationId": "get_catalog",
+        "parameters": [
+          {
+            "description": "Only the skills of this category.",
+            "in": "query",
+            "name": "category",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only the skills carrying this tag.",
+            "in": "query",
+            "name": "tag",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Set to \"llm\" to get a compact text format optimized for LLM context injection\n(`text/plain`, the whole catalog up to a size budget; `limit` and `offset` do not apply).",
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The most skills one page holds (1 to 1000, default 1000).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 1000,
+              "format": "int64",
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "How many matching skills come before the page (0 or more, default 0).",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/SkillCatalog"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
               }
             },
             "description": "Skill catalog"
+          },
+          "400": {
+            "description": "`limit` outside 1 to 1000 or `offset` below 0"
           }
         },
         "security": [
@@ -2884,7 +3595,12 @@
         "summary": "List available skills",
         "tags": [
           "Skills"
-        ]
+        ],
+        "x-brutor-pagination": {
+          "items": "skills",
+          "limit_max": 1000,
+          "style": "offset"
+        }
       }
     },
     "/v1/proxy/skills/execute": {
@@ -3344,7 +4060,7 @@
     },
     "/v1/version": {
       "get": {
-        "description": "Answers any valid credential: a tenant's API key or session, a workload's token, the platform service key or a system administrator's session. Without one: 401. Before a credential, `GET /v1/auth/info` names the edition.",
+        "description": "Answers any valid credential: a tenant's API key or session, a workload's token, the platform service key or a system administrator's session. Without one: 401. Before a credential, `GET /v1/auth/info` names the edition. `features` has every Enterprise feature of the edition boundary: `available` when this gateway is composed of it, `licensed` as its licence grants it (null without a licence: the Community Edition). `api` names the OpenAPI document this gateway serves and its digest, which a client generated from a recorded document compares with its own.",
         "operationId": "version",
         "responses": {
           "200": {
@@ -3362,6 +4078,9 @@
           },
           "403": {
             "description": "The credential is not admitted here"
+          },
+          "500": {
+            "description": "The gateway serves no recorded API document"
           }
         },
         "security": [
@@ -3372,7 +4091,7 @@
             "bearer": []
           }
         ],
-        "summary": "Service version, edition and feature flags",
+        "summary": "Service version, edition, API document and capabilities",
         "tags": [
           "Gateway"
         ]

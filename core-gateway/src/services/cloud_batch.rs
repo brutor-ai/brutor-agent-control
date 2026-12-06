@@ -415,7 +415,8 @@ pub fn vertex_batch(model: &LlmModel) -> Result<VertexBatch, String> {
     };
     let input = location(c.gcp_batch_input_gcs_uri, "gcp_batch_input_gcs_uri")?;
     let output = location(c.gcp_batch_output_gcs_uri, "gcp_batch_output_gcs_uri")?;
-    let (location, project, vertex_model) = vertex::VertexBackend::endpoint_parts(model);
+    let (location, project) = vertex::VertexBackend::location_and_project(model);
+    let vertex_model = model.model_name.as_str();
     let (Some(location), Some(project)) = (location, project) else {
         return Err(refuse(
             model,

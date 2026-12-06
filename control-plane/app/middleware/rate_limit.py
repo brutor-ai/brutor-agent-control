@@ -125,6 +125,26 @@ POLICIES: Dict[str, Policy] = {
             Limit(IP, 30, 5 * MINUTE),
         ),
         _policy(
+            "device_authorization",
+            "Starting a device sign-in (the CLI's `brutor login`), per address, as a password sign-in "
+            "is limited.",
+            Limit(IP, 20, 5 * MINUTE),
+        ),
+        _policy(
+            "device_token",
+            "A device sign-in's poll for its session, per address. Each request also keeps its own "
+            "interval: a poll sooner than it is answered `slow_down` and the interval grows.",
+            Limit(IP, 120, MINUTE),
+        ),
+        _policy(
+            "device_user_code",
+            "Looking up, approving or denying a device sign-in's user code in the Admin Console, per "
+            "account and per address: a guessed code is answered as a wrong one, and few guesses are "
+            "allowed.",
+            Limit(ACCOUNT, 10, 15 * MINUTE),
+            Limit(IP, 30, 15 * MINUTE),
+        ),
+        _policy(
             "admin_mfa_change",
             "Setting up, verifying, regenerating or resetting a second factor, per account.",
             Limit(ACCOUNT, 20, HOUR),

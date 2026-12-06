@@ -101,6 +101,17 @@
       "description": "For one test (src/__tests__/noPrivateReferences.test.ts): print what the generated contract files carry.",
       "accepted": "one of true, false, 1, 0, yes, no, on, off",
       "example": "1"
+    },
+    {
+      "name": "BRUTOR_UPDATE_COMPOSITION_RECORDS",
+      "build_name": null,
+      "read_by": "tool",
+      "type": "boolean",
+      "default": "false",
+      "edition": "both",
+      "description": "For the composition tests (the files listed in scripts/composition-records.mjs): write the console's composition records (navigation, screens, tab ids, slot items, API client modules and methods) instead of comparing with them. Set by npm run record:composition and npm run enterprise:record:composition, which run those tests alone; review the diff and commit it. Unset, a difference fails the test.",
+      "accepted": "one of true, false, 1, 0, yes, no, on, off",
+      "example": "1"
     }
   ]
 }

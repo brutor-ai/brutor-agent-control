@@ -131,9 +131,8 @@ describe('bedrockCredentialErrors', () => {
         expect(Object.keys(bedrockCredentialErrors(empty, { stored: ALL_STORED, enabled: true, apiUrl: 'https://proxy.example.test' }))).toEqual(['region']);
     });
 
-    it('does not ask for a region the model names in its metadata, where the gateway reads it too', () => {
-        expect(bedrockCredentialErrors(empty, { stored: ALL_STORED, enabled: true, metadata: { aws_region: 'eu-west-1' } })).toEqual({});
-        expect(Object.keys(bedrockCredentialErrors(empty, { stored: ALL_STORED, enabled: true, metadata: { aws_region: 7 } }))).toEqual(['region']);
+    it('asks for the region whatever the model metadata says: the gateway never reads it', () => {
+        expect(Object.keys(bedrockCredentialErrors(empty, { stored: ALL_STORED, enabled: true }))).toEqual(['region']);
     });
 
     it('never asks for the session token', () => {
@@ -236,10 +235,9 @@ describe('Vertex AI', () => {
         expect(Object.keys(vertexCredentialErrors(nothingTyped, { stored: NOTHING, enabled: true, addressGiven: true }))).toEqual(['credentialsJson']);
     });
 
-    it('does not ask for a project or a location the model names in its metadata, where the gateway reads them too', () => {
+    it('asks for the project and the location whatever the model metadata says: the gateway never reads it', () => {
         const keyOnly = storedVertexCredential({ provider_config_keys: { gcp_credentials_json: true } });
-        expect(vertexCredentialErrors(nothingTyped, { stored: keyOnly, enabled: true, metadata: { project: 'my-project', region: 'europe-west4' } })).toEqual({});
-        expect(Object.keys(vertexCredentialErrors(nothingTyped, { stored: keyOnly, enabled: true, metadata: { project: 'my-project' } }))).toEqual(['location']);
+        expect(Object.keys(vertexCredentialErrors(nothingTyped, { stored: keyOnly, enabled: true })).sort()).toEqual(['location', 'projectId']);
     });
 
     it('refuses a key that is not a service account JSON object, a location that is not one and a project that is not one', () => {

@@ -48,7 +48,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from app.composition.features import ENTERPRISE_FEATURES
-from app.core.admin_user import service_account_principal, tenant_principal
+from app.core import audit_attribution
+from app.core.admin_user import service_account_principal, session_kinds, tenant_principal
 from app.services.integrations import principal as integration_principal
 
 # Credential classes: what kind of credential stands behind a
@@ -74,6 +75,7 @@ OPTIONAL_PARTS = (
     "active_sessions",
     "audit_log_model",
     "verify_bearer",
+    "session_model",
 )
 
 
@@ -126,7 +128,26 @@ class PrincipalSpec:
     principal whose credential is an opaque token rather than a session JWT
     (the service account's `bsa_...`): a bearer token that starts with the
     prefix is verified by this principal alone and never decoded as a JWT.
-    `verify_bearer` returns `(admin, session)` or None.
+    `verify_bearer` returns `(admin, session)` or None. `audit_channel` is
+    the audit channel such a token is (`app/core/audit_attribution.py`):
+    required with a bearer prefix, and only with one (a session's channel is
+    decided by how it is presented and its kind).
+
+    `session_model()`: the model class of my sessions, for a principal whose
+    people may hold a CLI session (`app/core/admin_user/cli_sessions.py`):
+    a CLI session is a row of the person's own session table, of kind
+    `cli`. A principal without one holds none (automation never does).
+    Only a principal of credential class `human_session` may have one, and
+    no principal's bearer prefix may overlap a session kind's opaque token
+    prefix (`session_kinds.OPAQUE_PREFIXES`).
+
+    `cli_password_sign_in`: the password sign-in (`client_kind: cli`) may
+    issue my people a CLI session. False (the default, so a principal nobody
+    decided for gets none): a CLI session of mine comes from the device
+    sign-in alone, which the person approves in the Admin Console signed in
+    with every factor; the password sign-in answers `403
+    device_sign_in_required` (`cli_sessions.refuse_password_cli`). Only a
+    principal with a session model may set it.
     """
 
     name: str
@@ -144,6 +165,9 @@ class PrincipalSpec:
     audit_log_model: Optional[Callable[[], Any]] = None
     bearer_prefix: Optional[str] = None
     verify_bearer: Optional[Callable[..., Any]] = None
+    audit_channel: Optional[str] = None
+    session_model: Optional[Callable[[], Any]] = None
+    cli_password_sign_in: bool = False
 
 
 class PrincipalRegistry:
@@ -181,6 +205,21 @@ class PrincipalRegistry:
                     raise ValueError(f"principal {spec.name}: {part} is not callable")
             if (spec.bearer_prefix is None) != (spec.verify_bearer is None):
                 raise ValueError(f"principal {spec.name}: a bearer prefix and its verifier come together")
+            if (spec.bearer_prefix is None) != (spec.audit_channel is None):
+                raise ValueError(f"principal {spec.name}: a bearer prefix and its audit channel come together")
+            if spec.session_model is not None and spec.credential_class != HUMAN_SESSION:
+                raise ValueError(f"principal {spec.name}: only a person's principal holds sessions of a kind")
+            if spec.cli_password_sign_in is not False and (
+                spec.cli_password_sign_in is not True or spec.session_model is None
+            ):
+                raise ValueError(f"principal {spec.name}: a CLI session by password needs sessions of a kind")
+            if spec.bearer_prefix is not None and any(
+                spec.bearer_prefix.startswith(reserved) or reserved.startswith(spec.bearer_prefix)
+                for reserved in session_kinds.OPAQUE_PREFIXES
+            ):
+                raise ValueError(f"principal {spec.name}: its bearer prefix overlaps a session kind's token prefix")
+            if spec.audit_channel is not None and spec.audit_channel not in audit_attribution.CHANNELS:
+                raise ValueError(f"principal {spec.name}: unknown audit channel {spec.audit_channel!r}")
             if spec.bearer_prefix is not None and any(
                 other.bearer_prefix and (other.bearer_prefix.startswith(spec.bearer_prefix)
                                          or spec.bearer_prefix.startswith(other.bearer_prefix))
@@ -279,6 +318,8 @@ TENANT_ADMIN = PrincipalSpec(
     audit_entry=tenant_principal.audit_entry,
     complete_sign_in=tenant_principal.complete_sign_in,
     active_sessions=tenant_principal.active_sessions,
+    session_model=tenant_principal.session_model,
+    cli_password_sign_in=True,
 )
 
 SERVICE_ACCOUNT = PrincipalSpec(
@@ -291,6 +332,7 @@ SERVICE_ACCOUNT = PrincipalSpec(
     audit_entry=service_account_principal.audit_entry,
     bearer_prefix="bsa_",
     verify_bearer=service_account_principal.verify_bearer,
+    audit_channel=audit_attribution.Channel.SERVICE_ACCOUNT.value,
 )
 
 # A partner posting findings with an integration credential. It acts on the
@@ -308,6 +350,7 @@ INTEGRATION = PrincipalSpec(
     audit_entry=integration_principal.audit_entry,
     bearer_prefix=integration_principal.SECRET_PREFIX,
     verify_bearer=integration_principal.verify_bearer,
+    audit_channel=audit_attribution.Channel.API_TOKEN.value,
 )
 
 BUILTIN_PRINCIPALS: Tuple[PrincipalSpec, ...] = (TENANT_ADMIN, SERVICE_ACCOUNT, INTEGRATION)

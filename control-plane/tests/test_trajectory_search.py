@@ -238,9 +238,10 @@ def test_consequences_are_bounded_and_ordered(db):
     )
     db.commit()
 
-    pairs, _total = trajectory_search.consequences_of_trips(
+    pairs, total = trajectory_search.consequences_of_trips(
         db, tenant_id=TENANT, root_task_id=run, within=10
     )
+    assert total == 2
     caps = [p["after_capability"] for p in pairs]
     assert caps == ["export_rows", "send_email"]
     assert [p["actions_apart"] for p in pairs] == [1, 2]
@@ -256,9 +257,10 @@ def test_within_bounds_the_lookahead(db):
     db.add_all(rows)
     db.commit()
 
-    near, _total = trajectory_search.consequences_of_trips(
+    near, total = trajectory_search.consequences_of_trips(
         db, tenant_id=TENANT, root_task_id=run, within=2
     )
+    assert total == 2
     assert [p["actions_apart"] for p in near] == [1, 2]
 
 
@@ -272,12 +274,44 @@ def test_a_trip_on_the_last_action_has_no_consequences(db):
         ]
     )
     db.commit()
-    assert (
-        trajectory_search.consequences_of_trips(
-            db, tenant_id=TENANT, root_task_id=run, within=10
-        )
-        == ([], 0)
+    assert trajectory_search.consequences_of_trips(
+        db, tenant_id=TENANT, root_task_id=run, within=10
+    ) == ([], 0)
+
+
+def test_the_total_is_the_true_count_past_the_page_ceiling(db):
+    """70 tool calls, each a trip, each followed by up to 69 later calls
+    inside the window: 70*69/2 = 2415 pairs, more than one page can hold
+    (`PAGE_MAX`). The total is exact, and the pages tile the whole set."""
+    run = f"run-{uuid.uuid4().hex[:8]}"
+    db.add_all(
+        _action(run=run, seq=i, proxy_type="mcp", capability=f"t{i}", blocked=True)
+        for i in range(70)
     )
+    db.commit()
+    expected = 70 * 69 // 2
+    assert expected > trajectory_search.PAGE_MAX
+
+    first, total = trajectory_search.consequences_of_trips(
+        db, tenant_id=TENANT, root_task_id=run, within=200
+    )
+    assert total == expected and len(first) == trajectory_search.PAGE_DEFAULT
+
+    pairs = []
+    while len(pairs) < expected:
+        page, total_again = trajectory_search.consequences_of_trips(
+            db, tenant_id=TENANT, root_task_id=run, within=200,
+            limit=trajectory_search.PAGE_MAX, offset=len(pairs),
+        )
+        assert total_again == expected and 0 < len(page) <= trajectory_search.PAGE_MAX
+        pairs += page
+    keys = [(p["trip_action_no"], p["after_action_no"]) for p in pairs]
+    assert len(keys) == expected and keys == sorted(set(keys))
+
+    beyond, total_beyond = trajectory_search.consequences_of_trips(
+        db, tenant_id=TENANT, root_task_id=run, within=200, offset=expected + 5
+    )
+    assert beyond == [] and total_beyond == expected
 
 
 # ── fleet search ────────────────────────────────────────────────────────

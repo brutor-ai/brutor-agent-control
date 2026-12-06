@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Logout",
+  "description": "The result of `brutor logout`.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "Logout"
+    },
+    "profile": {
+      "type": "string",
+      "description": "The profile."
+    },
+    "revoked": {
+      "type": "boolean",
+      "description": "Whether the server ended the session (a token of a service account is\nnever revoked here)."
+    },
+    "removed": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The credentials removed from the store: `admin`, `runtime`."
+    },
+    "note": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "What else to know."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "profile",
+    "revoked",
+    "removed"
+  ]
+}

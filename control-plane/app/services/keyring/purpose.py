@@ -72,6 +72,12 @@ class Purpose(enum.Enum):
     #: (`Keyring.derive_stable`), which only a retirement acknowledged as a
     #: split (`service.retire(..., split_asserted_ids=True)`) moves.
     ASSERTED_ID = (32, "asserted-id")
+    #: The per-tenant MAC key of configuration as code: the fingerprint of a
+    #: secret a configuration document names (a plan says whether it changed
+    #: without showing it) and the signature of a saved plan (an apply knows
+    #: the plan is the server's, for this tenant, and unexpired). Made and
+    #: checked by the control plane alone.
+    CONFIG_AS_CODE = (33, "config-as-code")
 
     @property
     def code(self) -> int:
@@ -121,6 +127,8 @@ class Purpose(enum.Enum):
             # A carried continuity is checked within its lifetime of the
             # call it rides on, plus 60 s of skew.
             Purpose.CARRIED_CONTINUITY: CARRIED_CONTINUITY_LIFETIME_SECS + 60,
+            # A saved plan is applied within its validity, plus 60 s of skew.
+            Purpose.CONFIG_AS_CODE: SAVED_PLAN_LIFETIME_MAX_SECS + 60,
         }.get(self, 0)
 
     @property
@@ -208,6 +216,11 @@ CARRIED_CONTINUITY_LIFETIME_SECS = 60
 
 #: The clock skew a session's CSRF token is accepted with.
 SESSION_CSRF_LEEWAY_SECS = 60
+
+#: How long a saved configuration plan may be applied after it was made
+#: (`POST /v1/admin/config/plan`; the core's `SAVED_PLAN_LIFETIME_MAX_SECS`,
+#: held equal by the vectors).
+SAVED_PLAN_LIFETIME_MAX_SECS = 3600
 
 
 def session_csrf_overlap_secs(session_lifetime_secs: int) -> int:

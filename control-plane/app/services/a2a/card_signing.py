@@ -84,6 +84,7 @@ from app.database.models.agent_card import (
 )
 from app.database.models.agent_card_capability import AgentCardCapability
 from app.services.a2a import card_keys
+from app.services.a2a_v1 import dialect
 from app.services.audit_chain_canonical import jcs_canonicalize
 
 
@@ -110,7 +111,13 @@ class A2ASigningError(Exception):
 
 
 class InvalidCardError(A2ASigningError):
-    """Raised when the card JSON fails structural validation."""
+    """Raised when the card JSON fails structural validation; `code` names
+    the problem (`card_dialect_unsupported`, `gateway_setting_in_card`,
+    `invalid_card`)."""
+
+    def __init__(self, message: str, code: str = "invalid_card") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 # =============================================================================
@@ -170,10 +177,35 @@ def published_document(card_json: Dict[str, Any]) -> Dict[str, Any]:
 
 #: Members the gateway keeps beside a card, never in it: a skill's binding
 #: and limits (`skill_settings`, keyed by skill id) and the card's region.
-SKILL_SETTING_MEMBERS = frozenset({
-    "handler_type", "handler_ref", "timeout_secs", "rate_limit_per_hour", "data_classification",
-    "risk_classes", "enabled",
-})
+SKILL_SETTING_MEMBERS = dialect.GATEWAY_SKILL_MEMBERS
+
+#: Where each gateway setting belongs, as the admin API names it.
+_SETTING_HINTS = {
+    "skill": ("a skill's handler, limits, classification and risk classes are the gateway's settings, not the "
+              "card's: set them in skill_settings, keyed by the skill id"),
+    "region": "the card's region is the gateway's setting, not the card's: set it in region",
+}
+
+
+def card_problem(card: Any, *, extended: bool = False, what: str = "card_json",
+                 hints: Optional[Mapping[str, str]] = None) -> Optional[InvalidCardError]:
+    """The refusal of a stored card (`extended`: an extended card, A2A v1.0
+    only) that is not one the gateway serves, naming where (never what the
+    card holds), a gateway setting with where it belongs (`hints`); None
+    for a card that is one."""
+    found = dialect.problems(card, extended=extended)
+    if not found:
+        return None
+    first = found[0]
+    where = validation_errors.dotted(first["loc"])
+    text = f"{where}: {first['msg']} ({first['type']})" if where else f"{first['msg']} ({first['type']})"
+    member = dialect.gateway_member(first["loc"])
+    hint = f"; {(hints or _SETTING_HINTS)[member]}" if member and first["type"] == dialect.GATEWAY_SETTING else ""
+    code = first["type"] if first["type"] in (dialect.UNSUPPORTED, dialect.GATEWAY_SETTING) else "invalid_card"
+    if code == dialect.UNSUPPORTED:
+        return InvalidCardError(f"{what}: {first['msg']} ({code})", code)
+    kind = "an A2A v0.3 card" if not extended and dialect.dialect_of(card) == dialect.V03 else "an A2A v1.0 AgentCard"
+    return InvalidCardError(f"{what} is not {kind}: {text}{hint}", code)
 
 
 def strict_card(document: Any, what: str = "card_json") -> None:
@@ -187,13 +219,9 @@ def strict_card(document: Any, what: str = "card_json") -> None:
     except InvalidV1CardError as e:
         problem = str(e)
         where = problem.split(":", 1)[0]
-        member = where.rsplit(".", 1)[-1]
-        hint = ""
-        if where.startswith("skills.") and member in SKILL_SETTING_MEMBERS:
-            hint = ("; a skill's handler, limits, classification and risk classes are the gateway's "
-                    "settings, not the card's: set them in skill_settings, keyed by the skill id")
-        elif where == "region":
-            hint = "; the card's region is the gateway's setting, not the card's: set it in region"
+        loc = tuple(int(p) if p.isdigit() else p for p in where.split("."))
+        member = dialect.gateway_member(loc)
+        hint = f"; {_SETTING_HINTS[member]}" if member else ""
         raise InvalidCardError(f"{what} is not an A2A v1.0 AgentCard: {problem}{hint}") from e
     ids = [skill.id for skill in card.skills]
     if len(set(ids)) != len(ids):
@@ -707,13 +735,20 @@ def sync_capabilities(db: Session, card: AgentCard) -> List[AgentCardCapability]
 
 
 def validate_card_json(card_json: Dict[str, Any]) -> None:
-    """A card body is saved only when the gateway can publish it: its A2A
-    v1.0 form (a v0.3 card translated, `published_document`) is exactly an
-    A2A v1.0 AgentCard, closed at every level."""
+    """A card body is saved only when the gateway can publish it: an A2A
+    v1.0 card, or a v0.3 one it translates, each closed at every level
+    (`a2a_v1.dialect`); its published form is then exactly an A2A v1.0
+    AgentCard."""
+    refused = card_problem(card_json)
+    if refused is not None:
+        raise refused
     published_document(card_json)
 
 
 def validate_extended_card_json(card_json: Dict[str, Any]) -> None:
     """The extended card is served as stored: it is itself exactly an A2A
     v1.0 AgentCard."""
+    refused = card_problem(card_json, extended=True, what="extended_card_json")
+    if refused is not None:
+        raise refused
     strict_card(card_json, "extended_card_json")

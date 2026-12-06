@@ -54,33 +54,6 @@ def mcp_limits_problem(limits: Any) -> Optional[str]:
 
 # --- Media limits and governance -----------------------------------------------------------------
 
-MEDIA_MODES = ("audio_speech", "audio_transcription", "image_generation", "video_generation", "embedding")
-
-
-def media_limits_problem(limits: Any) -> Optional[str]:
-    """`media_global_limits`: `hard_stop: false`, and every key of the
-    `embedding` mode (embeddings are held by the group's LLM limits). The
-    daily and monthly caps and their warning percentages are enforced."""
-    if not isinstance(limits, dict):
-        return None
-    for mode, block in limits.items():
-        if not isinstance(block, dict):
-            continue
-        set_keys = [key for key, value in block.items() if value is not None]
-        if mode == "embedding" and set_keys:
-            return not_available(
-                f"Media limit embedding.{sorted(set_keys)[0]}",
-                why="embeddings are counted against the group's LLM limits, not media limits",
-            )
-        if block.get("hard_stop") is False:
-            return not_available(
-                f"Media limit {mode}.hard_stop: false",
-                keep="leave it unset or true",
-                why="every media limit blocks when it is reached",
-            )
-    return None
-
-
 def media_governance_problem(governance: Any) -> Optional[str]:
     if not isinstance(governance, dict):
         return None

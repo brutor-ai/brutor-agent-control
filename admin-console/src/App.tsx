@@ -33,6 +33,7 @@ import { asyncHandler, runBackground } from './lib/asyncSafe';
 import { useReadFailures } from './hooks/useRead';
 import ReadFailureNotice from './components/common/ReadFailureNotice';
 import { errorKind } from './lib/narrow';
+import { deviceScreenFor } from './lib/deviceSignIn';
 
 
 const AppContent: React.FC<{ composition: AdminComposition }> = ({ composition }) => {
@@ -55,6 +56,10 @@ const AppContent: React.FC<{ composition: AdminComposition }> = ({ composition }
         hasPermission,
     } = useAuth();
 
+    // The screen the address names, read once: the CLI's device sign-in
+    // sends the person to `<console>/device` (`lib/deviceSignIn.ts`).
+    const [addressScreen] = useState(() => deviceScreenFor(window.location));
+
     // Set the correct default tab whenever the authenticated user changes.
     // Done while rendering, not in an effect: an effect runs after the first
     // commit with the user, which would show (and start the reads of) the
@@ -68,7 +73,7 @@ const AppContent: React.FC<{ composition: AdminComposition }> = ({ composition }
         (landingFor !== null && landedFor !== null && landingFor.every((part, i) => Object.is(part, landedFor[i])));
     if (!landedAlready) {
         setLandedFor(landingFor);
-        if (landingFor) setActiveTabRaw(principal?.landingTab ?? 'mission-control');
+        if (landingFor) setActiveTabRaw(addressScreen ?? principal?.landingTab ?? 'mission-control');
     }
 
     // Use the useGateway hook

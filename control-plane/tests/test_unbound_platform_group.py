@@ -92,13 +92,17 @@ def test_startup_gives_every_existing_tenant_an_unbound_group(db):
     assert len(_unbound(db, "t-other")) == 1, "idempotent"
 
 
-def test_a_tenant_group_that_merely_shares_the_name_is_not_taken_for_it(db):
-    db.add(ResourceGroup(id="group-mine", tenant_id="t-other", name="Unbound",
-                         is_system=False))
-    db.commit()
+def test_no_tenant_group_can_share_the_name(db):
+    # A group's name is unique in its tenant: the system group, made when the
+    # tenant is, keeps its name; a tenant group of that name is refused.
+    from sqlalchemy.exc import IntegrityError
+
     ensure_unbound_resource_groups(db)
     db.commit()
-    assert [g.id for g in _unbound(db, "t-other")] != ["group-mine"]
+    db.add(ResourceGroup(id="group-mine", tenant_id="t-other", name="Unbound", is_system=False))
+    with pytest.raises(IntegrityError):
+        db.commit()
+    db.rollback()
     assert len(_unbound(db, "t-other")) == 1
 
 

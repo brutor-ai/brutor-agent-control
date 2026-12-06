@@ -28,6 +28,7 @@ const gatewayClient = {
     getA2ASettings: vi.fn(),
     fetchGroupHierarchyTree: vi.fn(),
     getAgentIdentity: vi.fn(),
+    fetchConfigOwnership: vi.fn(() => Promise.resolve({ resources: [] })),
 };
 const auth = { gatewayClient, hasPermission: () => true };
 const toast = { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() };

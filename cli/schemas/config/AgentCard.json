@@ -1,0 +1,3558 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docs.brutor.ai/schemas/config/v1/AgentCard.json",
+  "title": "AgentCard",
+  "description": "An A2A agent card of the tenant's registry, with its trust settings (/v1/admin/agent-cards)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "spec"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "ai.brutor/config/v1"
+    },
+    "kind": {
+      "const": "AgentCard"
+    },
+    "metadata": {
+      "additionalProperties": false,
+      "description": "A configuration document's `metadata`.",
+      "properties": {
+        "name": {
+          "description": "The natural key: unique per tenant and kind",
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]{0,253}[^\\s\\x00-\\x1f\\x7f])?$",
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "labels": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Labels, kept with the resource's ownership and written back by an export. The `ai.brutor/` prefix is reserved: only `ai.brutor/generated-by` (`<tool>[/<version>]`, or `<Kind>/<name>` of the provider document a document was expanded from) may be set.",
+          "title": "Labels"
+        },
+        "stack": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The stack the document belongs to",
+          "title": "Stack"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "ConfigMetadata",
+      "type": "object"
+    },
+    "spec": {
+      "additionalProperties": false,
+      "description": "An A2A agent card and its registry settings.",
+      "properties": {
+        "card": {
+          "description": "The card the agent publishes, exactly as A2A writes it: an A2A v1.0 AgentCard, or an A2A v0.3 card (the gateway serves it translated to v1.0); closed at every level, an extension's params and a signature's header open by design and bounded. No setting of the gateway (spec.skillSettings, spec.region)",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "title": "Name",
+                  "type": "string"
+                },
+                "description": {
+                  "title": "Description",
+                  "type": "string"
+                },
+                "supportedInterfaces": {
+                  "items": {
+                    "additionalProperties": false,
+                    "description": "One supported (url, binding, version) triple. Replaces v0.3's\ntop-level url + protocolVersion + preferredTransport.",
+                    "properties": {
+                      "url": {
+                        "title": "Url",
+                        "type": "string"
+                      },
+                      "protocolBinding": {
+                        "title": "Protocolbinding",
+                        "type": "string"
+                      },
+                      "tenant": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null,
+                        "title": "Tenant"
+                      },
+                      "protocolVersion": {
+                        "title": "Protocolversion",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "url",
+                      "protocolBinding",
+                      "protocolVersion"
+                    ],
+                    "title": "AgentInterface",
+                    "type": "object"
+                  },
+                  "title": "Supportedinterfaces",
+                  "type": "array"
+                },
+                "provider": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "url": {
+                          "title": "Url",
+                          "type": "string"
+                        },
+                        "organization": {
+                          "title": "Organization",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "url",
+                        "organization"
+                      ],
+                      "title": "AgentProvider",
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "version": {
+                  "title": "Version",
+                  "type": "string"
+                },
+                "documentationUrl": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Documentationurl"
+                },
+                "capabilities": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "streaming": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "title": "Streaming"
+                    },
+                    "pushNotifications": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "title": "Pushnotifications"
+                    },
+                    "extensions": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "uri": {
+                            "title": "Uri",
+                            "type": "string"
+                          },
+                          "description": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "default": null,
+                            "title": "Description"
+                          },
+                          "required": {
+                            "default": false,
+                            "title": "Required",
+                            "type": "boolean"
+                          },
+                          "params": {
+                            "anyOf": [
+                              {
+                                "additionalProperties": true,
+                                "description": "The extension's own parameters, as the extension defines them: open by design, at most 64 members in each object, 8 levels deep and 16 KiB serialized",
+                                "maxProperties": 64,
+                                "type": "object"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "default": null,
+                            "title": "Params"
+                          }
+                        },
+                        "required": [
+                          "uri"
+                        ],
+                        "title": "AgentExtension",
+                        "type": "object"
+                      },
+                      "title": "Extensions",
+                      "type": "array"
+                    },
+                    "extendedAgentCard": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "title": "Extendedagentcard"
+                    }
+                  },
+                  "title": "AgentCapabilities",
+                  "type": "object"
+                },
+                "securitySchemes": {
+                  "additionalProperties": {
+                    "additionalProperties": false,
+                    "description": "Oneof — exactly one scheme variant set.\n\nWire encoding matches the proto oneof: exactly one of the five\ncamelCase keys appears alongside the rest of the enclosing\nAgentCard.securitySchemes[name] entry.",
+                    "properties": {
+                      "apiKeySecurityScheme": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "description": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Description"
+                              },
+                              "location": {
+                                "title": "Location",
+                                "type": "string"
+                              },
+                              "name": {
+                                "title": "Name",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "location",
+                              "name"
+                            ],
+                            "title": "APIKeySecurityScheme",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null
+                      },
+                      "httpAuthSecurityScheme": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "description": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Description"
+                              },
+                              "scheme": {
+                                "title": "Scheme",
+                                "type": "string"
+                              },
+                              "bearerFormat": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Bearerformat"
+                              }
+                            },
+                            "required": [
+                              "scheme"
+                            ],
+                            "title": "HTTPAuthSecurityScheme",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null
+                      },
+                      "oauth2SecurityScheme": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "description": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Description"
+                              },
+                              "flows": {
+                                "additionalProperties": false,
+                                "description": "Oneof — exactly one flow variant set.\n\nWire encoding: the selected variant appears under its camelCase\nkey in the enclosing OAuth2SecurityScheme's `flows` object.",
+                                "properties": {
+                                  "authorizationCode": {
+                                    "anyOf": [
+                                      {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "authorizationUrl": {
+                                            "title": "Authorizationurl",
+                                            "type": "string"
+                                          },
+                                          "tokenUrl": {
+                                            "title": "Tokenurl",
+                                            "type": "string"
+                                          },
+                                          "refreshUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Refreshurl"
+                                          },
+                                          "scopes": {
+                                            "additionalProperties": {
+                                              "type": "string"
+                                            },
+                                            "title": "Scopes",
+                                            "type": "object"
+                                          },
+                                          "pkceRequired": {
+                                            "default": false,
+                                            "title": "Pkcerequired",
+                                            "type": "boolean"
+                                          }
+                                        },
+                                        "required": [
+                                          "authorizationUrl",
+                                          "tokenUrl",
+                                          "scopes"
+                                        ],
+                                        "title": "AuthorizationCodeOAuthFlow",
+                                        "type": "object"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "default": null
+                                  },
+                                  "clientCredentials": {
+                                    "anyOf": [
+                                      {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "tokenUrl": {
+                                            "title": "Tokenurl",
+                                            "type": "string"
+                                          },
+                                          "refreshUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Refreshurl"
+                                          },
+                                          "scopes": {
+                                            "additionalProperties": {
+                                              "type": "string"
+                                            },
+                                            "title": "Scopes",
+                                            "type": "object"
+                                          }
+                                        },
+                                        "required": [
+                                          "tokenUrl",
+                                          "scopes"
+                                        ],
+                                        "title": "ClientCredentialsOAuthFlow",
+                                        "type": "object"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "default": null
+                                  },
+                                  "implicit": {
+                                    "anyOf": [
+                                      {
+                                        "additionalProperties": false,
+                                        "description": "Deprecated in v1.0 — retained for interop reads only.",
+                                        "properties": {
+                                          "authorizationUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Authorizationurl"
+                                          },
+                                          "refreshUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Refreshurl"
+                                          },
+                                          "scopes": {
+                                            "additionalProperties": {
+                                              "type": "string"
+                                            },
+                                            "title": "Scopes",
+                                            "type": "object"
+                                          }
+                                        },
+                                        "title": "ImplicitOAuthFlow",
+                                        "type": "object"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "default": null
+                                  },
+                                  "password": {
+                                    "anyOf": [
+                                      {
+                                        "additionalProperties": false,
+                                        "description": "Deprecated in v1.0 — retained for interop reads only.",
+                                        "properties": {
+                                          "tokenUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Tokenurl"
+                                          },
+                                          "refreshUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Refreshurl"
+                                          },
+                                          "scopes": {
+                                            "additionalProperties": {
+                                              "type": "string"
+                                            },
+                                            "title": "Scopes",
+                                            "type": "object"
+                                          }
+                                        },
+                                        "title": "PasswordOAuthFlow",
+                                        "type": "object"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "default": null
+                                  },
+                                  "deviceCode": {
+                                    "anyOf": [
+                                      {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "deviceAuthorizationUrl": {
+                                            "title": "Deviceauthorizationurl",
+                                            "type": "string"
+                                          },
+                                          "tokenUrl": {
+                                            "title": "Tokenurl",
+                                            "type": "string"
+                                          },
+                                          "refreshUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Refreshurl"
+                                          },
+                                          "scopes": {
+                                            "additionalProperties": {
+                                              "type": "string"
+                                            },
+                                            "title": "Scopes",
+                                            "type": "object"
+                                          }
+                                        },
+                                        "required": [
+                                          "deviceAuthorizationUrl",
+                                          "tokenUrl",
+                                          "scopes"
+                                        ],
+                                        "title": "DeviceCodeOAuthFlow",
+                                        "type": "object"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "default": null
+                                  }
+                                },
+                                "title": "OAuthFlows",
+                                "type": "object"
+                              },
+                              "oauth2MetadataUrl": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Oauth2Metadataurl"
+                              }
+                            },
+                            "required": [
+                              "flows"
+                            ],
+                            "title": "OAuth2SecurityScheme",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null
+                      },
+                      "openIdConnectSecurityScheme": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "description": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Description"
+                              },
+                              "openIdConnectUrl": {
+                                "title": "Openidconnecturl",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "openIdConnectUrl"
+                            ],
+                            "title": "OpenIdConnectSecurityScheme",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null
+                      },
+                      "mtlsSecurityScheme": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "description": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Description"
+                              }
+                            },
+                            "title": "MutualTlsSecurityScheme",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null
+                      }
+                    },
+                    "title": "SecurityScheme",
+                    "type": "object"
+                  },
+                  "title": "Securityschemes",
+                  "type": "object"
+                },
+                "securityRequirements": {
+                  "items": {
+                    "additionalProperties": false,
+                    "description": "Map of scheme name → required scopes (wrapped in StringList).",
+                    "properties": {
+                      "schemes": {
+                        "additionalProperties": {
+                          "additionalProperties": false,
+                          "description": "Wire form of proto `message StringList`. Always emitted as\n`{\"list\": [\"scope1\", ...]}`.",
+                          "properties": {
+                            "list": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "title": "List",
+                              "type": "array"
+                            }
+                          },
+                          "title": "StringList",
+                          "type": "object"
+                        },
+                        "title": "Schemes",
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "schemes"
+                    ],
+                    "title": "SecurityRequirement",
+                    "type": "object"
+                  },
+                  "title": "Securityrequirements",
+                  "type": "array"
+                },
+                "defaultInputModes": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "title": "Defaultinputmodes",
+                  "type": "array"
+                },
+                "defaultOutputModes": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "title": "Defaultoutputmodes",
+                  "type": "array"
+                },
+                "skills": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "title": "Id",
+                        "type": "string"
+                      },
+                      "name": {
+                        "title": "Name",
+                        "type": "string"
+                      },
+                      "description": {
+                        "title": "Description",
+                        "type": "string"
+                      },
+                      "tags": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "title": "Tags",
+                        "type": "array"
+                      },
+                      "examples": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "title": "Examples",
+                        "type": "array"
+                      },
+                      "inputModes": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "title": "Inputmodes",
+                        "type": "array"
+                      },
+                      "outputModes": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "title": "Outputmodes",
+                        "type": "array"
+                      },
+                      "securityRequirements": {
+                        "items": {
+                          "additionalProperties": false,
+                          "description": "Map of scheme name → required scopes (wrapped in StringList).",
+                          "properties": {
+                            "schemes": {
+                              "additionalProperties": {
+                                "additionalProperties": false,
+                                "description": "Wire form of proto `message StringList`. Always emitted as\n`{\"list\": [\"scope1\", ...]}`.",
+                                "properties": {
+                                  "list": {
+                                    "items": {
+                                      "type": "string"
+                                    },
+                                    "title": "List",
+                                    "type": "array"
+                                  }
+                                },
+                                "title": "StringList",
+                                "type": "object"
+                              },
+                              "title": "Schemes",
+                              "type": "object"
+                            }
+                          },
+                          "required": [
+                            "schemes"
+                          ],
+                          "title": "SecurityRequirement",
+                          "type": "object"
+                        },
+                        "title": "Securityrequirements",
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "name",
+                      "description",
+                      "tags"
+                    ],
+                    "title": "AgentSkill",
+                    "type": "object"
+                  },
+                  "title": "Skills",
+                  "type": "array"
+                },
+                "signatures": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "Flattened JWS JSON Serialization of a signature over the card.\n\n`protected` is base64url(JSON) of the protected header; `signature`\nis base64url-raw of the 64-byte Ed25519 signature; `header` is an\noptional unprotected header object.",
+                        "properties": {
+                          "protected": {
+                            "title": "Protected",
+                            "type": "string"
+                          },
+                          "signature": {
+                            "title": "Signature",
+                            "type": "string"
+                          },
+                          "header": {
+                            "anyOf": [
+                              {
+                                "additionalProperties": true,
+                                "description": "The signature's unprotected JWS header (RFC 7515): open by design, at most 64 members in each object, 8 levels deep and 16 KiB serialized",
+                                "maxProperties": 64,
+                                "type": "object"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "default": null,
+                            "title": "Header"
+                          }
+                        },
+                        "required": [
+                          "protected",
+                          "signature"
+                        ],
+                        "title": "AgentCardSignature",
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Signatures"
+                },
+                "iconUrl": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Iconurl"
+                }
+              },
+              "required": [
+                "name",
+                "description",
+                "supportedInterfaces",
+                "version",
+                "capabilities",
+                "defaultInputModes",
+                "defaultOutputModes",
+                "skills"
+              ],
+              "title": "AgentCard",
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "allOf": [
+                {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "url"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "additionalInterfaces"
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "description": "An A2A v0.3 card as the gateway translates it to v1.0.",
+              "properties": {
+                "protocolVersion": {
+                  "anyOf": [
+                    {
+                      "pattern": "^0\\.",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "The A2A version, 0.x; omitted: 0.3",
+                  "title": "Protocolversion"
+                },
+                "name": {
+                  "title": "Name",
+                  "type": "string"
+                },
+                "description": {
+                  "default": "",
+                  "title": "Description",
+                  "type": "string"
+                },
+                "url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "The primary interface's URL",
+                  "title": "Url"
+                },
+                "preferredTransport": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "The primary interface's transport; omitted: JSONRPC",
+                  "title": "Preferredtransport"
+                },
+                "additionalInterfaces": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "An additional interface of an A2A v0.3 card.",
+                        "properties": {
+                          "url": {
+                            "minLength": 1,
+                            "title": "Url",
+                            "type": "string"
+                          },
+                          "transport": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "default": null,
+                            "description": "The interface's transport; omitted: JSONRPC",
+                            "title": "Transport"
+                          }
+                        },
+                        "required": [
+                          "url"
+                        ],
+                        "title": "V03AgentInterface",
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Additionalinterfaces"
+                },
+                "provider": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "url": {
+                          "title": "Url",
+                          "type": "string"
+                        },
+                        "organization": {
+                          "title": "Organization",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "url",
+                        "organization"
+                      ],
+                      "title": "AgentProvider",
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "version": {
+                  "default": "0.0.0",
+                  "title": "Version",
+                  "type": "string"
+                },
+                "documentationUrl": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Documentationurl"
+                },
+                "capabilities": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "streaming": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "title": "Streaming"
+                    },
+                    "pushNotifications": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "title": "Pushnotifications"
+                    },
+                    "extensions": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "uri": {
+                            "title": "Uri",
+                            "type": "string"
+                          },
+                          "description": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "default": null,
+                            "title": "Description"
+                          },
+                          "required": {
+                            "default": false,
+                            "title": "Required",
+                            "type": "boolean"
+                          },
+                          "params": {
+                            "anyOf": [
+                              {
+                                "additionalProperties": true,
+                                "description": "The extension's own parameters, as the extension defines them: open by design, at most 64 members in each object, 8 levels deep and 16 KiB serialized",
+                                "maxProperties": 64,
+                                "type": "object"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "default": null,
+                            "title": "Params"
+                          }
+                        },
+                        "required": [
+                          "uri"
+                        ],
+                        "title": "AgentExtension",
+                        "type": "object"
+                      },
+                      "title": "Extensions",
+                      "type": "array"
+                    },
+                    "extendedAgentCard": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "title": "Extendedagentcard"
+                    }
+                  },
+                  "title": "AgentCapabilities",
+                  "type": "object"
+                },
+                "supportsAuthenticatedExtendedCard": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Supportsauthenticatedextendedcard"
+                },
+                "securitySchemes": {
+                  "additionalProperties": {
+                    "additionalProperties": false,
+                    "description": "Oneof — exactly one scheme variant set.\n\nWire encoding matches the proto oneof: exactly one of the five\ncamelCase keys appears alongside the rest of the enclosing\nAgentCard.securitySchemes[name] entry.",
+                    "properties": {
+                      "apiKeySecurityScheme": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "description": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Description"
+                              },
+                              "location": {
+                                "title": "Location",
+                                "type": "string"
+                              },
+                              "name": {
+                                "title": "Name",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "location",
+                              "name"
+                            ],
+                            "title": "APIKeySecurityScheme",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null
+                      },
+                      "httpAuthSecurityScheme": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "description": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Description"
+                              },
+                              "scheme": {
+                                "title": "Scheme",
+                                "type": "string"
+                              },
+                              "bearerFormat": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Bearerformat"
+                              }
+                            },
+                            "required": [
+                              "scheme"
+                            ],
+                            "title": "HTTPAuthSecurityScheme",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null
+                      },
+                      "oauth2SecurityScheme": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "description": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Description"
+                              },
+                              "flows": {
+                                "additionalProperties": false,
+                                "description": "Oneof — exactly one flow variant set.\n\nWire encoding: the selected variant appears under its camelCase\nkey in the enclosing OAuth2SecurityScheme's `flows` object.",
+                                "properties": {
+                                  "authorizationCode": {
+                                    "anyOf": [
+                                      {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "authorizationUrl": {
+                                            "title": "Authorizationurl",
+                                            "type": "string"
+                                          },
+                                          "tokenUrl": {
+                                            "title": "Tokenurl",
+                                            "type": "string"
+                                          },
+                                          "refreshUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Refreshurl"
+                                          },
+                                          "scopes": {
+                                            "additionalProperties": {
+                                              "type": "string"
+                                            },
+                                            "title": "Scopes",
+                                            "type": "object"
+                                          },
+                                          "pkceRequired": {
+                                            "default": false,
+                                            "title": "Pkcerequired",
+                                            "type": "boolean"
+                                          }
+                                        },
+                                        "required": [
+                                          "authorizationUrl",
+                                          "tokenUrl",
+                                          "scopes"
+                                        ],
+                                        "title": "AuthorizationCodeOAuthFlow",
+                                        "type": "object"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "default": null
+                                  },
+                                  "clientCredentials": {
+                                    "anyOf": [
+                                      {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "tokenUrl": {
+                                            "title": "Tokenurl",
+                                            "type": "string"
+                                          },
+                                          "refreshUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Refreshurl"
+                                          },
+                                          "scopes": {
+                                            "additionalProperties": {
+                                              "type": "string"
+                                            },
+                                            "title": "Scopes",
+                                            "type": "object"
+                                          }
+                                        },
+                                        "required": [
+                                          "tokenUrl",
+                                          "scopes"
+                                        ],
+                                        "title": "ClientCredentialsOAuthFlow",
+                                        "type": "object"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "default": null
+                                  },
+                                  "implicit": {
+                                    "anyOf": [
+                                      {
+                                        "additionalProperties": false,
+                                        "description": "Deprecated in v1.0 — retained for interop reads only.",
+                                        "properties": {
+                                          "authorizationUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Authorizationurl"
+                                          },
+                                          "refreshUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Refreshurl"
+                                          },
+                                          "scopes": {
+                                            "additionalProperties": {
+                                              "type": "string"
+                                            },
+                                            "title": "Scopes",
+                                            "type": "object"
+                                          }
+                                        },
+                                        "title": "ImplicitOAuthFlow",
+                                        "type": "object"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "default": null
+                                  },
+                                  "password": {
+                                    "anyOf": [
+                                      {
+                                        "additionalProperties": false,
+                                        "description": "Deprecated in v1.0 — retained for interop reads only.",
+                                        "properties": {
+                                          "tokenUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Tokenurl"
+                                          },
+                                          "refreshUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Refreshurl"
+                                          },
+                                          "scopes": {
+                                            "additionalProperties": {
+                                              "type": "string"
+                                            },
+                                            "title": "Scopes",
+                                            "type": "object"
+                                          }
+                                        },
+                                        "title": "PasswordOAuthFlow",
+                                        "type": "object"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "default": null
+                                  },
+                                  "deviceCode": {
+                                    "anyOf": [
+                                      {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "deviceAuthorizationUrl": {
+                                            "title": "Deviceauthorizationurl",
+                                            "type": "string"
+                                          },
+                                          "tokenUrl": {
+                                            "title": "Tokenurl",
+                                            "type": "string"
+                                          },
+                                          "refreshUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Refreshurl"
+                                          },
+                                          "scopes": {
+                                            "additionalProperties": {
+                                              "type": "string"
+                                            },
+                                            "title": "Scopes",
+                                            "type": "object"
+                                          }
+                                        },
+                                        "required": [
+                                          "deviceAuthorizationUrl",
+                                          "tokenUrl",
+                                          "scopes"
+                                        ],
+                                        "title": "DeviceCodeOAuthFlow",
+                                        "type": "object"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "default": null
+                                  }
+                                },
+                                "title": "OAuthFlows",
+                                "type": "object"
+                              },
+                              "oauth2MetadataUrl": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Oauth2Metadataurl"
+                              }
+                            },
+                            "required": [
+                              "flows"
+                            ],
+                            "title": "OAuth2SecurityScheme",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null
+                      },
+                      "openIdConnectSecurityScheme": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "description": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Description"
+                              },
+                              "openIdConnectUrl": {
+                                "title": "Openidconnecturl",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "openIdConnectUrl"
+                            ],
+                            "title": "OpenIdConnectSecurityScheme",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null
+                      },
+                      "mtlsSecurityScheme": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "description": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Description"
+                              }
+                            },
+                            "title": "MutualTlsSecurityScheme",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null
+                      }
+                    },
+                    "title": "SecurityScheme",
+                    "type": "object"
+                  },
+                  "title": "Securityschemes",
+                  "type": "object"
+                },
+                "securityRequirements": {
+                  "items": {
+                    "additionalProperties": false,
+                    "description": "Map of scheme name → required scopes (wrapped in StringList).",
+                    "properties": {
+                      "schemes": {
+                        "additionalProperties": {
+                          "additionalProperties": false,
+                          "description": "Wire form of proto `message StringList`. Always emitted as\n`{\"list\": [\"scope1\", ...]}`.",
+                          "properties": {
+                            "list": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "title": "List",
+                              "type": "array"
+                            }
+                          },
+                          "title": "StringList",
+                          "type": "object"
+                        },
+                        "title": "Schemes",
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "schemes"
+                    ],
+                    "title": "SecurityRequirement",
+                    "type": "object"
+                  },
+                  "title": "Securityrequirements",
+                  "type": "array"
+                },
+                "defaultInputModes": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "title": "Defaultinputmodes",
+                  "type": "array"
+                },
+                "defaultOutputModes": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "title": "Defaultoutputmodes",
+                  "type": "array"
+                },
+                "skills": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "title": "Id",
+                        "type": "string"
+                      },
+                      "name": {
+                        "title": "Name",
+                        "type": "string"
+                      },
+                      "description": {
+                        "title": "Description",
+                        "type": "string"
+                      },
+                      "tags": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "title": "Tags",
+                        "type": "array"
+                      },
+                      "examples": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "title": "Examples",
+                        "type": "array"
+                      },
+                      "inputModes": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "title": "Inputmodes",
+                        "type": "array"
+                      },
+                      "outputModes": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "title": "Outputmodes",
+                        "type": "array"
+                      },
+                      "securityRequirements": {
+                        "items": {
+                          "additionalProperties": false,
+                          "description": "Map of scheme name → required scopes (wrapped in StringList).",
+                          "properties": {
+                            "schemes": {
+                              "additionalProperties": {
+                                "additionalProperties": false,
+                                "description": "Wire form of proto `message StringList`. Always emitted as\n`{\"list\": [\"scope1\", ...]}`.",
+                                "properties": {
+                                  "list": {
+                                    "items": {
+                                      "type": "string"
+                                    },
+                                    "title": "List",
+                                    "type": "array"
+                                  }
+                                },
+                                "title": "StringList",
+                                "type": "object"
+                              },
+                              "title": "Schemes",
+                              "type": "object"
+                            }
+                          },
+                          "required": [
+                            "schemes"
+                          ],
+                          "title": "SecurityRequirement",
+                          "type": "object"
+                        },
+                        "title": "Securityrequirements",
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "name",
+                      "description",
+                      "tags"
+                    ],
+                    "title": "AgentSkill",
+                    "type": "object"
+                  },
+                  "title": "Skills",
+                  "type": "array"
+                },
+                "signatures": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "Flattened JWS JSON Serialization of a signature over the card.\n\n`protected` is base64url(JSON) of the protected header; `signature`\nis base64url-raw of the 64-byte Ed25519 signature; `header` is an\noptional unprotected header object.",
+                        "properties": {
+                          "protected": {
+                            "title": "Protected",
+                            "type": "string"
+                          },
+                          "signature": {
+                            "title": "Signature",
+                            "type": "string"
+                          },
+                          "header": {
+                            "anyOf": [
+                              {
+                                "additionalProperties": true,
+                                "description": "The signature's unprotected JWS header (RFC 7515): open by design, at most 64 members in each object, 8 levels deep and 16 KiB serialized",
+                                "maxProperties": 64,
+                                "type": "object"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "default": null,
+                            "title": "Header"
+                          }
+                        },
+                        "required": [
+                          "protected",
+                          "signature"
+                        ],
+                        "title": "AgentCardSignature",
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Signatures"
+                },
+                "iconUrl": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Iconurl"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "title": "V03AgentCard",
+              "type": "object"
+            }
+          ],
+          "title": "Card"
+        },
+        "extendedCard": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "description": "The A2A v1.0 AgentCard GetExtendedAgentCard serves to authenticated callers, as stored; omitted: none",
+              "properties": {
+                "name": {
+                  "title": "Name",
+                  "type": "string"
+                },
+                "description": {
+                  "title": "Description",
+                  "type": "string"
+                },
+                "supportedInterfaces": {
+                  "items": {
+                    "additionalProperties": false,
+                    "description": "One supported (url, binding, version) triple. Replaces v0.3's\ntop-level url + protocolVersion + preferredTransport.",
+                    "properties": {
+                      "url": {
+                        "title": "Url",
+                        "type": "string"
+                      },
+                      "protocolBinding": {
+                        "title": "Protocolbinding",
+                        "type": "string"
+                      },
+                      "tenant": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null,
+                        "title": "Tenant"
+                      },
+                      "protocolVersion": {
+                        "title": "Protocolversion",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "url",
+                      "protocolBinding",
+                      "protocolVersion"
+                    ],
+                    "title": "AgentInterface",
+                    "type": "object"
+                  },
+                  "title": "Supportedinterfaces",
+                  "type": "array"
+                },
+                "provider": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "url": {
+                          "title": "Url",
+                          "type": "string"
+                        },
+                        "organization": {
+                          "title": "Organization",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "url",
+                        "organization"
+                      ],
+                      "title": "AgentProvider",
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "version": {
+                  "title": "Version",
+                  "type": "string"
+                },
+                "documentationUrl": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Documentationurl"
+                },
+                "capabilities": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "streaming": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "title": "Streaming"
+                    },
+                    "pushNotifications": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "title": "Pushnotifications"
+                    },
+                    "extensions": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "uri": {
+                            "title": "Uri",
+                            "type": "string"
+                          },
+                          "description": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "default": null,
+                            "title": "Description"
+                          },
+                          "required": {
+                            "default": false,
+                            "title": "Required",
+                            "type": "boolean"
+                          },
+                          "params": {
+                            "anyOf": [
+                              {
+                                "additionalProperties": true,
+                                "description": "The extension's own parameters, as the extension defines them: open by design, at most 64 members in each object, 8 levels deep and 16 KiB serialized",
+                                "maxProperties": 64,
+                                "type": "object"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "default": null,
+                            "title": "Params"
+                          }
+                        },
+                        "required": [
+                          "uri"
+                        ],
+                        "title": "AgentExtension",
+                        "type": "object"
+                      },
+                      "title": "Extensions",
+                      "type": "array"
+                    },
+                    "extendedAgentCard": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "title": "Extendedagentcard"
+                    }
+                  },
+                  "title": "AgentCapabilities",
+                  "type": "object"
+                },
+                "securitySchemes": {
+                  "additionalProperties": {
+                    "additionalProperties": false,
+                    "description": "Oneof — exactly one scheme variant set.\n\nWire encoding matches the proto oneof: exactly one of the five\ncamelCase keys appears alongside the rest of the enclosing\nAgentCard.securitySchemes[name] entry.",
+                    "properties": {
+                      "apiKeySecurityScheme": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "description": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Description"
+                              },
+                              "location": {
+                                "title": "Location",
+                                "type": "string"
+                              },
+                              "name": {
+                                "title": "Name",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "location",
+                              "name"
+                            ],
+                            "title": "APIKeySecurityScheme",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null
+                      },
+                      "httpAuthSecurityScheme": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "description": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Description"
+                              },
+                              "scheme": {
+                                "title": "Scheme",
+                                "type": "string"
+                              },
+                              "bearerFormat": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Bearerformat"
+                              }
+                            },
+                            "required": [
+                              "scheme"
+                            ],
+                            "title": "HTTPAuthSecurityScheme",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null
+                      },
+                      "oauth2SecurityScheme": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "description": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Description"
+                              },
+                              "flows": {
+                                "additionalProperties": false,
+                                "description": "Oneof — exactly one flow variant set.\n\nWire encoding: the selected variant appears under its camelCase\nkey in the enclosing OAuth2SecurityScheme's `flows` object.",
+                                "properties": {
+                                  "authorizationCode": {
+                                    "anyOf": [
+                                      {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "authorizationUrl": {
+                                            "title": "Authorizationurl",
+                                            "type": "string"
+                                          },
+                                          "tokenUrl": {
+                                            "title": "Tokenurl",
+                                            "type": "string"
+                                          },
+                                          "refreshUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Refreshurl"
+                                          },
+                                          "scopes": {
+                                            "additionalProperties": {
+                                              "type": "string"
+                                            },
+                                            "title": "Scopes",
+                                            "type": "object"
+                                          },
+                                          "pkceRequired": {
+                                            "default": false,
+                                            "title": "Pkcerequired",
+                                            "type": "boolean"
+                                          }
+                                        },
+                                        "required": [
+                                          "authorizationUrl",
+                                          "tokenUrl",
+                                          "scopes"
+                                        ],
+                                        "title": "AuthorizationCodeOAuthFlow",
+                                        "type": "object"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "default": null
+                                  },
+                                  "clientCredentials": {
+                                    "anyOf": [
+                                      {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "tokenUrl": {
+                                            "title": "Tokenurl",
+                                            "type": "string"
+                                          },
+                                          "refreshUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Refreshurl"
+                                          },
+                                          "scopes": {
+                                            "additionalProperties": {
+                                              "type": "string"
+                                            },
+                                            "title": "Scopes",
+                                            "type": "object"
+                                          }
+                                        },
+                                        "required": [
+                                          "tokenUrl",
+                                          "scopes"
+                                        ],
+                                        "title": "ClientCredentialsOAuthFlow",
+                                        "type": "object"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "default": null
+                                  },
+                                  "implicit": {
+                                    "anyOf": [
+                                      {
+                                        "additionalProperties": false,
+                                        "description": "Deprecated in v1.0 — retained for interop reads only.",
+                                        "properties": {
+                                          "authorizationUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Authorizationurl"
+                                          },
+                                          "refreshUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Refreshurl"
+                                          },
+                                          "scopes": {
+                                            "additionalProperties": {
+                                              "type": "string"
+                                            },
+                                            "title": "Scopes",
+                                            "type": "object"
+                                          }
+                                        },
+                                        "title": "ImplicitOAuthFlow",
+                                        "type": "object"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "default": null
+                                  },
+                                  "password": {
+                                    "anyOf": [
+                                      {
+                                        "additionalProperties": false,
+                                        "description": "Deprecated in v1.0 — retained for interop reads only.",
+                                        "properties": {
+                                          "tokenUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Tokenurl"
+                                          },
+                                          "refreshUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Refreshurl"
+                                          },
+                                          "scopes": {
+                                            "additionalProperties": {
+                                              "type": "string"
+                                            },
+                                            "title": "Scopes",
+                                            "type": "object"
+                                          }
+                                        },
+                                        "title": "PasswordOAuthFlow",
+                                        "type": "object"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "default": null
+                                  },
+                                  "deviceCode": {
+                                    "anyOf": [
+                                      {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "deviceAuthorizationUrl": {
+                                            "title": "Deviceauthorizationurl",
+                                            "type": "string"
+                                          },
+                                          "tokenUrl": {
+                                            "title": "Tokenurl",
+                                            "type": "string"
+                                          },
+                                          "refreshUrl": {
+                                            "anyOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "default": null,
+                                            "title": "Refreshurl"
+                                          },
+                                          "scopes": {
+                                            "additionalProperties": {
+                                              "type": "string"
+                                            },
+                                            "title": "Scopes",
+                                            "type": "object"
+                                          }
+                                        },
+                                        "required": [
+                                          "deviceAuthorizationUrl",
+                                          "tokenUrl",
+                                          "scopes"
+                                        ],
+                                        "title": "DeviceCodeOAuthFlow",
+                                        "type": "object"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "default": null
+                                  }
+                                },
+                                "title": "OAuthFlows",
+                                "type": "object"
+                              },
+                              "oauth2MetadataUrl": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Oauth2Metadataurl"
+                              }
+                            },
+                            "required": [
+                              "flows"
+                            ],
+                            "title": "OAuth2SecurityScheme",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null
+                      },
+                      "openIdConnectSecurityScheme": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "description": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Description"
+                              },
+                              "openIdConnectUrl": {
+                                "title": "Openidconnecturl",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "openIdConnectUrl"
+                            ],
+                            "title": "OpenIdConnectSecurityScheme",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null
+                      },
+                      "mtlsSecurityScheme": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "description": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Description"
+                              }
+                            },
+                            "title": "MutualTlsSecurityScheme",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null
+                      }
+                    },
+                    "title": "SecurityScheme",
+                    "type": "object"
+                  },
+                  "title": "Securityschemes",
+                  "type": "object"
+                },
+                "securityRequirements": {
+                  "items": {
+                    "additionalProperties": false,
+                    "description": "Map of scheme name → required scopes (wrapped in StringList).",
+                    "properties": {
+                      "schemes": {
+                        "additionalProperties": {
+                          "additionalProperties": false,
+                          "description": "Wire form of proto `message StringList`. Always emitted as\n`{\"list\": [\"scope1\", ...]}`.",
+                          "properties": {
+                            "list": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "title": "List",
+                              "type": "array"
+                            }
+                          },
+                          "title": "StringList",
+                          "type": "object"
+                        },
+                        "title": "Schemes",
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "schemes"
+                    ],
+                    "title": "SecurityRequirement",
+                    "type": "object"
+                  },
+                  "title": "Securityrequirements",
+                  "type": "array"
+                },
+                "defaultInputModes": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "title": "Defaultinputmodes",
+                  "type": "array"
+                },
+                "defaultOutputModes": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "title": "Defaultoutputmodes",
+                  "type": "array"
+                },
+                "skills": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "title": "Id",
+                        "type": "string"
+                      },
+                      "name": {
+                        "title": "Name",
+                        "type": "string"
+                      },
+                      "description": {
+                        "title": "Description",
+                        "type": "string"
+                      },
+                      "tags": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "title": "Tags",
+                        "type": "array"
+                      },
+                      "examples": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "title": "Examples",
+                        "type": "array"
+                      },
+                      "inputModes": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "title": "Inputmodes",
+                        "type": "array"
+                      },
+                      "outputModes": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "title": "Outputmodes",
+                        "type": "array"
+                      },
+                      "securityRequirements": {
+                        "items": {
+                          "additionalProperties": false,
+                          "description": "Map of scheme name → required scopes (wrapped in StringList).",
+                          "properties": {
+                            "schemes": {
+                              "additionalProperties": {
+                                "additionalProperties": false,
+                                "description": "Wire form of proto `message StringList`. Always emitted as\n`{\"list\": [\"scope1\", ...]}`.",
+                                "properties": {
+                                  "list": {
+                                    "items": {
+                                      "type": "string"
+                                    },
+                                    "title": "List",
+                                    "type": "array"
+                                  }
+                                },
+                                "title": "StringList",
+                                "type": "object"
+                              },
+                              "title": "Schemes",
+                              "type": "object"
+                            }
+                          },
+                          "required": [
+                            "schemes"
+                          ],
+                          "title": "SecurityRequirement",
+                          "type": "object"
+                        },
+                        "title": "Securityrequirements",
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "name",
+                      "description",
+                      "tags"
+                    ],
+                    "title": "AgentSkill",
+                    "type": "object"
+                  },
+                  "title": "Skills",
+                  "type": "array"
+                },
+                "signatures": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "Flattened JWS JSON Serialization of a signature over the card.\n\n`protected` is base64url(JSON) of the protected header; `signature`\nis base64url-raw of the 64-byte Ed25519 signature; `header` is an\noptional unprotected header object.",
+                        "properties": {
+                          "protected": {
+                            "title": "Protected",
+                            "type": "string"
+                          },
+                          "signature": {
+                            "title": "Signature",
+                            "type": "string"
+                          },
+                          "header": {
+                            "anyOf": [
+                              {
+                                "additionalProperties": true,
+                                "description": "The signature's unprotected JWS header (RFC 7515): open by design, at most 64 members in each object, 8 levels deep and 16 KiB serialized",
+                                "maxProperties": 64,
+                                "type": "object"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "default": null,
+                            "title": "Header"
+                          }
+                        },
+                        "required": [
+                          "protected",
+                          "signature"
+                        ],
+                        "title": "AgentCardSignature",
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Signatures"
+                },
+                "iconUrl": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Iconurl"
+                }
+              },
+              "required": [
+                "name",
+                "description",
+                "supportedInterfaces",
+                "version",
+                "capabilities",
+                "defaultInputModes",
+                "defaultOutputModes",
+                "skills"
+              ],
+              "title": "AgentCard",
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The A2A v1.0 AgentCard GetExtendedAgentCard serves to authenticated callers, as stored; omitted: none",
+          "title": "Extendedcard"
+        },
+        "version": {
+          "default": "1.0.0",
+          "description": "The card's version (written into the body's `version` too)",
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        },
+        "iconUrl": {
+          "anyOf": [
+            {
+              "maxLength": 2048,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The avatar shown in the console; omitted: the body's iconUrl",
+          "title": "Iconurl"
+        },
+        "sourceUrl": {
+          "anyOf": [
+            {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Where the card was fetched from",
+          "title": "Sourceurl"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether the gateway and the policy engine consider the card",
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "signing": {
+          "default": "unsigned",
+          "description": "How the card is published: unsigned, tenant (signed with the tenant's card keys) or partner (an imported partner signature)",
+          "enum": [
+            "unsigned",
+            "tenant",
+            "partner"
+          ],
+          "title": "Signing",
+          "type": "string"
+        },
+        "requireSignedCards": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The card's own rule for an unsigned card; omitted: the tenant's",
+          "title": "Requiresignedcards"
+        },
+        "trustedFactSource": {
+          "default": false,
+          "description": "Run policies may rely on the agent's task results as facts",
+          "title": "Trustedfactsource",
+          "type": "boolean"
+        },
+        "tenantLimits": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "description": "The card's limits for the whole tenant (camelCase): invocations (dailyLimit, monthlyLimit, the warning percentages, hardStop), frequency (maxCallsPerMinute, maxCallsPerHour, maxCallsPerDay, burstLimit, cooldownSeconds) and chain (maxDelegationDepth)",
+              "properties": {
+                "invocations": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "description": "Invocations of the agent a day and a month (`usage::enforce_a2a_quota`).",
+                      "properties": {
+                        "dailyLimit": {
+                          "anyOf": [
+                            {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Invocations a day",
+                          "title": "Daily Limit"
+                        },
+                        "monthlyLimit": {
+                          "anyOf": [
+                            {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Invocations a month",
+                          "title": "Monthly Limit"
+                        },
+                        "dailyWarningPercent": {
+                          "anyOf": [
+                            {
+                              "maximum": 100,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Warn at this percentage of the daily limit",
+                          "title": "Daily Warning Percent"
+                        },
+                        "monthlyWarningPercent": {
+                          "anyOf": [
+                            {
+                              "maximum": 100,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Warn at this percentage of the monthly limit",
+                          "title": "Monthly Warning Percent"
+                        },
+                        "hardStop": {
+                          "anyOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "const": true,
+                          "default": null,
+                          "description": "Always true: an invocation cap blocks when it is reached (false is refused)",
+                          "title": "Hard Stop"
+                        }
+                      },
+                      "title": "A2AInvocationLimits",
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "frequency": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "description": "Calls a minute, an hour and a day, a burst and a cooldown.",
+                      "properties": {
+                        "maxCallsPerMinute": {
+                          "anyOf": [
+                            {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Calls a minute",
+                          "title": "Max Calls Per Minute"
+                        },
+                        "maxCallsPerHour": {
+                          "anyOf": [
+                            {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Calls an hour",
+                          "title": "Max Calls Per Hour"
+                        },
+                        "maxCallsPerDay": {
+                          "anyOf": [
+                            {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Calls a day",
+                          "title": "Max Calls Per Day"
+                        },
+                        "burstLimit": {
+                          "anyOf": [
+                            {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Calls above the per-minute rate taken at once",
+                          "title": "Burst Limit"
+                        },
+                        "cooldownSeconds": {
+                          "anyOf": [
+                            {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Seconds refused after a rate is exceeded",
+                          "title": "Cooldown Seconds"
+                        }
+                      },
+                      "title": "A2AFrequencyLimits",
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "chain": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "description": "How deep a delegation may go.",
+                      "properties": {
+                        "maxDelegationDepth": {
+                          "anyOf": [
+                            {
+                              "maximum": 32,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Delegation hops allowed: 0 to 32 (the proxy's absolute cap)",
+                          "title": "Max Delegation Depth"
+                        }
+                      },
+                      "title": "A2AChainLimits",
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                }
+              },
+              "title": "A2ALimitsDocument",
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The card's limits for the whole tenant (camelCase): invocations (dailyLimit, monthlyLimit, the warning percentages, hardStop), frequency (maxCallsPerMinute, maxCallsPerHour, maxCallsPerDay, burstLimit, cooldownSeconds) and chain (maxDelegationDepth)",
+          "title": "Tenantlimits"
+        },
+        "tenantGovernance": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "description": "The card's A2A policy for the whole tenant (camelCase): capability (defaultAccess, approvalTimeoutSeconds), data (denyClassifications) and remote (allowedGlobs)",
+              "properties": {
+                "capability": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "defaultAccess": {
+                          "anyOf": [
+                            {
+                              "enum": [
+                                "enabled",
+                                "approval_required",
+                                "disabled"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "`enabled`, `approval_required` (the call is held for a person) or `disabled`. Across a group and its ancestors the strictest applies.",
+                          "title": "Default Access"
+                        },
+                        "approvalTimeoutSeconds": {
+                          "anyOf": [
+                            {
+                              "maximum": 604800,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Seconds a call held for approval waits for a decision: 1 to 604800 (7 days). Across a group and its ancestors the shortest applies.",
+                          "title": "Approval Timeout Seconds"
+                        }
+                      },
+                      "title": "A2ACapabilityGovernance",
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "data": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "denyClassifications": {
+                          "anyOf": [
+                            {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Data classifications a call must not carry. Every level's are added up.",
+                          "title": "Deny Classifications"
+                        }
+                      },
+                      "title": "A2ADataGovernance",
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "remote": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "allowedGlobs": {
+                          "anyOf": [
+                            {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Patterns of the addresses an outbound call may go to. An address has to match the list of every level that states one.",
+                          "title": "Allowed Globs"
+                        }
+                      },
+                      "title": "A2ARemoteGovernance",
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                }
+              },
+              "title": "A2AGovernanceDocument",
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The card's A2A policy for the whole tenant (camelCase): capability (defaultAccess, approvalTimeoutSeconds), data (denyClassifications) and remote (allowedGlobs)",
+          "title": "Tenantgovernance"
+        },
+        "taskPricing": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "description": "The card's task prices as declared (camelCase; card skill ids as they are): currency (ISO 4217), defaultPerTask, skills (by card skill id: perTask, chargeOn) and source. A price is a JSON number of the currency; the tenant's rate converts it to US dollars when it is saved.",
+              "properties": {
+                "currency": {
+                  "description": "An ISO 4217 currency code in upper case",
+                  "pattern": "^[A-Z]{3}$",
+                  "title": "Currency",
+                  "type": "string"
+                },
+                "defaultPerTask": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  ],
+                  "default": null,
+                  "description": "The price of a task of a skill not named",
+                  "title": "Default Per Task"
+                },
+                "skills": {
+                  "additionalProperties": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "perTask": {
+                        "anyOf": [
+                          {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "minimum": 0,
+                            "type": "number"
+                          }
+                        ],
+                        "default": null,
+                        "description": "The price of one task",
+                        "title": "Per Task"
+                      },
+                      "chargeOn": {
+                        "default": null,
+                        "description": "When the price is charged: dispatch (the default: when the call is sent upstream) or success (only when it answers without an error); only with a price",
+                        "enum": [
+                          "dispatch",
+                          "success"
+                        ],
+                        "title": "Charge On",
+                        "type": "string"
+                      }
+                    },
+                    "title": "TaskPrice",
+                    "type": "object"
+                  },
+                  "default": null,
+                  "description": "Prices per card skill id",
+                  "maxProperties": 500,
+                  "propertyNames": {
+                    "maxLength": 128,
+                    "minLength": 1
+                  },
+                  "title": "Skills",
+                  "type": "object"
+                },
+                "source": {
+                  "default": null,
+                  "description": "Where the prices come from",
+                  "maxLength": 500,
+                  "title": "Source",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "currency"
+              ],
+              "title": "TaskPricingDocument",
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The card's task prices as declared (camelCase; card skill ids as they are): currency (ISO 4217), defaultPerTask, skills (by card skill id: perTask, chargeOn) and source. A price is a JSON number of the currency; the tenant's rate converts it to US dollars when it is saved.",
+          "title": "Taskpricing"
+        },
+        "outcomeSigningJwks": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "description": "The public keys the agent signs its outcome basis with, a JWK Set (RFC 7517): 1 to 8 keys, each an Ed25519 key (kty OKP, alg EdDSA) or a P-256 key (kty EC, alg ES256), with a kid unique in the set; coordinates are canonical unpadded base64url of 32 bytes, an EC key a point on P-256. Public keys only: a private member (d, p, q, dp, dq, qi, oth, k) or any other member is refused. Not part of the card the agent publishes nor of its signature",
+              "properties": {
+                "keys": {
+                  "items": {
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kty": {
+                            "const": "OKP"
+                          },
+                          "crv": {
+                            "const": "Ed25519"
+                          },
+                          "kid": {
+                            "description": "The key id, unique in the set: the signature's kid selects the key",
+                            "pattern": "^[A-Za-z0-9._-]{1,64}$",
+                            "type": "string"
+                          },
+                          "x": {
+                            "description": "Canonical unpadded base64url of 32 bytes",
+                            "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
+                            "type": "string"
+                          },
+                          "alg": {
+                            "const": "EdDSA",
+                            "description": "The key's own algorithm"
+                          },
+                          "use": {
+                            "const": "sig"
+                          }
+                        },
+                        "required": [
+                          "kty",
+                          "crv",
+                          "kid",
+                          "x"
+                        ],
+                        "title": "Ed25519 public key",
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kty": {
+                            "const": "EC"
+                          },
+                          "crv": {
+                            "const": "P-256"
+                          },
+                          "kid": {
+                            "description": "The key id, unique in the set: the signature's kid selects the key",
+                            "pattern": "^[A-Za-z0-9._-]{1,64}$",
+                            "type": "string"
+                          },
+                          "x": {
+                            "description": "Canonical unpadded base64url of 32 bytes",
+                            "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
+                            "type": "string"
+                          },
+                          "y": {
+                            "description": "Canonical unpadded base64url of 32 bytes",
+                            "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
+                            "type": "string"
+                          },
+                          "alg": {
+                            "const": "ES256",
+                            "description": "The key's own algorithm"
+                          },
+                          "use": {
+                            "const": "sig"
+                          }
+                        },
+                        "required": [
+                          "kty",
+                          "crv",
+                          "kid",
+                          "x",
+                          "y"
+                        ],
+                        "title": "P-256 public key",
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "maxItems": 8,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              },
+              "required": [
+                "keys"
+              ],
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The public keys the agent signs its outcome basis with, a JWK Set (RFC 7517): 1 to 8 keys, each an Ed25519 key (kty OKP, alg EdDSA) or a P-256 key (kty EC, alg ES256), with a kid unique in the set; coordinates are canonical unpadded base64url of 32 bytes, an EC key a point on P-256. Public keys only: a private member (d, p, q, dp, dq, qi, oth, k) or any other member is refused. Not part of the card the agent publishes nor of its signature",
+          "title": "Outcomesigningjwks"
+        },
+        "skillSettings": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "additionalProperties": false,
+                "dependentRequired": {
+                  "handlerRef": [
+                    "handlerType"
+                  ],
+                  "handlerType": [
+                    "handlerRef"
+                  ]
+                },
+                "description": "The gateway's settings of one card skill.",
+                "properties": {
+                  "handlerType": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "The handler an inbound call to the skill runs; null: none (an inbound call is refused)",
+                    "title": "Handler Type"
+                  },
+                  "handlerRef": {
+                    "anyOf": [
+                      {
+                        "maxLength": 255,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "What the handler runs: the Agent Skill (name or id) of a `skill` handler, the dialog of a `multi_turn_demo` one",
+                    "title": "Handler Ref"
+                  },
+                  "timeoutSecs": {
+                    "anyOf": [
+                      {
+                        "maximum": 3600,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Timeout of one call, in seconds",
+                    "title": "Timeout Secs"
+                  },
+                  "rateLimitPerHour": {
+                    "anyOf": [
+                      {
+                        "maximum": 1000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Calls of the skill per hour, 1 to 1,000,000",
+                    "title": "Rate Limit Per Hour"
+                  },
+                  "dataClassification": {
+                    "anyOf": [
+                      {
+                        "items": {
+                          "maxLength": 64,
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "maxItems": 32,
+                        "type": "array"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Data classification tags the skill handles",
+                    "title": "Data Classification"
+                  },
+                  "riskClasses": {
+                    "anyOf": [
+                      {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Declared risk classes ([] = no risk); null: not declared (the risk is unknown)",
+                    "title": "Risk Classes"
+                  },
+                  "enabled": {
+                    "default": true,
+                    "description": "false: the skill is published and never called",
+                    "title": "Enabled",
+                    "type": "boolean"
+                  }
+                },
+                "title": "AgentCardSkillSettings",
+                "type": "object"
+              },
+              "description": "The gateway's settings of the card's skills, keyed by the id of a skill in the card's skills (never in the card the agent publishes, nor in its signature): handlerType (skill, or multi_turn_demo) with its handlerRef (a skill handler's: the tenant's Agent Skill, by name or id), timeoutSecs (1 to 3600), rateLimitPerHour (1 to 1,000,000), dataClassification (tags), riskClasses (destructive, idempotent, open_world, read_only; [] = no risk, omitted: unknown) and enabled (false: published and never called). A key that is no skill id of the card is refused; at most 256 entries",
+              "maxProperties": 256,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The gateway's settings of the card's skills, keyed by the id of a skill in the card's skills (never in the card the agent publishes, nor in its signature): handlerType (skill, or multi_turn_demo) with its handlerRef (a skill handler's: the tenant's Agent Skill, by name or id), timeoutSecs (1 to 3600), rateLimitPerHour (1 to 1,000,000), dataClassification (tags), riskClasses (destructive, idempotent, open_world, read_only; [] = no risk, omitted: unknown) and enabled (false: published and never called). A key that is no skill id of the card is refused; at most 256 entries",
+          "title": "Skillsettings"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "maxLength": 32,
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,30}[a-z0-9]$|^[a-z0-9]$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Where the agent is hosted (us-east-1, eu-west-1, ..., or global for no commitment): read by the data-residency check of an outbound call to the agent; omitted: unspecified. Lowercase letters, digits, - and _. Never in the card the agent publishes",
+          "title": "Region"
+        },
+        "servingAgentRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NameRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The AgentIdentity that serves the card's agent; omitted: none"
+        }
+      },
+      "required": [
+        "card"
+      ],
+      "title": "AgentCardSpec",
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "NameRef": {
+      "additionalProperties": false,
+      "description": "A reference to another resource, by its name.",
+      "properties": {
+        "name": {
+          "maxLength": 255,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "NameRef",
+      "type": "object"
+    }
+  },
+  "examples": [
+    {
+      "apiVersion": "ai.brutor/config/v1",
+      "kind": "AgentCard",
+      "metadata": {
+        "name": "refund-agent",
+        "description": "Issues refunds within policy"
+      },
+      "spec": {
+        "version": "2.4.0",
+        "card": {
+          "name": "Refund agent",
+          "description": "Issues refunds within policy",
+          "supportedInterfaces": [
+            {
+              "url": "https://agents.example.com/refund",
+              "protocolBinding": "JSONRPC",
+              "protocolVersion": "1.0"
+            }
+          ],
+          "version": "2.4.0",
+          "capabilities": {
+            "streaming": true
+          },
+          "defaultInputModes": [
+            "text/plain"
+          ],
+          "defaultOutputModes": [
+            "text/plain"
+          ],
+          "skills": [
+            {
+              "id": "refund",
+              "name": "Refund",
+              "description": "Refund an order",
+              "tags": [
+                "payments"
+              ]
+            }
+          ]
+        },
+        "skillSettings": {
+          "refund": {
+            "timeoutSecs": 30,
+            "rateLimitPerHour": 600,
+            "riskClasses": [
+              "idempotent"
+            ]
+          }
+        },
+        "region": "eu-west-1",
+        "requireSignedCards": false,
+        "tenantLimits": {
+          "invocations": {
+            "dailyLimit": 500
+          }
+        }
+      }
+    }
+  ]
+}

@@ -26,6 +26,8 @@ import {
 import { AgentSkillStatusBadge } from './AgentSkillStatusBadge';
 import SkillRevocationNotice from './SkillRevocationNotice';
 import GroupTreeDisplay from '../common/GroupTreeDisplay';
+import { ManagedAsCodeBadge } from '../common/ManagedAsCode';
+import type { OwnedResource } from '../../lib/configOwnership';
 import { PRICE_UNIT, priceBadgeText, resolveSkillPrice, type SkillPricingTable } from '../../lib/declaredPrices';
 
 /**
@@ -60,6 +62,8 @@ interface AgentSkillListItemProps {
     selectable?: boolean;
     selected?: boolean;
     onToggleSelect?: () => void;
+    /** The configuration stack that owns the skill's name (managed as code), or undefined. */
+    managedBy?: OwnedResource;
 }
 
 const AgentSkillListItem: React.FC<AgentSkillListItemProps> = ({
@@ -74,6 +78,7 @@ const AgentSkillListItem: React.FC<AgentSkillListItemProps> = ({
     selectable = false,
     selected = false,
     onToggleSelect,
+    managedBy,
 }) => {
     const [showMenu, setShowMenu] = useState(false);
     const [menuPosition, setMenuPosition] = useState<'bottom' | 'top'>('bottom');
@@ -135,6 +140,7 @@ const AgentSkillListItem: React.FC<AgentSkillListItemProps> = ({
                             <span className="text-xs font-mono text-muted flex-shrink-0">
                                 v{skill.version}
                             </span>
+                            <ManagedAsCodeBadge owner={managedBy} />
                         </div>
                         <div className="text-xs text-muted font-mono truncate" title={skill.id}>{skill.id}</div>
                         {skill.description && (

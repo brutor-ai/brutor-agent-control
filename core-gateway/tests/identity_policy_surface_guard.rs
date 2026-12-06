@@ -26,7 +26,7 @@ use std::path::Path;
 
 /// The files with governed surfaces (and those that would be, if they
 /// authenticated directly).
-const FILES: [&str; 22] = [
+const FILES: [&str; 23] = [
     "src/services/llm_preflight.rs",
     "src/services/multimodal_pipeline.rs",
     "src/services/service_auth.rs",
@@ -34,6 +34,7 @@ const FILES: [&str; 22] = [
     "src/routes/anthropic.rs",
     "src/routes/gemini.rs",
     "src/routes/mcp.rs",
+    "src/routes/mcp_catalog.rs",
     "src/routes/vmcp.rs",
     "src/routes/skills.rs",
     "src/routes/a2a.rs",

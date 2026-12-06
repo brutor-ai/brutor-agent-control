@@ -19,6 +19,8 @@ from typing import Literal, Any, Dict, List, Optional
 from pydantic import Field, computed_field
 from app.core.model_base import BrutorModel
 
+from app.api.v1.pagination import OffsetPage
+
 #: How a delegate's outcome basis was judged (`app/constants/outcomes.py`).
 BasisConformance = Literal["none", "ok", "capped", "missing", "invalid"]
 
@@ -451,11 +453,8 @@ class RunDetail(RunSummary):
     is_fragmented: bool = False
 
 
-class RunListResponse(BrutorModel):
+class RunListResponse(OffsetPage):
     runs: List[RunSummary]
-    total: int
-    limit: int
-    offset: int
 
 
 class ServedCall(BrutorModel):
@@ -943,7 +942,7 @@ class TrajectoryTurn(BrutorModel):
     blocked: bool = False
 
 
-class TrajectoryResponse(BrutorModel):
+class TrajectoryResponse(OffsetPage):
     run_id: str
     root_task_id: Optional[str] = None
     action_count: int = 0
@@ -961,9 +960,6 @@ class TrajectoryResponse(BrutorModel):
     )
     steps: List[TrajectoryStep] = Field(default_factory=list)
     turns: List[TrajectoryTurn] = Field(default_factory=list, description="One page of the turns, in run order")
-    total: int = Field(0, description="Every turn matching (the step filter applied), not only this page's")
-    limit: int = 0
-    offset: int = 0
 
 
 class ConsequencePair(BrutorModel):
@@ -993,13 +989,10 @@ class ConsequencePair(BrutorModel):
     actions_apart: int
 
 
-class ConsequenceResponse(BrutorModel):
+class ConsequenceResponse(OffsetPage):
     run_id: str
     within: int
     pairs: List[ConsequencePair] = Field(default_factory=list, description="One page of the pairs, in time order")
-    total: int = Field(0, description="Every pair within the look-ahead, not only this page's")
-    limit: int = 0
-    offset: int = 0
 
 
 class ActionHit(BrutorModel):
@@ -1125,7 +1118,7 @@ class RunPolicyDecisionItem(BrutorModel):
     decided_at: Optional[str] = None
 
 
-class RunPolicyDecisionsResponse(BrutorModel):
+class RunPolicyDecisionsResponse(OffsetPage):
     run_id: Optional[str] = None
     root_task_id: str
     decisions: List[RunPolicyDecisionItem]

@@ -38,6 +38,10 @@ async fn seed_group(
     system_kind: Option<&str>,
     level: i32,
 ) {
+    // An AI System is made through the shared helper, which gives it the
+    // stage every AI System has.
+    let ai_system = group_type == Some("AI_SYSTEM");
+    let group_type = group_type.filter(|_| !ai_system);
     sqlx::query(
         "INSERT INTO resource_groups (id, tenant_id, parent_group_id, hierarchy_level, \
          inherit_from_parent, name, is_active, is_system, group_type, system_kind) \
@@ -54,6 +58,9 @@ async fn seed_group(
     .execute(pool)
     .await
     .expect("seed_group");
+    if ai_system {
+        common::make_ai_system(pool, id, system_kind).await;
+    }
 }
 
 async fn deactivate(pool: &PgPool, id: &str) {

@@ -63,6 +63,8 @@ import { asyncHandler, runUserAction } from '../../../lib/asyncSafe';
 import { useReadFailures } from '../../../hooks/useRead';
 import ReadFailureNotice from '../../common/ReadFailureNotice';
 import RunTimeoutsSection from './RunTimeoutsSection';
+import { useManagedEditGuard } from '../../../hooks/useManagedEditGuard';
+import type { OwnedResource } from '../../../lib/configOwnership';
 import { fetchEveryAISystem } from '../../../lib/aiSystemList';
 
 interface Props {
@@ -73,6 +75,8 @@ interface Props {
      *  'ownership' when it reports a missing owner or intended use, so the
      *  operator lands on the field to fix rather than on Identity. */
     initialSubTab?: GeneralSubTab;
+    /** The configuration stack that owns the group (managed as code), or undefined. */
+    managedBy?: OwnedResource;
 }
 
 type GeneralSubTab = 'identity' | 'ownership' | 'hierarchy' | 'audit';
@@ -84,8 +88,9 @@ const SUB_TABS: { id: GeneralSubTab; label: string; icon: React.ComponentType<{ 
     { id: 'audit',     label: 'Audit Info',              icon: FileClock },
 ];
 
-const GroupGeneralTab: React.FC<Props> = ({ group, onUpdate, onDelete, initialSubTab }) => {
+const GroupGeneralTab: React.FC<Props> = ({ group, onUpdate, onDelete, initialSubTab, managedBy }) => {
     const { updateResourceGroup, deleteResourceGroup } = useGateway();
+    const managed = useManagedEditGuard();
     const { theme } = useTheme();
 
     const [subTab, setSubTab] = useState<GeneralSubTab>(initialSubTab ?? 'identity');
@@ -174,7 +179,8 @@ const GroupGeneralTab: React.FC<Props> = ({ group, onUpdate, onDelete, initialSu
                 // clear — the control plane uses model_fields_set so an explicit
                 // null reaches the DB.
                 owner: formData.owner.trim() || null,
-                lifecycle_stage: formData.lifecycle_stage || null,
+                // An AI System always has a stage, so it is never cleared.
+                lifecycle_stage: formData.lifecycle_stage || (formData.group_type === GroupType.AI_SYSTEM ? undefined : null),
                 // What an exclusion is set with: who set it and when are
                 // the Control Plane's to state, and are not sent back.
                 rollup_exclusion: formData.rollup_exclusion
@@ -516,7 +522,7 @@ const GroupGeneralTab: React.FC<Props> = ({ group, onUpdate, onDelete, initialSu
                                 onChange={(e) => setFormData({ ...formData, lifecycle_stage: e.target.value as '' | LifecycleStage })}
                                 className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-transparent bg-surface"
                             >
-                                <option value="">Not set</option>
+                                {formData.group_type !== GroupType.AI_SYSTEM && <option value="">Not set</option>}
                                 {LIFECYCLE_STAGES.map((s) => (
                                     <option key={s} value={s}>{LIFECYCLE_STAGE_LABELS[s]}</option>
                                 ))}
@@ -992,21 +998,21 @@ const GroupGeneralTab: React.FC<Props> = ({ group, onUpdate, onDelete, initialSu
                         ) : (
                             <>
                                 <button
-                                    onClick={handleEdit}
+                                    onClick={() => managed.guard(managedBy, 'edit', handleEdit)}
                                     className="px-4 py-2 text-white bg-primary-600 rounded-lg hover:bg-primary-700 transition-colors"
                                 >
                                     <Edit className="w-4 h-4 inline mr-2" />
                                     Edit
                                 </button>
                                 <button
-                                    onClick={() => setShowMoveModal(true)}
+                                    onClick={() => managed.guard(managedBy, 'edit', () => setShowMoveModal(true))}
                                     className="px-4 py-2 text-secondary bg-surface border border-strong rounded-lg hover:bg-surface-alt transition-colors"
                                 >
                                     <FolderSymlink className="w-4 h-4 inline mr-2" />
                                     Move
                                 </button>
                                 <button
-                                    onClick={() => setShowDeleteConfirm(true)}
+                                    onClick={() => managed.guard(managedBy, 'delete', () => setShowDeleteConfirm(true))}
                                     className="px-4 py-2 text-white bg-red-600 rounded-lg hover:bg-red-700 transition-colors"
                                 >
                                     <Trash2 className="w-4 h-4 inline mr-2" />
@@ -1048,6 +1054,8 @@ const GroupGeneralTab: React.FC<Props> = ({ group, onUpdate, onDelete, initialSu
             </div>
 
             {renderSubTabContent()}
+
+            {managed.dialog}
 
             {/* Delete Confirmation Modal */}
             {showDeleteConfirm && (

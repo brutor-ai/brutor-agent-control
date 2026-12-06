@@ -30,6 +30,7 @@ const client = {
     createRoutingGroup: vi.fn(),
     updateRoutingGroup: vi.fn(),
     deleteRoutingGroup: vi.fn(),
+    listLLMs: vi.fn(),
 };
 const gateway = { gatewayClient: client };
 vi.mock('../../../../hooks/useGateway', () => ({ useGateway: () => gateway }));
@@ -44,6 +45,7 @@ vi.mock('../RoutingGroupForm', () => ({
         onSubmit,
         onCancel,
         availableGroups,
+        availableModels,
         groupModels,
         initialTiers,
         onTiersChange,
@@ -53,6 +55,7 @@ vi.mock('../RoutingGroupForm', () => ({
         onSubmit: (data: unknown) => Promise<void>;
         onCancel: () => void;
         availableGroups: Array<{ id: string }>;
+        availableModels: Array<{ id: string }>;
         groupModels: Array<{ id: string; name: string }>;
         initialTiers: unknown[];
         onTiersChange: (tiers: unknown[]) => void;
@@ -60,6 +63,7 @@ vi.mock('../RoutingGroupForm', () => ({
         <div>
             <p>form {isEditing ? `editing ${routingGroup?.name}` : 'creating'}</p>
             <p>others: {availableGroups.map(g => g.id).join(',')}</p>
+            <p data-testid="fallback-models">{availableModels.map(m => m.id).join(',')}</p>
             <p data-testid="models">{JSON.stringify(groupModels)}</p>
             <p data-testid="tiers">{JSON.stringify(initialTiers)}</p>
             <button onClick={() => onTiersChange(nextTiers)}>change tiers</button>
@@ -165,6 +169,7 @@ describe('RoutingGroupsSubTab', () => {
         setDeployments();
         client.getRoutingGroup.mockResolvedValue({ id: 'g1', name: 'Pool One' });
         client.getRoutingGroupTiers.mockResolvedValue({ tiers: [] });
+        client.listLLMs.mockResolvedValue({ models: { a: { id: 'm-1' }, b: { id: 'm-2' } }, total: 2 });
         client.replaceRoutingGroupTiers.mockResolvedValue({});
         formPayload = {};
     });
@@ -383,6 +388,40 @@ describe('RoutingGroupsSubTab', () => {
 
             await waitFor(() =>
                 expect(client.replaceRoutingGroupTiers).toHaveBeenCalledWith('g-new', nextTiers)
+            );
+        });
+
+        it('hands the form the models a fallback may name', async () => {
+            await loadTab();
+            fireEvent.click(screen.getAllByRole('button', { name: 'Create Routing Group' })[0]);
+            await waitFor(() => expect(screen.getByTestId('fallback-models').textContent).toBe('m-1,m-2'));
+        });
+
+        it('still opens when the models cannot be loaded, and says so', async () => {
+            client.listLLMs.mockRejectedValue(new Error('down'));
+            await loadTab();
+            fireEvent.click(screen.getAllByRole('button', { name: 'Create Routing Group' })[0]);
+            expect(screen.getByText('form creating')).toBeTruthy();
+            await waitFor(() =>
+                expect(toastMock.error).toHaveBeenCalledWith(expect.stringContaining('Failed to load the models a fallback can name'))
+            );
+            expect(screen.getByTestId('fallback-models').textContent).toBe('');
+        });
+
+        it('says which fallback list the Control Plane refused, and why', async () => {
+            client.createRoutingGroup.mockRejectedValue({
+                status: 422,
+                message: 'x',
+                details: { detail: "default_fallbacks: 'x' names Group A, which the list names twice" },
+            });
+            await loadTab();
+            fireEvent.click(screen.getAllByRole('button', { name: 'Create Routing Group' })[0]);
+            formPayload = { id: 'g1', name: 'New', mode: 'chat' };
+            click('form save');
+            await waitFor(() =>
+                expect(toastMock.error).toHaveBeenCalledWith(
+                    "Failed to create routing group: Default Fallbacks: 'x' names Group A, which the list names twice. Nothing was saved."
+                )
             );
         });
 

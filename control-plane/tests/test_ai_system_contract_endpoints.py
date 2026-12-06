@@ -143,11 +143,11 @@ class _H:
         self.client = client
         self.Factory = Factory
 
-    def login(self, tenant_id: str) -> Dict[str, str]:
+    def login(self, tenant_id: str, who: str = "admin") -> Dict[str, str]:
         r = self.client.post(
             "/v1/admin/users/tenant/login",
             json={
-                "username": f"admin_{tenant_id}",
+                "username": f"{who}_{tenant_id}",
                 "password": "Secret123!",
                 "tenant_id": tenant_id,
             },
@@ -177,9 +177,11 @@ class _H:
         )
 
     def act(self, tenant, cid, action, **body):
+        # Decided by another person than the one who minted (`mint`, as
+        # `admin_<tenant>`): separation of duty.
         return self.client.post(
             f"/v1/admin/contracts/{cid}/{action}",
-            headers=self.login(tenant),
+            headers=self.login(tenant, "approver"),
             json=body or {},
         )
 
@@ -265,10 +267,11 @@ def harness():
                         role_id=role.id, permission=p.value,
                     )
                 )
-            auth.create_tenant_admin(
-                username=f"admin_{tid}", email=f"admin@{tid}.example",
-                password="Secret123!", tenant_id=tid, db=s, role_id=role.id,
-            )
+            for who in ("admin", "approver"):
+                auth.create_tenant_admin(
+                    username=f"{who}_{tid}", email=f"{who}@{tid}.example",
+                    password="Secret123!", tenant_id=tid, db=s, role_id=role.id,
+                )
         s.commit()
     finally:
         s.close()
@@ -389,7 +392,9 @@ class TestApprovalAndPromotion:
     def test_approval_records_who(self, harness):
         cid = self._minted(harness)
         body = harness.act("t1", cid, "approve").json()
-        assert body["approved_by"] == "admin_t1"
+        assert body["approved_by"] == "approver_t1"
+        assert (body["created_by"], body["created_by_principal"]) == ("admin_t1", "tenant")
+        assert body["approved_by_principal"] == "tenant"
         assert body["is_approved"] is True
 
     def test_promotion_makes_it_active(self, harness):

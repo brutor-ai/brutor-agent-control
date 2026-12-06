@@ -196,8 +196,8 @@ def engine():
             ))
             c.execute(text(
                 "INSERT INTO resource_groups (id, tenant_id, name, hierarchy_level, "
-                "inherit_from_parent, is_active, is_system, group_type) "
-                "VALUES ('rg-before','t1','before',0,true,true,false,'AI_SYSTEM')"
+                "inherit_from_parent, is_active, is_system, group_type, lifecycle_stage) "
+                "VALUES ('rg-before','t1','before',0,true,true,false,'AI_SYSTEM','proposed')"
             ))
         # Down to the previous revision: the columns go; the rows stay. Then up again: an
         # existing group reads the default.
@@ -269,8 +269,8 @@ class TestOnPostgres:
     def test_run_continuity_takes_only_its_three_values(self, engine, value, refused):
         insert = (
             "INSERT INTO resource_groups (id, tenant_id, name, hierarchy_level, "
-            "inherit_from_parent, is_active, is_system, group_type, run_continuity) "
-            "VALUES ('rg-x','t1','x',0,true,true,false,'AI_SYSTEM',:v)"
+            "inherit_from_parent, is_active, is_system, group_type, run_continuity, lifecycle_stage) "
+            "VALUES ('rg-x','t1','x',0,true,true,false,'AI_SYSTEM',:v,'proposed')"
         )
         assert self._refused(engine, insert, v=value) is refused
 

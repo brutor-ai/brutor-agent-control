@@ -19,6 +19,7 @@ from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
+from app.core.operation_permissions import credential
 from app.core.sync_bridge import block_on
 from app.constants.tenant import TenantResourceTypes
 from app.services.tenant.tenant_service import TenantService
@@ -1146,7 +1147,8 @@ def create_end_user_router(
     @router.get(
         "/{user_id}/photo",
         summary="Get end user photo",
-        description="Serve the end user's profile photo (public, cacheable)."
+        description="Serve the end user's profile photo (public, cacheable).",
+        openapi_extra=credential("the photo's capability token (the `h` query parameter)"),
     )
     def get_end_user_photo(
         user_id: int,

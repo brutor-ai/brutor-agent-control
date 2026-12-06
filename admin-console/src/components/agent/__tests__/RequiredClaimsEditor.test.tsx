@@ -53,9 +53,9 @@ describe('RequiredClaimsEditor', () => {
         fireEvent.click(screen.getByRole('button', { name: /Add claim/ }));
         const row = within(rowsOf()[0]);
         fireEvent.change(row.getByLabelText('Claim name'), { target: { value: 'repository_id' } });
-        fireEvent.change(row.getByLabelText('Claim type'), { target: { value: 'number' } });
+        fireEvent.change(row.getByLabelText('Claim type'), { target: { value: 'integer' } });
         fireEvent.change(row.getByLabelText('Claim value'), { target: { value: '42' } });
-        expect(spy).toHaveBeenLastCalledWith([{ name: 'repository_id', type: 'number', value: '42' }]);
+        expect(spy).toHaveBeenLastCalledWith([{ name: 'repository_id', type: 'integer', value: '42' }]);
     });
 
     it('takes true or false for a boolean, from a list', () => {
@@ -75,7 +75,7 @@ describe('RequiredClaimsEditor', () => {
     });
 
     it('shows what the Control Plane said of the claims, and what cannot be sent', () => {
-        render(<Harness initial={[{ name: 'a', type: 'number', value: 'many' }]} serverProblems={['exp: is checked by the verifier and cannot be pinned']} />);
+        render(<Harness initial={[{ name: 'a', type: 'integer', value: 'many' }]} serverProblems={['exp: is checked by the verifier and cannot be pinned']} />);
         const problems = screen.getByTestId('claims-problems');
         expect(problems).toHaveTextContent('exp: is checked by the verifier and cannot be pinned');
         expect(problems).toHaveTextContent(/a is not a number/);

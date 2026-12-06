@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GateExceptionRevoked",
+  "description": "A revoked exception: the CLI's report of a call the server answers with no body.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "GateExceptionRevoked"
+    },
+    "ai_system_id": {
+      "type": "string",
+      "description": "The AI System."
+    },
+    "exception_id": {
+      "type": "string",
+      "description": "The exception's id."
+    },
+    "revoked": {
+      "type": "boolean",
+      "description": "Always true: the server revoked it."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "ai_system_id",
+    "exception_id",
+    "revoked"
+  ]
+}

@@ -562,7 +562,10 @@ fn each_setting_a_service_reads_changes_under_its_new_name() {
             &format!("{AUDIT_PK_1}, {}", AUDIT_PK_2.to_uppercase()),
         ),
         ("BRUTOR_EVIDENCE_SIGNING_KEY", SEED),
-        ("BRUTOR_EVIDENCE_RETIRED_KEYS", OTHER),
+        (
+            "BRUTOR_EVIDENCE_RETIRED_KEYS",
+            &format!("{OTHER}@2026-11-20T09:00:00Z"),
+        ),
         ("BRUTOR_DEPLOYMENT_ID", "acme-prod"),
         ("BRUTOR_EVIDENCE_HEAD_CADENCE_ENTRIES", "2"),
         ("BRUTOR_EVIDENCE_HEAD_CADENCE_SECS", "30"),
@@ -793,7 +796,17 @@ fn a_value_the_gateway_cannot_use_is_refused_and_never_replaced_by_a_default() {
             "BRUTOR_AUDIT_TRUSTED_KEYS",
             "0200000000000000000000000000000000000000000000000000000000000000",
         ),
-        ("BRUTOR_EVIDENCE_RETIRED_KEYS", &OTHER[..60]),
+        (
+            "BRUTOR_EVIDENCE_RETIRED_KEYS",
+            &format!("{}@2026-11-20T09:00:00Z", &OTHER[..60]),
+        ),
+        // A retired key without the instant it stopped signing would be
+        // trusted for a signature dated any time.
+        ("BRUTOR_EVIDENCE_RETIRED_KEYS", OTHER),
+        (
+            "BRUTOR_EVIDENCE_RETIRED_KEYS",
+            &format!("{OTHER}@yesterday"),
+        ),
         // The secret the gateway's keyring is rooted in.
         (
             "ENCRYPTION_KEY",

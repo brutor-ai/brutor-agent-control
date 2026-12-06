@@ -12,13 +12,16 @@
 //! * a `/.well-known/brutor-evidence-keys.json` document —
 //!   `{"issuer", "keys": [{"kid", "kty", "crv", "x", "y"?, "alg",
 //!   "status": "active"|"retired", "scope": "deployment"|"tenant",
-//!   "log_id"?}]}` with Ed25519 keys as OKP JWKs (RFC 8037) and P-256 keys
+//!   "log_id"?, "valid_until"?}]}` with Ed25519 keys as OKP JWKs (RFC 8037) and P-256 keys
 //!   as EC JWKs (RFC 7518 §6.2); every JWK member present must describe the
 //!   key the `kid` is;
 //! * raw kids as hex strings (`--key`).
 //!
-//! Retired keys stay trusted (they signed what they signed); reports note
-//! them with `kid_retired`. An empty source list means *unpinned*.
+//! A retired key stays trusted for what it signed while it signed: its
+//! `valid_until` (RFC 3339, required on a retired key) is the instant from
+//! which it signs nothing, and a record dated, or a tree head issued, at or
+//! after it is refused (`signed_after_key_retired`). Reports note retired
+//! keys with `kid_retired`. An empty source list means *unpinned*.
 
 use brutor_cose::key::PublicKey;
 use serde_json::Value;
@@ -29,6 +32,8 @@ pub struct KeyInfo {
     pub status: String,
     pub scope: Option<String>,
     pub log_id: Option<String>,
+    /// The instant from which the key signs nothing; `None`: no bound.
+    pub valid_until: Option<brutor_time::UtcDateTime>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -118,6 +123,7 @@ impl TrustedKeys {
                 status: "active".into(),
                 scope: None,
                 log_id: None,
+                valid_until: None,
             });
         }
         Ok(())
@@ -137,14 +143,33 @@ impl TrustedKeys {
             let key = parse_kid(kid).map_err(|e| KeyError(format!("keys[{i}]: {e}")))?;
             check_jwk(i, k, &key)?;
             let kid = key.kid_hex();
+            let status = k
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("active")
+                .to_owned();
+            let valid_until = match k.get("valid_until") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_str()
+                        .and_then(|t| brutor_time::UtcDateTime::parse_rfc3339(t).ok())
+                        .ok_or_else(|| {
+                            KeyError(format!("keys[{i}]: valid_until is not an RFC 3339 instant"))
+                        })?,
+                ),
+            };
+            // A retired key with no bound would be trusted for a signature
+            // dated any time: what a holder of a leaked retired key needs.
+            if status == "retired" && valid_until.is_none() {
+                return Err(KeyError(format!(
+                    "keys[{i}]: a retired key needs valid_until, the instant it stopped signing"
+                )));
+            }
             let info = KeyInfo {
-                status: k
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("active")
-                    .to_owned(),
+                status,
                 scope: k.get("scope").and_then(Value::as_str).map(str::to_owned),
                 log_id: k.get("log_id").and_then(Value::as_str).map(str::to_owned),
+                valid_until,
             };
             self.map().insert(kid, info);
         }
@@ -215,6 +240,16 @@ impl TrustedKeys {
         self.kids.as_ref().map(|m| m.keys().cloned().collect())
     }
 
+    /// Every bounded key's `valid_until`, as
+    /// `brutor_evidence::bundle::VerifyOptions::key_valid_until` wants it.
+    pub fn valid_until(&self) -> std::collections::BTreeMap<String, brutor_time::UtcDateTime> {
+        self.kids
+            .iter()
+            .flatten()
+            .filter_map(|(k, v)| v.valid_until.map(|t| (k.clone(), t)))
+            .collect()
+    }
+
     pub fn kids(&self) -> Vec<String> {
         self.kids
             .as_ref()
@@ -248,15 +283,36 @@ mod tests {
         let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hex::decode(&a).unwrap());
         let doc = json!({"keys": [
             {"kid": a, "kty": "OKP", "crv": "Ed25519", "x": x, "status": "active"},
-            {"kid": b, "status": "retired"}
+            {"kid": b, "status": "retired", "valid_until": "2026-11-20T09:00:00Z"}
         ]});
         let k = TrustedKeys::parse(&doc.to_string()).unwrap();
         assert_eq!(k.status(&a), KidStatus::Trusted { retired: false });
         assert_eq!(k.status(&b), KidStatus::Trusted { retired: true });
+        let w = k.valid_until();
+        assert_eq!(w.len(), 1);
+        assert_eq!(
+            w[&b].to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true),
+            "2026-11-20T09:00:00.000Z"
+        );
         assert_eq!(k.status(&kid(3)), KidStatus::Untrusted);
         // x naming another key is refused
         let bad = json!({"keys": [{"kid": b, "x": x}]});
         assert!(TrustedKeys::parse(&bad.to_string()).is_err());
+    }
+
+    #[test]
+    fn a_retired_key_without_its_window_is_refused() {
+        for bad in [
+            json!({"kid": kid(2), "status": "retired"}),
+            json!({"kid": kid(2), "status": "retired", "valid_until": null}),
+            json!({"kid": kid(2), "status": "retired", "valid_until": "last week"}),
+            json!({"kid": kid(2), "status": "active", "valid_until": 1}),
+        ] {
+            assert!(
+                TrustedKeys::parse(&json!({"keys": [bad]}).to_string()).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -62,6 +62,7 @@ from sqlalchemy.orm import Session
 from ulid import ULID
 
 from app.constants.integrations import FINDING_KINDS, FINDING_SEVERITIES
+from app.core import audit_attribution
 from app.core.refusal import refusal_body
 from app.database.models.api_key import APIKey
 from app.database.models.assurance_inbox import INBOX_STATE_RESOLVED, AssuranceInboxItem
@@ -171,6 +172,8 @@ def authenticate(db: Session, *, route: str, headers: Mapping[str, str]) -> Any:
         )
     integration_principal.touch(db, credential)
     db.commit()
+    # A partner's credential: the audit trail's `api_token` channel.
+    audit_attribution.confirm_channel(audit_attribution.Channel.API_TOKEN)
     return Admitted(credential, source)
 
 

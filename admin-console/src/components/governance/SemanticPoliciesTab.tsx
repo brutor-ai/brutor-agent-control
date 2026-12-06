@@ -27,6 +27,9 @@ import {
     XCircle,
 } from 'lucide-react';
 import { useGateway } from '../../hooks/useGateway';
+import { useConfigOwnership } from '../../hooks/useConfigOwnership';
+import { ManagedAsCodeBadge } from '../common/ManagedAsCode';
+import { useManagedEditGuard } from '../../hooks/useManagedEditGuard';
 import { useToast } from '../common/Toast';
 import GenericDeleteConfirmationModal from '../common/GenericDeleteConfirmationModal';
 import InfoBanner from '../common/InfoBanner';
@@ -61,6 +64,8 @@ const flattenGroups = (tree: GroupHierarchyTree[], out: Record<string, string> =
 
 const SemanticPoliciesTab: React.FC = () => {
     const { gatewayClient, fetchGroupHierarchyTree } = useGateway();
+    const ownership = useConfigOwnership('SemanticPolicy', gatewayClient);
+    const managed = useManagedEditGuard();
     const toast = useToast();
 
     const [policies, setPolicies] = useState<SemanticPolicy[]>([]);
@@ -401,7 +406,10 @@ const SemanticPoliciesTab: React.FC = () => {
                                                 )}
                                             </div>
                                             <div className="min-w-0">
-                                                <div className="text-sm font-semibold text-default truncate">{p.name}</div>
+                                                <div className="flex items-center gap-2 text-sm font-semibold text-default truncate">
+                                                    <span className="truncate">{p.name}</span>
+                                                    <ManagedAsCodeBadge owner={ownership.ownerOf(p.id)} />
+                                                </div>
                                                 {p.description && (
                                                     <p className="text-xs text-muted mt-0.5 truncate max-w-[260px]">{p.description}</p>
                                                 )}
@@ -434,7 +442,7 @@ const SemanticPoliciesTab: React.FC = () => {
                                     {/* Mode (click to toggle) */}
                                     <td className="px-6 py-4 whitespace-nowrap">
                                         <button
-                                            onClick={asyncHandler(() => toggleMode(p), 'click')}
+                                            onClick={() => managed.guard(ownership.ownerOf(p.id), 'edit', asyncHandler(() => toggleMode(p), 'click'))}
                                             title="Click to toggle shadow / enforce"
                                             className={`inline-flex items-center px-2 py-0.5 text-xs font-semibold rounded-full transition-colors ${
                                                 p.mode === 'enforce'
@@ -467,14 +475,14 @@ const SemanticPoliciesTab: React.FC = () => {
                                     <td className="px-6 py-4 whitespace-nowrap text-right">
                                         <div className="flex items-center justify-end space-x-1">
                                             <button
-                                                onClick={() => { setEditing(p); setFormOpen(true); }}
+                                                onClick={() => managed.guard(ownership.ownerOf(p.id), 'edit', () => { setEditing(p); setFormOpen(true); })}
                                                 className="p-1.5 text-muted hover:text-secondary hover:bg-surface-raised rounded-lg transition-colors"
                                                 title="Edit policy"
                                             >
                                                 <Edit className="w-4 h-4" />
                                             </button>
                                             <button
-                                                onClick={() => { setDeleteTarget(p); setDeleteError(null); }}
+                                                onClick={() => managed.guard(ownership.ownerOf(p.id), 'delete', () => { setDeleteTarget(p); setDeleteError(null); })}
                                                 className="p-1.5 text-muted hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
                                                 title="Delete policy"
                                             >
@@ -488,6 +496,8 @@ const SemanticPoliciesTab: React.FC = () => {
                     </table>
                 </div>
             )}
+
+            {managed.dialog}
 
             {/* ============ FORM MODAL ============ */}
             {formOpen && (

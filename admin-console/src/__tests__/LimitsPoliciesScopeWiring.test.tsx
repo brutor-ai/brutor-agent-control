@@ -181,13 +181,14 @@ describe('LLModelForm — Limits/Policies dispatch by mode', () => {
     // ★ The load-bearing guard: embedding is NOT in MEDIA_MODES
     // (no Media *tab*), but IS in MEDIA_FORM_MODES, so its tenant-wide
     // Limits/Policies must render the Media forms, not the chat LLM forms.
-    it('embedding mode → Media limits + Media governance forms (not chat forms)', () => {
+    it('embedding mode → LLM limits + Media governance forms (not chat governance)', () => {
         renderModel('embedding');
 
+        // Embeddings are counted against the LLM limits: an embedding model's
+        // limits are an LLM limits document, not the media form (which has none).
         fireEvent.click(screen.getByRole('button', { name: 'Limits' }));
-        expect(screen.getByText(FINGERPRINT.mediaLimitsEmbedding)).toBeInTheDocument();
-        // The chat LLM limits form must NOT render.
-        expect(screen.queryByText(FINGERPRINT.llmLimits)).not.toBeInTheDocument();
+        expect(screen.getByText(FINGERPRINT.llmLimits)).toBeInTheDocument();
+        expect(screen.queryByText(FINGERPRINT.mediaLimitsEmbedding)).not.toBeInTheDocument();
 
         fireEvent.click(screen.getByRole('button', { name: 'Policies' }));
         expect(screen.getByText(FINGERPRINT.mediaGovernanceEmbedding)).toBeInTheDocument();

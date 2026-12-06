@@ -133,7 +133,7 @@ export interface paths {
         };
         /**
          * Health check: the status; the detail for the platform
-         * @description Public: `{"status": "healthy"}` or `degraded`, for probes. Sent with the platform service key or a system administrator's session it also answers the detail: `criticals`, `components` (database, Redis, limits store, extensions, audit and evidence signing, keyring), `trust_bundles`, `stats` and, when forwarded certificates are on, the self-test. Any other credential is refused (403), one that does not verify is 401.
+         * @description Public: `{"status": "healthy"}` or `degraded`, for probes. Sent with the platform service key or a system administrator's session it also answers the detail: `criticals`, `components` (database, Redis, limits store, extensions, audit and evidence signing, keyring, and `skill_runner`: the skill runner's state, `ready`, `unavailable` (its sandbox self-test fails: Agent Skill scripts are refused, the cause names the remedy), `unreachable` or `not_configured`, asked live), `trust_bundles`, `stats` and, when forwarded certificates are on, the self-test. Any other credential is refused (403), one that does not verify is 401.
          */
         get: operations["health"];
         put?: never;
@@ -471,7 +471,7 @@ export interface paths {
         };
         /**
          * List available models (OpenAI-compatible)
-         * @description Returns the list of models available to the authenticated user based on their resource group assignments. Compatible with the OpenAI GET /v1/models endpoint.
+         * @description Returns the list of models available to the authenticated user based on their resource group assignments, in the order of their name then id. Compatible with the OpenAI GET /v1/models endpoint, which ignores the paging: `limit` (1 to 1000, default 1000) and `offset` choose a page, and `total` counts every model the caller may call.
          */
         get: operations["list_models"];
         put?: never;
@@ -513,6 +513,26 @@ export interface paths {
         put?: never;
         /** Responses API (structured output) */
         post: operations["responses"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/proxy/mcp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the MCP servers this credential may use
+         * @description The MCP servers and Virtual MCP servers whose governed route serves the caller, decided by the route's own gates (an enabled server, the tenant's switches, the outbound policy and data residency, and a group of the caller's that grants it), each with the URL an MCP client is configured with, how it authenticates there, and how many tools, resources, prompts and resource templates a call of the caller's is served (read in every group that grants the server: what one of them allows is served). In the order of name then id; `limit` (1 to 1000, default 1000) and `offset` choose a page, and `total` counts every server.
+         */
+        get: operations["list_servers"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1084,7 +1104,7 @@ export interface paths {
         };
         /**
          * List available skills
-         * @description Lightweight catalog for skill discovery (Progressive Disclosure Level 1). Returns published, enabled skills accessible to the authenticated user's group. ~50-100 tokens per entry — designed for agent context injection.
+         * @description Lightweight catalog for skill discovery (Progressive Disclosure Level 1). Returns published, enabled skills accessible to the authenticated user's group. ~50-100 tokens per entry — designed for agent context injection. In the order of name then id; `limit` (1 to 1000, default 1000) and `offset` choose a page, and `total` counts every skill that matches.
          */
         get: operations["get_catalog"];
         put?: never;
@@ -1283,8 +1303,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Service version, edition and feature flags
-         * @description Answers any valid credential: a tenant's API key or session, a workload's token, the platform service key or a system administrator's session. Without one: 401. Before a credential, `GET /v1/auth/info` names the edition.
+         * Service version, edition, API document and capabilities
+         * @description Answers any valid credential: a tenant's API key or session, a workload's token, the platform service key or a system administrator's session. Without one: 401. Before a credential, `GET /v1/auth/info` names the edition. `features` has every Enterprise feature of the edition boundary: `available` when this gateway is composed of it, `licensed` as its licence grants it (null without a licence: the Community Edition). `api` names the OpenAPI document this gateway serves and its digest, which a client generated from a recorded document compares with its own.
          */
         get: operations["version"];
         put?: never;
@@ -1387,10 +1407,33 @@ export interface components {
              */
             target_card_id: string;
         };
+        /** @description The API document the composition serves. */
+        ApiDocument: {
+            /** @description `core-community` or `core-enterprise`. */
+            document: string;
+            /**
+             * @description SHA-256 (lowercase hex) of the RFC 8785 (JCS) text of the OpenAPI
+             *     document this gateway serves, without `info.version`.
+             */
+            sha256: string;
+        };
         /** @description How to reach the gateway before a credential: its edition. */
         AuthInfoResponse: {
             /** @description `community` or `enterprise`: what the process is composed of. */
             edition: string;
+        };
+        /** @description One Enterprise feature, as `GET /v1/version` reports it. */
+        Capability: {
+            /**
+             * @description The process is composed of the feature: its routes, state and tasks
+             *     are here.
+             */
+            available: boolean;
+            /**
+             * @description The licence grants the feature; null in a composition without a
+             *     licence (the Community Edition).
+             */
+            licensed?: boolean | null;
         };
         ChatChoice: {
             finish_reason?: string | null;
@@ -1541,6 +1584,137 @@ export interface components {
              */
             unreachable_since?: string | null;
         };
+        /** @description How a client authenticates to the governed URL. */
+        McpAuthHint: {
+            /**
+             * @description The header the gateway credential (a runtime API key) is sent in:
+             *     `Authorization`, as `Bearer <key>`.
+             */
+            header: string;
+            /**
+             * @description The route's RFC 9728 protected-resource metadata, where an MCP
+             *     client finds the gateway's authorization server for the server
+             *     (MCP servers with per-user OAuth only).
+             */
+            resource_metadata?: string | null;
+            /** @description The scheme of that header's value (`Bearer`). */
+            scheme: string;
+            /**
+             * @description The upstream needs the person's own OAuth token, which the gateway
+             *     holds once they have connected it (an MCP server with per-user OAuth,
+             *     or a Virtual MCP server with such a member). Calls before that are
+             *     refused with the server's authorization challenge.
+             */
+            user_oauth: boolean;
+        };
+        /**
+         * @description How many of each capability a call of the caller's is served on the
+         *     server (at once, or after the approval it asks for), as the route's own
+         *     lists answer the caller.
+         */
+        McpCapabilityCounts: {
+            /** Format: int64 */
+            prompts: number;
+            /** Format: int64 */
+            resource_templates: number;
+            /** Format: int64 */
+            resources: number;
+            /** Format: int64 */
+            tools: number;
+        };
+        /** @description One server the caller may use. */
+        McpServerEntry: {
+            auth: components["schemas"]["McpAuthHint"];
+            capabilities: components["schemas"]["McpCapabilityCounts"];
+            /** @description What it is for, when the administrator wrote it. */
+            description?: string | null;
+            /** @description The server's id (the last segment of its URL). */
+            id: string;
+            kind: components["schemas"]["McpServerKind"];
+            /** @description Its name. */
+            name: string;
+            /**
+             * @description The server answers the MCP Skills extension (`skills/list`,
+             *     `skills/get`, `resources/read` of `skill://` URIs, protocol
+             *     revision 2026-07-28): the Agent Skills server of a tenant that
+             *     switched the extension on.
+             */
+            skills_extension: boolean;
+            /** @description One of the gateway's own servers (Agent Skills, search, ...). */
+            system: boolean;
+            transport: components["schemas"]["McpTransport"];
+            /** @description The governed URL an MCP client is configured with. */
+            url: string;
+        };
+        /**
+         * @description The kind of a listed server.
+         * @enum {string}
+         */
+        McpServerKind: "mcp" | "virtual";
+        /** @description A page of the servers the caller may use. */
+        McpServerList: {
+            /**
+             * Format: int64
+             * @description The most servers this page holds.
+             */
+            limit: number;
+            /**
+             * Format: int64
+             * @description How many servers come before this page.
+             */
+            offset: number;
+            /** @description The page's servers, in the order of their name then id. */
+            servers: components["schemas"]["McpServerEntry"][];
+            /**
+             * Format: int64
+             * @description Every server the caller may use, over all pages.
+             */
+            total: number;
+        };
+        /**
+         * @description The MCP transport a client speaks to the governed URL.
+         * @enum {string}
+         */
+        McpTransport: "streamable_http";
+        /** @description The model list: a page of the models the caller may call. */
+        ModelList: {
+            /** @description The page's models, in the order of their name then id. */
+            data: components["schemas"]["ModelObject"][];
+            /**
+             * Format: int64
+             * @description The most models this page holds.
+             */
+            limit: number;
+            /** @description Always `list`. */
+            object: string;
+            /**
+             * Format: int64
+             * @description How many models come before this page.
+             */
+            offset: number;
+            /**
+             * Format: int64
+             * @description Every model the caller may call, over all pages.
+             */
+            total: number;
+        };
+        /**
+         * @description A model as the OpenAI `/v1/models` answer shows it (the list's items and
+         *     the retrieval answer).
+         */
+        ModelObject: {
+            /**
+             * Format: int64
+             * @description When the model was created, Unix seconds (0 when unknown).
+             */
+            created: number;
+            /** @description The name a call names the model by. */
+            id: string;
+            /** @description Always `model`. */
+            object: string;
+            /** @description The provider's slug. */
+            owned_by: string;
+        };
         /** @description The body of `POST /v1/runs`: no member. */
         OpenRunRequest: Record<string, never>;
         /** @description A run opened with `POST /v1/runs`. */
@@ -1638,6 +1812,47 @@ export interface components {
             /** Format: double */
             total_cost_usd: number;
         };
+        /** @description The skill catalog: a page of the skills the caller may execute. */
+        SkillCatalog: {
+            /** @description The group the catalog is scoped to. */
+            group_id?: string | null;
+            /** @description That group's name. */
+            group_name?: string | null;
+            /**
+             * Format: int64
+             * @description The most skills this page holds.
+             */
+            limit: number;
+            /**
+             * Format: int64
+             * @description How many skills come before this page.
+             */
+            offset: number;
+            /** @description The page's skills, in the order of their name then id. */
+            skills: components["schemas"]["SkillCatalogEntry"][];
+            /**
+             * Format: int64
+             * @description Every skill that matches, over all pages.
+             */
+            total: number;
+        };
+        /** @description A skill's catalog entry (Progressive Disclosure Level 1). */
+        SkillCatalogEntry: {
+            approval_required: boolean;
+            category?: string | null;
+            compatibility?: string | null;
+            description: string;
+            /** Format: int32 */
+            execution_count: number;
+            icon_name?: string | null;
+            id: string;
+            license?: string | null;
+            name: string;
+            price?: null | components["schemas"]["SkillPrice"];
+            status: string;
+            tags: string[];
+            version: string;
+        };
         SkillExecuteRequest: {
             /**
              * @description The skill activation handle the call presents (`activation`, as on
@@ -1696,6 +1911,35 @@ export interface components {
             skill_prompt?: string | null;
             skill_version: string;
         };
+        /**
+         * @description What a skill's invocation is charged in, when it was declared in another
+         *     currency than US dollars.
+         */
+        SkillListPrice: {
+            /** @description The declared amount, a decimal string. */
+            amount: string;
+            /** @description The currency it was declared in. */
+            currency: string;
+            /** @description US dollars per unit of that currency, a decimal string. */
+            usd_per_unit: string;
+        };
+        /** @description The price a skill's invocation is charged (absent: no price declared). */
+        SkillPrice: {
+            /** @description The charge in US dollars, a decimal string. */
+            amount: string;
+            /**
+             * Format: int64
+             * @description The charge in millionths of a US dollar.
+             */
+            amount_micros: number;
+            /** @description When it is charged: `dispatch` or `success`. */
+            charge_on: string;
+            /** @description Always `USD`: what is charged. */
+            currency: string;
+            list?: null | components["schemas"]["SkillListPrice"];
+            /** @description The unit it is per (`invocation`). */
+            per: string;
+        };
         /** @description A refused exchange (RFC 6749 §5.2, plus `brutor_code`). */
         TokenExchangeError: {
             /** @description Which rule refused the exchange. */
@@ -1752,17 +1996,45 @@ export interface components {
             /** Format: int32 */
             total_tokens: number;
         };
-        /** @description Version/info response. */
+        /**
+         * @description What the gateway is: its version, its edition, its API and its
+         *     capabilities.
+         */
         VersionResponse: {
+            api: components["schemas"]["ApiDocument"];
             /**
              * @description Which edition answers: `community` or `enterprise`. What the process
              *     is composed of (`services::edition::Composition`), not a build flag.
              */
             edition: string;
-            features: unknown;
+            /**
+             * @description The licence's entitlements by name, in a composition whose licence
+             *     grants them (absent in the Community Edition).
+             */
+            entitlements?: {
+                [key: string]: boolean;
+            } | null;
+            /**
+             * @description Every Enterprise feature of the edition boundary, by id, whether or
+             *     not this gateway is composed of it: `available` when it is,
+             *     `licensed` as the licence grants it (null without a licence).
+             */
+            features: {
+                [key: string]: components["schemas"]["Capability"];
+            };
             runtime: string;
             service: string;
             version: string;
+            /**
+             * @description The extensions left out because the licence does not grant their
+             *     entitlement (absent in the Community Edition).
+             */
+            withheld?: components["schemas"]["Withheld"][] | null;
+        };
+        /** @description An extension left out for want of an entitlement. */
+        Withheld: {
+            entitlement: string;
+            extension: string;
         };
     };
     responses: never;
@@ -2645,7 +2917,12 @@ export interface operations {
     };
     list_models: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The most items one page holds (1 to 1000, default 1000). */
+                limit?: number;
+                /** @description How many matching items come before the page (0 or more, default 0). */
+                offset?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -2658,8 +2935,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ModelList"];
                 };
+            };
+            /** @description `limit` outside 1 to 1000 or `offset` below 0 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Authentication required */
             401: {
@@ -2731,6 +3015,52 @@ export interface operations {
             };
             /** @description Authentication required */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_servers: {
+        parameters: {
+            query?: {
+                /** @description The most items one page holds (1 to 1000, default 1000). */
+                limit?: number;
+                /** @description How many matching items come before the page (0 or more, default 0). */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The servers */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServerList"];
+                };
+            };
+            /** @description `limit` outside 1 to 1000 or `offset` below 0 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The server list could not be read */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3472,7 +3802,21 @@ export interface operations {
     };
     get_catalog: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Only the skills of this category. */
+                category?: string;
+                /** @description Only the skills carrying this tag. */
+                tag?: string;
+                /**
+                 * @description Set to "llm" to get a compact text format optimized for LLM context injection
+                 *     (`text/plain`, the whole catalog up to a size budget; `limit` and `offset` do not apply).
+                 */
+                format?: string;
+                /** @description The most skills one page holds (1 to 1000, default 1000). */
+                limit?: number;
+                /** @description How many matching skills come before the page (0 or more, default 0). */
+                offset?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -3485,8 +3829,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["SkillCatalog"];
+                    "text/plain": string;
                 };
+            };
+            /** @description `limit` outside 1 to 1000 or `offset` below 0 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -3897,6 +4249,13 @@ export interface operations {
             };
             /** @description The credential is not admitted here */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The gateway serves no recorded API document */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

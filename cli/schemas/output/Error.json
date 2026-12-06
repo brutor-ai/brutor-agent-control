@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Error",
+  "description": "A failure: on stderr, the only document of a failed command.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "Error"
+    },
+    "error": {
+      "$ref": "#/$defs/ErrorBody",
+      "description": "The failure."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "error"
+  ],
+  "$defs": {
+    "ErrorBody": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "The server's refusal code when it sent one, else one of the CLI's\ncodes (`brutor commands --json` lists them under `error_codes`).",
+          "pattern": "^[a-z][a-z0-9_]{0,63}$"
+        },
+        "message": {
+          "type": "string",
+          "description": "The message, for a person."
+        },
+        "exit_code": {
+          "$ref": "#/$defs/ExitCode",
+          "description": "The exit code `brutor` ends with."
+        },
+        "http_status": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "The HTTP status, when a server refused."
+        },
+        "request_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The server's request id (`X-Request-ID`), when a server answered."
+        },
+        "operation": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The operation, `METHOD /path/template`, when a server refused."
+        },
+        "details": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Anything else the server (or the CLI) said about it."
+        },
+        "hint": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What to do about it, when the CLI knows."
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "exit_code",
+        "details"
+      ],
+      "description": "The failure an `Error` document describes."
+    },
+    "ExitCode": {
+      "description": "An exit code of `brutor`.",
+      "type": "integer",
+      "enum": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        130
+      ]
+    }
+  }
+}

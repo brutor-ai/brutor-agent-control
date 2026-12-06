@@ -135,8 +135,8 @@ fn open_folder<Fd: rustix::fd::AsFd>(dir: Fd, name: &str) -> std::io::Result<rus
 /// (`O_CREAT | O_EXCL | O_NOFOLLOW`, 0600) after any entry of that name is
 /// unlinked. A link an earlier script of the same session planted (a folder
 /// or the file itself pointing outside) is therefore never followed: the
-/// write lands in the workspace or fails. The sandbox's Landlock rules (or,
-/// under gVisor, its own root) are the backstop.
+/// write lands in the workspace or fails. The sandbox's private root (and
+/// Landlock, where the kernel has it) is the backstop.
 #[cfg(unix)]
 pub fn write_file(root: &Path, path: &str, content: &[u8]) -> std::io::Result<()> {
     use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, unlinkat};

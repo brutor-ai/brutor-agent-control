@@ -113,13 +113,13 @@ def _mint_and_approve(h, sid, tenant="t1"):
     cid = r.json()["contract"]["id"]
     assert (
         h.client.post(
-            f"/v1/admin/contracts/{cid}/approve", headers=h.headers(tenant), json={}
+            f"/v1/admin/contracts/{cid}/approve", headers=h.second_person_headers(tenant), json={}
         ).status_code
         == 200
     )
     assert (
         h.client.post(
-            f"/v1/admin/contracts/{cid}/promote", headers=h.headers(tenant)
+            f"/v1/admin/contracts/{cid}/promote", headers=h.second_person_headers(tenant)
         ).status_code
         == 200
     )

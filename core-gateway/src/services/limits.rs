@@ -9,7 +9,7 @@
 //! ([`admit`]), so no limit is check-then-act and none can be passed by
 //! requests that arrive together (see `usage_state::admission`).
 //!
-//! The builders here translate the operator-facing limit shapes — MCP/LLM/A2A
+//! The builders here translate the operator-facing limit shapes — MCP/A2A
 //! `frequency`, LLM `throughput`, cumulative `budget`/`tokens`/`requests` and
 //! `execution` quotas — into dimensions under the SAME counter keys the
 //! limiters used before, so counters in flight carry over a deploy.
@@ -407,8 +407,8 @@ pub async fn admit(
     dims: Vec<LimitDim>,
     shape: Shape,
 ) -> Result<Result<Admitted, Refused>, redis::RedisError> {
-    // A scope's penalty box is named by both its frequency and its throughput
-    // dimensions; one check of it is enough (two would be one key twice).
+    // A penalty box named by more than one dimension of a call is checked
+    // once (two checks would be one key twice).
     let mut cooldowns = std::collections::HashSet::new();
     let (dims, refusals): (Vec<Dim>, Vec<DimRefusal>) = dims
         .into_iter()
@@ -657,7 +657,7 @@ pub fn config_unavailable_result(e: &sqlx::Error) -> UsageEnforcementResult {
 // Frequency: cooldown → bucket (per minute + burst) → hourly → daily
 // ---------------------------------------------------------------------------
 
-/// One `frequency` block (MCP / LLM / A2A share the shape).
+/// One `frequency` block (MCP servers and tools, A2A cards share the shape).
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct FreqLimits {
     pub per_minute: Option<i64>,
@@ -800,7 +800,7 @@ pub fn new_runs_dim(
 
 /// The dimensions of one frequency scope: penalty box, sustained rate +
 /// burst, hourly and daily quota. `product` names the surface in messages
-/// ("MCP", "LLM", "A2A").
+/// ("MCP", "A2A").
 pub fn freq_dims(
     product: &str,
     scope: &'static str,
@@ -840,9 +840,28 @@ pub fn freq_dims(
             },
         });
     }
+    out.extend(call_window_dims(
+        product, scope, scope_key, f.per_hour, f.per_day,
+    ));
+    out
+}
+
+/// The hourly and daily call windows of one rate scope: a counter per
+/// epoch-aligned window, one unit per call, refused as `hourly_quota` /
+/// `daily_quota` with a retry at the window's rollover. They never arm the
+/// scope's cooldown (that is a bucket's penalty). Shared by the `frequency`
+/// limits (MCP, A2A) and the LLM `throughput` request windows.
+pub fn call_window_dims(
+    product: &str,
+    scope: &'static str,
+    scope_key: &str,
+    per_hour: Option<i64>,
+    per_day: Option<i64>,
+) -> Vec<LimitDim> {
+    let mut out = Vec::new();
     for (limit, window, limit_type, label) in [
-        (f.per_hour, QuotaWindow::Hour, "hourly_quota", "hourly"),
-        (f.per_day, QuotaWindow::Day, "daily_quota", "daily"),
+        (per_hour, QuotaWindow::Hour, "hourly_quota", "hourly"),
+        (per_day, QuotaWindow::Day, "daily_quota", "daily"),
     ] {
         if let Some(limit) = limit {
             out.push(LimitDim {

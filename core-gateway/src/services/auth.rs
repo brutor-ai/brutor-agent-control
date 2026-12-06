@@ -40,7 +40,7 @@ use sqlx::PgPool;
 use crate::models::auth::{AuthContext, AuthType, Credential, GatewayJwtClaims};
 use crate::models::db::ApiKey;
 use crate::services::credential_verifier::{CredentialVerifiers, VerifiedCredential};
-use crate::services::session_cookie::{Presented, SessionCookie};
+use crate::services::session_cookie::{CookieKind, Presented, SessionCookie};
 
 /// Authenticate a proxy request using the multi-strategy priority:
 ///   1. API Key (X-API-Key or Authorization: Bearer sk_brutor_api_...)
@@ -1074,11 +1074,14 @@ async fn authenticate(
         && (!headers.contains_key(axum::http::header::AUTHORIZATION)
             || authorization_is_the_upstreams(caller.path()))
     {
-        match cookie.presented(headers) {
+        let found = cookie.presented(headers);
+        let kind = found.kind;
+        match found.cookie {
             Presented::None => {}
             Presented::Several => {
                 return Err(cookie_ended(
                     cookie,
+                    kind,
                     "the request carries more than one session cookie".into(),
                 ));
             }
@@ -1090,7 +1093,7 @@ async fn authenticate(
                     .is_none()
                 {
                     return cookie_session(
-                        cookie,
+                        (cookie, kind),
                         token,
                         (tenant_id, db, verifiers),
                         caller,
@@ -1740,7 +1743,7 @@ pub fn mcp_token_alone<'h>(
     }
     if verifiers
         .session_cookie()
-        .is_some_and(|cookie| !matches!(cookie.presented(headers), Presented::None))
+        .is_some_and(|cookie| !matches!(cookie.presented(headers).cookie, Presented::None))
     {
         return Err(AuthError::McpTokenNotAlone(BesideMcpToken::SessionCookie));
     }
@@ -2221,10 +2224,11 @@ fn authorization_is_the_upstreams(path: &str) -> bool {
 }
 
 /// The refusal of a session cookie whose session does not verify: `401
-/// session_ended`, and the answer drops the cookie.
-fn cookie_ended(cookie: &SessionCookie, why: String) -> AuthError {
+/// session_ended`, and the answer drops the cookie the request presented
+/// (its form, `kind`).
+fn cookie_ended(cookie: &SessionCookie, kind: CookieKind, why: String) -> AuthError {
     crate::services::dpop::note_cookie_refusal(crate::services::dpop::CookieRefusal::Ended(
-        cookie.clearing(),
+        cookie.clearing(kind),
     ));
     AuthError::SessionCookieEnded(why)
 }
@@ -2232,9 +2236,9 @@ fn cookie_ended(cookie: &SessionCookie, why: String) -> AuthError {
 /// `e`, the refusal of the cookie's session: a 401 ends the cookie
 /// ([`cookie_ended`]); anything else (an outage, a tenant mismatch) is
 /// answered as it is and keeps the cookie.
-fn cookie_refusal(cookie: &SessionCookie, e: AuthError) -> AuthError {
+fn cookie_refusal(cookie: &SessionCookie, kind: CookieKind, e: AuthError) -> AuthError {
     if e.status_code() == axum::http::StatusCode::UNAUTHORIZED {
-        cookie_ended(cookie, e.to_string())
+        cookie_ended(cookie, kind, e.to_string())
     } else {
         e
     }
@@ -2244,7 +2248,7 @@ fn cookie_refusal(cookie: &SessionCookie, e: AuthError) -> AuthError {
 /// token of the cookie's type only, its write held to the Origin and CSRF
 /// rule, then the session checks every bearer session gets.
 async fn cookie_session(
-    cookie: &SessionCookie,
+    (cookie, kind): (&SessionCookie, CookieKind),
     token: &str,
     (tenant_id, db, verifiers): (&str, &PgPool, &CredentialVerifiers),
     caller: &crate::routes::request::Caller,
@@ -2254,12 +2258,13 @@ async fn cookie_session(
     let claims = match decode_gateway_jwt_reloading(token, verifiers).await {
         Ok(claims) => claims,
         Err(GatewayJwtError::NotACredentialHere(e) | GatewayJwtError::NotAGatewayJwt(e)) => {
-            return Err(cookie_refusal(cookie, e));
+            return Err(cookie_refusal(cookie, kind, e));
         }
     };
     if claims.typ.as_deref() != Some(cookie.token_type()) {
         return Err(cookie_ended(
             cookie,
+            kind,
             "the session cookie carries a token that is not a session of its type".into(),
         ));
     }
@@ -2276,7 +2281,7 @@ async fn cookie_session(
         resolved_group_id,
     )
     .await
-    .map_err(|e| cookie_refusal(cookie, e))
+    .map_err(|e| cookie_refusal(cookie, kind, e))
 }
 
 async fn gateway_session(

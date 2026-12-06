@@ -42,6 +42,23 @@ enterprise_features:
   clustering:        Scaling, clustering and resilience - running more than one core or control-plane instance, high availability, and running on Kubernetes (the Helm chart, deploy/helm, is the Enterprise package's only). The Community Edition runs on Docker Compose only, as one installation. Core gateway paths are listed (core_gateway.clustering); control-plane and Admin Console paths are not listed yet
   runtime_hooks:     "Agent runtime hooks: the decision API for in-process agent actions (Agent Hooks), host surfaces, runtime hook modes, coverage, ACS import and export, and the runtime hooks SDKs"
 
+# The licence flags that grant an Enterprise feature (any one of them). A
+# feature not listed has no flag in the licence: any valid licence grants it.
+# What `licensed` of each feature in `GET /version` (control plane) and
+# `GET /v1/version` (core) is read from: the control plane's
+# `enterprise/brutor_enterprise/licence/features.py` FEATURE_LICENCE_FLAGS and
+# the core's `enterprise/src/licence.rs` FEATURE_LICENCE_FLAGS, which
+# check_editions.py holds equal to this table. Both servers report every
+# feature of `enterprise_features` (control `app/composition/features.py`
+# BOUNDARY_FEATURES, core `src/services/edition.rs` ENTERPRISE_FEATURES; held
+# equal to it too).
+licence_flags:
+  deployment:     [mcp_server_deployment, ai_model_deployment]
+  traffic_import: [model_traffic_import]
+  mcp_registry:   [mcp_registry]
+  knowledge_base: [knowledge_base]
+  policy_as_code: [policies]
+
 # Features that look adjacent but are Community.
 community_clarifications:
   - Ollama and LM Studio as LLM providers (only running models on a compute plane is Enterprise)
@@ -63,6 +80,7 @@ community_clarifications:
   - Run continuity (run handles, POST /v1/runs, principal-keyed runs, principal run ceilings, holding a principal after an abort), run policies, fact extractors and run history (not Policy-as-Code)
   - Encrypted run handles on the keyring's run_handle purpose, the audited support decode (POST /v1/admin/runs/handles/inspect) and the sealed run-opening row (proxy_type run, proxy_subtype run_open)
   - OTel ingest records steps the gateway did not see as reported evidence; verdicts on in-process actions are Enterprise (runtime_hooks)
+  - "Configuration as code: the Declarative Configuration API (/v1/admin/config: kinds, schema, plan, apply, export, stacks), ai.brutor/config/v1 documents, stacks (the stored Stack kind, config_stacks) and resource ownership (config_ownership), saved plans, secret fingerprints on the keyring's config_as_code purpose, and the CLI's validate, diff, apply and export. Policy-as-Code (policy_as_code) stays Enterprise for what makes a bundle a bundle: named and versioned bundles, scope inheritance and the effective policy, templates, rollback, on the same ai.brutor/config/v1 format"
   - "Every Agent Skills capability (format, import and export, identity, lifecycle, admission and scanning, the runner, approvals, activation, evidence) and standard distribution: the per-version distribution switch (agent_skills.distribution_enabled), admission's distribution clearance, the one bundle renderer (core services::skill_distribution) and the MCP Skills extension on the Agent Skills server (Beta, tenants.skills_mcp_extension). Only the Portal's local-install UI (/v1/portal/skills, portal_skills.rs) is Enterprise (portal)"
 
 # Values that exist in the one schema's CHECK constraints and the core's enums, are written only by
@@ -121,7 +139,6 @@ control_plane:
     mcp_registry:          [/v1/admin/mcp-registries, /v1/internal/governance]
     knowledge_base:        [/v1/admin/knowledge-base, /v1/admin/kb-connectors, /v1/admin/kb-connector-identities, /v1/assets/connector-icons]
     policies:              [/v1/admin/policies]
-  licence_flagged_features: [deployment, traffic_import, mcp_registry, knowledge_base, policy_as_code]
 
   split:
     # Two routers on the one prefix. check_editions.py
@@ -277,6 +294,14 @@ control_plane:
   enterprise_inbox_categories:
     runtime_hooks: [runtime_hooks, runtime_coverage]
 
+  # The configuration kinds the Enterprise extension registers (Extension.config_kinds,
+  # app/composition/config_kinds.py), each under its feature. The Community kinds are the
+  # built-in list and name no feature (configuration as code is Community).
+  enterprise_config_kinds:
+    multi_tenant: [TenantQuota]
+    response_cache: [CacheConfig, RoutingGroupCache]
+    prompt_cache: [PromptCachePolicy]
+
   # The permissions of the Enterprise Edition features, as tagged
   # in app/composition/permissions.py, each with the default tenant roles the
   # registry grants it to (Tenant Admin holds every permission and is not
@@ -347,7 +372,7 @@ control_plane:
     prompt_cache:   [prompt_cache_policies, resource_group_prompt_cache_policies]
     mcp_registry:   [mcp_registry_configs]
     knowledge_base: [kb_collections, kb_documents, kb_chunks, kb_connectors, resource_group_kb_collections, resource_group_kb_connectors, kb_connector_identity_mappings, kb_embedding_spaces, kb_reembed_items, kb_change_events, kb_acl_resync_requests, kb_oauth_states, kb_source_memberships]
-    policy_as_code: [policy_bundles, policy_bundle_events, policy_templates]
+    policy_as_code: [policy_bundles, policy_bundle_versions, policy_templates]
     batch_jobs:     [batch_jobs, batch_requests]
     multi_tenant:   [system_admins, system_admin_sessions, system_admin_audit_logs, platform_settings]
     discovery:      [collector_keys, discovered_assets, discovery_evidence, discovery_events, observed_agent_events]
@@ -912,6 +937,7 @@ docs:
     - mcp-registry          # 6 pages
     - runtime-hooks         # Agent runtime hooks: the Decision API, host-tool policies, the SDKs
   enterprise_pages:
+    - cli/enterprise
     - what-is-brutor/user-portal
     - what-is-brutor/mcp-registry
     - oauth/user-portal
@@ -1075,3 +1101,32 @@ sdk:
     dotnet_bundle: {path: sdk/enterprise/dotnet/src/Brutor.RuntimeHooks.Bundle, package: Brutor.RuntimeHooks.Bundle, licence_file: LICENSE, licence: LicenseRef-Brutor-Enterprise-SDK, author_signed: true}
     typescript: {path: sdk/enterprise/typescript/brutor-runtime-hooks, package: "@brutor-ai/runtime-hooks", licence: LicenseRef-Brutor-Enterprise-SDK}    # npm, the id of sdk.published_ids.npm
   workflows_private: [sdk-enterprise.yml, sdk-enterprise-publish.yml]
+
+# ---------------------------------------------------------------------------
+# The CLI (`brutor`): the Community workspace under cli/ ships in the public
+# repository (a crate directory under cli/ outside cli/enterprise/ that is
+# not listed fails the check rather than shipping by default); the Enterprise
+# extension, its own workspace under cli/enterprise/, never does
+# (release/export/layout.json enterprise_only), registers its command groups
+# through the Community crate's CommandRegistry, and its workflows are
+# private. A Community crate depends on no Enterprise crate, and the
+# Community workspace excludes cli/enterprise. check_editions.py checks both
+# sides, the workflows against .github/workflows and layout.json.
+# ---------------------------------------------------------------------------
+cli:
+  community:
+    - cli/crates/brutor-cli          # the library and the Community binary
+    - cli/crates/brutor-api          # the generated client of the Community documents (cargo xtask codegen)
+    - cli/xtask                      # build tasks: the client generator and its coverage ledger (cli/api-coverage.yaml), the reference docs generator (cli/docs/generated/), the brutor-cli Agent Skill generator (cli/skill/brutor-cli/)
+    - cli/examples/brutor-example-provider  # an example configuration provider (a ServiceTemplate expanded into an AISystem): the provider contract's reference, never shipped in a package
+  enterprise_root: cli/enterprise
+  binary: brutor
+  # Where the Community build is published (cli-publish.yml): the Homebrew
+  # formula, the winget package, the container image. The Enterprise build is
+  # published only on the Enterprise release (cli-enterprise-publish.yml).
+  published_ids: {homebrew: brutor-ai/tap/brutor, winget: BrutorAI.Brutor, image: ghcr.io/brutor-ai/brutor}
+  workflows: [cli.yml, cli-build.yml, cli-publish.yml]
+  # The Enterprise build: the crate of its binary (cli-enterprise-publish.yml
+  # and scripts/third-party-licenses.sh name it), its ledger and its CI.
+  enterprise_package: brutor-cli-enterprise
+  workflows_private: [cli-enterprise.yml, cli-enterprise-publish.yml]

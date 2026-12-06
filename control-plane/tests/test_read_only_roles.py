@@ -25,6 +25,8 @@ from tests.app_factory import create_app
 # POST routes a read-only permission opens, and why holding it there changes
 # nothing in the configuration or the records.
 READING_POSTS = {
+    # Configuration as code: the documents are the body.
+    "POST /v1/admin/config/plan": "a plan: what an apply of the documents would do; it stores nothing",
     # A query with a body: filters too long for a query string.
     "POST /v1/admin/proxy-logs/query": "a query",
     "POST /v1/admin/proxy-logs/facets": "a query",
@@ -51,6 +53,9 @@ READING_POSTS = {
     "POST /v1/admin/ai-systems/{ai_system_id}/reach-rules/preview": "a preview",
     "POST /v1/admin/ai-systems/{ai_system_id}/response-policies/preview": "a preview",
     "POST /v1/admin/assurance-digest/preview": "a preview",
+    "POST /v1/admin/ai-systems/{ai_system_id}/assurance/gate": (
+        "decides over the report it builds; capturing a snapshot (`snapshot: true`) is refused without resourcegroup:update"
+    ),
     "POST /v1/admin/mcp-servers/{server_id}/tool-pricing/resolve": "a preview",
     "POST /v1/admin/evidence/bundles": "builds a download from sealed records",
     "POST /v1/admin/evidence/bundles/verify": "verifies what it is given",

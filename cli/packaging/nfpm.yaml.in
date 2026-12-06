@@ -1,0 +1,58 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# The deb, rpm and apk packages of the Brutor CLI, one per Linux target: the
+# nfpm configuration package.py writes from this template for each package
+# (`package.py build --nfpm PATH`), each placeholder filled in. The binary is the
+# static musl build, so the packages depend on nothing. The Community package
+# `brutor` and the Enterprise package `brutor-enterprise` both install
+# /usr/bin/brutor, so each conflicts with the other.
+
+name: @PACKAGE@
+arch: @ARCH@
+platform: linux
+version: "@VERSION@"
+version_schema: semver
+release: "1"
+section: utils
+priority: optional
+maintainer: Brutor AI Ltd <hello@brutor.ai>
+vendor: Brutor AI Ltd
+homepage: https://docs.brutor.ai/cli/
+license: Apache-2.0
+description: |-
+  Brutor CLI: one command line for people and agents.
+  Configuration as code, the assurance gate, evidence, approvals and skills
+  for Brutor Agent Control, from a terminal or a CI job.
+mtime: "@MTIME@"
+conflicts:
+  - @CONFLICTS@
+replaces:
+  - @CONFLICTS@
+
+contents:
+  - src: "@BINARY@"
+    dst: /usr/bin/brutor
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: "@LICENSE@"
+    dst: /usr/share/doc/@PACKAGE@/copyright
+    file_info:
+      mode: 0644
+  - src: "@NOTICE@"
+    dst: /usr/share/doc/@PACKAGE@/NOTICE
+    file_info:
+      mode: 0644
+  # The licence texts of every third-party crate the binary is built from.
+  - src: "@NOTICES@"
+    dst: /usr/share/doc/@PACKAGE@/THIRD_PARTY_LICENSES
+    file_info:
+      mode: 0644
+
+rpm:
+  group: Applications/System
+  compression: zstd
+deb:
+  compression: zstd

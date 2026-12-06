@@ -20,11 +20,11 @@ set -e
 EDITION="$1"
 case "$EDITION" in
     community)
-        FACTORY="app.app:create_app"
+        FACTORY="app.app:create_app()"
         PYTHONPATH_ARGS=()
         ;;
     enterprise)
-        FACTORY="brutor_enterprise.app:create_app"
+        FACTORY="brutor_enterprise.app:create_app()"
         # In a source tree the Enterprise package is not installed: it is
         # in ./enterprise.
         PYTHONPATH_ARGS=(--pythonpath enterprise)

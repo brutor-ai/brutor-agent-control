@@ -300,16 +300,79 @@ pub fn normalise_release(
 // Client label
 // ---------------------------------------------------------------------------
 
-/// `X-Brutor-Client` when present and legal, else the product name of the
-/// first User-Agent product token without its version (`python-httpx/0.28.1`
-/// → `python-httpx`; `Mozilla/5.0 (…)` → `browser`), normalised like a name.
+/// The longest `X-Brutor-Client` label kept: the control plane's
+/// `MAX_CLIENT_LEN` (`app/core/audit_attribution.py`).
+pub const MAX_CLIENT_HEADER_LEN: usize = 128;
+
+/// The grammar of `X-Brutor-Client`, the same in both servers (the control
+/// plane's `CLIENT_PATTERN`): a product token and its comment,
+/// `name/version (platform; key=value)`, words of letters, digits and
+/// `._:/;=()+,-` one space apart, at most [`MAX_CLIENT_HEADER_LEN`]
+/// characters after runs of spaces collapse and the ends are trimmed. No
+/// quote, no angle bracket, no control character, nothing outside ASCII.
+/// Pinned with the control plane by `tests/fixtures/client_label_cases.json`.
+pub const CLIENT_LABEL_PATTERN: &str = r"^[A-Za-z0-9._:/;=()+,-]+( [A-Za-z0-9._:/;=()+,-]+)*$";
+
+fn label_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "._:/;=()+,-".contains(c)
+}
+
+/// `X-Brutor-Client` as both servers keep it: `Ok(None)` absent or blank,
+/// `Err(Illegal)` outside the grammar.
+pub fn normalise_client_header(raw: Option<&str>) -> Norm {
+    let Some(raw) = raw else { return Ok(None) };
+    // Refused before it is scanned: a header can be large.
+    if raw.len() > 4 * MAX_CLIENT_HEADER_LEN {
+        return Err(Illegal);
+    }
+    // C0 controls, DEL and C1 controls.
+    if raw
+        .chars()
+        .any(|c| c <= '\u{1f}' || ('\u{7f}'..='\u{9f}').contains(&c))
+    {
+        return Err(Illegal);
+    }
+    let value = raw
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.chars().count() > MAX_CLIENT_HEADER_LEN
+        || !value.split(' ').all(|w| w.chars().all(label_char))
+    {
+        return Err(Illegal);
+    }
+    Ok(Some(value))
+}
+
+/// The product name of a legal label (its first word up to `/`), normalised
+/// like a name; `None` when that is not a name (`(x)`, a name over 64).
+fn product_name(label: &str) -> Option<String> {
+    let product = label.split(' ').next()?.split('/').next()?;
+    normalise_name(Some(product)).ok().flatten()
+}
+
+/// The client label of a run: the product name of `X-Brutor-Client` when it
+/// is present and legal (`brutor/0.12.0 (darwin-arm64; agent=claude-code)`
+/// → `brutor`; `Portal` → `portal`), else the product name of the first
+/// User-Agent product token without its version (`python-httpx/0.28.1` →
+/// `python-httpx`; `Mozilla/5.0 (…)` → `browser`), normalised like a name.
+/// The whole label is kept by the control plane on the admin audit row;
+/// here it names the caller's product, the grouping key of runs, drift
+/// baselines and intended client labels.
 pub fn client_label(
     explicit: Option<&str>,
     user_agent: Option<&str>,
     drops: &mut Drops,
 ) -> Option<String> {
-    match normalise_name(explicit) {
-        Ok(Some(v)) => return Some(v),
+    match normalise_client_header(explicit) {
+        Ok(Some(label)) => match product_name(&label) {
+            Some(name) => return Some(name),
+            None => drops.record(CLIENT_LABEL_CARRIER_EXPLICIT, Field::ClientLabel),
+        },
         Ok(None) => {}
         Err(Illegal) => drops.record(CLIENT_LABEL_CARRIER_EXPLICIT, Field::ClientLabel),
     }

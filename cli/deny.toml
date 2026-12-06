@@ -1,0 +1,70 @@
+# cargo-deny policy: advisories, licences, bans and sources of the dependency graph.
+#
+# Run: `cargo deny --locked check` (cli.yml, job Deny). The Core Gateway's
+# policy (core-gateway/deny.toml): the same licence allow-list, the same
+# bans, crates.io only. Every exception names its reason; remove it when the
+# reason goes away.
+
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "workspace"
+yanked = "warn"
+ignore = [
+    # curve25519-dalek 4.1.3 — wrong scalar multiplication in the AVX-512
+    # backend (RUSTSEC-2026-0620; fixed in 5.1.0, which ed25519-dalek 2.x
+    # cannot take: it requires curve25519-dalek ^4.1.3). In 4.1.3 that backend
+    # exists only when the crate is compiled by a nightly rustc; the CLI builds
+    # with the pinned stable toolchain (rust-toolchain.toml), sets no
+    # curve25519_dalek_backend cfg and enables no avx512 target feature, so the
+    # serial or AVX2 backend runs. Remove when ed25519-dalek accepts
+    # curve25519-dalek >= 5.1.0.
+    { id = "RUSTSEC-2026-0620", reason = "not affected: the curve25519-dalek AVX-512 backend is never enabled (stable toolchain, no curve25519_dalek_backend cfg, no avx512 target features)" },
+]
+
+[licenses]
+confidence-threshold = 0.93
+# The licences of this graph (`cargo deny list -l license`), each also on the
+# Core Gateway's list. A new licence fails the build until reviewed.
+allow = [
+    # interprocess (the Windows credential channel) and its recvmsg and doctest-file:
+    # the zero-clause BSD licence, which asks less than MIT.
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    # rustls, rustls-webpki, ring and untrusted (the TLS stack), as in the Core Gateway's deny.toml.
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+# MPL-2.0 for `version-ranges` alone: a dependency of typify (through
+# typespace and codespace), so in the graph of xtask, the code generator,
+# and never in the `brutor` binary. Another MPL-2.0 crate fails here.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "version-ranges" },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+# One TLS stack (rustls), as the Core Gateway's.
+deny = [
+    { name = "openssl-sys", reason = "TLS is rustls only" },
+    { name = "openssl", reason = "TLS is rustls only" },
+    { name = "native-tls", reason = "TLS is rustls only" },
+    # The Linux keychain is the pure-Rust Secret Service client (zbus): no libdbus, so the musl build is static.
+    { name = "libdbus-sys", reason = "the Secret Service client is zbus (pure Rust)" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -290,8 +290,8 @@ def engine():
             ))
             c.execute(text(
                 "INSERT INTO resource_groups (id, tenant_id, name, hierarchy_level, "
-                "inherit_from_parent, is_active, is_system, group_type) "
-                "VALUES ('sys-1','t1','sys',0,true,true,false,'AI_SYSTEM')"
+                "inherit_from_parent, is_active, is_system, group_type, lifecycle_stage) "
+                "VALUES ('sys-1','t1','sys',0,true,true,false,'AI_SYSTEM','proposed')"
             ))
         engine.after_downgrade = {"tables": tables_left, "columns": columns_left}
         yield engine
@@ -326,10 +326,17 @@ def _policy(**over):
     return row
 
 
-_EXTRACTOR = (
-    "INSERT INTO run_fact_extractors (id, tenant_id, group_id, action, phase, facts) "
-    "VALUES ('rfx_1','t1','sys-1',:action,:phase,CAST(:facts AS JSONB))"
-)
+def _extractor(n: int = 1, group: str = "sys-1") -> str:
+    # Each its own name: the name is the extractor's natural key within its
+    # AI System (cfg3_group_extractor_names), so only the CHECK or the
+    # constraint under test refuses a row.
+    return (
+        "INSERT INTO run_fact_extractors (id, tenant_id, group_id, name, action, phase, facts) "
+        f"VALUES ('rfx_{n}','t1','{group}','extractor-{n}',:action,:phase,CAST(:facts AS JSONB))"
+    )
+
+
+_EXTRACTOR = _extractor()
 _FACT = '[{"name": "verified", "path": "/structuredContent/verified", "type": "boolean"}]'
 
 _EVENT = (
@@ -604,7 +611,8 @@ class TestOnPostgres:
             tx = c.begin()
             c.execute(text(
                 "INSERT INTO resource_groups (id, tenant_id, name, hierarchy_level, inherit_from_parent, "
-                "is_active, is_system, group_type) VALUES ('sys-2','t1','sys2',0,true,true,false,'AI_SYSTEM')"
+                "is_active, is_system, group_type, lifecycle_stage) "
+                "VALUES ('sys-2','t1','sys2',0,true,true,false,'AI_SYSTEM','proposed')"
             ))
             c.execute(text(_POLICY), _policy())
             c.execute(text(_POLICY.replace("'sys-1'", "'sys-2'")), _policy())
@@ -629,13 +637,14 @@ class TestOnPostgres:
             tx = c.begin()
             c.execute(text(
                 "INSERT INTO resource_groups (id, tenant_id, name, hierarchy_level, inherit_from_parent, "
-                "is_active, is_system, group_type) VALUES ('sys-gone','t1','gone',0,true,true,false,'AI_SYSTEM')"
+                "is_active, is_system, group_type, lifecycle_stage) "
+                "VALUES ('sys-gone','t1','gone',0,true,true,false,'AI_SYSTEM','proposed')"
             ))
             c.execute(text(_POLICY.replace("'sys-1'", "'sys-gone'")), _policy())
             c.execute(text(
                 "INSERT INTO run_policy_named_actions (tenant_id, group_id, pattern) VALUES ('t1','sys-gone','mcp:a/b')"
             ))
-            c.execute(text(_EXTRACTOR.replace("'sys-1'", "'sys-gone'")),
+            c.execute(text(_extractor(group="sys-gone")),
                       dict(action="mcp:a/b", phase="response", facts=_FACT))
             c.execute(text("DELETE FROM resource_groups WHERE id = 'sys-gone'"))
             left = [c.execute(text(f"SELECT count(*) FROM {t} WHERE group_id = 'sys-gone'")).scalar()
@@ -684,10 +693,10 @@ class TestOnPostgres:
         with engine.connect() as c:
             tx = c.begin()
             c.execute(text(_EXTRACTOR), dict(action="mcp:a/b", phase="response", facts=_FACT))
-            c.execute(text(_EXTRACTOR.replace("'rfx_1'", "'rfx_2'")), dict(action="mcp:a/b", phase="error", facts=_FACT))
+            c.execute(text(_extractor(2)), dict(action="mcp:a/b", phase="error", facts=_FACT))
             with pytest.raises(IntegrityError):
                 with c.begin_nested():
-                    c.execute(text(_EXTRACTOR.replace("'rfx_1'", "'rfx_3'")),
+                    c.execute(text(_extractor(3)),
                               dict(action="mcp:a/b", phase="response", facts=_FACT))
             tx.rollback()
 

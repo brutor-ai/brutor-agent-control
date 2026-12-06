@@ -147,6 +147,10 @@ pub fn kid(k: &LocalKey) -> String {
     k.public_key().kid_hex()
 }
 
+/// When the corpus's retired key stopped signing: after the corpus's
+/// records (10:00) and heads, before the record dated after it.
+pub const RETIRED_KEY_VALID_UNTIL: &str = "2026-09-19T12:00:00Z";
+
 fn jwk(k: &LocalKey, status: &str) -> Value {
     let mut v = json!({
         "use": "sig",
@@ -181,11 +185,13 @@ impl Keys {
         }
     }
     fn well_known(&self) -> Value {
+        let mut retired = jwk(&self.retired, "retired");
+        retired["valid_until"] = json!(RETIRED_KEY_VALID_UNTIL);
         json!({
             "issuer": ISS,
             "keys": [
                 jwk(&self.deployment, "active"),
-                jwk(&self.retired, "retired"),
+                retired,
                 jwk(&self.p256, "active"),
             ],
             "statement_content_type": brutor_evidence::statement::RECORD_CONTENT_TYPE,
@@ -1056,6 +1062,19 @@ fn record_vectors(k: &Keys, run: &Run) -> Vec<RecVector> {
         Some(s),
         true,
         &["kid_retired"],
+    ));
+
+    let mut late = run.blocked.clone();
+    late["timestamp"] = json!("2026-09-19T12:00:00.000Z");
+    let r = reseal(late);
+    let s = statement(&r, &k.retired);
+    out.push(rv(
+        "neg/retired-kid-after-retirement",
+        "a record dated at the instant its retired key stopped signing (valid_until, exclusive), signed by that key: what a holder of a leaked retired key would make; refused",
+        r,
+        Some(s),
+        false,
+        &["kid_retired", "signed_after_key_retired"],
     ));
 
     // ---- negative ------------------------------------------------------------------

@@ -20,9 +20,13 @@ Access control:
 - There is no separate binding concept.
 """
 
-from typing import Optional, List, Dict, Any, Literal
+from typing import Annotated, Optional, List, Dict, Any, Literal
 from pydantic import Field, field_validator, ConfigDict
 from app.core.model_base import BrutorModel
+
+from app.api.v1.pagination import OffsetPage
+from app.api.v1.models.admin import limits_documents
+from app.api.v1.models.admin.governance_documents import _DescribedBy
 
 from app.services import agent_skill_egress, agent_skill_paths, agent_skill_risk, release_scope
 from app.services.agent_skill_format import gateway as skill_gateway
@@ -162,6 +166,24 @@ _EGRESS_DESCRIPTION = (
 # Nested Response Models
 # =============================================================================
 
+
+#: A skill's tenant-wide limits: a skill limits document (`execution`).
+SkillTenantLimits = Annotated[Dict[str, Any], _DescribedBy(limits_documents.SkillLimitsDocument)]
+
+TENANT_LIMITS_DESCRIPTION = (
+    "The skill's limits across the tenant, a skill limits document: executions a day and a month and the "
+    "warning percentages (`execution`). Every group's limits on the skill are folded with them, the most "
+    "restrictive applying. A key the gateway does not read is refused."
+)
+
+
+def _skill_tenant_limits(value: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    problem = limits_documents.problem(limits_documents.SkillLimitsDocument, value) if value is not None else None
+    if problem:
+        raise ValueError(problem)
+    return value
+
+
 class AgentSkillGroupInfo(BrutorModel):
     """Nested group information in skill responses"""
     id: str
@@ -237,9 +259,7 @@ class AgentSkillCreate(BrutorModel):
     )
     compatibility: Optional[str] = Field(None, max_length=500, description=_COMPATIBILITY_DESCRIPTION)
     allowed_tools: Optional[str] = Field(None, description=_ALLOWED_TOOLS_DESCRIPTION)
-    tenant_limits: Optional[Dict[str, Any]] = Field(
-        None, description="Tenant-wide default skill limits (min-wins with RG)."
-    )
+    tenant_limits: Optional[SkillTenantLimits] = Field(None, description=TENANT_LIMITS_DESCRIPTION)
     tenant_governance: Optional[Dict[str, Any]] = Field(
         None,
         description=(
@@ -315,6 +335,8 @@ class AgentSkillCreate(BrutorModel):
         if value:
             raise ValueError(release_scope.SKILL_POLICY)
         return value
+
+    _tenant_limits = field_validator('tenant_limits')(_skill_tenant_limits)
 
     @field_validator('name')
     @classmethod
@@ -404,7 +426,7 @@ class AgentSkillUpdate(BrutorModel):
         None, description="Whether run policies may rely on the skill's outputs as facts (every version); "
                           "needs agent_skill:update and run_policy:manage"
     )
-    tenant_limits: Optional[Dict[str, Any]] = None
+    tenant_limits: Optional[SkillTenantLimits] = Field(None, description=TENANT_LIMITS_DESCRIPTION)
     tenant_governance: Optional[Dict[str, Any]] = Field(
         None, description="A policy on the skill itself. Not available in this release: only an empty value is accepted."
     )
@@ -427,6 +449,8 @@ class AgentSkillUpdate(BrutorModel):
         if value:
             raise ValueError(release_scope.SKILL_POLICY)
         return value
+
+    _tenant_limits = field_validator('tenant_limits')(_skill_tenant_limits)
 
     @field_validator('name')
     @classmethod
@@ -679,7 +703,18 @@ class AgentSkillResponse(BrutorModel):
 
     # Access control — group assignment via resource_group_agent_skills
     group_ids: List[str] = []
-    groups: Optional[List[AgentSkillGroupInfo]] = None
+    groups: Optional[List[AgentSkillGroupInfo]] = Field(
+        None, description="The groups the skill is assigned to, in full. Null when the call asked "
+                          "include_groups=false.")
+
+    # The version's files, by path
+    resource_filenames: List[str] = Field(default_factory=list, description="Paths of its reference files")
+    script_filenames: List[str] = Field(default_factory=list, description="Paths of its scripts")
+    asset_filenames: List[str] = Field(default_factory=list, description="Paths of its binary assets")
+
+    # Workflow
+    has_workflow: bool = False
+    workflow_status: Optional[str] = Field(None, description="draft, validated or published; null without a workflow")
 
     # The version's files, by path
     resource_filenames: List[str] = Field(default_factory=list, description="Paths of its reference files")
@@ -853,13 +888,91 @@ class SkillConformanceRowReport(BrutorModel):
     diagnostics: List[SkillConformanceDiagnostic]
 
 
-class AgentSkillListResponse(BrutorModel):
-    """Response for listing skills"""
-    skills: Dict[str, AgentSkillResponse] = Field(
-        ..., description="Dictionary of skills by ID"
+class SkillRunnerStatusResponse(BrutorModel):
+    """GET /v1/admin/agent-skills/runner-status: the skill runner's state, as
+    the Core Gateway sees it (the only service that reaches the runner)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    state: Literal["ready", "unavailable", "unreachable", "not_configured", "unknown"] = Field(
+        description=(
+            "ready: Agent Skill scripts run. unavailable: the runner's sandbox self-test fails, so "
+            "every script is refused (sandbox_unavailable) while LLM, MCP and A2A traffic is "
+            "governed as usual. unreachable: the gateway cannot reach the runner. "
+            "not_configured: no runner is configured. unknown: the gateway did not answer."
+        ),
     )
-    total: int = Field(..., description="Total number of skills")
+    detail: str = Field(
+        description=(
+            "Why, in one line: each failing sandbox check's reason once, after the checks that "
+            "failed with it; each reason names its remedy (Landlock: Linux 6.2 or later with "
+            "landlock in lsm=, or the gvisor backend)."
+        ),
+    )
+    effect: str = Field(description="What the state means for Agent Skill scripts.")
+    backend: Optional[str] = Field(default=None, description="The sandbox backend: native or gvisor.")
+    failed_checks: Dict[str, str] = Field(
+        default_factory=dict, description="Each sandbox check that did not pass, with the runner's verdict."
+    )
+    checked_at: Optional[str] = Field(
+        default=None, description="When the runner's self-test last ran (RFC 3339)."
+    )
+
+
+class AgentSkillListResponse(OffsetPage):
+    """One page of the tenant's skills (`total`, `limit` and `offset` from `OffsetPage`)."""
+    skills: Dict[str, AgentSkillResponse] = Field(
+        ..., description="The page's skills by ID, in the page's order (newest first). The members "
+                         "`groups` (include_groups) and `skill_md_content`, `skill_md`, `skill_sidecar` "
+                         "and `content_manifest` (include_content) are filled only when the call asks "
+                         "for them."
+    )
     limits: AgentSkillLimits = Field(..., description="The skill size limits an import is held to")
+
+
+ImportStatus = Literal["imported", "refused", "skipped"]
+
+
+class SkillImportResult(BrutorModel):
+    """One skill of an import (or one upload refused whole)."""
+    zip_filename: str
+    folder: Optional[str] = Field(None, description="The skill's top-level folder in the zip ('' for a root "
+                                                    "SKILL.md); null when the whole archive is refused")
+    status: ImportStatus
+    success: bool = Field(..., description="status is imported")
+    skill_name: str
+    skill_id: Optional[str] = Field(None, description="The new version's id, when imported")
+    error: Optional[str] = None
+    reason: Optional[str] = Field(None, description="Why it was refused or skipped: the first rule broken, "
+                                                    "already_exists, quota_exceeded, ...")
+    resources_count: int = 0
+    scripts_count: int = 0
+    skipped_files: List[str] = Field(default_factory=list, description="Always empty: a file that cannot be "
+                                                                      "stored refuses its skill")
+    diagnostics: List[SkillConformanceDiagnostic] = Field(default_factory=list)
+
+
+class SkillImportArchive(BrutorModel):
+    """What an import found of one zip as a whole."""
+    zip_filename: str
+    error: Optional[str] = None
+    diagnostics: List[SkillConformanceDiagnostic]
+    unassigned_files: List[str] = Field(..., description="Files that belong to no skill folder (never attached)")
+    ignored_files: List[str] = Field(..., description="The archiver's own files (__MACOSX/, .DS_Store)")
+
+
+class SkillImportResponse(BrutorModel):
+    """The outcome of an import: one result per skill, one archive per zip."""
+    success: bool = Field(..., description="At least one skill was imported")
+    message: str
+    total_files: int = Field(..., description="Zips uploaded")
+    success_count: int
+    error_count: int = Field(..., description="refused_count + skipped_count")
+    refused_count: int
+    skipped_count: int
+    results: List[SkillImportResult]
+    archives: List[SkillImportArchive]
+    limits: AgentSkillLimits
 
 
 class AgentSkillDetailResponse(BrutorModel):

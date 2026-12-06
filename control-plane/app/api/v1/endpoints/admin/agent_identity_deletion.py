@@ -40,7 +40,7 @@ agent identities router (`agent_identities.py`).
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import func, or_
@@ -57,20 +57,12 @@ from app.core.admin_user.dependencies import (
 from app.core.admin_user.permissions import Permission
 from app.core.logging_system import BrutorLogger
 from app.core.refusal import Refusal
-from app.core.sync_bridge import block_on
 from app.database import get_db
-from app.database.models.agent_identity import (
-    AGENT_STATUS_DELETED,
-    AgentGrant,
-    AgentIdentity,
-    ResourceGroupAgentMember,
-)
+from app.database.models.agent_identity import AgentIdentity
 from app.database.models.ai_system_run import AISystemRun
-from app.database.models.api_key import APIKey
 from app.database.models.proxy_log import ProxyLog
 from app.database.models.tool_approval_request import ToolApprovalRequest
-from app.services import admin_audit
-from app.services.cache_invalidation import invalidate_proxy_cache
+from app.services import agent_identities
 
 AUDIT_ACTION = "agent_identity_delete"
 #: A change refused because the identity is a tombstone.
@@ -82,15 +74,8 @@ MAX_NAMED = 50
 
 
 def refuse_if_deleted(agent: AgentIdentity) -> None:
-    """409 `agent_identity_deleted` for a tombstone: it is kept as evidence, never changed."""
-    if agent.status == AGENT_STATUS_DELETED:
-        raise Refusal(
-            409,
-            DELETED,
-            f"Agent identity '{agent.name}' was deleted; it is kept as evidence and cannot be changed.",
-            agent_id=agent.id,
-            deleted_at=agent.deleted_at.isoformat() if agent.deleted_at else None,
-        )
+    """409 `agent_identity_deleted` for a tombstone (the shared service's check)."""
+    agent_identities.refuse_if_deleted(agent)
 
 
 def open_runs(db: Session, tenant_id: str, agent_id: str, now: datetime) -> List[str]:
@@ -187,87 +172,9 @@ def create_agent_identity_deletion_router(logger: BrutorLogger) -> APIRouter:
         )
         if agent is None:
             raise Refusal(404, "agent_identity_not_found", f"Agent identity '{agent_id}' not found", agent_id=agent_id)
-        refuse_if_deleted(agent)
-
-        now = datetime.now(timezone.utc)
-        keys = db.query(APIKey).filter(APIKey.tenant_id == tid, APIKey.agent_id == agent.id).all()
-        runs = open_runs(db, tid, agent.id, now)
-        holds = pending_holds(db, tid, agent.id, [k.id for k in keys], now)
-        if runs or holds:
-            parts = []
-            if runs:
-                parts.append(f"{len(runs)} run(s) in flight act as it")
-            if holds:
-                parts.append(f"{len(holds)} approval hold(s) of it are pending")
-            raise Refusal(
-                409,
-                IN_USE,
-                (
-                    f"Agent identity '{agent.name}' is not deleted: {' and '.join(parts)}. "
-                    "Revoke it first, let the runs finish or abort them, and decide its holds; then delete it."
-                ),
-                open_runs=runs,
-                pending_approvals=holds,
-            )
-
-        before = admin_audit.snapshot(agent)
-        by = getattr(admin, "username", None) or getattr(admin, "id", None)
-        grants = db.query(AgentGrant).filter(AgentGrant.tenant_id == tid, AgentGrant.agent_id == agent.id).all()
-        memberships = (
-            db.query(ResourceGroupAgentMember)
-            .filter(ResourceGroupAgentMember.tenant_id == tid, ResourceGroupAgentMember.agent_id == agent.id)
-            .all()
-        )
-        removed_grants = [g.to_dict() for g in grants]
-        removed_memberships = [m.to_dict() for m in memberships]
-        revoked_keys: List[str] = []
-        groups = {m.group_id for m in memberships}
-        for key in keys:
-            if not key.revoked:
-                key.revoke(str(by), reason="agent identity deleted")
-                revoked_keys.append(key.id)
-            if key.group_id:
-                groups.add(key.group_id)
-        for row in (*grants, *memberships):
-            db.delete(row)
-
-        agent.enabled = False
-        agent.revoked_at = agent.revoked_at or now
-        agent.status = AGENT_STATUS_DELETED
-        agent.deleted_at = now
-        agent.deleted_by = by
-        db.flush()
-
-        admin_audit.record(
-            request,
-            db,
-            admin,
-            admin_type,
-            action=AUDIT_ACTION,
-            resource_type="agent_identity",
-            before=before,
-            after=agent,
-            tenant_id=tid,
-            details={
-                "grants_removed": removed_grants,
-                "memberships_removed": removed_memberships,
-                # Not `api_keys_…`: a value under an API key's name is redacted.
-                "revoked_key_ids": revoked_keys,
-            },
-        )
+        done = agent_identities.delete(request, db, admin, admin_type, tid, agent)
         db.commit()
-        # The one publisher of an identity change (the router that mounts this one).
-        from app.api.v1.endpoints.admin.agent_identities import _published
-
-        _published(request, agent, "delete")
-        for group_id in sorted(groups):
-            block_on(invalidate_proxy_cache(request, "resource_group", tid, group_id, action="update"))
         logger.info("Agent identity deleted", context={"agent_id": agent.id, "tenant_id": tid})
-        return AgentIdentityDeletionResponse(
-            agent=AgentIdentityResponse(**agent.to_dict()),
-            grants_removed=len(removed_grants),
-            memberships_removed=len(removed_memberships),
-            api_keys_revoked=revoked_keys,
-        )
+        return AgentIdentityDeletionResponse(agent=AgentIdentityResponse(**agent.to_dict()), **done)
 
     return router

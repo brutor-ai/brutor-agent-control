@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ProfileDeleted",
+  "description": "A deleted profile.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "ProfileDeleted"
+    },
+    "name": {
+      "type": "string",
+      "description": "Its name."
+    },
+    "session_ended": {
+      "type": "boolean",
+      "description": "Whether its session was ended on the server."
+    },
+    "removed": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The credentials removed: `admin`, `runtime`."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "name",
+    "session_ended",
+    "removed"
+  ]
+}

@@ -60,8 +60,8 @@ async fn seed_group(
 ) {
     sqlx::query(
         "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, inherit_from_parent, \
-         name, is_active, is_system, group_type, system_kind, parent_group_id, autonomy_level) \
-         VALUES ($1, $2, 0, $3, $1, true, false, 'AI_SYSTEM', 'agent', $4, $5) \
+         name, is_active, is_system, parent_group_id, autonomy_level) \
+         VALUES ($1, $2, 0, $3, $1, true, false, $4, $5) \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(id)
@@ -72,6 +72,7 @@ async fn seed_group(
     .execute(pool)
     .await
     .expect("seed_group");
+    common::make_ai_system(pool, id, Some("agent")).await;
 }
 
 async fn seed_agent(pool: &PgPool, tenant: &str, id: &str, autonomy_level: Option<&str>) {

@@ -206,9 +206,9 @@ def test_explicit_none_still_lands_on_the_default():
 class TestAgentCardVersionSync:
     @pytest.fixture()
     def apply(self):
-        from app.api.v1.endpoints.admin.agent_cards import _apply_version_to_card_json
+        from app.services.agent_cards import apply_version_to_card_json
 
-        return _apply_version_to_card_json
+        return apply_version_to_card_json
 
     def test_version_lands_in_the_served_document(self, apply):
         result = apply({"name": "agent", "version": "1.0.0"}, "2.0.0")

@@ -37,16 +37,7 @@ const PLANT: &str = "PLANTED-SKILL-CONTENT-4c9e";
 /// a script) and the Agent Skills server, behind one key.
 async fn topology(pool: &PgPool) -> String {
     common::seed_tenant(pool, T).await;
-    sqlx::query(
-        "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, inherit_from_parent, \
-         name, is_active, is_system, group_type, system_kind) \
-         VALUES ($1, $2, 0, true, $1, true, false, 'AI_SYSTEM', 'agent')",
-    )
-    .bind(SYS)
-    .bind(T)
-    .execute(pool)
-    .await
-    .expect("ai system");
+    common::seed_ai_system(pool, SYS, T, Some("agent")).await;
     common::seed_end_user(pool, 9911, T).await;
     common::add_direct_membership(pool, 9911, SYS, T).await;
     common::seed_agent_skill_draft(

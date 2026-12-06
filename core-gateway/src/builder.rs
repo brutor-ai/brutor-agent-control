@@ -268,6 +268,11 @@ pub struct Entitlements {
     /// Names the grantor was given and does not know. They entitle to
     /// nothing.
     pub unknown: Vec<String>,
+    /// Each Enterprise feature of the edition boundary
+    /// (`services::edition::ENTERPRISE_FEATURES`) and whether the licence
+    /// grants it: what `GET /v1/version` reports as `licensed`. A feature
+    /// missing here is not granted.
+    pub licensed: BTreeMap<String, bool>,
 }
 
 /// Why an assembly was refused.
@@ -1168,6 +1173,13 @@ impl GatewayBuilder {
         let Some(granted) = Self::granted(&extensions) else {
             return extensions;
         };
+        // A feature is licensed when a grantor says so.
+        let mut licensed: BTreeMap<String, bool> = BTreeMap::new();
+        for grant in extensions.iter().filter_map(|e| e.entitlements()) {
+            for (feature, held) in grant.licensed {
+                *licensed.entry(feature).or_insert(false) |= held;
+            }
+        }
         let mut kept = Vec::with_capacity(extensions.len());
         for ext in extensions {
             if Self::is_entitled(Some(&granted), ext.as_ref()) {
@@ -1187,6 +1199,7 @@ impl GatewayBuilder {
             }
         }
         composition.set_entitlements(granted);
+        composition.set_licensed(licensed);
         kept
     }
 
@@ -2005,6 +2018,12 @@ mod tests {
                     .map(|(name, held)| ((*name).to_string(), *held))
                     .collect(),
                 unknown: Vec::new(),
+                // The test grantor's entitlements are features of the
+                // boundary by the same names.
+                licensed: grants
+                    .iter()
+                    .map(|(name, held)| ((*name).to_string(), *held))
+                    .collect(),
             })
         }
     }
@@ -2113,28 +2132,58 @@ mod tests {
         assert!(!allowed(&multi(false)));
     }
 
-    /// `GET /v1/version` of a composition: the edition's answer, and the
-    /// entitlements and what was withheld when a grantor states them.
+    /// `GET /v1/version` of a composition: the capabilities of the edition,
+    /// and the entitlements and what was withheld when a grantor states
+    /// them.
     #[test]
     fn the_version_answer_states_the_entitlements_of_a_composition_that_has_them() {
-        use crate::routes::gateway::{version_info, version_of};
-        use crate::services::edition::{Composition, Edition};
+        use crate::routes::gateway::version_of;
+        use crate::services::edition::Composition;
         let mut composition = Composition::community();
-        assert_eq!(
-            version_of(&composition),
-            version_info(Edition::Community),
-            "a Community composition answers what it always did"
+        assert!(
+            version_of(&composition).is_none(),
+            "no answer before the composition serves a document"
+        );
+        composition.record_served_document(&serde_json::json!({"info": {"title": "t"}}));
+        let community =
+            serde_json::to_value(version_of(&composition).expect("answer")).expect("JSON");
+        assert!(community.get("entitlements").is_none(), "{community}");
+        assert!(community.get("withheld").is_none(), "{community}");
+        assert_eq!(community["api"]["document"], "core-community");
+        assert!(
+            community["features"]
+                .as_object()
+                .expect("features")
+                .values()
+                .all(|c| c == &serde_json::json!({"available": false, "licensed": null})),
+            "a Community composition is composed of no Enterprise feature and has no licence: {community}"
         );
         let kept = super::GatewayBuilder::entitled(
             &mut composition,
-            vec![grantor(&[("kb", false)]), needs("kb-ext", "kb")],
+            vec![
+                grantor(&[("knowledge_base", false), ("portal", true)]),
+                needs("kb-ext", "knowledge_base"),
+            ],
         );
         assert_eq!(names(&kept), ["grantor"]);
-        let version = version_of(&composition);
-        assert_eq!(version["entitlements"], serde_json::json!({"kb": false}));
+        let version =
+            serde_json::to_value(version_of(&composition).expect("answer")).expect("JSON");
+        assert_eq!(
+            version["entitlements"],
+            serde_json::json!({"knowledge_base": false, "portal": true})
+        );
         assert_eq!(
             version["withheld"],
-            serde_json::json!([{"entitlement": "kb", "extension": "kb-ext"}])
+            serde_json::json!([{"entitlement": "knowledge_base", "extension": "kb-ext"}])
+        );
+        assert_eq!(
+            version["features"]["knowledge_base"],
+            serde_json::json!({"available": false, "licensed": false})
+        );
+        assert_eq!(
+            version["features"]["portal"],
+            serde_json::json!({"available": false, "licensed": true}),
+            "licensed and not composed: available is what is composed"
         );
     }
 }

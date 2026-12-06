@@ -69,10 +69,16 @@ class TestRevision:
         assert module.PREVIOUS_PATTERN == "^(mcp:[^/]+/.+|skill:.+|a2a:.+)$"
 
 
+_FACTS = "CAST('[{\"name\": \"verified\", \"path\": \"/verified\", \"type\": \"boolean\"}]' AS JSONB)"
+#: At head an extractor has its name (cfg3_group_extractor_names, after this revision).
 _EXTRACTOR = (
+    "INSERT INTO run_fact_extractors (id, tenant_id, group_id, name, action, phase, facts) "
+    f"VALUES ('rfx_1','t1','sys-1','extractor-1',:action,'response',{_FACTS})"
+)
+#: At the previous revision the table has no name yet.
+_EXTRACTOR_AT_PREVIOUS = (
     "INSERT INTO run_fact_extractors (id, tenant_id, group_id, action, phase, facts) "
-    "VALUES ('rfx_1','t1','sys-1',:action,'response',"
-    "CAST('[{\"name\": \"verified\", \"path\": \"/verified\", \"type\": \"boolean\"}]' AS JSONB))"
+    f"VALUES ('rfx_1','t1','sys-1',:action,'response',{_FACTS})"
 )
 
 # (action, refused at head, refused at the previous revision)
@@ -121,21 +127,21 @@ def database():
             ))
             c.execute(text(
                 "INSERT INTO resource_groups (id, tenant_id, name, hierarchy_level, "
-                "inherit_from_parent, is_active, is_system, group_type) "
-                "VALUES ('sys-1','t1','sys',0,true,true,false,'AI_SYSTEM')"
+                "inherit_from_parent, is_active, is_system, group_type, lifecycle_stage) "
+                "VALUES ('sys-1','t1','sys',0,true,true,false,'AI_SYSTEM','proposed')"
             ))
         yield engine, alembic
         engine.dispose()
 
 
-def _refused(engine, action: str) -> bool:
+def _refused(engine, action: str, insert: str = _EXTRACTOR) -> bool:
     from sqlalchemy import text
     from sqlalchemy.exc import IntegrityError
 
     with engine.connect() as c:
         tx = c.begin()
         try:
-            c.execute(text(_EXTRACTOR), {"action": action})
+            c.execute(text(insert), {"action": action})
         except IntegrityError:
             tx.rollback()
             return True
@@ -149,7 +155,9 @@ class TestOnPostgres:
         engine, alembic = database
         assert [(a, _refused(engine, a)) for a, _, _ in CASES] == [(a, at_head) for a, at_head, _ in CASES]
         alembic("downgrade", PREVIOUS)
-        assert [(a, _refused(engine, a)) for a, _, _ in CASES] == [(a, before) for a, _, before in CASES]
+        assert [(a, _refused(engine, a, _EXTRACTOR_AT_PREVIOUS)) for a, _, _ in CASES] == [
+            (a, before) for a, _, before in CASES
+        ]
         alembic("upgrade", "head")
         assert [(a, _refused(engine, a)) for a, _, _ in CASES] == [(a, at_head) for a, at_head, _ in CASES]
 

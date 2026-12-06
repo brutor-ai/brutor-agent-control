@@ -11,7 +11,9 @@
 # (deploy/e2e/spire-https.sh): the https issuer under the installation's CA,
 # the token exchange and a governed call to a stub model, the refusals. The
 # third (deploy/e2e/spire-pop.sh) adds the mTLS override and proof of
-# possession end to end. No repository secret, no provider key.
+# possession end to end. The fourth (deploy/e2e/cli-e2e.sh) is the Brutor CLI
+# end to end: built here, released and installed through its installer, then
+# driven against the package. No repository secret, no provider key.
 
 name: Compose from source
 
@@ -19,6 +21,7 @@ on:
   push:
     branches: [main]
     paths:
+      - "cli/**"
       - "core-gateway/**"
       - "control-plane/**"
       - "admin-console/**"
@@ -33,6 +36,7 @@ on:
       - ".github/workflows/compose.yml"
   pull_request:
     paths:
+      - "cli/**"
       - "core-gateway/**"
       - "control-plane/**"
       - "admin-console/**"
@@ -71,13 +75,53 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # The images built from source fill more disk than the hosted
+      # ubuntu-24.04 image leaves free (about 15 GB): at 6d04a746a the core
+      # gateway's and the skill runner's release builds ran three of these
+      # jobs out of space ("no space left on device"; in spire-pop, cargo chef
+      # cook's panic). The runner image's SDKs that no step here uses go first
+      # (core-gateway/scripts/ci-runner-disk.sh: the builds run in Docker; Rust,
+      # Docker and the Python setup-python installs stay).
+      - name: Make room on the runner's disk for the image builds
+        run: ../../core-gateway/scripts/ci-runner-disk.sh free
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       # The package's start script, as a person runs it in a clone; COMPOSE_FILE adds the build
       # override.
       - name: Build every image from its directory and start the stack until it is healthy
-        run: ./start.sh
+        run: ./docker-start.sh
+
+      # The administrator signs in to the started package in a real browser, in every engine
+      # (deploy/tests/test_browser_sign_in.py): the session cookie a browser keeps, which no
+      # HTTP-level test sees. The package is this job's, so its inputs are all here; the Package
+      # tests job (deploy.yml) starts no package and leaves this one file to this step.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26.13.1
+          cache: npm
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install Playwright and its browsers, and the package tests' requirements (pinned by hash)
+        working-directory: .
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium firefox webkit
+          # Google's Chrome where Google makes it: not on Linux arm64 (ci-local on an arm64 Mac),
+          # where the sign-in test lists no chrome case.
+          if [ "$(uname -m)" = x86_64 ]; then npx playwright install --with-deps chrome; fi
+          python -m pip install --require-hashes -r deploy/tests/requirements.txt
+
+      - name: The administrator signs in to the started package in each browser
+        working-directory: .
+        env:
+          BRUTOR_SIGN_IN_PACKAGE: ${{ github.workspace }}/deploy/compose
+          BRUTOR_TEST_SIBLINGS: required
+        run: python -m pytest -q deploy/tests/test_browser_sign_in.py
 
       # What a failed start needs to be read.
       - name: Service state and logs
@@ -91,6 +135,11 @@ jobs:
         if: always()
         run: docker compose down -v
 
+      # What the build left of the disk, whatever the outcome.
+      - name: The runner's disk after the job
+        if: ${{ always() }}
+        run: ../../core-gateway/scripts/ci-runner-disk.sh report
+
   spire-from-source:
     timeout-minutes: 90
     name: Build from source, the spire profile end to end (stub model)
@@ -100,6 +149,16 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The images built from source fill more disk than the hosted
+      # ubuntu-24.04 image leaves free (about 15 GB): at 6d04a746a the core
+      # gateway's and the skill runner's release builds ran three of these
+      # jobs out of space ("no space left on device"; in spire-pop, cargo chef
+      # cook's panic). The runner image's SDKs that no step here uses go first
+      # (core-gateway/scripts/ci-runner-disk.sh: the builds run in Docker; Rust,
+      # Docker and the Python setup-python installs stay).
+      - name: Make room on the runner's disk for the image builds
+        run: ../../core-gateway/scripts/ci-runner-disk.sh free
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -116,8 +175,13 @@ jobs:
 
       # The script writes what it needs to read a failure into the log, and
       # removes the stack and its volumes whatever the outcome.
-      - name: ./start.sh --with-spire against images built here, with a stub model
+      - name: ./docker-start.sh --with-spire against images built here, with a stub model
         run: ../e2e/spire-https.sh
+
+      # What the build left of the disk, whatever the outcome.
+      - name: The runner's disk after the job
+        if: ${{ always() }}
+        run: ../../core-gateway/scripts/ci-runner-disk.sh report
 
   # Proof of possession end to end (deploy/e2e/spire-pop.sh): the spire
   # profile with the mTLS override, SPIRE's lifetimes shortened by the CI-only
@@ -138,6 +202,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # The images built from source fill more disk than the hosted
+      # ubuntu-24.04 image leaves free (about 15 GB): at 6d04a746a the core
+      # gateway's and the skill runner's release builds ran three of these
+      # jobs out of space ("no space left on device"; in spire-pop, cargo chef
+      # cook's panic). The runner image's SDKs that no step here uses go first
+      # (core-gateway/scripts/ci-runner-disk.sh: the builds run in Docker; Rust,
+      # Docker and the Python setup-python installs stay).
+      - name: Make room on the runner's disk for the image builds
+        run: ../../core-gateway/scripts/ci-runner-disk.sh free
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -153,5 +227,71 @@ jobs:
 
       # The script writes what it needs to read a failure into the log, and
       # removes the stack and its volumes whatever the outcome.
-      - name: ./start.sh --with-spire --with-mtls against images built here, steps 1 to 9
+      - name: ./docker-start.sh --with-spire --with-mtls against images built here, steps 1 to 9
         run: ../e2e/spire-pop.sh
+
+      # What the build left of the disk, whatever the outcome.
+      - name: The runner's disk after the job
+        if: ${{ always() }}
+        run: ../../core-gateway/scripts/ci-runner-disk.sh report
+
+  # The Brutor CLI end to end (deploy/e2e/cli-e2e.sh): the CLI built here and
+  # released as the release workflow writes it (cli/packaging/package.py),
+  # each file signed with the installers' Sigstore stand-in as the release
+  # workflow's identity (deploy/e2e/cli-release-fixture.sh: only the
+  # publishing workflow can sign keyless), installed by its installer through
+  # the whole verify path; then login --password-stdin, apply of the Community
+  # sample, an agent call through the gateway to a stub model, the release
+  # gate, an evidence bundle verified offline, a skill installed into Claude
+  # Code, setup --dry-run, apply again (an empty plan) and apply --prune of a
+  # smaller stack, the docs' GitHub Actions recipe as written, and the CLI's
+  # live tests (cli/crates/brutor-cli/tests/live.rs: the contract of every
+  # bound command and the agent session) against the same installation.
+  cli-e2e:
+    timeout-minutes: 90
+    name: Build from source, the Brutor CLI end to end (stub model)
+    runs-on: ubuntu-24.04
+    env:
+      COMPOSE_FILE: docker-compose.yml:docker-compose.build.yml
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The images built from source fill more disk than the hosted
+      # ubuntu-24.04 image leaves free (about 15 GB): at 6d04a746a the core
+      # gateway's and the skill runner's release builds ran three of these
+      # jobs out of space ("no space left on device"; in spire-pop, cargo chef
+      # cook's panic). The runner image's SDKs that no step here uses go first
+      # (core-gateway/scripts/ci-runner-disk.sh: the builds run in Docker; Rust,
+      # Docker and the Python setup-python installs stay).
+      - name: Make room on the runner's disk for the image builds
+        run: ../../core-gateway/scripts/ci-runner-disk.sh free
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Install Rust toolchain (cli/rust-toolchain.toml)
+        working-directory: cli
+        run: rustup toolchain install && rustc -V
+
+      - name: Build the CLI
+        working-directory: cli
+        run: cargo build --locked --release -p brutor-cli
+
+      - name: A release of it, signed with the installers' Sigstore stand-in
+        run: ../e2e/cli-release-fixture.sh "$RUNNER_TEMP/cli" "linux-x64=$GITHUB_WORKSPACE/cli/target/release/brutor"
+
+      # The script writes what it needs to read a failure into the log, and
+      # removes the stack and its volumes whatever the outcome.
+      - name: ./docker-start.sh against images built here, then the CLI end to end
+        env:
+          BRUTOR_E2E_AGENT_SESSION: "1"
+        run: |
+          BRUTOR_E2E_CLI_RELEASE="$RUNNER_TEMP/cli/release" \
+          BRUTOR_E2E_INSTALL_ARGS="--cosign $RUNNER_TEMP/cli/cosign" \
+          ../e2e/cli-e2e.sh
+
+      # What the build left of the disk, whatever the outcome.
+      - name: The runner's disk after the job
+        if: ${{ always() }}
+        run: ../../core-gateway/scripts/ci-runner-disk.sh report

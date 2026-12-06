@@ -3507,24 +3507,9 @@ pub(crate) async fn discover_card(
         };
     }
 
-    // Translate v0.3 → v1.0 on read. Cards stored in v1.0 shape are
-    // deep-cloned and augmented with the Brutor delegation extension
-    // (idempotent). Translation failures yield 404 rather than 500 so
-    // the discovery surface never tells a partner "we have a card here
-    // but it's broken" — they just see "no such card" and move on.
-    // A card the tenant signed is published exactly as it was signed:
-    // the signed document is the control plane's published form already
-    // (v1.0, with the delegation extension), served as signed, never
-    // translated or augmented, or the signature would no longer cover what
-    // a partner is served.
-    let published = match card.signed_card_json.as_ref() {
-        Some(signed) => Ok(signed.clone()),
-        None => crate::services::a2a_v1::translator::translate_v03_to_v1(&card.card_json)
-            .map(without_signatures),
-    };
-    let published = match published {
+    let published = match published_card(&card.card_json, card.signed_card_json.as_ref()) {
         Ok(v) => v,
-        Err(e) => {
+        Err(NotPublished::Translation(e)) => {
             tracing::warn!(
                 card_id = %card.id,
                 tenant_id = %card.tenant_id,
@@ -3533,23 +3518,16 @@ pub(crate) async fn discover_card(
             );
             return not_found();
         }
+        Err(NotPublished::NotAnAgentCard(e)) => {
+            tracing::warn!(
+                card_id = %card.id,
+                tenant_id = %card.tenant_id,
+                error = %e,
+                "a2a.discover: the card is not exactly an A2A v1.0 AgentCard — not published",
+            );
+            return not_found();
+        }
     };
-    // What is published is exactly an A2A v1.0 AgentCard: every member at
-    // every level is one the specification defines (`deny_unknown_fields`).
-    // A stored body carrying anything else (a gateway setting such as a
-    // skill's handler or a root `region` among them) is never served: the
-    // control plane refuses to save one, so a row that holds one was
-    // written around it.
-    if let Err(e) = serde_json::from_value::<crate::services::a2a_v1::AgentCard>(published.clone())
-    {
-        tracing::warn!(
-            card_id = %card.id,
-            tenant_id = %card.tenant_id,
-            error = %e,
-            "a2a.discover: the card is not exactly an A2A v1.0 AgentCard — not published",
-        );
-        return not_found();
-    }
 
     let body = A2ACardDiscoveryResponse {
         id: identity.id,
@@ -3561,6 +3539,47 @@ pub(crate) async fn discover_card(
         card: published,
     };
     discovery_response((), Json(body))
+}
+
+/// Why a stored card is not published.
+#[derive(Debug)]
+enum NotPublished {
+    /// The stored body is no card the translator reads.
+    Translation(crate::services::a2a_v1::translator::TranslateError),
+    /// What would be published is not exactly an A2A v1.0 AgentCard.
+    NotAnAgentCard(serde_json::Error),
+}
+
+/// The card published for a stored body (`card_json`) and the tenant's
+/// signed document, if any.
+///
+/// Translate v0.3 → v1.0 on read. Cards stored in v1.0 shape are
+/// deep-cloned and augmented with the Brutor delegation extension
+/// (idempotent). Translation failures yield 404 rather than 500 so the
+/// discovery surface never tells a partner "we have a card here but it's
+/// broken" — they just see "no such card" and move on. A card the tenant
+/// signed is published exactly as it was signed: the signed document is the
+/// control plane's published form already (v1.0, with the delegation
+/// extension), served as signed, never translated or augmented, or the
+/// signature would no longer cover what a partner is served.
+///
+/// What is published is exactly an A2A v1.0 AgentCard: every member at
+/// every level is one the specification defines (`deny_unknown_fields`),
+/// and `signatures` is an array (never `null`: the control plane stores a
+/// card with none without the member). A stored body carrying anything else
+/// (a gateway setting such as a skill's handler or a root `region` among
+/// them) is never served: the control plane refuses to save one, so a row
+/// that holds one was written around it.
+fn published_card(card_json: &Value, signed: Option<&Value>) -> Result<Value, NotPublished> {
+    let published = match signed {
+        Some(signed) => signed.clone(),
+        None => crate::services::a2a_v1::translator::translate_v03_to_v1(card_json)
+            .map(without_signatures)
+            .map_err(NotPublished::Translation)?,
+    };
+    serde_json::from_value::<crate::services::a2a_v1::AgentCard>(published.clone())
+        .map_err(NotPublished::NotAnAgentCard)?;
+    Ok(published)
 }
 
 /// The registry identity of a discovery response, in the order
@@ -5640,6 +5659,52 @@ fn log_inbound_and_fail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -----------------------------------------------------------------
+    // The published card, from the body the control plane stores.
+    // -----------------------------------------------------------------
+
+    /// An unsigned partner card as the control plane stores it
+    /// (`card_as_stored`): it had `"signatures": null` (or `[]`) as
+    /// received, and is stored without the member.
+    fn stored_unsigned_partner_card() -> Value {
+        serde_json::json!({
+            "name": "partner",
+            "description": "d",
+            "version": "2.0.0",
+            "supportedInterfaces": [{"url": "https://partner.example/a2a",
+                                     "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}],
+            "capabilities": {},
+            "defaultInputModes": ["text/plain"],
+            "defaultOutputModes": ["text/plain"],
+            "skills": [{"id": "s1", "name": "S", "description": "d", "tags": ["t"]}]
+        })
+    }
+
+    #[test]
+    fn an_unsigned_partner_card_as_stored_is_published() {
+        let published = published_card(&stored_unsigned_partner_card(), None).expect("published");
+        assert!(published.get("signatures").is_none());
+        assert_eq!(published["name"], "partner");
+        let with_none = {
+            let mut card = stored_unsigned_partner_card();
+            card["signatures"] = serde_json::json!([]);
+            card
+        };
+        assert!(published_card(&with_none, None).is_ok());
+    }
+
+    #[test]
+    fn a_body_with_null_signatures_is_never_published() {
+        // serde refuses `null` for the card's `signatures` array: the
+        // control plane must never store one (it stores none as absent).
+        let mut card = stored_unsigned_partner_card();
+        card["signatures"] = Value::Null;
+        assert!(matches!(
+            published_card(&card, None),
+            Err(NotPublished::NotAnAgentCard(_))
+        ));
+    }
 
     // -----------------------------------------------------------------
     // Inbound handler dispatch — decision logic only, no HTTP.

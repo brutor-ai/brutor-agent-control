@@ -38,6 +38,7 @@ updates:
   - package-ecosystem: docker
     directories:
       - /admin-console
+      - /cli/packaging
       - /control-plane
       - /core-gateway
       - /core-gateway/crates/brutor-keyring/interop

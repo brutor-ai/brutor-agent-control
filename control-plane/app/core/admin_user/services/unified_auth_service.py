@@ -23,7 +23,10 @@ from app.services import auth_read_model
 from app.database.models.admin import TenantAdmin, TenantAdminSession, TenantRole
 from app.composition.principals import PRINCIPALS, PrincipalSpec
 from app.services.mfa.policy import has_2fa, requires_2fa_for_admins, tenant_mfa_policy
-from app.core.admin_user import lockout
+from app.core.admin_user import cli_sessions, lockout
+from app.core.admin_user.cli_sessions import CliSignIn
+from app.core.admin_user.session_kinds import ClientKind
+from app.core.refusal import Refusal
 from app.services import issuer_keys
 from app.core.logging_system import BrutorLogger
 from app.database.names import same_name
@@ -85,10 +88,14 @@ class UnifiedAuthService:
         tenant_id: Optional[str] = None,
         db: Session = None,
         ip_address: Optional[str] = None,
-        user_agent: Optional[str] = None
+        user_agent: Optional[str] = None,
+        cli: Optional["CliSignIn"] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Authenticate tenant admin (tenant-scoped access)
+
+        `cli`: the sign-in asks for a CLI session (`client_kind: cli`); a
+        challenge carries the request to the step that completes it.
 
         Args:
             username: Username or email
@@ -176,6 +183,7 @@ class UnifiedAuthService:
                     token_type=self.TWO_FACTOR_CHALLENGE_TYPE,
                     flag='requires_2fa',
                     minutes=self.TWO_FACTOR_CHALLENGE_MINUTES,
+                    cli=cli,
                 )
 
             # The policy requires 2FA and this admin has none: NO session.
@@ -188,14 +196,19 @@ class UnifiedAuthService:
                     token_type=self.TWO_FACTOR_ENROLLMENT_TYPE,
                     flag='requires_2fa_enrollment',
                     minutes=self.TWO_FACTOR_ENROLLMENT_MINUTES,
+                    cli=cli,
                 )
 
             return self.issue_tenant_admin_login(
-                admin, tenant_id, db, ip_address=ip_address, user_agent=user_agent
+                admin, tenant_id, db, ip_address=ip_address, user_agent=user_agent, cli=cli
             )
 
         except issuer_keys.SigningUnavailable as e:
             self.signing_unavailable(db, e)
+        except Refusal:
+            # A CLI session's scope refused (unknown permission, nothing
+            # kept): the caller's mistake, said as it is.
+            raise
         except Exception as e:
             self.logger.error("Tenant admin login error", context={
                 "username": username,
@@ -222,6 +235,7 @@ class UnifiedAuthService:
         token_type: str,
         flag: str,
         minutes: int,
+        cli: Optional["CliSignIn"] = None,
     ) -> Dict[str, Any]:
         """What a tenant admin's password sign-in answers instead of a session
         while a second factor is owed: a short-lived token of `token_type`
@@ -235,6 +249,9 @@ class UnifiedAuthService:
             # too; before this field existed they were indistinguishable).
             'admin_type': AdminType.TENANT_ADMIN_TYPE.value,
         }
+        if cli is not None:
+            # The kind of session the completing step issues.
+            payload[CliSignIn.CLAIM] = cli.claim()
         # Signed by the sign-in issuer: no session verifier accepts it, and
         # the code and enrolment steps accept nothing else.
         temp_token = issuer_keys.sign(db, issuer_keys.SIGN_IN, payload, timedelta(minutes=minutes))
@@ -263,6 +280,7 @@ class UnifiedAuthService:
         db: Session,
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
+        cli: Optional["CliSignIn"] = None,
     ) -> Dict[str, Any]:
         """Issue a session to a tenant admin whose sign-in is complete, and
         return the login response.
@@ -270,10 +288,20 @@ class UnifiedAuthService:
         The one place the response of a tenant admin's sign-in is built: the
         password sign-in ends here, and so does an enrolment at sign-in. The
         caller has done every check; nothing here decides whether to sign in.
+        `cli`: issue a CLI session (`app/core/admin_user/cli_sessions.py`)
+        instead of the session JWT.
         """
-        token = self.create_admin_jwt(
-            admin, tenant_id, db=db, ip_address=ip_address, user_agent=user_agent
-        )
+        session_answer: Dict[str, Any] = {}
+        if cli is not None:
+            session_answer = cli_sessions.sign_in(
+                db, PRINCIPALS.get(AdminType.TENANT_ADMIN_TYPE.value), admin, cli,
+                ip_address=ip_address, user_agent=user_agent,
+            )
+            token = session_answer["access_token"]
+        else:
+            token = self.create_admin_jwt(
+                admin, tenant_id, db=db, ip_address=ip_address, user_agent=user_agent
+            )
 
         # Downgraded from INFO — successful logins are audit-log
         # material, not operational-log material. Failed logins
@@ -310,7 +338,10 @@ class UnifiedAuthService:
             # A generated password: the client sends the admin to change it
             # first; every other admin route refuses the session until then.
             'password_change_required': bool(admin.password_change_required),
-            'admin': admin.to_dict()
+            'session_kind': ClientKind.CONSOLE.value,
+            'admin': admin.to_dict(),
+            # A CLI session's own members (its kind, scope, expiry).
+            **session_answer,
         }
 
     def create_admin_jwt(
@@ -329,7 +360,6 @@ class UnifiedAuthService:
         and the Core Gateway verify with the issuer's public keys.
         """
         role_name = admin.role.name if admin.role else None
-        permissions = admin.role.get_permissions() if admin.role else []
         session_id = str(uuid.uuid4())
 
         payload = {
@@ -341,7 +371,10 @@ class UnifiedAuthService:
             'tenant_id': tenant_id,
             'role_id': admin.role_id,
             'role_name': role_name,
-            'permissions': permissions,
+            # No permission list: what the administrator may do is read from
+            # the database on every request, and the token is the browser's
+            # session cookie, which must stay under a browser's 4096 bytes
+            # (browser_session.COOKIE_NAME_AND_VALUE_LIMIT).
             'jti': session_id,
         }
         token, issued_at, expires_at = self.sign_session(db, payload)

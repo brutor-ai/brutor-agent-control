@@ -35,6 +35,7 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship, validates
@@ -156,6 +157,9 @@ class SemanticPolicy(Base):
     )
 
     __table_args__ = (
+        # The natural key: a name names one policy of a tenant (the admin
+        # API and configuration as code look policies up by it).
+        UniqueConstraint("tenant_id", "name", name="uq_semantic_policies_tenant_name"),
         Index("ix_semantic_policies_tenant", "tenant_id"),
         Index("ix_semantic_policies_tenant_enabled", "tenant_id", "enabled"),
     )

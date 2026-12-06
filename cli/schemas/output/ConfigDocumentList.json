@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ConfigDocumentList",
+  "description": "`ConfigDocumentList`.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "ConfigDocumentList"
+    },
+    "items": {
+      "type": "array",
+      "items": true,
+      "description": "The documents, as an export writes them."
+    },
+    "next": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Always null: the documents of a kind are answered whole."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "items"
+  ]
+}

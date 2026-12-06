@@ -91,9 +91,19 @@ async fn topology(pool: &PgPool, mock: &MockServer) -> Keys {
     common::seed_resource_group(pool, "rg-gone", T).await;
     common::seed_unbound_system_group(pool, UNBOUND, T).await;
     common::seed_llm_provider(pool, "prov-u", T, "openai").await;
-    common::seed_llm_model_with_api_url(pool, "m-team", T, "prov-u", "test-gpt", &mock.uri()).await;
-    common::seed_llm_model_with_api_url(pool, "m-orphan", T, "prov-u", "test-gpt", &mock.uri())
+    // Rows of one upstream model, each with a name of its own.
+    for id in ["m-team", "m-orphan"] {
+        common::seed_named_llm_model_with_api_url(
+            pool,
+            id,
+            T,
+            "prov-u",
+            id,
+            "test-gpt",
+            &mock.uri(),
+        )
         .await;
+    }
     common::bind_llm_model_to_rg(pool, "m-team", TEAM).await;
     common::bind_llm_model_to_rg(pool, "m-team", "rg-gone").await;
     let keys = Keys {
@@ -408,11 +418,19 @@ async fn the_probe_header_on_a_tenant_key_grants_nothing(pool: PgPool) {
 }
 
 /// A tenant's own group that is merely called "Unbound" is not the system
-/// group: the platform key is never billed to it.
+/// group: the platform key is never billed to it. A name is unique in its
+/// tenant (`uq_resource_groups_tenant_name`), so the tenant's group can carry
+/// the name only where the system group is not there: the call is refused as
+/// with no Unbound group, never billed to the tenant's.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_tenant_group_named_unbound_is_not_taken_for_the_system_group(pool: PgPool) {
     let mock = upstream().await;
     let keys = topology(&pool, &mock).await;
+    sqlx::query("DELETE FROM resource_groups WHERE id = $1")
+        .bind(UNBOUND)
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, inherit_from_parent, \
          name, is_active, is_system) VALUES ('rg-impostor', $1, 0, false, 'Unbound', true, false)",
@@ -431,10 +449,17 @@ async fn a_tenant_group_named_unbound_is_not_taken_for_the_system_group(pool: Pg
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(mock.received_requests().await.unwrap().len(), 0);
+    let billed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM proxy_logs WHERE resource_group_id = 'rg-impostor'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(
-        billed_group(&pool, "%chat/completions%").await.as_deref(),
-        Some(UNBOUND)
+        billed, 0,
+        "the tenant's group named Unbound is never billed"
     );
 }
 
@@ -573,8 +598,16 @@ async fn the_policy_judge_runs_as_the_platform_not_as_the_caller(pool: PgPool) {
     let keys = topology(&pool, &mock).await;
     // The judge model lives only in another team's group.
     common::seed_resource_group(&pool, "rg-other", T).await;
-    common::seed_llm_model_with_api_url(&pool, "m-judge", T, "prov-u", "test-gpt", &mock.uri())
-        .await;
+    common::seed_named_llm_model_with_api_url(
+        &pool,
+        "m-judge",
+        T,
+        "prov-u",
+        "m-judge",
+        "test-gpt",
+        &mock.uri(),
+    )
+    .await;
     common::bind_llm_model_to_rg(&pool, "m-judge", "rg-other").await;
 
     let (status, body) = send(
@@ -600,8 +633,16 @@ async fn without_the_internal_token_the_caller_gets_no_judge_access(pool: PgPool
     let mock = upstream().await;
     let keys = topology(&pool, &mock).await;
     common::seed_resource_group(&pool, "rg-other", T).await;
-    common::seed_llm_model_with_api_url(&pool, "m-judge", T, "prov-u", "test-gpt", &mock.uri())
-        .await;
+    common::seed_named_llm_model_with_api_url(
+        &pool,
+        "m-judge",
+        T,
+        "prov-u",
+        "m-judge",
+        "test-gpt",
+        &mock.uri(),
+    )
+    .await;
     common::bind_llm_model_to_rg(&pool, "m-judge", "rg-other").await;
     let mut req = judge_self_call(&keys.bound, "m-judge");
     req.headers_mut()

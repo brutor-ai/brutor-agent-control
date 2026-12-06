@@ -34,34 +34,23 @@ from app.core.logging_system import BrutorLogger
 from app.database import get_db
 from app.database.models.ai_system_data_scope import (
     GROUP_BY_SCOPE_PREFIX,
-    AISystemDataScope,
     AISystemReachRule,
     AISystemRecordAccess,
     AISystemRunScope,
     matching_record,
-    mcp_servers_named,
     unreadable_warnings,
-    validate_config,
     validate_reach_rule,
 )
 from app.database.models.resource_group import GroupType, ResourceGroup
 from app.api.v1.models.admin.agent_identity import McpToolServer
 from app.services import admin_audit, mcp_targets
+from app.services import ai_system_data_scope as data_scope_service
+from app.services.ai_system_data_scope import DataScopeBody
 
 #: Rows a preview reads at most. Above it the preview says it is partial.
 PREVIEW_MAX_ROWS = 200_000
 PREVIEW_DAYS = 30
 UNDECLARED = "(undeclared)"
-
-
-class DataScopeBody(BrutorModel):
-
-    model_config = ConfigDict(extra="forbid")
-    mode: str = "audit"
-    on_unbound: str = "deny"
-    keys: List[Dict[str, Any]] = Field(default_factory=list)
-    rules: List[Dict[str, Any]] = Field(default_factory=list)
-    unscoped_tools: List[str] = Field(default_factory=list)
 
 
 class DataScopeResponse(BrutorModel):
@@ -177,15 +166,7 @@ def _load_system(db: Session, tenant_id: str, ai_system_id: str) -> ResourceGrou
     return system
 
 
-def _scope_row(db: Session, tenant_id: str, ai_system_id: str) -> Optional[AISystemDataScope]:
-    return (
-        db.query(AISystemDataScope)
-        .filter(
-            AISystemDataScope.tenant_id == tenant_id,
-            AISystemDataScope.ai_system_id == ai_system_id,
-        )
-        .first()
-    )
+_scope_row = data_scope_service.scope_row
 
 
 def _percentile(sorted_values: List[int], q: float) -> Optional[int]:
@@ -353,52 +334,12 @@ def create_ai_system_data_scope_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         _load_system(db, resolved, ai_system_id)
-        try:
-            config, warnings = validate_config(payload.model_dump())
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        row = _scope_row(db, resolved, ai_system_id)
-        before = admin_audit.snapshot(row)
-        if row is None:
-            row = AISystemDataScope(
-                id=f"dsc-{ULID()}", tenant_id=resolved, ai_system_id=ai_system_id, version=0
-            )
-            db.add(row)
-        row.mode = config["mode"]
-        row.on_unbound = config["on_unbound"]
-        row.keys = config["keys"]
-        row.rules = config["rules"]
-        row.unscoped_tools = config["unscoped_tools"]
-        row.version = (row.version or 0) + 1
-        row.updated_at = datetime.now(timezone.utc)
-        row.updated_by = _admin_name(admin)
-        admin_audit.record(request, db, admin, admin_type, action="ai_system_data_scope_update",
-                           resource_type="ai_system_data_scope", before=before, after=row)
-        # A reach rule over a key that no longer exists would count nothing.
-        orphaned = (
-            db.query(AISystemReachRule)
-            .filter(
-                AISystemReachRule.tenant_id == resolved,
-                AISystemReachRule.ai_system_id == ai_system_id,
-                AISystemReachRule.scope_key.notin_([k["key"] for k in config["keys"]] or [""]),
-            )
-            .count()
-        )
-        if orphaned:
-            warnings.append(f"{orphaned} reach rule(s) count a key this config no longer has.")
-        servers = mcp_targets.tool_servers(db, resolved)
-        known = {s["server_id"] for s in servers}
-        for where, server_id in mcp_servers_named(config):
-            if server_id not in known:
-                warnings.append(
-                    f"{where} names an MCP server this tenant does not have: it judges nothing "
-                    "until a server with that id exists."
-                )
-        logger.info(
-            f"data scope set on {ai_system_id}: mode={row.mode} rules={len(row.rules)} v{row.version}"
+        row, warnings = data_scope_service.put_data_scope(
+            request, db, admin, admin_type, resolved, ai_system_id, payload, logger,
         )
         return DataScopeResponse(
-            configured=True, warnings=warnings, mcp_tool_servers=servers, **row.to_dict()
+            configured=True, warnings=warnings, mcp_tool_servers=mcp_targets.tool_servers(db, resolved),
+            **row.to_dict(),
         )
 
     @router.get(

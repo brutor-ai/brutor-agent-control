@@ -76,14 +76,7 @@ const STAGE_CHIP_CLASSES: Record<string, string> = {
     retired: 'bg-slate-100 text-slate-500 border-slate-200',
 };
 
-function StageChip({ stage }: { stage?: string | null }) {
-    if (!stage) {
-        return (
-            <span className="inline-flex items-center px-2 py-0.5 rounded-full border text-xs bg-amber-50 text-amber-800 border-amber-200">
-                no stage
-            </span>
-        );
-    }
+function StageChip({ stage }: { stage: string }) {
     return (
         <span
             className={`inline-flex items-center px-2 py-0.5 rounded-full border text-xs font-medium ${
@@ -136,7 +129,7 @@ export function AssuranceBand({
                             {kind}
                         </span>
                     )}
-                    <StageChip stage={system?.lifecycle_stage ?? null} />
+                    {system && <StageChip stage={system.lifecycle_stage} />}
                     {system?.owner ? (
                         <span className="text-xs text-secondary">owner: {system.owner}</span>
                     ) : (

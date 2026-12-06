@@ -1,0 +1,317 @@
+{
+  "kinds": [
+    {
+      "kind": "Stack",
+      "api_version": "ai.brutor/config/v1",
+      "order": 0,
+      "description": "A stack of configuration as code: its description, labels, default prune and generator (/v1/admin/config/stacks)",
+      "feature": null,
+      "natural_key": "{metadata.name}",
+      "references": [],
+      "permissions": {
+        "read": "config_stack:read",
+        "create": "config_stack:manage",
+        "update": "config_stack:manage",
+        "delete": "config_stack:manage"
+      },
+      "applies": true
+    },
+    {
+      "kind": "Provider",
+      "api_version": "ai.brutor/config/v1",
+      "order": 1,
+      "description": "An LLM provider of the tenant, by its key (/v1/admin/providers)",
+      "feature": null,
+      "natural_key": "{metadata.name}",
+      "references": [],
+      "permissions": {
+        "read": "ai:model:read",
+        "create": "ai:model:create",
+        "update": "ai:model:update",
+        "delete": "ai:model:delete"
+      },
+      "applies": true
+    },
+    {
+      "kind": "RoutingGroup",
+      "api_version": "ai.brutor/config/v1",
+      "order": 1,
+      "description": "A routing group of LLM models: its strategy, failure handling, fallback groups and complexity tier map (/v1/admin/llm-router/routing-groups)",
+      "feature": null,
+      "natural_key": "{metadata.name}",
+      "references": [
+        "RoutingGroup"
+      ],
+      "permissions": {
+        "read": "llm:router:read",
+        "create": "llm:router:update",
+        "update": "llm:router:update",
+        "delete": "llm:router:delete"
+      },
+      "applies": true
+    },
+    {
+      "kind": "Model",
+      "api_version": "ai.brutor/config/v1",
+      "order": 2,
+      "description": "An LLM model the tenant configured, with its credentials by reference (/v1/admin/llms)",
+      "feature": null,
+      "natural_key": "{metadata.name}",
+      "references": [
+        "Provider",
+        "RoutingGroup",
+        "Model"
+      ],
+      "permissions": {
+        "read": "ai:model:read",
+        "create": "ai:model:create",
+        "update": "ai:model:update",
+        "delete": "ai:model:delete"
+      },
+      "applies": true
+    },
+    {
+      "kind": "MCPServer",
+      "api_version": "ai.brutor/config/v1",
+      "order": 3,
+      "description": "An MCP server the tenant configured, its token by reference (/v1/admin/mcp-servers)",
+      "feature": null,
+      "natural_key": "{metadata.name}",
+      "references": [],
+      "permissions": {
+        "read": "mcp:server:read",
+        "create": "mcp:server:create",
+        "update": "mcp:server:update",
+        "delete": "mcp:server:delete"
+      },
+      "applies": true
+    },
+    {
+      "kind": "Guardrail",
+      "api_version": "ai.brutor/config/v1",
+      "order": 4,
+      "description": "A guardrail configuration: built-in checks and external providers (/v1/admin/guardrails/configs)",
+      "feature": null,
+      "natural_key": "{metadata.name}",
+      "references": [
+        "MCPServer"
+      ],
+      "permissions": {
+        "read": "guardrail:read",
+        "create": "guardrail:update",
+        "update": "guardrail:update",
+        "delete": "guardrail:update"
+      },
+      "applies": true
+    },
+    {
+      "kind": "ArgumentPolicy",
+      "api_version": "ai.brutor/config/v1",
+      "order": 5,
+      "description": "An AST-aware policy over a tool call's arguments (/v1/admin/argument-policies)",
+      "feature": null,
+      "natural_key": "{metadata.name}",
+      "references": [
+        "MCPServer"
+      ],
+      "permissions": {
+        "read": "argument_policy:read",
+        "create": "argument_policy:create",
+        "update": "argument_policy:update",
+        "delete": "argument_policy:delete"
+      },
+      "applies": true
+    },
+    {
+      "kind": "SemanticPolicy",
+      "api_version": "ai.brutor/config/v1",
+      "order": 5,
+      "description": "A natural-language governance policy evaluated by an LLM judge (/v1/admin/semantic-policies)",
+      "feature": null,
+      "natural_key": "{metadata.name}",
+      "references": [
+        "Model"
+      ],
+      "permissions": {
+        "read": "semantic_policy:read",
+        "create": "semantic_policy:write",
+        "update": "semantic_policy:write",
+        "delete": "semantic_policy:write"
+      },
+      "applies": true
+    },
+    {
+      "kind": "Skill",
+      "api_version": "ai.brutor/config/v1",
+      "order": 6,
+      "description": "An Agent Skill: its bundle, the version it delivers, publication, active version, distribution",
+      "feature": null,
+      "natural_key": "{metadata.name}",
+      "references": [],
+      "permissions": {
+        "read": "agent_skill:read",
+        "create": "agent_skill:create",
+        "update": "agent_skill:update",
+        "delete": "agent_skill:delete"
+      },
+      "applies": true
+    },
+    {
+      "kind": "AgentCard",
+      "api_version": "ai.brutor/config/v1",
+      "order": 7,
+      "description": "An A2A agent card of the tenant's registry, with its trust settings (/v1/admin/agent-cards)",
+      "feature": null,
+      "natural_key": "{metadata.name}",
+      "references": [],
+      "permissions": {
+        "read": "a2a:card:read",
+        "create": "a2a:card:create",
+        "update": "a2a:card:update",
+        "delete": "a2a:card:delete"
+      },
+      "applies": true
+    },
+    {
+      "kind": "ResourceGroup",
+      "api_version": "ai.brutor/config/v1",
+      "order": 8,
+      "description": "A resource group: its place in the hierarchy, its bindings (models, routing groups, MCP and virtual servers, agent cards, policies), its limits and budgets and its governance (/v1/admin/resource-groups)",
+      "feature": null,
+      "natural_key": "{metadata.name}",
+      "references": [
+        "ResourceGroup",
+        "Model",
+        "RoutingGroup",
+        "MCPServer",
+        "VirtualServer",
+        "Guardrail",
+        "ArgumentPolicy",
+        "SemanticPolicy",
+        "Skill",
+        "AgentCard"
+      ],
+      "permissions": {
+        "read": "resourcegroup:read",
+        "create": "resourcegroup:create",
+        "update": "resourcegroup:update",
+        "delete": "resourcegroup:delete"
+      },
+      "applies": true
+    },
+    {
+      "kind": "AISystem",
+      "api_version": "ai.brutor/config/v1",
+      "order": 9,
+      "description": "An AI System: a group of type ai_system with its bindings, limits and budgets, identity policy and the declared parts of its contract: envelope, outcomes, data scope, run continuity (/v1/admin/ai-systems)",
+      "feature": null,
+      "natural_key": "{metadata.name}",
+      "references": [
+        "ResourceGroup",
+        "AISystem",
+        "Model",
+        "RoutingGroup",
+        "MCPServer",
+        "VirtualServer",
+        "Guardrail",
+        "ArgumentPolicy",
+        "SemanticPolicy",
+        "Skill",
+        "AgentCard"
+      ],
+      "permissions": {
+        "read": "resourcegroup:read",
+        "create": "resourcegroup:create",
+        "update": "resourcegroup:update",
+        "delete": "resourcegroup:delete"
+      },
+      "applies": true
+    },
+    {
+      "kind": "AgentIdentity",
+      "api_version": "ai.brutor/config/v1",
+      "order": 10,
+      "description": "An agent identity: its memberships, credential binding, grants and release declaration (/v1/admin/agent-identities)",
+      "feature": null,
+      "natural_key": "{metadata.name}",
+      "references": [
+        "IdentityProvider",
+        "EndUser",
+        "Model",
+        "MCPServer",
+        "Skill",
+        "AgentCard",
+        "ResourceGroup",
+        "AISystem"
+      ],
+      "permissions": {
+        "read": "agent_identity:read",
+        "create": "agent_identity:write",
+        "update": "agent_identity:write",
+        "delete": "agent_identity:delete"
+      },
+      "applies": true
+    },
+    {
+      "kind": "FactExtractor",
+      "api_version": "ai.brutor/config/v1",
+      "order": 10,
+      "description": "A fact extractor of an AI System: the values its run policies read from one action's result (/v1/admin/ai-systems/{id}/fact-extractors)",
+      "feature": null,
+      "natural_key": "{spec.systemRef.name}/{metadata.name}",
+      "references": [
+        "AISystem"
+      ],
+      "permissions": {
+        "read": "run_policy:read",
+        "create": "run_policy:manage",
+        "update": "run_policy:manage",
+        "delete": "run_policy:manage"
+      },
+      "applies": true
+    },
+    {
+      "kind": "RunPolicy",
+      "api_version": "ai.brutor/config/v1",
+      "order": 11,
+      "description": "A run policy of an AI System: a rule over what happened earlier in the same run (/v1/admin/ai-systems/{id}/run-policies)",
+      "feature": null,
+      "natural_key": "{spec.systemRef.name}/{metadata.name}",
+      "references": [
+        "AISystem"
+      ],
+      "permissions": {
+        "read": "run_policy:read",
+        "create": "run_policy:manage",
+        "update": "run_policy:manage",
+        "delete": "run_policy:manage"
+      },
+      "applies": true
+    },
+    {
+      "kind": "AIAsset",
+      "api_version": "ai.brutor/config/v1",
+      "order": 50,
+      "description": "The governance of an AI asset in the asset register (/v1/admin/assets)",
+      "feature": null,
+      "natural_key": "external:{spec.external.assetKind}/{metadata.name} | {spec.subjectKind}/{metadata.name}",
+      "references": [
+        "Provider",
+        "Model",
+        "MCPServer",
+        "Skill",
+        "AISystem",
+        "RoutingGroup",
+        "AgentIdentity",
+        "AgentCard"
+      ],
+      "permissions": {
+        "read": "ai_asset:read",
+        "create": "ai_asset:write",
+        "update": "ai_asset:write",
+        "delete": "ai_asset:write"
+      },
+      "applies": true
+    }
+  ]
+}

@@ -68,7 +68,6 @@ from app.core.admin_user.dependencies import resolve_tenant_id as _resolve_tenan
 from app.core.admin_user.permissions import Permission
 from app.core.logging_system import BrutorLogger
 from app.core.refusal import Refusal
-from app.core.sync_bridge import block_on
 from app.database import get_db
 from app.database.models.agent_card import AgentCard
 from app.database.models.agent_skill import AgentSkill
@@ -77,11 +76,10 @@ from app.database.models.mcp_server_tool_fact_trust import MCPServerToolFactTrus
 from app.database.models.proxy_log import ProxyLog
 from app.database.models.resource_group import GroupType, ResourceGroup
 from app.database.models.run_event_fact import RunEventFact
-from app.services import admin_audit
+from app.services import admin_audit, run_policy_writes
 from app.services import run_fact_extractors as extractors_service
 from app.services import run_policies as policies_service
 from app.services import run_policy_core_client as core_client
-from app.services.cache_invalidation import INVALIDATION_RUN_POLICY, invalidate_proxy_cache
 from app.services.run_fact_extraction import (
     SOURCE_A2A,
     SOURCE_HOST,
@@ -95,7 +93,7 @@ from app.services.run_policies import RunPolicyRefusal
 
 
 def _refuse(refusal: RunPolicyRefusal) -> Refusal:
-    return Refusal(refusal.status, refusal.code, refusal.message, problems=refusal.problems, **refusal.extra)
+    return policies_service.refusal_of(refusal)
 
 
 def _with_checks(db: Session, system: ResourceGroup, rows: list, *, only: Optional[str] = None) -> None:
@@ -114,14 +112,7 @@ def _with_checks(db: Session, system: ResourceGroup, rows: list, *, only: Option
     db.commit()
 
 
-def _sync_written(db: Session, system: ResourceGroup, row) -> None:
-    """After a write of an active system's rule: its Inbox items."""
-    from app.services import run_policy_check_findings, run_policy_checks
-
-    if row is None:
-        return
-    run_policy_check_findings.sync(db, system, [run_policy_checks.policy_row(row)],
-                                   {row.id: list(getattr(row, "checks", None) or [])}, complete=False)
+_sync_written = run_policy_writes.sync_written
 
 
 def _load_system(db: Session, tenant_id: str, ai_system_id: str) -> ResourceGroup:
@@ -579,15 +570,8 @@ def create_ai_system_run_policies_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         system = _load_system(db, resolved, ai_system_id)
-        try:
-            row = policies_service.create_policy(db, resolved, ai_system_id, payload.rule(), enabled=payload.enabled)
-        except RunPolicyRefusal as refusal:
-            raise _refuse(refusal) from None
-        _sync_written(db, system, row)
-        admin_audit.record(request, db, admin, admin_type, action="run_policy_create", resource_type="run_policy",
-                           resource_id=f"{ai_system_id}/{row.id}", after=row)
-        block_on(invalidate_proxy_cache(request, INVALIDATION_RUN_POLICY, resolved, ai_system_id, "create"))
-        logger.info(f"run policy {row.id} created on {ai_system_id}: {row.kind} {row.effect} {row.mode}")
+        row = run_policy_writes.create(request, db, admin, admin_type, resolved, system, payload.rule(),
+                                       payload.enabled, logger)
         return _policy_response(row, written=True)
 
     @router.get(
@@ -632,16 +616,8 @@ def create_ai_system_run_policies_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         system = _load_system(db, resolved, ai_system_id)
-        before = admin_audit.snapshot(policies_service.get_policy(db, resolved, ai_system_id, policy_id))
-        try:
-            row = policies_service.update_policy(db, resolved, ai_system_id, policy_id, payload.rule(),
-                                                 enabled=payload.enabled)
-        except RunPolicyRefusal as refusal:
-            raise _refuse(refusal) from None
-        _sync_written(db, system, row)
-        admin_audit.record(request, db, admin, admin_type, action="run_policy_update", resource_type="run_policy",
-                           resource_id=f"{ai_system_id}/{row.id}", before=before, after=row)
-        block_on(invalidate_proxy_cache(request, INVALIDATION_RUN_POLICY, resolved, ai_system_id, "update"))
+        row = run_policy_writes.update(request, db, admin, admin_type, resolved, system, policy_id, payload.rule(),
+                                       payload.enabled)
         return _policy_response(row, policies_service.hits_7d(db, resolved, ai_system_id).get(row.id), written=True)
 
     @router.delete(
@@ -660,15 +636,8 @@ def create_ai_system_run_policies_router(logger: BrutorLogger) -> APIRouter:
     ) -> Response:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
-        _load_system(db, resolved, ai_system_id)
-        before = admin_audit.snapshot(policies_service.get_policy(db, resolved, ai_system_id, policy_id))
-        try:
-            policies_service.delete_policy(db, resolved, ai_system_id, policy_id)
-        except RunPolicyRefusal as refusal:
-            raise _refuse(refusal) from None
-        admin_audit.record(request, db, admin, admin_type, action="run_policy_delete", resource_type="run_policy",
-                           resource_id=f"{ai_system_id}/{policy_id}", before=before)
-        block_on(invalidate_proxy_cache(request, INVALIDATION_RUN_POLICY, resolved, ai_system_id, "delete"))
+        system = _load_system(db, resolved, ai_system_id)
+        run_policy_writes.delete(request, db, admin, admin_type, resolved, system, policy_id)
         return Response(status_code=204)
 
     # -- fact extractors ---------------------------------------------------
@@ -758,14 +727,8 @@ def create_ai_system_run_policies_router(logger: BrutorLogger) -> APIRouter:
     ) -> FactExtractorResponse:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
-        _load_system(db, resolved, ai_system_id)
-        try:
-            row = extractors_service.create_extractor(db, resolved, ai_system_id, payload.extractor())
-        except RunPolicyRefusal as refusal:
-            raise _refuse(refusal) from None
-        admin_audit.record(request, db, admin, admin_type, action="fact_extractor_create",
-                           resource_type="fact_extractor", resource_id=row.id, after=row)
-        block_on(invalidate_proxy_cache(request, INVALIDATION_RUN_POLICY, resolved, ai_system_id, "create"))
+        system = _load_system(db, resolved, ai_system_id)
+        row = extractors_service.create(request, db, admin, admin_type, resolved, system, payload.extractor())
         return _extractor_response(row, written=True)
 
     @router.get(
@@ -806,15 +769,9 @@ def create_ai_system_run_policies_router(logger: BrutorLogger) -> APIRouter:
     ) -> FactExtractorResponse:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
-        _load_system(db, resolved, ai_system_id)
-        before = admin_audit.snapshot(extractors_service.get_extractor(db, resolved, ai_system_id, extractor_id))
-        try:
-            row = extractors_service.update_extractor(db, resolved, ai_system_id, extractor_id, payload.extractor())
-        except RunPolicyRefusal as refusal:
-            raise _refuse(refusal) from None
-        admin_audit.record(request, db, admin, admin_type, action="fact_extractor_update",
-                           resource_type="fact_extractor", resource_id=row.id, before=before, after=row)
-        block_on(invalidate_proxy_cache(request, INVALIDATION_RUN_POLICY, resolved, ai_system_id, "update"))
+        system = _load_system(db, resolved, ai_system_id)
+        row = extractors_service.update(request, db, admin, admin_type, resolved, system, extractor_id,
+                                        payload.extractor())
         return _extractor_response(row, written=True)
 
     @router.delete(
@@ -833,15 +790,8 @@ def create_ai_system_run_policies_router(logger: BrutorLogger) -> APIRouter:
     ) -> Response:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
-        _load_system(db, resolved, ai_system_id)
-        before = admin_audit.snapshot(extractors_service.get_extractor(db, resolved, ai_system_id, extractor_id))
-        try:
-            extractors_service.delete_extractor(db, resolved, ai_system_id, extractor_id)
-        except RunPolicyRefusal as refusal:
-            raise _refuse(refusal) from None
-        admin_audit.record(request, db, admin, admin_type, action="fact_extractor_delete",
-                           resource_type="fact_extractor", resource_id=extractor_id, before=before)
-        block_on(invalidate_proxy_cache(request, INVALIDATION_RUN_POLICY, resolved, ai_system_id, "delete"))
+        system = _load_system(db, resolved, ai_system_id)
+        extractors_service.delete(request, db, admin, admin_type, resolved, system, extractor_id)
         return Response(status_code=204)
 
     return router

@@ -197,6 +197,17 @@ class AgentIdentity(ResourceAuthorshipMixin, Base):
         server_default=text("'[]'"),
         comment="Approved version patterns (exact or trailing .*); empty = observe only",
     )
+    # The builds (content digests of prompts, context and procedure) an
+    # approver accepts, beside the versions: `sha256:<64 hex>`, sorted and
+    # de-duplicated, at most 64; empty = builds not pinned. Written only by
+    # `agent_implementation.record_approved_versions`, with the history.
+    approved_builds = Column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+        comment="Approved builds (sha256:<64 hex>, at most 64); empty = builds not pinned",
+    )
     require_release = Column(
         Boolean,
         nullable=False,
@@ -257,6 +268,11 @@ class AgentIdentity(ResourceAuthorshipMixin, Base):
         # with its tenant (a certificate denial): a child of another
         # tenant's identity cannot exist.
         UniqueConstraint("tenant_id", "id", name="uq_agent_identities_tenant_id"),
+        CheckConstraint(
+            "jsonb_typeof(approved_builds) = 'array' AND jsonb_array_length(approved_builds) <= 64 "
+            "AND NOT jsonb_path_exists(approved_builds, '$[*] ? (!(@ like_regex \"^sha256:[0-9a-f]{64}$\"))')",
+            name="ck_agent_identities_approved_builds",
+        ).ddl_if(dialect="postgresql"),
         Index("ix_agent_identities_tenant", "tenant_id"),
         Index("ix_agent_identities_tenant_status", "tenant_id", "status"),
         CheckConstraint(
@@ -329,6 +345,7 @@ class AgentIdentity(ResourceAuthorshipMixin, Base):
             "autonomy_level": self.autonomy_level,
             "implementation_name": self.implementation_name,
             "approved_versions": list(self.approved_versions or []),
+            "approved_builds": list(self.approved_builds or []),
             "require_release": bool(self.require_release),
             "required_claims": self.required_claims,
             "credential_binding": self.credential_binding or CREDENTIAL_BINDING_ANY,

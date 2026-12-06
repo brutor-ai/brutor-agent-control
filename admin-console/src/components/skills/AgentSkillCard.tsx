@@ -26,6 +26,8 @@ import SkillRevocationNotice from './SkillRevocationNotice';
 import { AgentSkillStatusBadge } from './AgentSkillStatusBadge';
 import { SkillPriceCell } from './AgentSkillListItem';
 import GroupTreeDisplay from '../common/GroupTreeDisplay';
+import { ManagedAsCodeBadge } from '../common/ManagedAsCode';
+import type { OwnedResource } from '../../lib/configOwnership';
 
 interface AgentSkillCardProps {
     skill: AgentSkillConfig;
@@ -40,6 +42,8 @@ interface AgentSkillCardProps {
     selectable?: boolean;
     selected?: boolean;
     onToggleSelect?: () => void;
+    /** The configuration stack that owns the skill's name (managed as code), or undefined. */
+    managedBy?: OwnedResource;
 }
 
 const AgentSkillCard: React.FC<AgentSkillCardProps> = ({
@@ -54,6 +58,7 @@ const AgentSkillCard: React.FC<AgentSkillCardProps> = ({
     selectable = false,
     selected = false,
     onToggleSelect,
+    managedBy,
 }) => {
     const [showMenu, setShowMenu] = useState(false);
 
@@ -96,6 +101,7 @@ const AgentSkillCard: React.FC<AgentSkillCardProps> = ({
                             <h3 className="font-semibold text-default truncate" title={skill.name}>
                                 {skill.name}
                             </h3>
+                            <ManagedAsCodeBadge owner={managedBy} className="mt-1" />
                             {skill.description && (
                                 <p className="text-sm text-secondary line-clamp-2 mt-1">
                                     {skill.description}

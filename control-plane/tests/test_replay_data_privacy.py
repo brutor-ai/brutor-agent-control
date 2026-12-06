@@ -49,6 +49,7 @@ from app.database.models.proxy_log import ProxyLog
 from app.database.models.resource_group import GroupType, ResourceGroup
 from app.database.models.tenant import Tenant
 from app.services import ai_system_contract_service as contracts
+from tests.contract_actors import person
 from app.services import ai_system_lifecycle_gate as gate
 from app.services.ai_system_suite_builder import build_suite
 from app.services.data_retention.sweeper import sweep_tenant
@@ -144,7 +145,7 @@ def h(harness):
         system = s.get(ResourceGroup, SYS)
         system.replay_suite_id = suite.id
         contract, _ = contracts.mint(s, system)
-        contracts.approve(s, contract, approved_by="approver")
+        contracts.approve(s, contract, approver=person("approver"))
         cases = {c.source_run_id: c.id for c in s.query(AISystemReplayCase)}
         # A completed run of the suite with each case's step detail.
         s.add(AISystemReplayRun(

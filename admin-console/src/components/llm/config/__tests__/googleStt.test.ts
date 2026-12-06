@@ -20,10 +20,8 @@ import {
     googleSttCredentialErrors,
     googleSttProviderConfig,
     isGoogleSttModel,
-    metadataTextWithoutStagingBucket,
-    metadataWithStagingBucket,
     offersServiceAccount,
-    storedStagingBucket,
+    stagingBucketConfig,
     storedVertexCredential,
     vertexCredentialErrors,
 } from '../providerConnection';
@@ -139,40 +137,11 @@ describe('gcsBucketNameError', () => {
     });
 });
 
-describe('the staging bucket in the model metadata', () => {
-    it('is read from the stored metadata, and only a string is one', () => {
-        expect(storedStagingBucket({ gcs_staging_bucket: 'stt', team: 'x' })).toBe('stt');
-        expect(storedStagingBucket({ gcs_staging_bucket: 7 })).toBe('');
-        expect(storedStagingBucket(undefined)).toBe('');
-    });
-
-    it('is not in the metadata JSON field, which shows the rest', () => {
-        expect(metadataTextWithoutStagingBucket({ team: 'x', gcs_staging_bucket: 'stt' })).toBe(JSON.stringify({ team: 'x' }, null, 2));
-        expect(metadataTextWithoutStagingBucket({ gcs_staging_bucket: 'stt' })).toBe('');
-        expect(metadataTextWithoutStagingBucket(undefined)).toBe('');
-    });
-
-    it('is merged with the rest of the metadata', () => {
-        expect(metadataWithStagingBucket('{"team": "x"}', ' stt ')).toEqual({ metadata: { team: 'x', gcs_staging_bucket: 'stt' } });
-        expect(metadataWithStagingBucket('', 'stt')).toEqual({ metadata: { gcs_staging_bucket: 'stt' } });
-    });
-
-    it('is removed when it is cleared, keeping the rest', () => {
-        expect(metadataWithStagingBucket('{"team": "x"}', '')).toEqual({ metadata: { team: 'x' } });
-        expect(metadataWithStagingBucket('', '')).toEqual({ metadata: {} });
-    });
-
-    it('refuses to merge into metadata that is no JSON object, so nothing of it is lost', () => {
-        for (const text of ['{"team": ', '[1]', '"x"']) {
-            const result = metadataWithStagingBucket(text, 'stt');
-            expect(result.metadata).toBeUndefined();
-            expect(result.error).toMatch(/^Model metadata must be a JSON object/);
-        }
-    });
-
-    it('refuses a bucket set in the metadata JSON too: the field is where it is set', () => {
-        const result = metadataWithStagingBucket('{"gcs_staging_bucket": "other"}', 'stt');
-        expect(result.metadata).toBeUndefined();
-        expect(result.error).toMatch(/gcs_staging_bucket/);
+describe('the staging bucket in the provider config', () => {
+    it('is sent when it changes, trimmed, and cleared with null; nothing when it is as stored', () => {
+        expect(stagingBucketConfig(' stt ', '')).toEqual({ gcs_staging_bucket: 'stt' });
+        expect(stagingBucketConfig('stt', 'stt')).toEqual({});
+        expect(stagingBucketConfig('', 'stt')).toEqual({ gcs_staging_bucket: null });
+        expect(stagingBucketConfig('', '')).toEqual({});
     });
 });

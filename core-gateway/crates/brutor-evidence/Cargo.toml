@@ -10,6 +10,7 @@ authors = ["Brutor AI Ltd"]
 [dependencies]
 brutor-cose = { path = "../brutor-cose" }
 brutor-ctlog = { path = "../brutor-ctlog" }
+brutor-time = { path = "../brutor-time" }
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

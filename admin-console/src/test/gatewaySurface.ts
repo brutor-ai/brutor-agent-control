@@ -244,8 +244,6 @@ export const PASS_THROUGH: PassThroughRow[] = [
     ['updateArgumentPolicy', 'updateArgumentPolicy', 2],
     ['deleteArgumentPolicy', 'deleteArgumentPolicy', 1],
     ['setArgumentPolicyGroups', 'setArgumentPolicyGroups', 3],
-    ['exportArgumentPoliciesYaml', 'exportArgumentPoliciesYaml', 0],
-    ['importArgumentPoliciesYaml', 'importArgumentPoliciesYaml', 1],
 ];
 
 /** [hook method, client method, argument count, banner code, banner resource, auth failures stay silent] */

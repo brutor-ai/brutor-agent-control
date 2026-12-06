@@ -546,8 +546,8 @@ def _governance_gap_count(g: ResourceGroup) -> int:
         return 0
     return sum(
         1
-        for attr in ("owner", "intended_use", "lifecycle_stage",
-                     "eu_ai_act_risk_tier")
+        # Not the lifecycle stage: every AI System has one.
+        for attr in ("owner", "intended_use", "eu_ai_act_risk_tier")
         if not getattr(g, attr, None)
     )
 

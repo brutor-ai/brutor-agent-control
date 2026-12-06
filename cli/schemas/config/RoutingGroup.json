@@ -1,0 +1,777 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docs.brutor.ai/schemas/config/v1/RoutingGroup.json",
+  "title": "RoutingGroup",
+  "description": "A routing group of LLM models: its strategy, failure handling, fallback groups and complexity tier map (/v1/admin/llm-router/routing-groups)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "spec"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "ai.brutor/config/v1"
+    },
+    "kind": {
+      "const": "RoutingGroup"
+    },
+    "metadata": {
+      "additionalProperties": false,
+      "description": "A configuration document's `metadata`.",
+      "properties": {
+        "name": {
+          "description": "The natural key: unique per tenant and kind",
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]{0,253}[^\\s\\x00-\\x1f\\x7f])?$",
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "labels": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Labels, kept with the resource's ownership and written back by an export. The `ai.brutor/` prefix is reserved: only `ai.brutor/generated-by` (`<tool>[/<version>]`, or `<Kind>/<name>` of the provider document a document was expanded from) may be set.",
+          "title": "Labels"
+        },
+        "stack": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The stack the document belongs to",
+          "title": "Stack"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "ConfigMetadata",
+      "type": "object"
+    },
+    "spec": {
+      "additionalProperties": false,
+      "description": "A routing group of LLM models; `metadata.name` is its id, the model name callers send.",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/RoutingGroupMode",
+          "description": "Inbound surface this group serves (chat / responses / embedding / image_generation / …). Members must share this mode; the model-picker on the LLM Models page filters its routing-group dropdown by it. Cannot be changed once any model has been assigned to the group — delete or move the members first."
+        },
+        "routingStrategy": {
+          "$ref": "#/$defs/RoutingStrategy",
+          "default": "usage-based-routing-v2",
+          "description": "Routing strategy for load balancing"
+        },
+        "complexityConfig": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "description": "Overrides of the complexity scorer's defaults (camelCase), read by complexity-based-routing: boundaries (simpleMax, mediumMax, complexMax: scores from 0 to 1), weights (tokenCount, codePresence, reasoningMarkers, technicalTerms, simpleIndicators, multiStep, questionComplexity, toolPresence: 0 or more) and the keyword lists (codeKeywords, reasoningKeywords, technicalKeywords, simpleKeywords). Omitted: the shipped defaults.",
+              "properties": {
+                "boundaries": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "description": "The tier boundaries of the complexity score (0 to 1): a prompt scoring\nat most `simpleMax` is simple, at most `mediumMax` medium, at most\n`complexMax` complex, and above it reasoning.",
+                      "properties": {
+                        "simpleMax": {
+                          "anyOf": [
+                            {
+                              "maximum": 1,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "maximum": 1,
+                              "minimum": 0,
+                              "type": "number"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "The highest score of a simple prompt (default 0.15)",
+                          "title": "Simple Max"
+                        },
+                        "mediumMax": {
+                          "anyOf": [
+                            {
+                              "maximum": 1,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "maximum": 1,
+                              "minimum": 0,
+                              "type": "number"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "The highest score of a medium prompt (default 0.35)",
+                          "title": "Medium Max"
+                        },
+                        "complexMax": {
+                          "anyOf": [
+                            {
+                              "maximum": 1,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "maximum": 1,
+                              "minimum": 0,
+                              "type": "number"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "The highest score of a complex prompt (default 0.60)",
+                          "title": "Complex Max"
+                        }
+                      },
+                      "title": "ComplexityBoundaries",
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "weights": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "description": "The weight of each dimension of the complexity score (0 or more).",
+                      "properties": {
+                        "tokenCount": {
+                          "anyOf": [
+                            {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "minimum": 0,
+                              "type": "number"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "The prompt's length (default 0.10)",
+                          "title": "Token Count"
+                        },
+                        "codePresence": {
+                          "anyOf": [
+                            {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "minimum": 0,
+                              "type": "number"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Code in the prompt (default 0.30)",
+                          "title": "Code Presence"
+                        },
+                        "reasoningMarkers": {
+                          "anyOf": [
+                            {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "minimum": 0,
+                              "type": "number"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Reasoning keywords (default 0.25)",
+                          "title": "Reasoning Markers"
+                        },
+                        "technicalTerms": {
+                          "anyOf": [
+                            {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "minimum": 0,
+                              "type": "number"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Technical keywords (default 0.25)",
+                          "title": "Technical Terms"
+                        },
+                        "simpleIndicators": {
+                          "anyOf": [
+                            {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "minimum": 0,
+                              "type": "number"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Simple keywords, scored down (default 0.05)",
+                          "title": "Simple Indicators"
+                        },
+                        "multiStep": {
+                          "anyOf": [
+                            {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "minimum": 0,
+                              "type": "number"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Multi-step instructions (default 0.03)",
+                          "title": "Multi Step"
+                        },
+                        "questionComplexity": {
+                          "anyOf": [
+                            {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "minimum": 0,
+                              "type": "number"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Questions in the prompt",
+                          "title": "Question Complexity"
+                        },
+                        "toolPresence": {
+                          "anyOf": [
+                            {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "minimum": 0,
+                              "type": "number"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Tools offered with the request",
+                          "title": "Tool Presence"
+                        }
+                      },
+                      "title": "ComplexityWeights",
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "codeKeywords": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Words that mark code",
+                  "title": "Code Keywords"
+                },
+                "reasoningKeywords": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Words that mark reasoning",
+                  "title": "Reasoning Keywords"
+                },
+                "technicalKeywords": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Words that mark technical content",
+                  "title": "Technical Keywords"
+                },
+                "simpleKeywords": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Words that mark a simple prompt",
+                  "title": "Simple Keywords"
+                }
+              },
+              "title": "ComplexityConfigDocument",
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Overrides of the complexity scorer's defaults (camelCase), read by complexity-based-routing: boundaries (simpleMax, mediumMax, complexMax: scores from 0 to 1), weights (tokenCount, codePresence, reasoningMarkers, technicalTerms, simpleIndicators, multiStep, questionComplexity, toolPresence: 0 or more) and the keyword lists (codeKeywords, reasoningKeywords, technicalKeywords, simpleKeywords). Omitted: the shipped defaults.",
+          "title": "Complexityconfig"
+        },
+        "complexityFloorTier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ComplexityTier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Never route below this tier, whatever the prompt scores."
+        },
+        "cooldownTime": {
+          "default": 60,
+          "description": "Cooldown time in seconds",
+          "minimum": 0,
+          "title": "Cooldowntime",
+          "type": "integer"
+        },
+        "maxFallbacks": {
+          "anyOf": [
+            {
+              "maximum": 20,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Maximum fallback attempts",
+          "title": "Maxfallbacks"
+        },
+        "numRetries": {
+          "default": 3,
+          "description": "Number of retries",
+          "maximum": 10,
+          "minimum": 0,
+          "title": "Numretries",
+          "type": "integer"
+        },
+        "retryAfter": {
+          "default": 5,
+          "description": "Seconds to wait before retrying",
+          "minimum": 0,
+          "title": "Retryafter",
+          "type": "integer"
+        },
+        "streamTimeout": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "maximum": 1800.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Seconds. The longest a streamed call waits for the first chunk of the member it was routed to; a member that stays silent past it is given up on and the call fails over to the next. Greater than 0 and at most 1800. Not set: only the member's own request timeout applies.",
+          "title": "Streamtimeout"
+        },
+        "maxParallelRequests": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Max parallel requests",
+          "title": "Maxparallelrequests"
+        },
+        "rpmLimit": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Requests per minute limit",
+          "title": "Rpmlimit"
+        },
+        "tpmLimit": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Tokens per minute limit",
+          "title": "Tpmlimit"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether routing group is enabled",
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "customMetadata": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "description": "Metadata the operator keeps on the routing group. Never read by the product; at most 64 members in each object, 4 levels deep and 16 KiB serialized; member names 1 to 128 characters, none named like a credential.",
+              "maxProperties": 64,
+              "propertyNames": {
+                "maxLength": 128,
+                "minLength": 1
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Custommetadata"
+        },
+        "displayName": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The name the console shows; `metadata.name` when omitted",
+          "title": "Displayname"
+        },
+        "fallbackModels": {
+          "description": "Routing groups and models tried when every model of this group fails; in order",
+          "items": {
+            "$ref": "#/$defs/RoutingGroupFallback"
+          },
+          "title": "Fallbackmodels",
+          "type": "array"
+        },
+        "contextWindowFallbacks": {
+          "description": "Routing groups and models tried when a request exceeds the context window; in order",
+          "items": {
+            "$ref": "#/$defs/RoutingGroupFallback"
+          },
+          "title": "Contextwindowfallbacks",
+          "type": "array"
+        },
+        "contentPolicyFallbacks": {
+          "description": "Routing groups and models tried when a provider refuses on content policy; in order",
+          "items": {
+            "$ref": "#/$defs/RoutingGroupFallback"
+          },
+          "title": "Contentpolicyfallbacks",
+          "type": "array"
+        },
+        "defaultFallbacks": {
+          "description": "Routing groups and models tried when no specific fallback list applies; in order",
+          "items": {
+            "$ref": "#/$defs/RoutingGroupFallback"
+          },
+          "title": "Defaultfallbacks",
+          "type": "array"
+        },
+        "tiers": {
+          "description": "The complexity tier map (read by complexity-based-routing): each entry a member model of the group; one model at most once per tier",
+          "items": {
+            "$ref": "#/$defs/RoutingGroupTier"
+          },
+          "title": "Tiers",
+          "type": "array"
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "title": "RoutingGroupSpec",
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "ComplexityTier": {
+      "description": "Complexity tiers, cheapest -> most capable.\n\nWIRE CONTRACT: these strings are shared verbatim with the Rust scorer\n(`services/complexity.rs::ComplexityTier::as_str`) and stored in\n`llm_routing_group_tier.tier`.",
+      "enum": [
+        "simple",
+        "medium",
+        "complex",
+        "reasoning"
+      ],
+      "title": "ComplexityTier",
+      "type": "string"
+    },
+    "NameRef": {
+      "additionalProperties": false,
+      "description": "A reference to another resource, by its name.",
+      "properties": {
+        "name": {
+          "maxLength": 255,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "NameRef",
+      "type": "object"
+    },
+    "RoutingGroupFallback": {
+      "additionalProperties": false,
+      "description": "One entry of a fallback list: a routing group or a model.",
+      "properties": {
+        "routingGroupRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NameRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Another routing group, by name (the gateway sends the request to one of its members)"
+        },
+        "modelRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NameRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A model, by name"
+        }
+      },
+      "title": "RoutingGroupFallback",
+      "type": "object"
+    },
+    "RoutingGroupMode": {
+      "description": "Inbound surface a routing group serves. Mirrors\n`LLModelMode` minus the synthetic 'routing' value (which is\nreserved for the virtual model the control plane creates per\ngroup; admins don't address it directly).\n\nMembers of a routing group must share this mode — enforced\nat member-assign time in `update_llm` / `create_llm`.",
+      "enum": [
+        "chat",
+        "completion",
+        "responses",
+        "embedding",
+        "image_generation",
+        "audio_speech",
+        "audio_transcription",
+        "video_generation",
+        "rerank",
+        "moderation"
+      ],
+      "title": "RoutingGroupMode",
+      "type": "string"
+    },
+    "RoutingGroupTier": {
+      "additionalProperties": false,
+      "description": "One complexity tier -> member model entry of the tier map.",
+      "properties": {
+        "tier": {
+          "$ref": "#/$defs/ComplexityTier",
+          "description": "The complexity tier"
+        },
+        "modelRef": {
+          "$ref": "#/$defs/NameRef",
+          "description": "A model of the group (its `routingGroup` names this group)"
+        },
+        "position": {
+          "default": 0,
+          "description": "Order within the tier; lower is preferred",
+          "minimum": 0,
+          "title": "Position",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tier",
+        "modelRef"
+      ],
+      "title": "RoutingGroupTier",
+      "type": "object"
+    },
+    "RoutingStrategy": {
+      "description": "Supported routing strategies",
+      "enum": [
+        "simple-shuffle",
+        "least-busy",
+        "usage-based-routing",
+        "usage-based-routing-v2",
+        "latency-based-routing",
+        "cost-based-routing",
+        "complexity-based-routing"
+      ],
+      "title": "RoutingStrategy",
+      "type": "string"
+    }
+  },
+  "examples": [
+    {
+      "apiVersion": "ai.brutor/config/v1",
+      "kind": "RoutingGroup",
+      "metadata": {
+        "name": "support-pool",
+        "description": "Support chat, balanced by usage"
+      },
+      "spec": {
+        "mode": "chat",
+        "routingStrategy": "usage-based-routing-v2",
+        "numRetries": 2,
+        "rpmLimit": 1200
+      }
+    },
+    {
+      "apiVersion": "ai.brutor/config/v1",
+      "kind": "RoutingGroup",
+      "metadata": {
+        "name": "chat-pool",
+        "description": "Chat, with a backup group and a backup model"
+      },
+      "spec": {
+        "mode": "chat",
+        "routingStrategy": "simple-shuffle",
+        "fallbackModels": [
+          {
+            "routingGroupRef": {
+              "name": "support-pool"
+            }
+          },
+          {
+            "modelRef": {
+              "name": "support-chat"
+            }
+          }
+        ],
+        "contextWindowFallbacks": [
+          {
+            "modelRef": {
+              "name": "support-chat"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

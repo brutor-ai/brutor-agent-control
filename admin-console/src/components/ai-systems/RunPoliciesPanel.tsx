@@ -15,6 +15,9 @@ import { FlaskConical, Pencil, Plus, Trash2 } from 'lucide-react';
 
 import ReadFailureNotice from '../common/ReadFailureNotice';
 import { useAuth } from '../../hooks/useAuth';
+import { useConfigOwnership } from '../../hooks/useConfigOwnership';
+import { ManagedAsCodeBadge } from '../common/ManagedAsCode';
+import { useManagedEditGuard } from '../../hooks/useManagedEditGuard';
 import { useReadFailures } from '../../hooks/useRead';
 import { errorMessage } from '../../lib/narrow';
 import {
@@ -52,6 +55,8 @@ interface Props {
 
 export default function RunPoliciesPanel({ aiSystemId, onChanged, selectedPolicyId, onOpenRun, proposedRule, onProposalHandled }: Props) {
     const { gatewayClient, hasPermission } = useAuth();
+    const ownership = useConfigOwnership('RunPolicy', gatewayClient);
+    const managed = useManagedEditGuard();
     const canManage = hasPermission(RUN_POLICY_MANAGE);
     const canRead = hasPermission(RUN_POLICY_READ) || canManage;
     const [list, setList] = useState<RunPolicyList | null>(null);
@@ -158,6 +163,7 @@ export default function RunPoliciesPanel({ aiSystemId, onChanged, selectedPolicy
 
     return (
         <div className="space-y-4" data-testid="run-policies-panel">
+            {managed.dialog}
             <div className="flex items-start justify-between gap-3">
                 <p className="text-sm text-secondary max-w-2xl">
                     A run policy judges a step by what the run did before it. Start in audit: the verdict is recorded and counted while the step proceeds, then enforce
@@ -187,6 +193,7 @@ export default function RunPoliciesPanel({ aiSystemId, onChanged, selectedPolicy
                             <tr data-testid={`rp-row-${p.id}`} aria-current={p.id === selectedPolicyId ? 'true' : undefined} className={`${p.id === selectedPolicyId ? 'bg-primary-50 ring-1 ring-primary-600' : ''}`}>
                                 <td className="px-4 py-3 font-mono">
                                     {p.id}
+                                    <ManagedAsCodeBadge owner={ownership.ownerOf(p.id)} className="ml-2" />
                                     <RunPolicyCheckBadges policyId={p.id} checks={p.checks} goLive={goLiveOf(p, goLive)} />
                                 </td>
                                 <td className="px-4 py-3">{p.kind}</td>
@@ -201,8 +208,8 @@ export default function RunPoliciesPanel({ aiSystemId, onChanged, selectedPolicy
                                     {canManage && (
                                         <>
                                             <button type="button" aria-label={`Backtest ${p.id}`} title="Backtest" aria-expanded={backtesting === p.id} data-testid={`rp-backtest-${p.id}`} onClick={() => setBacktesting(backtesting === p.id ? null : p.id)} className="p-1"><FlaskConical className="w-4 h-4" /></button>
-                                            <button type="button" aria-label={`Edit ${p.id}`} data-testid={`rp-edit-${p.id}`} onClick={() => setEditing(p)} className="p-1"><Pencil className="w-4 h-4" /></button>
-                                            <button type="button" aria-label={`Delete ${p.id}`} data-testid={`rp-delete-${p.id}`} onClick={() => setDeleting(p.id)} className="p-1"><Trash2 className="w-4 h-4" /></button>
+                                            <button type="button" aria-label={`Edit ${p.id}`} data-testid={`rp-edit-${p.id}`} onClick={() => managed.guard(ownership.ownerOf(p.id), 'edit', () => setEditing(p))} className="p-1"><Pencil className="w-4 h-4" /></button>
+                                            <button type="button" aria-label={`Delete ${p.id}`} data-testid={`rp-delete-${p.id}`} onClick={() => managed.guard(ownership.ownerOf(p.id), 'delete', () => setDeleting(p.id))} className="p-1"><Trash2 className="w-4 h-4" /></button>
                                         </>
                                     )}
                                 </td>

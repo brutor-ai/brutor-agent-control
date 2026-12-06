@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from sqlalchemy import Table, Column, String, Boolean, DateTime, Text, Index, UniqueConstraint, ForeignKey, JSON, Integer, Enum as SQLEnum, event, text, func, CheckConstraint, SmallInteger
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import validates
-from app.database.models.ai_asset import LIFECYCLE_STAGES, RISK_TIERS
+from app.database.models.ai_asset import LIFECYCLE_PROPOSED, LIFECYCLE_STAGES, RISK_TIERS
 
 #: EU AI Act regulated roles. Obligations attach to the pair
 #: (system, role) — the same system carries different duties for a
@@ -213,7 +213,23 @@ resource_group_llm_models = Table(
     Column('auto_bound', Boolean, nullable=False, server_default=text('false'),
            comment="Created automatically for a system feature (judge/embedding model). "
                    "Only these rows are removed when the feature no longer needs them."),
+    # A derived row: the group binds this routing group (its virtual model)
+    # and the model is one of its members, so the member is bound here for
+    # the routing group to resolve to (`app/services/routing_group_bindings.py`
+    # keeps these rows equal to the memberships, in the transaction of every
+    # change). Never a row an administrator or a feature made: a model bound
+    # directly keeps its direct row.
+    Column('bound_via_routing_group_id', String(100), ForeignKey('llm_routing_group.id', ondelete='CASCADE', name='fk_rg_llm_models_bound_via'),
+           nullable=True,
+           comment="Derived: bound because the group binds this routing group and the model is its member. "
+                   "Removed when either ends; a direct or feature binding is never derived."),
     UniqueConstraint('resource_group_id', 'llm_model_id', name='uq_group_llm_model'),
+    # One provenance per row, and a derived member never in the picker.
+    CheckConstraint(
+        "bound_via_routing_group_id IS NULL OR (auto_bound = false AND portal_visible = false)",
+        name='ck_rg_llm_models_derived',
+    ),
+    Index('ix_rg_llm_models_bound_via', 'bound_via_routing_group_id'),
     # selectinload from the LLModel side ("which groups does this
     # model belong to?") issues `WHERE llm_model_id IN (...)`. The
     # unique constraint above is left-anchored on resource_group_id,
@@ -1148,12 +1164,6 @@ def _a2a_governance_restrictive_merge(base: Dict[str, Any], overlay: Dict[str, A
     base.pop('remote', None)
 
 
-# The token quotas of an LLM limits document: the totals, and the input and
-# the output side of each window.
-LLM_TOKEN_QUOTA_KEYS = (
-    "daily_limit", "monthly_limit",
-    "daily_input_limit", "daily_output_limit", "monthly_input_limit", "monthly_output_limit",
-)
 
 
 def _glob_problem(pattern: str) -> Optional[str]:
@@ -1229,6 +1239,9 @@ def validate_a2a_governance(governance: Any) -> tuple:
         if data:
             if not isinstance(data, dict):
                 return False, "data must be a JSON object"
+            unknown_data = set(data.keys()) - {'deny_classifications'}
+            if unknown_data:
+                return False, f"Unknown data fields: {', '.join(sorted(unknown_data))}"
             if 'deny_classifications' in data:
                 v = data['deny_classifications']
                 if not isinstance(v, list) or any(not isinstance(s, str) or not s.strip() for s in v):
@@ -1238,6 +1251,9 @@ def validate_a2a_governance(governance: Any) -> tuple:
         if remote:
             if not isinstance(remote, dict):
                 return False, "remote must be a JSON object"
+            unknown_remote = set(remote.keys()) - {'allowed_globs'}
+            if unknown_remote:
+                return False, f"Unknown remote fields: {', '.join(sorted(unknown_remote))}"
             if 'allowed_globs' in remote:
                 v = remote['allowed_globs']
                 if not isinstance(v, list) or any(not isinstance(s, str) or not s.strip() for s in v):
@@ -1391,6 +1407,15 @@ def validate_skill_governance(governance: Dict[str, Any]) -> tuple:
 # re-declared here: same columns, but the flush listener only stamps
 # objects it can recognise, and a hand-rolled copy silently opted this
 # model out of it.
+#: An AI System always has a lifecycle stage (born `proposed`, moved only
+#: by the lifecycle gate); other group types may leave it unset. The table
+#: holds it as a CHECK, the ORM hook `_enforce_ai_system_lifecycle_stage`
+#: for every writer that goes through the ORM.
+AI_SYSTEM_STAGE_CHECK = (
+    "group_type IS NULL OR group_type <> 'AI_SYSTEM' OR lifecycle_stage IS NOT NULL"
+)
+
+
 class ResourceGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     """
     Resource Group model for organizing AI resources with hierarchical structure.
@@ -1716,7 +1741,10 @@ class ResourceGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     lifecycle_stage = Column(
         String(32),
         nullable=True,
-        comment="Governance lifecycle: proposed|approved|active|deprecated|retired"
+        comment=(
+            "Governance lifecycle: proposed|approved|active|deprecated|retired. "
+            "Always set on an AI System (born proposed); documentation on other group types"
+        ),
     )
 
     # What run continuity this AI System asks of its callers. Every group
@@ -2288,9 +2316,10 @@ class ResourceGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     # =========================================================================
 
     __table_args__ = (
-        # Unique constraint: name must be unique within parent and tenant
-        UniqueConstraint('tenant_id', 'parent_group_id', 'name',
-                        name='uix_end_user_groups_tenant_parent_name'),
+        # A group's name is its natural key: unique in the tenant, across
+        # every group type (an AI System is a group too). Configuration as
+        # code names groups and AI Systems by it.
+        UniqueConstraint('tenant_id', 'name', name='uq_resource_groups_tenant_name'),
 
         # Primary queries - "Get all active groups for tenant"
         Index('ix_end_user_groups_tenant_active', 'tenant_id', 'is_active'),
@@ -2357,6 +2386,10 @@ class ResourceGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
             f"skill_activation <> '{SKILL_ACTIVATION_REQUIRED}' "
             f"OR run_continuity = '{RUN_CONTINUITY_REQUIRED}'",
             name='ck_resource_groups_skill_activation_needs_continuity',
+        ),
+        CheckConstraint(
+            AI_SYSTEM_STAGE_CHECK,
+            name='ck_resource_groups_ai_system_lifecycle_stage',
         ),
 
         # Skill governance queries (via JSONB)
@@ -2890,56 +2923,19 @@ class ResourceGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
 
     def validate_llm_limits(self) -> tuple[bool, Optional[str]]:
         """
-        Validate LLM global limits structure and values
+        Validate this group's `llm_global_limits` through the LLM limits
+        document (`app/api/v1/models/admin/limits_documents.py`): the keys
+        the gateway reads, each of its type, and nothing else.
 
         Returns:
             (is_valid, error_message)
         """
+        from app.api.v1.models.admin import limits_documents
+
         if not self.llm_global_limits:
             return True, None
-
-        try:
-            limits = self.llm_global_limits if isinstance(self.llm_global_limits, dict) else {}
-
-            # Validate budget section
-            if 'budget' in limits:
-                budget = limits['budget']
-                if 'daily_limit_usd' in budget and budget['daily_limit_usd'] < 0:
-                    return False, "Daily budget limit must be non-negative"
-                if 'monthly_limit_usd' in budget and budget['monthly_limit_usd'] < 0:
-                    return False, "Monthly budget limit must be non-negative"
-                if 'daily_warning_percent' in budget:
-                    if not 0 <= budget['daily_warning_percent'] <= 100:
-                        return False, "Daily warning percent must be 0-100"
-
-            # Validate tokens section: the totals, and the input and the
-            # output side of each (the gateway enforces all six).
-            if 'tokens' in limits:
-                tokens = limits['tokens']
-                if not isinstance(tokens, dict):
-                    return False, "tokens must be a JSON object"
-                for key in LLM_TOKEN_QUOTA_KEYS:
-                    value = tokens.get(key)
-                    if value is None:
-                        continue
-                    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                        return False, f"tokens.{key} must be a whole number of tokens, 0 or more"
-
-            # Validate requests section
-            if 'requests' in limits:
-                requests = limits['requests']
-                if 'daily_limit' in requests and requests['daily_limit'] < 0:
-                    return False, "Daily request limit must be non-negative"
-                if 'monthly_limit' in requests and requests['monthly_limit'] < 0:
-                    return False, "Monthly request limit must be non-negative"
-
-            unavailable = release_scope.llm_limits_problem(limits)
-            if unavailable:
-                return False, unavailable
-            return True, None
-
-        except Exception as e:
-            return False, f"Invalid LLM limits structure: {str(e)}"
+        problem = limits_documents.problem(limits_documents.LlmLimitsDocument, self.llm_global_limits)
+        return (False, problem) if problem else (True, None)
 
     MCP_LIMITS_KEYS = MCP_LIMITS_KEYS
 
@@ -3061,36 +3057,19 @@ class ResourceGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
 
     def validate_skill_limits(self) -> tuple[bool, Optional[str]]:
         """
-        Validate skill global limits structure and values.
-        Rejects 'budget' and 'tokens' sections (cost/tokens tracked at LLM level).
+        Validate this group's `skill_global_limits` through the skill limits
+        document: `execution` only (cost and tokens are counted at the LLM
+        level).
 
         Returns:
             (is_valid, error_message)
         """
+        from app.api.v1.models.admin import limits_documents
+
         if not self.skill_global_limits:
             return True, None
-
-        try:
-            limits = self.skill_global_limits if isinstance(self.skill_global_limits, dict) else {}
-
-            # Reject removed sections
-            if 'budget' in limits:
-                return False, "Skill 'budget' section is no longer supported (cost tracked at LLM level)"
-            if 'tokens' in limits:
-                return False, "Skill 'tokens' section is no longer supported (tokens tracked at LLM level)"
-
-            # Validate execution section
-            if 'execution' in limits:
-                exec_limits = limits['execution']
-                if 'daily_limit' in exec_limits and exec_limits['daily_limit'] < 0:
-                    return False, "Daily execution limit must be non-negative"
-                if 'monthly_limit' in exec_limits and exec_limits['monthly_limit'] < 0:
-                    return False, "Monthly execution limit must be non-negative"
-
-            return True, None
-
-        except Exception as e:
-            return False, f"Invalid skill limits structure: {str(e)}"
+        problem = limits_documents.problem(limits_documents.SkillLimitsDocument, self.skill_global_limits)
+        return (False, problem) if problem else (True, None)
 
     # =========================================================================
     # VALIDATION
@@ -3385,6 +3364,40 @@ def _enforce_system_kind_coupling(_mapper, _connection, target: "ResourceGroup")
 
 event.listen(ResourceGroup, "before_insert", _enforce_system_kind_coupling)
 event.listen(ResourceGroup, "before_update", _enforce_system_kind_coupling)
+
+
+def _enforce_ai_system_lifecycle_stage(_mapper, _connection, target: "ResourceGroup") -> None:
+    """An AI System always has a lifecycle stage.
+
+    Every AI System is born `proposed` (the admin API refuses any other
+    stage at create, and the lifecycle endpoint moves it from there), so a
+    writer that names no stage gets `proposed`: that is what the platform
+    already reads an absent stage as (the lifecycle gate, the run-policy
+    checks). A group that *becomes* an AI System is born the same way.
+
+    Clearing the stage of an existing AI System is refused, not defaulted:
+    turning `active` into `proposed` behind the lifecycle gate's back would
+    be a transition nobody asked for. The table's CHECK
+    (`ck_resource_groups_ai_system_lifecycle_stage`) backs this for writers
+    that go around the ORM.
+    """
+    if target.group_type != GroupType.AI_SYSTEM or target.lifecycle_stage is not None:
+        return
+    from sqlalchemy import inspect as sa_inspect
+
+    state = sa_inspect(target)
+    born = state.pending or state.attrs.group_type.history.has_changes()
+    if not state.persistent or born:
+        target.lifecycle_stage = LIFECYCLE_PROPOSED
+        return
+    raise ValueError(
+        f"AI System {target.id!r} always has a lifecycle stage: it cannot be cleared. "
+        "Move it with POST /v1/admin/ai-systems/{id}/lifecycle."
+    )
+
+
+event.listen(ResourceGroup, "before_insert", _enforce_ai_system_lifecycle_stage)
+event.listen(ResourceGroup, "before_update", _enforce_ai_system_lifecycle_stage)
 
 def _guard_production_entry(session, _flush_context, _instances) -> None:
     """No write puts an AI System into service at a credential level nobody

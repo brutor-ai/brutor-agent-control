@@ -11,6 +11,7 @@ from typing import Optional, Dict, Any, List, Literal
 from app.api.v1.models.admin.tool_metadata_review import MetadataReviewOverride, PoisonedToolFinding
 from pydantic import Field, field_validator, ConfigDict
 from app.core.model_base import BrutorModel
+from app.api.v1.pagination import OffsetPage
 from app.api.v1.models.admin.residency import validate_region
 from app.database.models.resource_group import (
     ResourceGroup,
@@ -659,13 +660,12 @@ class ServerResponse(ResourceMetaFields):
     )
 
 
-class ServerListResponse(BrutorModel):
-    """Response for listing multiple servers"""
+class ServerListResponse(OffsetPage):
+    """One page of MCP servers (`total`, `limit` and `offset` from `OffsetPage`)"""
     servers: Dict[str, ServerResponse] = Field(
         ...,
-        description="Dictionary of server IDs to server information"
+        description="The page's servers by ID, in the page's order (newest first)"
     )
-    total: int = Field(..., description="Total number of servers")
 
 
 class ServerDetailResponse(BrutorModel):

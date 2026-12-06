@@ -250,11 +250,6 @@ pub const PUBLIC_HERE: &[(&str, &str, &str)] = &[
         "P99",
         "the 99th percentile of a measurement",
     ),
-    (
-        "history note",
-        "2026-07-28",
-        "Model Context Protocol specification revision",
-    ),
 ];
 
 /// Source directories (or one file) that implement one published

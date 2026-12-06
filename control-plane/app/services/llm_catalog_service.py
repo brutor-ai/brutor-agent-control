@@ -447,6 +447,16 @@ class LlmCatalogService:
         if (config.get("api_url") or "").strip():
             config["api_url_auto_discovered"] = False
 
+        # A model's name is its natural key: one per tenant (the unique
+        # index holds it; the refusal says which name).
+        taken = db.query(LLModel.id).filter(LLModel.tenant_id == tenant_id, LLModel.name == config.get("name")).first()
+        if taken is not None:
+            raise LlmCatalogError(
+                "duplicate",
+                f"A model named {config.get('name')!r} already exists in this tenant ({taken.id}): "
+                "import with another name.",
+            )
+
         model = LLModel(
             id=model_id or f"llm-{ULID()}",
             tenant_id=tenant_id,

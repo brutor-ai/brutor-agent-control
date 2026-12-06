@@ -331,8 +331,8 @@ export function subjectProblem(idp: unknown, subject: string): string | null {
 // Pinned claims
 // ---------------------------------------------------------------------------
 
-export type ClaimType = 'string' | 'number' | 'boolean';
-export const CLAIM_TYPES: readonly ClaimType[] = ['string', 'number', 'boolean'];
+export type ClaimType = 'string' | 'integer' | 'boolean';
+export const CLAIM_TYPES: readonly ClaimType[] = ['string', 'integer', 'boolean'];
 
 export interface ClaimRow {
     name: string;
@@ -347,7 +347,7 @@ export function claimRowsOf(value: unknown): ClaimRow[] {
     if (!isRecord(value)) return [];
     return Object.entries(value).flatMap(([name, v]): ClaimRow[] => {
         if (typeof v === 'string') return [{ name, type: 'string', value: v }];
-        if (typeof v === 'number') return [{ name, type: 'number', value: String(v) }];
+        if (typeof v === 'number') return [{ name, type: 'integer', value: String(v) }];
         if (typeof v === 'boolean') return [{ name, type: 'boolean', value: String(v) }];
         return [];
     });
@@ -377,7 +377,7 @@ export function claimsFromRows(rows: readonly ClaimRow[]): { claims: RequiredCla
         seen.add(name);
         if (row.type === 'string') {
             claims[name] = row.value;
-        } else if (row.type === 'number') {
+        } else if (row.type === 'integer') {
             const n = row.value.trim() === '' ? NaN : Number(row.value);
             if (Number.isFinite(n)) claims[name] = n;
             else problems.push(`The value of ${name || 'a claim without a name'} is not a number.`);

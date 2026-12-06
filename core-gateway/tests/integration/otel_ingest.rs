@@ -36,18 +36,7 @@ type StepRow = (String, Option<String>, Option<String>, Option<i32>);
 const TRACE: &str = "cafe0000cafe0000cafe0000cafe0000";
 
 async fn seed_ai_system(pool: &PgPool, id: &str, tenant: &str) {
-    sqlx::query(
-        "INSERT INTO resource_groups (id, tenant_id, parent_group_id, hierarchy_level, \
-         inherit_from_parent, name, is_active, is_system, group_type, system_kind) \
-         VALUES ($1, $2, NULL, 0, true, $1, true, false, \
-                 CAST('AI_SYSTEM' AS public.grouptype), 'agent') \
-         ON CONFLICT (id) DO NOTHING",
-    )
-    .bind(id)
-    .bind(tenant)
-    .execute(pool)
-    .await
-    .expect("seed ai system");
+    common::seed_ai_system(pool, id, tenant, Some("agent")).await;
 }
 
 /// One finished trace: HTTP server span → chat → tool, plus a second chat.

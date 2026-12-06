@@ -180,37 +180,20 @@ class ServerConfigManager:
                     "tenant_id": tenant_id
                 })
 
-                # Check uniqueness (different logic for OAuth vs non-OAuth)
-                if oauth_client_id:
-                    # For OAuth servers: unique per (tenant, server, oauth_client)
-                    existing = db.query(ServerConfig).filter(
-                        and_(
-                            ServerConfig.tenant_id == tenant_id,
-                            ServerConfig.mcp_server_id == mcp_server_id,
-                            ServerConfig.oauth_client_id == oauth_client_id
-                        )
-                    ).first()
-
-                    if existing:
-                        raise ValueError(
-                            f"Server configuration already exists for server '{mcp_server.name}' "
-                            f"with OAuth client '{oauth_client.name}'"
-                        )
-                else:
-                    # For non-OAuth servers: unique per (tenant, server, name)
-                    existing = db.query(ServerConfig).filter(
-                        and_(
-                            ServerConfig.tenant_id == tenant_id,
-                            ServerConfig.mcp_server_id == mcp_server_id,
-                            ServerConfig.name == name
-                        )
-                    ).first()
-
-                    if existing:
-                        raise ValueError(
-                            f"Server configuration with name '{name}' already exists "
-                            f"for server '{mcp_server.name}'"
-                        )
+            # A configuration's name names one per server (configuration as
+            # code and resource groups name it so).
+            existing = db.query(ServerConfig).filter(
+                and_(
+                    ServerConfig.tenant_id == tenant_id,
+                    ServerConfig.mcp_server_id == mcp_server_id,
+                    ServerConfig.name == name
+                )
+            ).first()
+            if existing:
+                raise ValueError(
+                    f"Server configuration with name '{name}' already exists "
+                    f"for server '{mcp_server.name}'"
+                )
 
         # If this should be default, unset other defaults for this
         # backend+tenant. The "default" scope is per-backend

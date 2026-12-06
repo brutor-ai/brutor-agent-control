@@ -10,6 +10,10 @@ These are used by the Admin UI to manage pending approval_required tool calls.
 Access control:
 - TOOL_APPROVAL_READ: View approval requests and history
 - TOOL_APPROVAL_MANAGE: Approve or reject pending requests
+
+A decision made with a CLI session also needs a fresh second-factor code
+(`app/core/admin_user/step_up.py`); what was checked is recorded on the
+audit row and on the decision row the core writes.
 """
 
 from datetime import datetime, timezone
@@ -18,6 +22,7 @@ from fastapi import APIRouter, HTTPException, Depends, Query, Request, status
 from sqlalchemy import and_, func as sa_func, not_, or_
 from sqlalchemy.orm import Session
 
+from app.api.v1.pagination import offset_pagination
 from app.database import get_db
 from app.database.models.tool_approval_request import ToolApprovalRequest
 from app.core.admin_user.permissions import Permission
@@ -28,7 +33,9 @@ from app.core.admin_user.dependencies import (
     get_current_admin,
 )
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
+from app.core.admin_user import step_up
 from app.core.logging_system import BrutorLogger
+from app.core.refusal import Refusal
 from app.api.v1.models.admin.tool_approval import (
     ToolApprovalSummary,
     ToolApprovalDetail,
@@ -58,7 +65,8 @@ def create_tool_approvals_admin_router(logger: BrutorLogger) -> APIRouter:
         "",
         response_model=ToolApprovalListResponse,
         summary="List tool approval requests",
-        description="List and filter tool approval requests with pagination.",
+        description="List and filter tool approval requests, newest first, with limit/offset pagination.",
+        openapi_extra=offset_pagination(items="items", limit_max=200),
     )
     def list_approvals(
         request: Request,
@@ -80,8 +88,8 @@ def create_tool_approvals_admin_router(logger: BrutorLogger) -> APIRouter:
                 "`originating_trace_root_id` is this value. Applied with the other filters."
             ),
         ),
-        page: int = Query(1, ge=1),
-        page_size: int = Query(50, ge=1, le=200),
+        limit: int = Query(50, ge=1, le=200, description="Requests per page"),
+        offset: int = Query(0, ge=0, description="Matching requests to skip"),
         admin=Depends(require_permission(Permission.TOOL_APPROVAL_READ)),
         db: Session = Depends(get_db),
     ):
@@ -92,7 +100,7 @@ def create_tool_approvals_admin_router(logger: BrutorLogger) -> APIRouter:
 
         if status_filter not in approval_status.FILTERS:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"status_filter must be one of {list(approval_status.FILTERS)}",
             )
         now = datetime.now(timezone.utc)
@@ -116,9 +124,9 @@ def create_tool_approvals_admin_router(logger: BrutorLogger) -> APIRouter:
 
         total = query.count()
         items = (
-            query.order_by(ToolApprovalRequest.created_at.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
+            query.order_by(ToolApprovalRequest.created_at.desc(), ToolApprovalRequest.id)
+            .offset(offset)
+            .limit(limit)
             .all()
         )
 
@@ -144,8 +152,8 @@ def create_tool_approvals_admin_router(logger: BrutorLogger) -> APIRouter:
                 for r in items
             ],
             total=total,
-            page=page,
-            page_size=page_size,
+            limit=limit,
+            offset=offset,
             status_filter=status_filter,
         )
 
@@ -222,7 +230,7 @@ def create_tool_approvals_admin_router(logger: BrutorLogger) -> APIRouter:
     # deadline is expired and sealed by the core; a decision is made
     # once. If the core cannot be reached nothing is decided: 503.
 
-    def _decide(approval_id, decision, body, admin, tenant_id, audit_logger, db):
+    def _decide(approval_id, decision, body, admin, tenant_id, audit_logger, db, proved: step_up.StepUp):
         req = (
             db.query(ToolApprovalRequest)
             .filter(
@@ -242,6 +250,7 @@ def create_tool_approvals_admin_router(logger: BrutorLogger) -> APIRouter:
             approver_id=str(admin.id),
             approver_username=getattr(admin, "username", None) or str(admin.id),
             note=note,
+            assurance=proved.record(),
         )
         if core_client.is_error(result):
             logger.error(
@@ -266,10 +275,11 @@ def create_tool_approvals_admin_router(logger: BrutorLogger) -> APIRouter:
                 detail=f"Request already resolved with status: {result.get('status')}",
             )
         if outcome == approval_decision.SELF_APPROVAL_REFUSED:
-            raise HTTPException(
-                status_code=403,
-                detail="You raised this request: another administrator or a member of the "
-                       "resource group must approve it",
+            # The rule is the core's, the same for every credential and path.
+            raise Refusal(
+                403, "self_approval_refused",
+                "You raised this request: another administrator or a member of the "
+                "resource group must approve it",
             )
         if outcome == approval_decision.NO_LONGER_PENDING:
             raise HTTPException(
@@ -282,6 +292,7 @@ def create_tool_approvals_admin_router(logger: BrutorLogger) -> APIRouter:
             "capability": req.capability_name,
             "server": req.server_name,
             "requester": req.requester_display,
+            **proved.record(),
         }
         if decision == approval_decision.REJECT:
             details["note"] = note
@@ -310,6 +321,7 @@ def create_tool_approvals_admin_router(logger: BrutorLogger) -> APIRouter:
     @router.post(
         "/{approval_id}/approve",
         response_model=ToolApprovalResolveResponse,
+        responses={**step_up.RESPONSES, 403: {"description": "`self_approval_refused` (approve): you raised the request"}},
         summary="Approve a tool call request",
     )
     def approve_request(
@@ -317,14 +329,19 @@ def create_tool_approvals_admin_router(logger: BrutorLogger) -> APIRouter:
         request: Request,
         body: ToolApprovalResolveRequest = None,
         admin=Depends(require_permission(Permission.TOOL_APPROVAL_MANAGE)),
+        proved: step_up.StepUp = Depends(step_up.require_step_up("tool_approval.approve")),
         audit_logger: UnifiedAdminAuditLogger = Depends(get_audit_logger),
         db: Session = Depends(get_db),
     ):
-        return _decide(approval_id, approval_decision.APPROVE, body, admin, acting_tenant_id(request, admin), audit_logger, db)
+        return _decide(
+            approval_id, approval_decision.APPROVE, body, admin, acting_tenant_id(request, admin), audit_logger, db,
+            proved,
+        )
 
     @router.post(
         "/{approval_id}/reject",
         response_model=ToolApprovalResolveResponse,
+        responses={**step_up.RESPONSES, 403: {"description": "`self_approval_refused` (approve): you raised the request"}},
         summary="Reject a tool call request",
     )
     def reject_request(
@@ -332,9 +349,13 @@ def create_tool_approvals_admin_router(logger: BrutorLogger) -> APIRouter:
         request: Request,
         body: ToolApprovalResolveRequest = None,
         admin=Depends(require_permission(Permission.TOOL_APPROVAL_MANAGE)),
+        proved: step_up.StepUp = Depends(step_up.require_step_up("tool_approval.reject")),
         audit_logger: UnifiedAdminAuditLogger = Depends(get_audit_logger),
         db: Session = Depends(get_db),
     ):
-        return _decide(approval_id, approval_decision.REJECT, body, admin, acting_tenant_id(request, admin), audit_logger, db)
+        return _decide(
+            approval_id, approval_decision.REJECT, body, admin, acting_tenant_id(request, admin), audit_logger, db,
+            proved,
+        )
 
     return router

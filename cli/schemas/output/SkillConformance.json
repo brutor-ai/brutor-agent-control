@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SkillConformance",
+  "description": "The server's conformance dry run, with what was sent.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "SkillConformance"
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/SkillSource"
+      },
+      "description": "Derived: each directory or zip as it was sent, in order."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "sources"
+  ],
+  "$defs": {
+    "SkillSource": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "The path given."
+        },
+        "kind": {
+          "type": "string",
+          "description": "`directory` (packed by the CLI) or `zip` (sent as it is)."
+        },
+        "zip_filename": {
+          "type": "string",
+          "description": "The zip's file name as sent (the server names a root skill after it)."
+        },
+        "bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The zip's size in bytes."
+        },
+        "sha256": {
+          "type": "string",
+          "description": "The SHA-256 of the zip sent, hex."
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The skill folders the safe-archive checks found (`\"\"`: a root SKILL.md)."
+        }
+      },
+      "required": [
+        "path",
+        "kind",
+        "zip_filename",
+        "bytes",
+        "sha256",
+        "skills"
+      ],
+      "description": "One directory or zip as it was sent."
+    }
+  },
+  "additionalProperties": true
+}

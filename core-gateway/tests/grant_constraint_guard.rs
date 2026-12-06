@@ -612,7 +612,7 @@ fn model_grant_problems(preflight: &str, gate: &str, others: &[(String, String)]
         Some(ask) => {
             for (needle, why) in [
                 (
-                    "grant:Some(GrantAsk{action_type:\"llm_call\",target:&self.model_name,",
+                    "grant:Some(GrantAsk{action_type:\"llm_call\",target:&self.grant_target,",
                     "hands the gate no `llm_call` grant on the model",
                 ),
                 (

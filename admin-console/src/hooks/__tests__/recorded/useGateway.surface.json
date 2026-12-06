@@ -959,16 +959,6 @@
    "setArgumentPolicyGroups",
    "setArgumentPolicyGroups",
    3
-  ],
-  [
-   "exportArgumentPoliciesYaml",
-   "exportArgumentPoliciesYaml",
-   0
-  ],
-  [
-   "importArgumentPoliciesYaml",
-   "importArgumentPoliciesYaml",
-   1
   ]
  ],
  "REPORTING": [

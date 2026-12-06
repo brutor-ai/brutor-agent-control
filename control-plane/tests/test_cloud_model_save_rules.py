@@ -352,14 +352,12 @@ def test_an_enabled_cloud_row_does_not_lose_its_credential(h):
     _refused(_patch(h, mid, provider_config={"gcp_credentials_json": None}), "gcp_credentials_json")
 
 
-def test_a_project_in_the_metadata_is_one_as_in_the_gateway(h):
+def test_a_project_in_the_metadata_is_none_as_in_the_gateway(h):
+    # The metadata is the operator's: the gateway never reads a project
+    # from it, so a row that names its project only there names none.
     config = {k: v for k, v in GCP.items() if k != "gcp_project_id"}
-    r = _create(h, "vertex_ai", provider_config=config, model_metadata={"project": "acme-prod"})
-    assert r.status_code == 201, r.text
-    _refused(
-        _create(h, "vertex_ai", name="two", provider_config=config, model_metadata={"project": "Not A Project"}),
-        "project",
-    )
+    _refused(_create(h, "vertex_ai", provider_config=config, model_metadata={"project": "acme-prod"}),
+             "gcp_project_id")
     # A Claude row with its own `api_url` is sent there: no host is built.
     r = _create(h, "vertex", name="three", provider_config=config,
                 api_url="https://europe-west4-aiplatform.googleapis.com/v1/projects/p/locations/l/publishers/anthropic/models/m")
@@ -367,15 +365,16 @@ def test_a_project_in_the_metadata_is_one_as_in_the_gateway(h):
 
 
 def test_an_enabled_bedrock_row_names_its_region(h):
-    # No default region: `provider_config`, then the metadata, then
-    # the host of a Bedrock Runtime `api_url`, as the gateway reads it.
+    # No default region: `provider_config`, then the host of a Bedrock
+    # Runtime `api_url`, as the gateway reads it (never the metadata).
     keys = {k: v for k, v in AWS.items() if k != "aws_region"}
     detail = _refused(_create(h, "bedrock", provider_config=keys), "aws_region")
     assert "provider_endpoint_invalid" in detail
     _refused(_create(h, "bedrock", provider_config=keys, api_url="https://bedrock.internal.example"), "aws_region")
-    _refused(_create(h, "bedrock", provider_config=keys, model_metadata={"aws_region": "EU WEST"}), "region")
+    _refused(_create(h, "bedrock", provider_config=keys, model_metadata={"note": "eu-west-1"}), "aws_region")
+    _refused(_create(h, "bedrock", name="m", provider_config=keys, model_metadata={"aws_region": "eu-west-1"}),
+             "aws_region")
     for n, extra in enumerate((
-        {"model_metadata": {"aws_region": "eu-west-1"}},
         {"api_url": "https://bedrock-runtime.eu-west-1.amazonaws.com"},
     )):
         r = _create(h, "bedrock", name=f"r{n}", provider_config=keys, **extra)
@@ -391,8 +390,8 @@ def test_an_enabled_vertex_row_names_its_location(h):
     config = {k: v for k, v in GCP.items() if k != "gcp_location"}
     detail = _refused(_create(h, "vertex_ai", provider_config=config), "gcp_location")
     assert "provider_endpoint_invalid" in detail
-    r = _create(h, "vertex_ai", provider_config=config, model_metadata={"region": "europe-west4"})
-    assert r.status_code == 201, r.text
+    _refused(_create(h, "vertex_ai", provider_config=config, model_metadata={"region": "europe-west4"}),
+             "gcp_location")
     for n, location in enumerate(("global", "us", "eu", "us-east5")):
         r = _create(h, "vertex_ai", name=f"l{n}", provider_config={**GCP, "gcp_location": location})
         assert r.status_code == 201, r.text
@@ -469,7 +468,7 @@ def test_the_vertex_rules_are_the_gateways():
     auth = core_source("services", "cloud_auth.rs").read_text(encoding="utf-8")
     struct = auth[auth.index("pub struct ProviderCredentials {"):]
     fields = re.findall(r"pub (\w+): Option<String>,", struct[: struct.index("\n}\n")])
-    assert [f for f in fields if f.startswith("gcp_")] == list(pc.GCP_KEYS), "ProviderCredentials changed" + read
+    assert [f for f in fields if f.startswith(("gcp_", "gcs_"))] == list(pc.GCP_KEYS), "ProviderCredentials changed" + read
     vertex = squeeze(core_source("services", "anthropic_adapter", "backend", "vertex.rs").read_text(encoding="utf-8"))
     for piece in (
         # The credential: `provider_config`'s `gcp_credentials_json`, parsed
@@ -482,13 +481,12 @@ def test_the_vertex_rules_are_the_gateways():
         'if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() { return None; }',
         "key: jsonwebtoken::EncodingKey::from_rsa_pem(key.private_key.as_bytes()).ok()?,",
         'if !row_has_a_service_account(model) { return Some(("provider_credential_missing", missing_credential(model))); }',
-        # Location and project: the config first, then the metadata; no
-        # default of either.
-        'let region = pc_location .or_else(|| { metadata .and_then(|m| m.get("region")) .and_then(|v| v.as_str()) '
-        ".map(String::from) }) .map(|l| l.trim().to_string()) .filter(|l| !l.is_empty());",
+        # Location and project: the config's, blank as none; no default of
+        # either, and never the metadata.
+        ".map(|c| (c.gcp_project_id, c.gcp_location)) .unwrap_or((None, None)); "
+        "let named = |v: Option<String>| v.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()); "
+        "(named(location), named(project)) }",
         'let location = location.ok_or_else(|| { "the model names no Vertex AI location',
-        'let project = pc_project .or_else(|| { metadata .and_then(|m| m.get("project")) .and_then(|v| v.as_str()) '
-        ".map(String::from) }) .map(|p| p.trim().to_string()) .filter(|p| !p.is_empty());",
         # A Claude row with an `api_url` builds no host.
         'let claude = model.model_name.to_ascii_lowercase().contains("claude"); let built = if claude { '
         "if model.api_url.as_deref().is_some_and(|u| !u.is_empty()) { return None; }",
@@ -513,17 +511,16 @@ def test_the_vertex_rules_are_the_gateways():
             'if AwsCredentials::from_model(model).is_none() { return Some(("provider_credential_missing", '
             "missing_credential(model))); }"
         ) in body, f"{path[-1]}: row_problem changed" + read
-    # A Bedrock row's region: the config, the metadata, the host of a
-    # Bedrock Runtime `api_url`, and no default.
+    # A Bedrock row's region: the config, the host of a Bedrock Runtime
+    # `api_url`, and no default.
     bedrock = squeeze(core_source("services", "anthropic_adapter", "backend", "bedrock.rs").read_text(encoding="utf-8"))
     region = bedrock[bedrock.index("pub(crate) fn region(model: &LlmModel) -> Option<String> {"):][:1300]
     sources = (
-        # The order: `provider_config`'s `aws_region`, then the metadata's,
-        # then the host of a Bedrock Runtime `api_url`; else none.
+        # The order: `provider_config`'s `aws_region`, then the host of a
+        # Bedrock Runtime `api_url`; else none.
         "if let Some(ref config_json) = model.provider_config && let Ok(creds) = serde_json::from_str::< "
         "crate::services::cloud_auth::ProviderCredentials, >(config_json) && let Some(region) = creds.aws_region "
         "{ return Some(region); }",
-        '.and_then(|m| m.get("aws_region")) .and_then(|v| v.as_str()) { return Some(region.to_string()); }',
         'if let Some(ref url) = model.api_url && let Some(start) = url.find("bedrock-runtime.") { '
         'let after = &url[start + "bedrock-runtime.".len()..]; '
         "if let Some(end) = after.find('.') { return Some(after[..end].to_string()); } }",

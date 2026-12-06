@@ -272,11 +272,16 @@ def test_an_a2a_grant_on_another_card_or_on_the_name_reaches_nothing() -> None:
         assert save == checks.SAVE_CHECK_FAILED
 
 
-def test_a_skill_grant_reaches_the_skill_it_names_by_id() -> None:
+def test_a_skill_grant_reaches_the_skill_it_names_by_id_or_by_its_exact_name() -> None:
     world = _loans(agents=[_committer(_grant("skill_exec", "skill-credit-score"))])
     assert world.granted("skill:credit-score") == {"agent-screening"}
     assert world.granted("skill:legacy-score") == set()
+    # The name covers every version of the skill, as the gateway decides it.
     world = _loans(agents=[_committer(_grant("skill_exec", "credit-score"))])
+    assert world.granted("skill:credit-score") == {"agent-screening"}
+    assert world.granted("skill:legacy-score") == set()
+    # A pattern is matched against the version's id only, never the name.
+    world = _loans(agents=[_committer(_grant("skill_exec", "credit-*"))])
     assert world.granted("skill:credit-score") == set()
 
 

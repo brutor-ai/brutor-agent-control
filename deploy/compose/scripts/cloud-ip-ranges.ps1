@@ -5,7 +5,7 @@
 # run): the same steps as scripts/cloud-ip-ranges.sh. The Community and the
 # Enterprise package carry this same file, but for its licence lines: each
 # download is one folder. It works from the package folder; its caller sets
-#   $CloudRangesScript   how a reader runs the start script (.\start.ps1)
+#   $CloudRangesScript   how a reader runs the start script (.\docker-start.ps1)
 #   $CloudRangesBinary   the gateway's binary in its image
 #   $CloudRanges         $false with -NoCloudRanges
 #   $CloudRangesRefreshOnly  $true with -RefreshCloudRanges

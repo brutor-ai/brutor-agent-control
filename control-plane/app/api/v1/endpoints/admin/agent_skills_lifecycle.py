@@ -42,12 +42,11 @@ from app.database.models.agent_skill import AgentSkill
 from app.database.models.resource_group import ResourceGroup
 from app.database.models.resource_mixins import actor_name
 from app.services import admin_audit
+from app.services import agent_skill_admin as skill_admin
 from app.services import agent_skill_lifecycle as lifecycle
 from app.services.cache_invalidation import invalidate_proxy_cache
 
-#: The invalidation resource type of a change to which version a name
-#: reaches (a pin, the selection): every version of the name is affected.
-SKILL_VERSION_RESOURCE = "skill_version"
+SKILL_VERSION_RESOURCE = skill_admin.SKILL_VERSION_RESOURCE
 
 
 class SkillVersionRevokeRequest(BrutorModel):
@@ -215,21 +214,8 @@ def create_agent_skills_lifecycle_router(logger: BrutorLogger) -> APIRouter:
         _perm: AdminPrincipal = Depends(require_permission(Permission.AGENT_SKILL_PUBLISH)),
     ):
         admin, tenant_id, admin_type = admin_and_tenant
-        before = lifecycle.versions(db, tenant_id, name)["active"]
-        try:
-            row = lifecycle.select_active(db, tenant_id, name, body.skill_id, actor_name(admin), body.reason)
-        except Exception as exc:
-            refusal = _database_refusal(exc)
-            if refusal is not None:
-                raise refusal
-            raise
-        previous = before["skill_id"] if before else None
-        after = lifecycle.versions(db, tenant_id, name)["active"]
-        _audit(request, db, admin, admin_type, tenant_id, "agent_skill_active_version_select", body.skill_id,
-               before, after, {
-                   "skill_name": name, "skill_id": body.skill_id, "previous_skill_id": previous, "reason": row.reason,
-               })
-        block_on(invalidate_proxy_cache(request, SKILL_VERSION_RESOURCE, tenant_id, name, "select"))
+        after, previous = skill_admin.select_active(request, db, admin, admin_type, tenant_id, name, body.skill_id,
+                                                    body.reason)
         return SelectionResponse(name=name, active=after, previous_skill_id=previous)
 
     @router.delete(
@@ -247,12 +233,7 @@ def create_agent_skills_lifecycle_router(logger: BrutorLogger) -> APIRouter:
         _perm: AdminPrincipal = Depends(require_permission(Permission.AGENT_SKILL_PUBLISH)),
     ):
         admin, tenant_id, admin_type = admin_and_tenant
-        before = lifecycle.versions(db, tenant_id, name)["active"]  # 404 for a name the tenant has no version of
-        previous = lifecycle.clear_active(db, tenant_id, name)
-        if previous is not None:
-            _audit(request, db, admin, admin_type, tenant_id, "agent_skill_active_version_clear", previous,
-                   before, None, {"skill_name": name, "previous_skill_id": previous})
-            block_on(invalidate_proxy_cache(request, SKILL_VERSION_RESOURCE, tenant_id, name, "clear"))
+        previous = skill_admin.clear_active(request, db, admin, admin_type, tenant_id, name)
         return SelectionResponse(name=name, active=None, previous_skill_id=previous)
 
     @router.put(
@@ -276,19 +257,7 @@ def create_agent_skills_lifecycle_router(logger: BrutorLogger) -> APIRouter:
     ):
         admin, tenant_id, admin_type = admin_and_tenant
         _group(db, tenant_id, group_id)
-        before = lifecycle.pin_of(db, tenant_id, name, group_id)
-        try:
-            previous = lifecycle.pin(db, tenant_id, name, group_id, body.skill_id)
-        except Exception as exc:
-            refusal = _database_refusal(exc)
-            if refusal is not None:
-                raise refusal
-            raise
-        _audit(request, db, admin, admin_type, tenant_id, "agent_skill_version_pin", body.skill_id,
-               before, lifecycle.pin_of(db, tenant_id, name, group_id), {
-                   "skill_name": name, "group_id": group_id, "skill_id": body.skill_id, "previous_skill_id": previous,
-               })
-        block_on(invalidate_proxy_cache(request, SKILL_VERSION_RESOURCE, tenant_id, name, "pin"))
+        previous = skill_admin.pin(request, db, admin, admin_type, tenant_id, name, group_id, body.skill_id)
         return PinResponse(name=name, group_id=group_id, skill_id=body.skill_id, previous_skill_id=previous)
 
     @router.delete(
@@ -308,12 +277,7 @@ def create_agent_skills_lifecycle_router(logger: BrutorLogger) -> APIRouter:
     ):
         admin, tenant_id, admin_type = admin_and_tenant
         _group(db, tenant_id, group_id)
-        before = lifecycle.pin_of(db, tenant_id, name, group_id)
-        previous = lifecycle.unpin(db, tenant_id, name, group_id)
-        if previous is not None:
-            _audit(request, db, admin, admin_type, tenant_id, "agent_skill_version_unpin", previous, before, None,
-                   {"skill_name": name, "group_id": group_id, "previous_skill_id": previous})
-            block_on(invalidate_proxy_cache(request, SKILL_VERSION_RESOURCE, tenant_id, name, "unpin"))
+        previous = skill_admin.unpin(request, db, admin, admin_type, tenant_id, name, group_id)
         return PinResponse(name=name, group_id=group_id, skill_id=None, previous_skill_id=previous)
 
     return router

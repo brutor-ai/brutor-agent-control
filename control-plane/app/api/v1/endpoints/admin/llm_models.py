@@ -8,20 +8,19 @@ Multi-Tenant with RBAC and Audit Logging
 
 from ulid import ULID
 from datetime import datetime, timezone
-from typing import Any, Union, Optional
+from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from sqlalchemy.orm import Session, selectinload
 
+from app.api.v1.pagination import offset_pagination
 from app.core.sync_bridge import block_on
-from app.constants.proxy import proxy_internal_url, gateway_service_api_key
 from app.constants.server import ServerStatusType
 from app.constants.tenant import TenantResourceTypes
 from app.constants.llm import default_health_check_timeout_secs
 from app.services.tenant.tenant_service import TenantService
 from app.database import get_db
 from app.database.models.llm_model import LLModel
-from app.database.models.admin import TenantAdmin
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.database.models.resource_group import resource_group_llm_models
 from app.core.admin_user.permissions import Permission
@@ -54,267 +53,21 @@ from app.services.llm.model.llm_models_manager import (
     should_back_off_background_check,
 )
 from app.database.models.gateway_config import HealthCheckConfig
-from app.services.llm.model.llm_access_service import DEFAULT_GROUP_SENTINEL, LLMAccessService
+from app.services.llm.model.llm_access_service import LLMAccessService
 from app.services.llm.model.llm_search_service import LLModelSearchService
 from app.services.notifications import notify_group_members_about_resource_change
 from app.core.logging_system import BrutorLogger
 from app.services.keyring.context import Row
 from app.services.oauth.encryption_service import EncryptionService
+from app.services import llm_models
 from app.services.cache_invalidation import invalidate_proxy_cache
 
-from app.services.first_party_http import first_party_async_client
 from app.middleware.trusted_proxies import client_ip
 
 
-def _resolve_provider_id(
-    db: Session,
-    tenant_id: str,
-    *,
-    provider_id: Optional[str],
-    provider: Optional[str],
-) -> str:
-    """Resolve a model row's `provider_id`.
-
-    Providers are first-class entities. The admin
-    endpoint accepts EITHER `provider_id` (preferred — admin UI
-    dropdown emits this) OR the legacy `provider` slug. This
-    helper normalises both into a `provider_id`, looking up the
-    slug in `llm_providers` if needed and lazy-creating the row
-    via `upsert_provider_for_key` for slugs we haven't seen.
-
-    Raises HTTPException(400) if neither field is set; raises
-    HTTPException(404) if `provider_id` is supplied but doesn't
-    map to a row in this tenant.
-    """
-    from app.database.init_llm_providers import upsert_provider_for_key
-    from app.database.models.llm_provider import LlmProvider
-
-    if provider_id:
-        row = (
-            db.query(LlmProvider)
-            .filter(
-                LlmProvider.tenant_id == tenant_id,
-                LlmProvider.id == provider_id,
-            )
-            .first()
-        )
-        if row is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Provider {provider_id!r} not found",
-            )
-        return row.id
-
-    if not provider:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Either `provider_id` or `provider` (legacy slug) "
-                "must be supplied."
-            ),
-        )
-
-    row = upsert_provider_for_key(
-        db, tenant_id=tenant_id, key=provider.lower(),
-        is_system=False,
-    )
-    return row.id
-
-
-# Model fields that hold a credential: `provider_config` carries a
-# provider's own (AWS keys, a service-account document).
-_SECRET_FIELDS = frozenset({"api_key", "provider_config"})
-
-
-def _require_destination(
-    db: Session,
-    *,
-    provider_id: str,
-    mode: Optional[str],
-    model_name: Optional[str],
-    api_url: Optional[str],
-) -> None:
-    """Refuse (422) a row the gateway would refuse every request for: no
-    `api_url` and a provider it knows no base URL of for the row's mode
-    or an Amazon Bedrock model it does not
-    implement in the row's mode. `app/services/llm/destination.py`."""
-    from app.database.models.llm_provider import LlmProvider
-    from app.services.llm.destination import destination_problem
-
-    provider = db.get(LlmProvider, provider_id)
-    problem = destination_problem(
-        provider.key if provider is not None else None, mode, model_name, api_url
-    )
-    if problem:
-        raise HTTPException(status_code=422, detail=problem)
-
-
-def _provider_key(db: Session, provider_id: Optional[str]) -> Optional[str]:
-    from app.database.models.llm_provider import LlmProvider
-
-    provider = db.get(LlmProvider, provider_id) if provider_id else None
-    return provider.key if provider is not None else None
-
-
-def _stored_provider_config(
-    db: Session, encryption_service: Any, *, provider_id: Optional[str], config: Optional[dict],
-    model_id: str, tenant_id: str,
-) -> Optional[str]:
-    """`config` as the row `model_id` stores it: encrypted JSON sealed for
-    the row, or None for no config.
-
-    Refuses a config the gateway could not use for the row's provider (422;
-    `app/services/llm/provider_config.py`), and any config where there is no
-    encryption service to store it with (503)."""
-    import json
-
-    from app.services.llm import provider_config as provider_config_rules
-
-    if not config:
-        return None
-    problem = provider_config_rules.problem(_provider_key(db, provider_id), config)
-    if problem:
-        raise HTTPException(status_code=422, detail=problem)
-    if encryption_service is None:
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "provider_config cannot be stored: this control plane has no encryption service "
-                "(ENCRYPTION_KEY), and a cloud credential is never stored in clear. Nothing was saved."
-            ),
-        )
-    return encryption_service.seal_row(provider_config_rules.model_row(model_id, tenant_id), json.dumps(config))
-
-
-def _stored_api_key(encryption_service: Any, api_key: Any, model_id: str, tenant_id: str) -> Any:
-    """`api_key` as the row `model_id` stores it: encrypted for the row.
-    Empty stays as it is (no key). Refused where there is nothing to
-    encrypt it with (503)."""
-    if not api_key:
-        return api_key
-    if encryption_service is None:
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "api_key cannot be stored: this control plane has no encryption service "
-                "(ENCRYPTION_KEY), and a credential is never stored in clear. Nothing was saved."
-            ),
-        )
-    return encryption_service.seal_row(Row("llm_model", "api_key", model_id, tenant_id), api_key)
-
-
-def _run_save_checks(provider: Optional[str], row: dict) -> None:
-    """What an extension asks of a row that is about to be saved
-    (`LLM_MODEL_SAVE_CHECKS`): a hook refuses by raising `HTTPException`."""
-    from app.composition.hooks import HOOKS, LLM_MODEL_SAVE_CHECKS
-
-    for check in HOOKS.all(LLM_MODEL_SAVE_CHECKS):
-        check(provider=provider, row=row)
-
-
-def _require_forwardable(
-    db: Session,
-    tenant_id: str,
-    *,
-    provider: Optional[str],
-    model_name: Optional[str],
-    mode: Optional[str],
-    routing_group_id: Optional[str],
-    fallback_models: Any,
-    check_member: bool,
-    check_chain: bool,
-    provider_id: Optional[str] = None,
-    retire_date: Any = None,
-) -> None:
-    """Refuse (422) a row the gateway would drop where this save puts it:
-    a member of a routing group, or an entry of the row's own fallback
-    chain, that the forwarder has no backend for
-    (`app/services/llm/forward_candidates.py`) or that the gateway does
-    not serve at all: a retired model, or one of a disabled provider
-    (`app/services/llm/availability.py`)."""
-    from app.services.llm import availability, forward_candidates
-
-    problem = None
-    if check_member and routing_group_id:
-        not_served = availability.not_served_reason(
-            retire_date=retire_date,
-            provider_enabled=availability.provider_enabled(db, provider_id),
-            mode=mode,
-        )
-        problem = forward_candidates.member_problem(provider, model_name, mode, not_served)
-    if not problem and check_chain and fallback_models:
-        problem = forward_candidates.fallback_problem(db, tenant_id, fallback_models, mode, "fallback_models")
-    if problem:
-        raise HTTPException(status_code=422, detail=problem)
-
-
-def _require_cloud_credential(
-    provider: Optional[str],
-    *,
-    model_name: Optional[str],
-    api_url: Optional[str],
-    api_key: Any,
-    config: Optional[dict],
-    model_metadata: Any,
-    enabled: bool,
-    auth_type: Optional[str] = None,
-    mode: Optional[str] = None,
-    check_auth_type: bool = True,
-    check_metadata: bool = True,
-) -> None:
-    """Refuse (422) a cloud row the gateway would refuse at dispatch for
-    its credential: one carrying an `api_key`, which the gateway reads
-    nowhere on such a row, and an enabled one without its own
-    credential, or on Vertex AI without a project; a Google row with a
-    service account that is no Speech-to-Text row; a staging bucket that is
-    no bucket name. `app/services/llm/provider_config.py`."""
-    from app.services.llm import provider_config as provider_config_rules
-
-    problem = provider_config_rules.api_key_problem(provider, api_key)
-    if not problem and check_auth_type:
-        problem = provider_config_rules.auth_type_problem(provider, auth_type, mode)
-    if not problem and check_metadata:
-        problem = provider_config_rules.metadata_problem(model_metadata)
-    if not problem and enabled:
-        problem = provider_config_rules.enabled_row_problem(
-            provider, model_name, api_url, config, model_metadata, auth_type=auth_type, mode=mode
-        )
-    if problem:
-        raise HTTPException(status_code=422, detail=problem)
-
-
-async def _sync_invalidate_proxy_model_cache(model_id: str, tenant_id: str) -> None:
-    """
-    Synchronously instruct the Rust proxy to drop its in-memory
-    ModelCache entry for the given model and clear the tenant's
-    group cache.
-
-    Called from the admin endpoints that mutate an llm_model row
-    (update, copy) so that immediately-following admin actions
-    (notably the "Test Connection" button firing right after a save)
-    always see the fresh row with the new api_key instead of a
-    stale cache hit. Redis pub/sub still fans out to any other pods
-    asynchronously.
-
-    Best-effort: timeouts and 4xx/5xx propagate to the caller as
-    exceptions so the caller can log them but NOT fail the admin
-    request — the DB write has already succeeded and the Redis
-    pub/sub will eventually converge.
-    """
-    proxy_url = proxy_internal_url()
-    headers = {
-        "Content-Type": "application/json",
-        "X-Tenant-ID": tenant_id,
-    }
-    key = gateway_service_api_key()
-    if key:
-        headers["Authorization"] = f"Bearer {key}"
-        headers["X-API-Key"] = key
-
-    url = f"{proxy_url}/v1/proxy/llm/admin/{model_id}/invalidate-cache"
-    async with first_party_async_client("core-gateway", timeout=3.0) as client:
-        resp = await client.post(url, headers=headers)
-        resp.raise_for_status()
+#: The most models one page of the list holds; also the default page, so a
+#: tenant's whole set (the Admin Console reads it whole) is one call.
+LLM_LIST_LIMIT_MAX = 1000
 
 
 def create_llm_models_router(
@@ -382,7 +135,7 @@ def create_llm_models_router(
             # row via `upsert_provider_for_key` so the test still
             # runs end-to-end. The temp model is never flushed to
             # the DB — `db.add` is not called below.
-            provider_id = _resolve_provider_id(
+            provider_id = llm_models.resolve_provider_id(
                 db,
                 tenant_id,
                 provider_id=getattr(test_request, "provider_id", None),
@@ -435,9 +188,11 @@ def create_llm_models_router(
     @router.get(
         "",
         response_model=LLModelListResponse,
+        openapi_extra=offset_pagination(items="models", limit_max=LLM_LIST_LIMIT_MAX),
         summary="List LLMs",
         description="""
-        List LLMs with tenant isolation.
+        List LLMs with tenant isolation, newest first, a page at a time
+        (`limit`, `offset`; `total` counts every match over all pages).
         
         Tenant isolation:
         - Tenant admins: Only see their tenant's models
@@ -456,6 +211,8 @@ def create_llm_models_router(
             provider: Optional[str] = Query(None, description="Filter by provider"),
             mode: Optional[str] = Query(None, description="Filter by mode: chat, embedding, image, audio, etc."),
             enabled: Optional[bool] = Query(None, description="Filter by enabled status"),
+            limit: int = Query(LLM_LIST_LIMIT_MAX, ge=1, le=LLM_LIST_LIMIT_MAX, description="Page size"),
+            offset: int = Query(0, ge=0, description="Matching models to skip"),
             db: Session = Depends(get_db),
             admin_and_tenant: tuple = Depends(require_tenant_resource_access(TenantResourceTypes.LLM_MODELS)),
             admin: AdminPrincipal = Depends(require_permission(Permission.AI_MODEL_READ))
@@ -489,6 +246,12 @@ def create_llm_models_router(
                     ]
                 if mode:
                     models = [m for m in models if m.mode == mode.lower()]
+
+                # Computed in Python: ordered totally (the unique id last),
+                # counted, then sliced.
+                models.sort(key=lambda m: (m.created_at is not None, m.created_at, m.id), reverse=True)
+                total = len(models)
+                models = models[offset:offset + limit]
 
             else:
                 # Original query logic.
@@ -527,7 +290,12 @@ def create_llm_models_router(
                 if enabled is not None:
                     query = query.filter(LLModel.enabled == enabled)
 
-                models = query.order_by(LLModel.created_at.desc()).all()
+                total = query.order_by(None).count()
+                # A total order (the unique id last): pages never overlap or skip.
+                models = (
+                    query.order_by(LLModel.created_at.desc(), LLModel.id.desc())
+                    .offset(offset).limit(limit).all()
+                )
 
             logger.debug("LLMs listed", context={
                 "admin_id": admin_id,
@@ -541,13 +309,18 @@ def create_llm_models_router(
             })
 
             # Build response using manager (pass include_groups)
-            return LLModelListResponse(
-                models={
+            # The handler's own dict: the response model filters it (an
+            # answer built as the model would drop undeclared members
+            # before anything could notice).
+            return {
+                "models": {
                     model.id: model_manager.to_response(model, include_groups=include_groups)
                     for model in models
                 },
-                total=len(models)
-            )
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+            }
 
         except Exception as e:
             logger.error("Failed to list LLMs", context={
@@ -661,200 +434,9 @@ def create_llm_models_router(
         # Eager load admin attributes for exception handlers
         admin_id = admin.id
 
-        # Feature + quota gates
-        TenantService.check_feature_access(db, tenant_id, 'models')
-        TenantService.check_quota(db, tenant_id, TenantResourceTypes.LLM_MODELS)
-
         try:
-            # Check for duplicate names within tenant
-            existing = db.query(LLModel).filter(
-                LLModel.tenant_id == tenant_id,
-                LLModel.name == model_data.name
-            ).first()
-
-            if existing:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"LLM with name '{model_data.name}' already exists"
-                )
-
-            # Create model with all fields
-            model_fields = model_data.model_dump(exclude={'group_ids'})
-
-            # Resolve `provider_id` from either the FK the admin UI
-            # sends or the legacy slug. Drop the legacy slug from
-            # the splat — the LLModel constructor doesn't accept it.
-            resolved_provider_id = _resolve_provider_id(
-                db,
-                tenant_id,
-                provider_id=model_fields.pop("provider_id", None),
-                provider=model_fields.pop("provider", None),
-            )
-            model_fields["provider_id"] = resolved_provider_id
-
-            _require_destination(
-                db,
-                provider_id=resolved_provider_id,
-                mode=model_fields.get("mode"),
-                model_name=model_fields.get("model_name"),
-                api_url=model_fields.get("api_url"),
-            )
-
-            # Mode-consistency gate before building the row.
-            # Same invariant as `update_llm`: a model going into a
-            # routing group must share the group's declared mode.
-            # Validating pre-construction means we don't run the
-            # encryption / DB insert work for a request that's
-            # going to 400 anyway.
-            from app.services.llm.router.llm_router_service import LLMRouterService
-            try:
-                LLMRouterService.assert_model_mode_matches_group(
-                    db=db,
-                    tenant_id=tenant_id,
-                    routing_group_id=model_fields.get("routing_group_id"),
-                    model_mode=model_fields.get("mode"),
-                )
-            except ValueError as e:
-                raise HTTPException(status_code=400, detail=str(e))
-
-            # A cloud row: no `api_key`, and its own credential if it is
-            # enabled. Before anything is encrypted or stored.
-            provider_key = _provider_key(db, resolved_provider_id)
-            from app.services.llm import provider_config as provider_config_rules
-
-            config_problem = provider_config_rules.problem(provider_key, model_fields.get('provider_config'))
-            if config_problem:
-                raise HTTPException(status_code=422, detail=config_problem)
-            _require_cloud_credential(
-                provider_key,
-                model_name=model_fields.get("model_name"),
-                api_url=model_fields.get("api_url"),
-                api_key=model_fields.get("api_key"),
-                config=model_fields.get("provider_config"),
-                model_metadata=model_fields.get("model_metadata"),
-                enabled=bool(model_fields.get("enabled", True)),
-                auth_type=model_fields.get("auth_type"),
-                mode=model_fields.get("mode"),
-            )
-
-            _run_save_checks(provider_key, {"supports_batch": model_fields.get("supports_batch")})
-            _require_forwardable(
-                db,
-                tenant_id,
-                provider=provider_key,
-                model_name=model_fields.get("model_name"),
-                mode=model_fields.get("mode"),
-                routing_group_id=model_fields.get("routing_group_id"),
-                fallback_models=model_fields.get("fallback_models"),
-                check_member=True,
-                check_chain=True,
-                provider_id=resolved_provider_id,
-                retire_date=model_fields.get("retire_date"),
-            )
-
-            # `llm-` prefix matches the seed + kserve-poller + catalog
-            # formats so operators and tooling can scan IDs without having
-            # to juggle multiple shapes. Chosen first: the row's secrets are
-            # sealed for it.
-            model_id = f"llm-{ULID()}"
-
-            # Encrypt api_key at rest
-            model_fields['api_key'] = _stored_api_key(
-                encryption_service, model_fields.get('api_key'), model_id, tenant_id
-            )
-
-            # `provider_config` at rest: validated for the row's provider,
-            # then JSON, encrypted. Refused where it cannot be encrypted.
-            model_fields['provider_config'] = _stored_provider_config(
-                db,
-                encryption_service,
-                provider_id=resolved_provider_id,
-                config=model_fields.get('provider_config'),
-                model_id=model_id,
-                tenant_id=tenant_id,
-            )
-
-            model = LLModel(
-                id=model_id,
-                tenant_id=tenant_id,
-                **model_fields,
-                created_at=datetime.now(timezone.utc),
-                updated_at=datetime.now(timezone.utc)
-            )
-
-            db.add(model)
-            db.flush()
-
-            # Bind the model to its groups. No group named (absent, null or
-            # []) is the tenant's Default group, as the request model
-            # documents; explicit ids are taken as given ('default' is the
-            # sentinel for the Default group).
-            effective_group_ids = LLMAccessService.resolve_group_ids(
-                db, model_data.group_ids or [DEFAULT_GROUP_SENTINEL], tenant_id
-            )
-
-            LLMAccessService.assign_model_to_groups(
-                db=db,
-                model_id=model.id,
-                group_ids=effective_group_ids,
-                tenant_id=tenant_id
-            )
-
-            logger.info("LLM created", context={
-                "model_id": model.id,
-                "tenant_id": tenant_id,
-                "admin_id": admin_id,
-                "model_name": model.name,
-                "provider_id": model.provider_id,
-                "provider": model.provider.key if model.provider else None,
-                "group_ids": effective_group_ids,
-                "auto_default": not model_data.group_ids
-            })
-
-            # Audit success
-            audit.log(
-                action="llm_create",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.LLM_MODELS.value,
-                resource_id=model.id,
-                details={
-                    "model_name": model.name,
-                    # Slug from the provider relationship.
-                    "provider": model.provider.key if model.provider else None,
-                    "model_name_value": model.model_name,
-                    "group_ids": effective_group_ids
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            # Invalidate proxy cache — pub/sub + synchronous local drop.
-            # Synchronous step matters when the UI immediately launches
-            # a Test Connection against a newly-created model.
-            block_on(invalidate_proxy_cache(request, "model", tenant_id, model.id, "create"))
-            try:
-                block_on(_sync_invalidate_proxy_model_cache(model.id, tenant_id))
-            except Exception as inv_err:  # noqa: BLE001 — best-effort
-                logger.warning(
-                    "Synchronous proxy cache invalidation failed (pub/sub still issued)",
-                    context={
-                        "model_id": model.id,
-                        "tenant_id": tenant_id,
-                        "error": str(inv_err),
-                    },
-                )
-
-            # Return with groups
-            return LLModelDetailResponse(
-                model=model_manager.to_response(model, include_groups=True)
-            )
-
+            model = llm_models.create(request, db, admin, admin_type, tenant_id, model_data, audit, logger,
+                                      encryption_service)
         except HTTPException:
             raise
 
@@ -869,6 +451,12 @@ def create_llm_models_router(
                 status_code=500,
                 detail="Failed to create LLM"
             )
+        # Committed before the canonical proxy drops its entry (a failed
+        # commit is the request's failure, never a success audit record).
+        db.commit()
+        db.refresh(model)
+        llm_models.drop_proxy_model_cache(model.id, tenant_id, logger)
+        return LLModelDetailResponse(model=model_manager.to_response(model, include_groups=True))
 
     # =========================================================================
     # Update Model Endpoint
@@ -906,353 +494,11 @@ def create_llm_models_router(
         admin_id = admin.id
 
         try:
-            model = db.query(LLModel).filter(
-                LLModel.id == model_id,
-                LLModel.tenant_id == tenant_id
-            ).first()
-
+            model = llm_models.find(db, tenant_id, model_id)
             if not model:
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"LLM {model_id} not found"
-                )
-
-            # The model quota counts enabled rows: switching a row on is
-            # one more of them, and is asked as a creation is.
-            if model_data.enabled is True and not model.enabled:
-                TenantService.check_quota(db, tenant_id, TenantResourceTypes.LLM_MODELS)
-
-            # Check for duplicate names if name is being changed
-            if model_data.name and model_data.name != model.name:
-                existing = db.query(LLModel).filter(
-                    LLModel.tenant_id == tenant_id,
-                    LLModel.name == model_data.name,
-                    LLModel.id != model_id
-                ).first()
-
-                if existing:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"LLM with name '{model_data.name}' already exists"
-                    )
-
-            # Track changes for audit
-            changes = {}
-
-            # Update all fields
-            # Use exclude_unset to allow empty strings and None values
-            # Exclude group_ids as it's handled separately
-            update_data = model_data.model_dump(exclude_unset=True, exclude={'group_ids'})
-
-            # `provider` is a relationship to LlmProvider,
-            # not a string column. The admin UI still serialises the
-            # slug (and may eventually emit `provider_id` from the new
-            # dropdown). Translate either into a `provider_id` and drop
-            # the legacy keys before the generic setattr loop — passing
-            # a string into `setattr(model, "provider", "openai")` would
-            # try to assign it as the relationship object and crash.
-            incoming_provider_id = update_data.pop("provider_id", None)
-            incoming_provider_slug = update_data.pop("provider", None)
-            if incoming_provider_id is not None or incoming_provider_slug is not None:
-                resolved_provider_id = _resolve_provider_id(
-                    db,
-                    tenant_id=tenant_id,
-                    provider_id=incoming_provider_id,
-                    provider=incoming_provider_slug,
-                )
-            else:
-                resolved_provider_id = model.provider_id
-
-            # The row as it will be: it has a destination, or it is not
-            # saved. Checked before anything is set on the row.
-            _require_destination(
-                db,
-                provider_id=resolved_provider_id,
-                mode=update_data["mode"] if "mode" in update_data else model.mode,
-                model_name=(
-                    update_data["model_name"] if "model_name" in update_data else model.model_name
-                ),
-                api_url=update_data["api_url"] if "api_url" in update_data else model.api_url,
-            )
-
-            # `provider_config` is a patch of what is stored: a key present replaces, a key sent as null
-            # removes, a key absent is kept; null itself clears the value.
-            # What is validated is the result, for the provider the row
-            # will have. Decided before anything is set on the row.
-            from app.services.llm import provider_config as provider_config_rules
-
-            # The config the row will have, in clear, for the cloud rule
-            # below: what is stored unless this update changes it.
-            final_config = None
-            config_known = True
-            if "provider_config" not in update_data or update_data["provider_config"] is not None:
-                final_config = provider_config_rules.read(
-                    model.provider_config, encryption_service,
-                    provider_config_rules.model_row(model.id, model.tenant_id),
-                )
-                config_known = final_config is not None or not model.provider_config
-
-            if update_data.get("provider_config") is not None:
-                if model.provider_config and encryption_service is None:
-                    # Refused below: nothing can be stored without it.
-                    stored_config = None
-                else:
-                    stored_config = provider_config_rules.read(
-                    model.provider_config, encryption_service,
-                    provider_config_rules.model_row(model.id, model.tenant_id),
-                )
-                    if model.provider_config and stored_config is None:
-                        raise HTTPException(
-                            status_code=409,
-                            detail=(
-                                "provider_config: the stored value cannot be read with this control plane's "
-                                "encryption key, so it cannot be changed key by key. Send "
-                                "provider_config: null to clear it, then the whole value."
-                            ),
-                        )
-                merged_config = provider_config_rules.merge(stored_config, update_data["provider_config"])
-                final_config, config_known = merged_config, True
-                if merged_config == (stored_config or {}) and model.provider_id == resolved_provider_id:
-                    # Nothing changes: the stored bytes stay as they are.
-                    del update_data["provider_config"]
-                else:
-                    update_data["provider_config"] = _stored_provider_config(
-                        db, encryption_service, provider_id=resolved_provider_id, config=merged_config,
-                        model_id=model.id, tenant_id=model.tenant_id,
-                    )
-            elif resolved_provider_id != model.provider_id and model.provider_config:
-                # The row moves to another provider with the config it has.
-                problem = provider_config_rules.problem(
-                    _provider_key(db, resolved_provider_id),
-                    provider_config_rules.read(
-                    model.provider_config, encryption_service,
-                    provider_config_rules.model_row(model.id, model.tenant_id),
-                ),
-                )
-                if problem and "provider_config" not in update_data:
-                    raise HTTPException(status_code=422, detail=problem)
-
-            # A cloud row as it will be: no `api_key`, and its own
-            # credential if it is enabled. Asked when the update touches
-            # what the answer depends on, so that a row from before the
-            # rule can still be described, grouped or switched off; and
-            # not asked of a stored config this process cannot read.
-            final = lambda field: update_data[field] if field in update_data else getattr(model, field)  # noqa: E731
-            if "allowed_fails" in update_data or "cooldown_time" in update_data:
-                from app.api.v1.models.admin.llm_model import circuit_breaker_pair_problem
-
-                pair_problem = circuit_breaker_pair_problem(final("allowed_fails"), final("cooldown_time"))
-                if pair_problem:
-                    raise HTTPException(status_code=422, detail=pair_problem)
-            final_provider = _provider_key(db, resolved_provider_id)
-            moves = resolved_provider_id != model.provider_id
-            touched = moves or any(
-                field in update_data
-                for field in (
-                    "provider_config", "enabled", "model_name", "api_url", "model_metadata", "auth_type", "mode",
-                )
-            )
-            _require_cloud_credential(
-                final_provider,
-                model_name=final("model_name"),
-                api_url=final("api_url"),
-                api_key=final("api_key") if (moves or "api_key" in update_data) else None,
-                config=final_config,
-                model_metadata=final("model_metadata"),
-                enabled=bool(final("enabled")) and touched and config_known,
-                auth_type=final("auth_type"),
-                mode=final("mode"),
-                check_auth_type=moves or "auth_type" in update_data or "mode" in update_data,
-                check_metadata="model_metadata" in update_data,
-            )
-
-            if moves or "supports_batch" in update_data:
-                _run_save_checks(final_provider, {"supports_batch": final("supports_batch")})
-
-            stored_api_key = _stored_api_key(encryption_service, update_data.get("api_key"), model.id, model.tenant_id)
-
-            # Where the row will be forwarded to: asked when the update
-            # changes what the row is or where it is put.
-            what_changes = moves or "model_name" in update_data or "mode" in update_data
-            _require_forwardable(
-                db,
-                tenant_id,
-                provider=final_provider,
-                model_name=final("model_name"),
-                mode=final("mode"),
-                routing_group_id=final("routing_group_id"),
-                fallback_models=final("fallback_models"),
-                check_member=what_changes or "routing_group_id" in update_data or "retire_date" in update_data,
-                check_chain="mode" in update_data or "fallback_models" in update_data,
-                provider_id=resolved_provider_id,
-                retire_date=final("retire_date"),
-            )
-
-            if resolved_provider_id != model.provider_id:
-                changes["provider_id"] = {
-                    "old": model.provider_id,
-                    "new": resolved_provider_id,
-                }
-                model.provider_id = resolved_provider_id
-
-            # Mode-consistency gate for routing-group membership.
-            # Only fires when the patch actually touches `mode` or
-            # `routing_group_id` — otherwise an unrelated PATCH on
-            # a legacy row (whose persisted pair pre-dates this
-            # column and may already mismatch) would be blocked
-            # forever. The validator's job is to prevent NEW
-            # mismatches, not retro-validate pre-existing rows.
-            #
-            # When the patch DOES touch one of these fields, we
-            # compute the post-update pair from incoming ∪
-            # existing values — both fields can change in the
-            # same PATCH and we need the final combination.
-            #
-            # Detach (routing_group_id None / empty) is always
-            # accepted: the helper short-circuits on falsy
-            # routing_group_id, which is also the operator's
-            # escape hatch out of a legacy mismatch.
-            touches_mode_or_group = (
-                "mode" in update_data or "routing_group_id" in update_data
-            )
-            if touches_mode_or_group:
-                from app.services.llm.router.llm_router_service import LLMRouterService
-                post_update_routing_group_id = (
-                    update_data["routing_group_id"]
-                    if "routing_group_id" in update_data
-                    else model.routing_group_id
-                )
-                # Treat "" as None so the frontend can submit an
-                # empty-string detach without hitting the
-                # validator's "not found" branch.
-                if post_update_routing_group_id == "":
-                    post_update_routing_group_id = None
-                post_update_mode = (
-                    update_data["mode"] if "mode" in update_data else model.mode
-                )
-                try:
-                    LLMRouterService.assert_model_mode_matches_group(
-                        db=db,
-                        tenant_id=tenant_id,
-                        routing_group_id=post_update_routing_group_id,
-                        model_mode=post_update_mode,
-                    )
-                except ValueError as e:
-                    raise HTTPException(status_code=400, detail=str(e))
-
-            for field, value in update_data.items():
-                if hasattr(model, field):
-                    # Encrypt api_key at rest (encrypted, or refused, before
-                    # anything was set on the row: `stored_api_key`).
-                    if field == 'api_key':
-                        value = stored_api_key
-
-                    # `provider_config` was merged, validated and
-                    # encrypted above.
-
-                    old_value = getattr(model, field)
-                    # Allow empty strings - they're valid values
-                    if old_value != value:
-                        # A credential is never in the audit record, in
-                        # clear or as stored: that it changed is.
-                        secret = field in _SECRET_FIELDS
-                        changes[field] = {"old": "[REDACTED]" if secret else old_value,
-                                          "new": "[REDACTED]" if secret else value}
-                        setattr(model, field, value)
-
-            model.updated_at = datetime.now(timezone.utc)
-
-            # Handle group assignments only if explicitly included in request
-            # Using model_fields_set ensures we don't accidentally clear groups
-            # when the frontend sends an update without group_ids
-            if 'group_ids' in model_data.model_fields_set:
-                LLMAccessService.assign_model_to_groups(
-                    db=db,
-                    model_id=model.id,
-                    group_ids=model_data.group_ids if model_data.group_ids is not None else [],
-                    tenant_id=tenant_id
-                )
-                changes['group_ids'] = {"new": model_data.group_ids}
-
-            db.flush()
-
-            logger.info("LLM updated", context={
-                "model_id": model_id,
-                "tenant_id": tenant_id,
-                "admin_id": admin_id,
-                "changes": list(changes.keys())
-            })
-
-            # Audit success
-            audit.log(
-                action="llm_update",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.LLM_MODELS.value,
-                resource_id=model_id,
-                details={
-                    "model_name": model.name,
-                    "changes": changes
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            # COMMIT before invalidating the proxy cache.
-            #
-            # `db.flush()` above only stages the row inside this
-            # transaction — the new api_key isn't visible to a
-            # different DB session yet. If we invalidate the proxy
-            # cache here, then *between* the invalidation and our
-            # commit, a parallel request hitting the proxy could
-            # re-cache the model from a still-stale view of the row.
-            # The follow-up "Test Connection" then reads that stale
-            # cache and fails with "missing api_key".
-            #
-            # The fix is to commit FIRST so any subsequent DB read —
-            # by the proxy after the cache flush — sees the new row.
-            # This is a known race that hit the multimodal probe
-            # path (TTS / image / STT) where the cache hadn't yet
-            # converged with the just-saved api_key.
-            db.commit()
-            db.refresh(model)
-
-            # Invalidate proxy cache.
-            #
-            # Two-step strategy:
-            #   1. Redis pub/sub — fans out to every proxy pod in
-            #      multi-pod deployments. Fire-and-forget.
-            #   2. Synchronous HTTP invalidate on the canonical proxy —
-            #      guarantees THIS pod has dropped the stale model
-            #      entry before we return 200 to the UI. Without
-            #      this, the UI's immediate follow-up call (e.g.
-            #      "Test Connection") races past pub/sub propagation
-            #      and the proxy serves the pre-update cache entry —
-            #      a missing api_key on a just-saved model is the
-            #      most common symptom.
-            block_on(invalidate_proxy_cache(request, "model", tenant_id, model_id, "update"))
-            try:
-                block_on(_sync_invalidate_proxy_model_cache(model_id, tenant_id))
-            except Exception as inv_err:  # noqa: BLE001 — best-effort
-                logger.warning(
-                    "Synchronous proxy cache invalidation failed (pub/sub still issued)",
-                    context={
-                        "model_id": model_id,
-                        "tenant_id": tenant_id,
-                        "error": str(inv_err),
-                    },
-                )
-
-            # Return with groups
-            return LLModelDetailResponse(
-                model=model_manager.to_response(model, include_groups=True)
-            )
-
+                raise HTTPException(status_code=404, detail=f"LLM {model_id} not found")
+            model = llm_models.update(request, db, admin, admin_type, tenant_id, model, model_data, audit, logger,
+                                      encryption_service)
         except HTTPException:
             raise
 
@@ -1267,6 +513,12 @@ def create_llm_models_router(
                 status_code=500,
                 detail="Failed to update LLM"
             )
+        # Committed before the canonical proxy drops its entry, so its next
+        # read (a "Test Connection" right after the save) sees the new row.
+        db.commit()
+        db.refresh(model)
+        llm_models.drop_proxy_model_cache(model_id, tenant_id, logger)
+        return LLModelDetailResponse(model=model_manager.to_response(model, include_groups=True))
 
     # =========================================================================
     # Delete Model Endpoint
@@ -1297,123 +549,10 @@ def create_llm_models_router(
         admin_id = admin.id
 
         try:
-            model = db.query(LLModel).filter(
-                LLModel.id == model_id,
-                LLModel.tenant_id == tenant_id
-            ).first()
-
+            model = llm_models.find(db, tenant_id, model_id)
             if not model:
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"LLM server {model_id} not found"
-                )
-
-            server_name = model.name
-            # Slug from the provider relationship.
-            server_provider = model.provider.key if model.provider else None
-
-            # ── Guard: virtual routing models are managed by the router ──
-            if model.is_routing:
-                msg = (
-                    f"Model \"{server_name}\" is a virtual routing-group model. "
-                    f"Delete the routing group instead."
-                )
-                logger.warning("Cannot delete virtual routing-group model", context={
-                    "model_id": model_id, "model_name": server_name,
-                    "tenant_id": tenant_id, "reason": msg
-                })
-                raise HTTPException(status_code=409, detail=msg)
-
-            # ── Guard: model still assigned to resource groups ──
-            # Get the groups this model is assigned to
-            assigned_groups = db.query(
-                resource_group_llm_models.c.resource_group_id
-            ).filter(
-                resource_group_llm_models.c.llm_model_id == model_id
-            ).all()
-
-            assigned_group_ids = [row[0] for row in assigned_groups]
-
-            if assigned_group_ids:
-                # Resolve the Default group to distinguish it from real groups
-                try:
-                    real_default_id = LLMAccessService.resolve_default_group_id(db, tenant_id)
-                except ValueError:
-                    real_default_id = None
-
-                # Non-Default groups assigned to this model
-                non_default_groups = [
-                    gid for gid in assigned_group_ids
-                    if gid != real_default_id
-                ]
-
-                if non_default_groups:
-                    # Model is in non-Default groups → block deletion
-                    msg = (
-                        f"Cannot delete model \"{server_name}\": still assigned to "
-                        f"{len(non_default_groups)} resource group(s) besides Default. "
-                        f"Remove the model from all non-Default resource groups first."
-                    )
-                    logger.warning("Cannot delete model - non-default resource groups assigned", context={
-                        "model_id": model_id, "model_name": server_name,
-                        "tenant_id": tenant_id,
-                        "non_default_group_count": len(non_default_groups),
-                        "reason": msg
-                    })
-                    raise HTTPException(status_code=409, detail=msg)
-
-                # Only Default group → auto-disassociate before deletion
-                db.query(resource_group_llm_models).filter(
-                    resource_group_llm_models.c.llm_model_id == model_id
-                ).delete(synchronize_session=False)
-
-            # ── Guard: model still belongs to a routing group ──
-            if model.routing_group_id:
-                msg = (
-                    f"Cannot delete model \"{server_name}\": still assigned to "
-                    f"routing group \"{model.routing_group_id}\". Remove the model "
-                    f"from the routing group first."
-                )
-                logger.warning("Cannot delete model - routing group assigned", context={
-                    "model_id": model_id, "model_name": server_name,
-                    "tenant_id": tenant_id,
-                    "routing_group_id": model.routing_group_id,
-                    "reason": msg
-                })
-                raise HTTPException(status_code=409, detail=msg)
-
-            db.delete(model)
-            db.flush()
-
-            logger.info("LLM deleted", context={
-                "model_id": model_id,
-                "tenant_id": tenant_id,
-                "admin_id": admin_id,
-                "model_name": server_name
-            })
-
-            # Audit deletion
-            audit.log(
-                action="llm_delete",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.LLM_MODELS.value,
-                resource_id=model_id,
-                details={
-                    "model_name": server_name,
-                    "provider": server_provider
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            # Invalidate proxy cache
-            block_on(invalidate_proxy_cache(request, "model", tenant_id, model_id, "delete"))
+                raise HTTPException(status_code=404, detail=f"LLM server {model_id} not found")
+            llm_models.delete(request, db, admin, admin_type, tenant_id, model, audit, logger)
 
         except HTTPException:
             raise
@@ -1613,17 +752,7 @@ def create_llm_models_router(
         # immediate follow-up (test connection, health check) sees
         # the new row instead of a cache miss or stale entry.
         block_on(invalidate_proxy_cache(request, "model", tenant_id, new_model.id, "create"))
-        try:
-            block_on(_sync_invalidate_proxy_model_cache(new_model.id, tenant_id))
-        except Exception as inv_err:  # noqa: BLE001 — best-effort
-            logger.warning(
-                "Synchronous proxy cache invalidation failed (pub/sub still issued)",
-                context={
-                    "model_id": new_model.id,
-                    "tenant_id": tenant_id,
-                    "error": str(inv_err),
-                },
-            )
+        llm_models.drop_proxy_model_cache(new_model.id, tenant_id, logger)
 
         logger.info("LLM model copied", context={
             "source_model_id": source.id,

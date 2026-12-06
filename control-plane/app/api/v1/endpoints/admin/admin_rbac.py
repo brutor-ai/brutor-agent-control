@@ -10,12 +10,12 @@ from uuid import uuid4
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any, List, Literal
 from fastapi import APIRouter, HTTPException, Depends, Request, status, Query
-from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import Field
-from app.core.model_base import BrutorModel
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import desc, func, or_ as sa_or
 
+from app.core.operation_permissions import credential
+from app.core.audit_attribution import ATTRIBUTION_STATEMENT as AUDIT_ATTRIBUTION, Channel
 from app.core.sync_bridge import block_on
 from app.constants.admin import AdminType
 from app.constants.tenant import TenantResourceTypes
@@ -44,9 +44,11 @@ from app.database.models.admin import (
     TenantAdminSession,
     TenantRole,
     TenantRolePermission,
+    session_kind_fields,
 )
 from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
-from app.core.admin_user import browser_session, lockout
+from app.core.admin_user import browser_session, cli_sessions, lockout
+from app.core.admin_user.session_kinds import ClientKind
 from app.core.admin_user.services.session_revocation import deactivate_admin_sessions
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.core.admin_user.dependencies import (
@@ -56,17 +58,20 @@ from app.core.admin_user.dependencies import (
     resolve_tenant_id, tenant_scope,
 )
 from app.api.v1.models.admin.admin_rbac import (
-    LoginResponse, SystemAdminLoginRequest, AdminResponse, CurrentAdminResponse,
+    SignInResponse, AdminAuditLogPage, SystemAdminLoginRequest, AdminResponse, CurrentAdminResponse,
     TenantAdminLoginRequest, CreateTenantAdminRequest, LogoutResponse,
     RoleListResponse, RoleResponse, CreateRoleRequest, UpdateRoleRequest,
     AssignRoleRequest, PermissionsListResponse, PermissionInfo, UpdateTenantAdminRequest,
     TenantAdminSessionListResponse,
 )
 from app.api.v1.models.admin.audit_log_query import (
+    AuditLogFacets,
     AuditLogFacetsRequest,
     AuditLogSearchRequest,
     AuditLogSuggestRequest,
+    ClientLabel,
 )
+from app.api.v1.pagination import offset_pagination
 from app.api.v1.models.admin.in_use import IN_USE_RESPONSE, in_use
 from app.core.logging_system import BrutorLogger
 from app.middleware import rate_limit
@@ -118,16 +123,6 @@ def refuse_role_beyond_the_caller(admin, role) -> None:
     refuse_grant_beyond_the_caller(admin, role.get_permissions())
 
 
-class TenantAuditLogPage(BrutorModel):
-    """One page of the tenant admin audit log, newest first."""
-
-    logs: List[Dict[str, Any]]
-    total: int = Field(description="Every entry the filters match, not only this page's.")
-    limit: int
-    offset: int
-    filters_applied: Dict[str, Any]
-
-
 def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
     """Create the authentication router"""
     router = APIRouter(prefix="/admin/users", tags=["Admin Authentication"])
@@ -142,6 +137,8 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
     @router.post(
         "/tenant/login",
         summary="Tenant Admin Login",
+        response_model=SignInResponse,
+        response_model_exclude_unset=True,
         responses={**lockout.RESPONSES},
         description="""
         Login endpoint for tenant administrators. The user name is matched
@@ -171,7 +168,15 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         `session_expires_at`, and a second step's `temp_token` is a cookie
         too. Any other caller gets `access_token` (or `temp_token`) in the
         body and no cookie.
-        """
+
+        `client_kind: cli` asks for a CLI session instead (what `brutor login
+        --password-stdin` sends): `access_token` is an opaque `bcs_` token,
+        with `session_kind: cli`, `scope`, `session_expires_at` and
+        `idle_timeout_seconds`; `scope` and `read_only` narrow it within the
+        person's permissions. A second factor owed completes it the same
+        way. A browser is refused it (`400 cli_session_not_for_browser`).
+        """,
+        openapi_extra=credential("the administrator's user name and password"),
     )
     # sync `def` — runs in the threadpool. Same rationale as
     # system_admin_login: blocking bcrypt + sync SQLAlchemy must not run on the
@@ -187,6 +192,11 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
 
         ip_address = client_ip(request)
         user_agent = request.headers.get('user-agent')
+        # `client_kind: cli` asks for a CLI session, which a browser never
+        # gets; every row of this sign-in is then the `cli` channel.
+        cli = cli_sessions.CliSignIn.of_request(login_request)
+        if cli is not None:
+            cli_sessions.begin_sign_in(request)
 
         # Before anything is looked up: the address's rate limit, then this
         # address's backoff for this account name and the account's proof of
@@ -206,7 +216,8 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             tenant_id=login_request.tenant_id,
             db=db,
             ip_address=ip_address,
-            user_agent=user_agent
+            user_agent=user_agent,
+            cli=cli,
         )
 
         if not result:
@@ -225,7 +236,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                     "tenant_id": login_request.tenant_id
                 },
                 ip_address=ip_address,
-                user_agent=user_agent,
                 request_method=request.method,
                 request_path=str(request.url.path),
                 db=db
@@ -254,7 +264,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                     "tenant_id": result.get('tenant_id'),
                 },
                 ip_address=ip_address,
-                user_agent=user_agent,
                 request_method=request.method,
                 request_path=str(request.url.path),
                 db=db
@@ -279,7 +288,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                     "tenant_id": result.get('tenant_id'),
                 },
                 ip_address=ip_address,
-                user_agent=user_agent,
                 request_method=request.method,
                 request_path=str(request.url.path),
                 db=db
@@ -306,10 +314,11 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             details={
                 "username": login_request.username,
                 "tenant_id": login_request.tenant_id,
-                "roles": result['admin'].get('roles', [])
+                "roles": result['admin'].get('roles', []),
+                "session_kind": result.get('session_kind'),
+                "scope": result.get('scope'),
             },
             ip_address=ip_address,
-            user_agent=user_agent,
             request_method=request.method,
             request_path=str(request.url.path),
             db=db
@@ -324,10 +333,8 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             "tenant_id": login_request.tenant_id
         })
 
-        # Return the raw dict so all fields (tenant_id, tenant_display_name,
-        # is_trial, trial_ends_at, suspended, suspension_reason) reach the
-        # client. Constructing LoginResponse(**result) was silently dropping
-        # the extra fields under Pydantic V2's default `extra='ignore'`.
+        # The handler's dict as it is: `SignInResponse` declares every member
+        # of every step (tests/test_sign_in_answers.py holds it to that).
         return browser_session.deliver(request, result)
 
     @router.post(
@@ -418,7 +425,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                     "created_admin_id": created_admin_id
                 },
                 ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
                 request_method=request.method,
                 request_path=str(request.url.path),
                 db=db
@@ -545,6 +551,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
     @router.get(
         "/tenant/sessions",
         response_model=TenantAdminSessionListResponse,
+        openapi_extra=offset_pagination(items="sessions", limit_max=1000),
         summary="List Tenant Admin Sessions",
         description=(
             "List JWT sessions for the caller's tenant admins. Tenant "
@@ -608,8 +615,8 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         # bearer token the same way create_admin_jwt does and look it up in
         # the same scope, so it is named whichever page it falls on.
         import hashlib as _hashlib
-        current_session_id: Optional[str] = None
-        bearer = browser_session.presented_token(request)
+        current_session_id: Optional[str] = getattr(request.state, "admin_session_id", None)
+        bearer = None if current_session_id else browser_session.presented_token(request)
         if bearer:
             caller_hash = _hashlib.sha256(bearer.encode()).hexdigest()
             own = q.filter(TenantAdminSession.token_hash == caller_hash).first()
@@ -633,6 +640,9 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 "is_expired": s.is_expired(),
                 "deactivation_reason": s.deactivation_reason,
                 "is_current": s.id == current_session_id,
+                # Its kind (`console`, `cli`), scope, client and host, and a
+                # CLI session's idle deadline.
+                **session_kind_fields(s),
             }
 
         return TenantAdminSessionListResponse(
@@ -699,7 +709,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 "revoked_by_admin_type": admin_type,
             },
             ip_address=client_ip(request),
-            user_agent=request.headers.get("user-agent"),
             request_method=request.method,
             request_path=str(request.url.path),
             db=db,
@@ -908,7 +917,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                     "updated_fields": updated_fields
                 },
                 ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
                 request_method=request.method,
                 request_path=str(request.url.path),
                 db=db
@@ -1032,7 +1040,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                     "deletion_type": deletion_type
                 },
                 ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
                 request_method=request.method,
                 request_path=str(request.url.path),
                 db=db
@@ -1129,7 +1136,10 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
 
     @router.get(
         "/audit-logs",
-        response_model=TenantAuditLogPage,
+        response_model=AdminAuditLogPage,
+        # A tenant's trail grows without a bound but the console reads the
+        # newest rows; 1000 is the bound the list always had.
+        openapi_extra=offset_pagination(items="logs", limit_max=1000),
         summary="Get Admin user Audit Logs",
         description="""
             Retrieve audit logs for the current tenant's admin actions.
@@ -1141,24 +1151,51 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             - System admins can view logs for all tenants
 
             **Query Parameters**:
-            - `limit`: Entries per page (default: 100, 1 to 1000)
-            - `offset`: Entries to skip (default: 0)
+            - `limit`: Maximum number of logs to return (default: 100, max: 1000)
+            - `offset`: How many matching logs to skip (newest first)
             - `user_filter`: Filter by admin_id
             - `action_filter`: Filter by action type (partial match)
             - `success_only`: Filter by success status (true/false)
+            - the filters of the search, the facets and the download, with
+              the same meaning: `admin_ids`, `actions`, `resource_types`,
+              `ip_addresses`, `request_methods`, `channels`, `clients` (each
+              may be repeated, each value matched exactly; OR within one,
+              AND across them), `success`, `hours_ago`, `start_time`,
+              `end_time`, `q`
 
-            **Returns**: One page of the tenant admin audit logs from the
-            `tenant_admin_audit_logs` table, newest first, with the `total`
-            of every entry the filters match
+            **Attribution**: `channel` is verified (decided by the server
+            from the credential); `client` is self-reported (the caller's
+            `X-Brutor-Client` label).
+
+            **Returns**: a page of the tenant admin audit logs from the
+            `tenant_admin_audit_logs` table (`logs`, with `total` over all
+            pages, `limit` and `offset`)
             **NOT**: MCP proxy transport logs
             """
     )
     def get_tenant_audit_logs(
-            limit: int = Query(100, ge=1, le=1000, description="Entries per page"),
-            offset: int = Query(0, ge=0, description="Entries to skip"),
+            limit: int = Query(100, ge=1, le=1000, description="Maximum number of logs to return"),
+            offset: int = Query(0, ge=0, description="How many matching logs to skip"),
             user_filter: Optional[str] = Query(None, description="Filter by admin ID"),
             action_filter: Optional[str] = Query(None, description="Filter by action type"),
             success_only: Optional[bool] = Query(None, description="Filter by success status"),
+            admin_ids: Optional[List[str]] = Query(None, description="Administrators (repeat the parameter)"),
+            actions: Optional[List[str]] = Query(None, description="Actions, exact (repeat the parameter)"),
+            resource_types: Optional[List[str]] = Query(None, description="Resource types (repeat the parameter)"),
+            ip_addresses: Optional[List[str]] = Query(None, description="IP addresses (repeat the parameter)"),
+            request_methods: Optional[List[str]] = Query(None, description="HTTP methods (repeat the parameter)"),
+            channels: Optional[List[Channel]] = Query(
+                None, description="Channels (repeat the parameter); verified, decided by the server"
+            ),
+            clients: Optional[List[ClientLabel]] = Query(
+                None, description="Client labels, exact (repeat the parameter); self-reported"
+            ),
+            success: Optional[bool] = Query(None, description="Outcome"),
+            hours_ago: Optional[float] = Query(None, gt=0, description="Only rows of the last N hours",
+                                               allow_inf_nan=False),
+            start_time: Optional[datetime] = Query(None, description="Only rows at or after (ISO 8601)"),
+            end_time: Optional[datetime] = Query(None, description="Only rows at or before (ISO 8601)"),
+            q: Optional[str] = Query(None, description="Free text: action, resource, IP address, path, client"),
             db: Session = Depends(get_db),
             current_admin: tuple = Depends(get_current_admin),
             _: Any = Depends(require_permission(Permission.ADMIN_AUDIT_READ))
@@ -1202,15 +1239,23 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 query = query.filter(TenantAdminAuditLog.success == success_only)
                 logger.debug(f"Filtering by success: {success_only}")
 
-            # Every matching entry is counted; one page is read, newest
-            # first, then id, so pages neither repeat nor skip an entry.
+            # The filters of the search, the facets and the download.
+            shared = {
+                "admin_ids": admin_ids, "actions": actions, "resource_types": resource_types,
+                "ip_addresses": ip_addresses, "request_methods": request_methods,
+                "channels": [c.value for c in channels] if channels else None, "clients": clients,
+                "success": success, "hours_ago": hours_ago, "start_time": start_time,
+                "end_time": end_time, "q": q,
+            }
+            query = _apply_audit_filters(query, TenantAdminAuditLog, shared)
+
+            # Newest first; the id ends the order so rows with the same
+            # timestamp never overlap or skip between pages.
             total = query.count()
-            logs = (
-                query.order_by(desc(TenantAdminAuditLog.timestamp), TenantAdminAuditLog.id)
-                .offset(offset)
-                .limit(limit)
-                .all()
-            )
+            query = query.order_by(desc(TenantAdminAuditLog.timestamp), desc(TenantAdminAuditLog.id))
+            logs = query.offset(offset).limit(limit).all()
+
+            # Convert to dict format
             logs_data = [log.to_dict() for log in logs]
 
             return {
@@ -1221,7 +1266,9 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 "filters_applied": {
                     "user_filter": user_filter,
                     "action_filter": action_filter,
-                    "success_only": success_only
+                    "success_only": success_only,
+                    **{k: (v.isoformat() if isinstance(v, datetime) else v)
+                       for k, v in shared.items() if v is not None},
                 }
             }
 
@@ -1245,9 +1292,9 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
     # intermediate subquery — fast enough, simpler to read.
     #
     # Facetable columns: admin_id, action, resource_type, success,
-    # ip_address. The free-text `q` searches across action +
-    # resource_type + resource_id + ip_address + request_path
-    # (matches the client-side filtering AuditLogViewer was doing).
+    # ip_address, request_method, channel, client. The free-text `q`
+    # searches across action + resource_type + resource_id + ip_address +
+    # request_path + client.
     # ----------------------------------------------------------------
 
     _AUDIT_FACETABLE = {
@@ -1257,6 +1304,10 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         "success":       "Status",
         "ip_address":    "IP address",
         "request_method": "HTTP method",
+        # Verified: decided by the server from the credential.
+        "channel":       "Channel",
+        # Self-reported: the client's own label (X-Brutor-Client).
+        "client":        "Client",
     }
 
     def _audit_scope_query(db_: Session, admin_, admin_type_, body: Dict[str, Any]):
@@ -1295,6 +1346,10 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             q = q.filter(trail.ip_address.in_(body["ip_addresses"]))
         if body.get("request_methods"):
             q = q.filter(trail.request_method.in_(body["request_methods"]))
+        if body.get("channels"):
+            q = q.filter(trail.channel.in_([getattr(c, "value", c) for c in body["channels"]]))
+        if body.get("clients"):
+            q = q.filter(trail.client.in_(body["clients"]))
         if body.get("success") is not None:
             q = q.filter(trail.success == body["success"])
         # The time range: `hours_ago` (a preset) or `start_time`/`end_time`.
@@ -1318,6 +1373,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                     trail.resource_id.ilike(like),
                     trail.ip_address.ilike(like),
                     trail.request_path.ilike(like),
+                    trail.client.ilike(like),
                 )
             )
         return q
@@ -1368,6 +1424,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
 
     @router.post(
         "/audit-logs/facets",
+        response_model=AuditLogFacets,
         summary="Top-N values + counts per facetable column for admin audit logs",
         description=(
             "Returns {field: [{value, count}, ...]} for every facetable "
@@ -1437,7 +1494,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         suggest_limit = request_body.suggest_limit
         if field not in _AUDIT_FACETABLE:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"field {field!r} is not facetable",
             )
         if not prefix:
@@ -1471,6 +1528,13 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
 
     @router.get(
         "/audit-logs/export",
+        response_class=Response,
+        responses={
+            200: {
+                "description": "The file: `text/csv` for `format=csv`, `application/x-ndjson` for `format=jsonl`.",
+                "content": {"text/csv": {}, "application/x-ndjson": {}},
+            }
+        },
         summary="Export admin audit logs (CSV or JSONL, streamed)",
         description="""
             Stream admin audit log entries as CSV or JSONL with a self-describing
@@ -1492,10 +1556,15 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
 
             **Filters**: the filters of the list (`POST /audit-logs/search`),
             as query parameters with the same meaning: `admin_ids`, `actions`,
-            `resource_types`, `ip_addresses`, `request_methods` (each may be
-            repeated, and each value is matched exactly), `success`,
-            `hours_ago`, `start_time`, `end_time`, `q`. The file holds the
-            rows the filtered list shows.
+            `resource_types`, `ip_addresses`, `request_methods`, `channels`,
+            `clients` (each may be repeated, and each value is matched
+            exactly), `success`, `hours_ago`, `start_time`, `end_time`, `q`.
+            The file holds the rows the filtered list shows.
+
+            **Attribution**: every row has `channel` (verified: decided by the
+            server from the credential) and `client` (self-reported: the
+            caller's `X-Brutor-Client` label). The metadata says which is
+            which (`attribution`).
 
             Synchronous cap: 50,000 rows. Each invocation is recorded in the
             admin audit trail (`action = "export_audit_logs"`).
@@ -1515,9 +1584,15 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             resource_types: Optional[List[str]] = Query(None, description="Resource types (repeat the parameter)"),
             ip_addresses: Optional[List[str]] = Query(None, description="IP addresses (repeat the parameter)"),
             request_methods: Optional[List[str]] = Query(None, description="HTTP methods (repeat the parameter)"),
+            channels: Optional[List[Channel]] = Query(
+                None, description="Channels (repeat the parameter); verified, decided by the server"
+            ),
+            clients: Optional[List[str]] = Query(
+                None, description="Client labels, exact (repeat the parameter); self-reported"
+            ),
             success: Optional[bool] = Query(None, description="Outcome"),
             hours_ago: Optional[float] = Query(None, gt=0, description="Only rows of the last N hours", allow_inf_nan=False),
-            q: Optional[str] = Query(None, description="Free text: action, resource, IP address, path"),
+            q: Optional[str] = Query(None, description="Free text: action, resource, IP address, path, client"),
             db: Session = Depends(get_db),
             current_admin: tuple = Depends(get_current_admin),
             audit_logger: UnifiedAdminAuditLogger = Depends(get_audit_logger),
@@ -1542,7 +1617,9 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         # same meaning.
         list_filters = {
             "admin_ids": admin_ids, "actions": actions, "resource_types": resource_types,
-            "ip_addresses": ip_addresses, "request_methods": request_methods, "success": success,
+            "ip_addresses": ip_addresses, "request_methods": request_methods,
+            "channels": [c.value for c in channels] if channels else None, "clients": clients,
+            "success": success,
             "hours_ago": hours_ago, "start_time": start_time, "end_time": end_time, "q": q,
         }
 
@@ -1587,6 +1664,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 exported_by=f"{admin_username} ({admin_id})",
                 filters=filters,
                 row_count=row_count,
+                extra={"attribution": AUDIT_ATTRIBUTION},
             )
 
             try:
@@ -1605,7 +1683,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                         "filters": meta["filters"],
                     },
                     ip_address=client_ip(request),
-                    user_agent=request.headers.get("user-agent"),
                     request_method=request.method,
                     request_path=str(request.url.path),
                 )
@@ -1676,7 +1753,14 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         # The credential the request was authenticated with: the bearer
         # header, or the console's session cookie.
         found = browser_session.presented(request)
-        success = auth_service.logout(found.token, db) if found else False
+        cli_session = getattr(request.state, "admin_session", None)
+        if getattr(request.state, "session_kind", None) == ClientKind.CLI.value and cli_session is not None:
+            # A CLI session is its row: signing out ends it.
+            cli_session.deactivate("user_logout")
+            db.flush()
+            success = True
+        else:
+            success = auth_service.logout(found.token, db) if found else False
 
         if success:
 
@@ -1690,7 +1774,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 resource_id=current_admin_id,
                 details={"admin_type": admin_type},
                 ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
                 request_method=request.method,
                 request_path=str(request.url.path),
                 db=db
@@ -1705,7 +1788,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         if found is not None and found.is_cookie:
             # A browser's sign-out also expires its cookies.
             response = JSONResponse(content=answer.model_dump())
-            browser_session.clear(response)
+            browser_session.clear(response, request)
             return response
         return answer
 
@@ -1925,7 +2008,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 "description": role.description
             },
             ip_address=client_ip(request),
-            user_agent=request.headers.get('user-agent'),
             request_method=request.method,
             request_path=str(request.url.path),
             db=db
@@ -2087,7 +2169,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 "old_values": old_values
             },
             ip_address=client_ip(request),
-            user_agent=request.headers.get('user-agent'),
             request_method=request.method,
             request_path=str(request.url.path),
             db=db
@@ -2191,7 +2272,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 "permissions_count": len(deleted_role_permissions)
             },
             ip_address=client_ip(request),
-            user_agent=request.headers.get('user-agent'),
             request_method=request.method,
             request_path=str(request.url.path),
             db=db
@@ -2287,7 +2367,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 "old_role_name": old_role_name
             },
             ip_address=client_ip(request),
-            user_agent=request.headers.get('user-agent'),
             request_method=request.method,
             request_path=str(request.url.path),
             db=db
@@ -2405,7 +2484,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 "photo_size": len(data),
             },
             ip_address=client_ip(request),
-            user_agent=request.headers.get('user-agent'),
             request_method=request.method,
             request_path=str(request.url.path),
             db=db
@@ -2441,7 +2519,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             resource_id=admin_id,
             details={"admin_id": admin_id},
             ip_address=client_ip(request),
-            user_agent=request.headers.get('user-agent'),
             request_method=request.method,
             request_path=str(request.url.path),
             db=db
@@ -2451,7 +2528,8 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
 
     @router.get(
         "/tenant/{admin_id}/photo",
-        summary="Get admin user photo (public, cacheable)"
+        summary="Get admin user photo (public, cacheable)",
+        openapi_extra=credential("the photo's capability token (the `h` query parameter)"),
     )
     def get_admin_photo(
         admin_id: str,

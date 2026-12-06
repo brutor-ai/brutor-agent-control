@@ -7,7 +7,7 @@ Links MCP servers to OAuth app clients for user portal access with multi-group s
 Supports both OAuth-protected servers and non-OAuth servers
 """
 
-from sqlalchemy import Column, String, Boolean, Integer, DateTime, Text, ForeignKey, Index, UniqueConstraint, Table
+from sqlalchemy import Column, String, Boolean, Integer, DateTime, Text, ForeignKey, Index
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship, Mapped
 from typing import Optional, Dict, Any, List, TYPE_CHECKING
@@ -216,11 +216,11 @@ class ServerConfig(ResourceAuthorshipMixin, Base):
         Index('ix_server_configs_default', 'is_default'),
         # Index for priority-based ordering
         Index('ix_server_configs_priority', 'priority'),
-        # Composite unique constraint (oauth_client_id can be NULL)
-        # For OAuth servers: unique per (tenant, server, oauth_client)
-        # For non-OAuth servers: unique per (tenant, server, name)
-        UniqueConstraint('tenant_id', 'mcp_server_id', 'oauth_client_id', 'name',
-                        name='uq_server_config_tenant_server_client_name'),
+        # A configuration's name names one per backend (an MCP server, or a
+        # virtual server): configuration as code and resource groups name it
+        # so. The other backend's column is NULL, which never collides.
+        Index('uq_server_configs_tenant_server_name', 'tenant_id', 'mcp_server_id', 'name', unique=True),
+        Index('uq_server_configs_tenant_vserver_name', 'tenant_id', 'virtual_server_id', 'name', unique=True),
     )
 
     # ============================================================================

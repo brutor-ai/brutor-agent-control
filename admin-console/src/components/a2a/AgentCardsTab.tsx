@@ -64,6 +64,9 @@ import { errorMessage } from '../../lib/narrow';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
+import { ManagedAsCodeBadge } from '../common/ManagedAsCode';
+import { useConfigOwnership } from '../../hooks/useConfigOwnership';
+import { useManagedEditGuard } from '../../hooks/useManagedEditGuard';
 
 type ViewMode = 'list' | 'detail';
 /** Edit dialog target — only ever an existing card. The "Add" path
@@ -76,6 +79,10 @@ const AgentCardsTab: React.FC = () => {
     const { gatewayClient } = useAuth();
     const toast = useToast();
     const confirm = useConfirm();
+    // A card an `AgentCard` document of a stack owns: badged, and a change
+    // here asks first (the next apply reports it as changed outside).
+    const ownership = useConfigOwnership('AgentCard', gatewayClient);
+    const managed = useManagedEditGuard();
 
     const [cards, setCards] = useState<AgentCardListItem[]>([]);
     const [loading, setLoading] = useState(true);
@@ -444,6 +451,7 @@ const AgentCardsTab: React.FC = () => {
                         </button>
                         {activeCard && (
                             <div className="flex items-center space-x-2">
+                                <ManagedAsCodeBadge owner={ownership.ownerOf(activeCard.id)} />
                                 <button
                                     onClick={() => setEndpointTarget(activeCard)}
                                     className="flex items-center space-x-1.5 px-3 py-1.5 text-sm font-medium text-secondary border border-strong rounded-lg hover:bg-surface-alt transition-colors"
@@ -453,7 +461,7 @@ const AgentCardsTab: React.FC = () => {
                                     <span>Endpoint</span>
                                 </button>
                                 <button
-                                    onClick={() => setEditing(activeCard)}
+                                    onClick={() => managed.guard(ownership.ownerOf(activeCard.id), 'edit', () => setEditing(activeCard))}
                                     className="flex items-center space-x-1.5 px-3 py-1.5 text-sm font-medium text-primary-700 bg-primary-50 border border-primary-200 rounded-lg hover:bg-primary-100 transition-colors"
                                 >
                                     <Pencil className="w-4 h-4" />
@@ -461,7 +469,7 @@ const AgentCardsTab: React.FC = () => {
                                 </button>
                                 {activeCard.trust_tier !== 'revoked' && (
                                     <button
-                                        onClick={asyncHandler(() => handleSign(activeCard), 'click')}
+                                        onClick={() => managed.guard(ownership.ownerOf(activeCard.id), 'edit', asyncHandler(() => handleSign(activeCard), 'click'))}
                                         className="flex items-center space-x-1.5 px-3 py-1.5 text-sm font-medium text-primary-700 bg-primary-50 border border-primary-200 rounded-lg hover:bg-primary-100 transition-colors"
                                     >
                                         <FileSignature className="w-4 h-4" />
@@ -470,7 +478,7 @@ const AgentCardsTab: React.FC = () => {
                                 )}
                                 {activeCard.trust_tier !== 'revoked' && (
                                     <button
-                                        onClick={asyncHandler(() => handleRevoke(activeCard), 'click')}
+                                        onClick={() => managed.guard(ownership.ownerOf(activeCard.id), 'edit', asyncHandler(() => handleRevoke(activeCard), 'click'))}
                                         className="flex items-center space-x-1.5 px-3 py-1.5 text-sm font-medium text-red-600 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 transition-colors"
                                     >
                                         <XCircle className="w-4 h-4" />
@@ -478,7 +486,7 @@ const AgentCardsTab: React.FC = () => {
                                     </button>
                                 )}
                                 <button
-                                    onClick={asyncHandler(() => handleDelete(activeCard), 'click')}
+                                    onClick={() => managed.guard(ownership.ownerOf(activeCard.id), 'delete', asyncHandler(() => handleDelete(activeCard), 'click'))}
                                     className="flex items-center space-x-1.5 px-3 py-1.5 text-sm font-medium text-secondary border border-strong rounded-lg hover:bg-surface-alt transition-colors"
                                 >
                                     <Trash2 className="w-4 h-4" />
@@ -593,6 +601,7 @@ const AgentCardsTab: React.FC = () => {
                                                                     <span className="text-xs text-muted">
                                                                         v{card.version}
                                                                     </span>
+                                                                    <ManagedAsCodeBadge owner={ownership.ownerOf(card.id)} />
                                                                 </div>
                                                                 <button
                                                                     type="button"
@@ -676,12 +685,12 @@ const AgentCardsTab: React.FC = () => {
                                                         <RowActionMenu
                                                             card={card}
                                                             onView={asyncHandler(() => openDetail(card), 'view')}
-                                                            onEdit={asyncHandler(() => handleEdit(card), 'edit')}
+                                                            onEdit={() => managed.guard(ownership.ownerOf(card.id), 'edit', asyncHandler(() => handleEdit(card), 'edit'))}
                                                             onHealthCheck={asyncHandler(() => handleRowHealthCheck(card), 'health check')}
                                                             onEndpoint={() => setEndpointTarget(card)}
-                                                            onSign={asyncHandler(() => handleSign(card), 'sign')}
-                                                            onRevoke={asyncHandler(() => handleRevoke(card), 'revoke')}
-                                                            onDelete={asyncHandler(() => handleDelete(card), 'delete')}
+                                                            onSign={() => managed.guard(ownership.ownerOf(card.id), 'edit', asyncHandler(() => handleSign(card), 'sign'))}
+                                                            onRevoke={() => managed.guard(ownership.ownerOf(card.id), 'edit', asyncHandler(() => handleRevoke(card), 'revoke'))}
+                                                            onDelete={() => managed.guard(ownership.ownerOf(card.id), 'delete', asyncHandler(() => handleDelete(card), 'delete'))}
                                                         />
                                                     </td>
                                                 </tr>
@@ -744,6 +753,7 @@ const AgentCardsTab: React.FC = () => {
                     onClose={() => setEndpointTarget(null)}
                 />
             )}
+            {managed.dialog}
         </div>
     );
 };

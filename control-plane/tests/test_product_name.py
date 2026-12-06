@@ -44,10 +44,12 @@ def test_the_service_names_itself(document):
 
     assert service_info.SERVICE_NAME == SERVICE
     source = (REPO / "app/api/v1/endpoints/service_info.py").read_text(encoding="utf-8")
-    # The signed-in `/` and `/version` answer the one constant (`/health`
-    # names no service: tests/test_unauthenticated_service_answers.py).
-    assert source.count('"service": SERVICE_NAME') == 2
-    assert '"service": "' not in source
+    # The signed-in `/` (a mapping) and `/version` (its typed answer) answer
+    # the one constant (`/health` names no service:
+    # tests/test_unauthenticated_service_answers.py).
+    assert source.count('"service": SERVICE_NAME') == 1
+    assert source.count("service=SERVICE_NAME") == 1
+    assert '"service": "' not in source and 'service="' not in source
 
 
 def test_no_source_says_the_old_name():

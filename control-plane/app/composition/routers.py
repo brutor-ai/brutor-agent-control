@@ -449,6 +449,13 @@ def _semantic_policies(s: Services) -> APIRouter:
     return create_semantic_policies_router(s.logger)
 
 
+def _config(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.admin.config import create_config_router
+
+    return create_config_router(s.logger, encryption_service=s.encryption_service,
+                                mcp_server_manager=s.mcp_server_manager)
+
+
 def _agent_registry(s: Services) -> APIRouter:
     from app.api.v1.endpoints.admin.registry import create_agent_registry_router
 
@@ -490,6 +497,12 @@ def _admin_session(s: Services) -> APIRouter:
     from app.api.v1.endpoints.auth.session import create_admin_session_router
 
     return create_admin_session_router()
+
+
+def _device_authorization(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.auth.device import create_device_authorization_router
+
+    return create_device_authorization_router()
 
 
 def _mfa_resets(s: Services) -> APIRouter:
@@ -681,6 +694,8 @@ ROUTERS: Tuple[RouterSpec, ...] = (
     RouterSpec("agent_identities", _agent_identities),
     # Semantic Governance Policy: NL/LLM-judged policy.
     RouterSpec("semantic_policies", _semantic_policies),
+    # Configuration as code: the Declarative Configuration API.
+    RouterSpec("config", _config),
     # Unified Agent Registry: governed + discovered coverage view.
     RouterSpec("agent_registry", _agent_registry),
     RouterSpec("end_users", lambda s: create_end_user_router(s.end_user_auth, s.logger)),
@@ -707,6 +722,7 @@ ROUTERS: Tuple[RouterSpec, ...] = (
     RouterSpec("mfa", _mfa),
     RouterSpec("two_factor_login", _two_factor_login),
     RouterSpec("admin_session", _admin_session),
+    RouterSpec("device_authorization", _device_authorization),
     RouterSpec("me", _me),
     RouterSpec("mfa_recovery", _mfa_resets),
     RouterSpec("service_accounts", _service_accounts),

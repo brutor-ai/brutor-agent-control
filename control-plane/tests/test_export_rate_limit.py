@@ -43,7 +43,7 @@ def test_an_account_gets_ten_exports_a_minute(h):
 
 @pytest.mark.parametrize("path,export", [
     ("/v1/admin/proxy-logs/export", True),
-    ("/v1/admin/argument-policies/export.yaml", True),
+    ("/v1/admin/config/export", True),
     ("/v1/admin/end-users/export/csv", True),
     ("/v1/admin/ai-systems/{ai_system_id}/documentation/exports", True),
     ("/v1/admin/audit-export/destinations", False),

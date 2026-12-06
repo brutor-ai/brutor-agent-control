@@ -35,7 +35,8 @@ from pydantic import ConfigDict, Field
 from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
-from app.constants.agent_skill_admission import ExceptionKind, ScanTrigger
+from app.api.v1.pagination import OffsetPage, offset_pagination
+from app.constants.agent_skill_admission import ExceptionKind, ScanStatus, ScanTrigger, Severity
 from app.constants.tenant import TenantResourceTypes
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.core.admin_user.dependencies import (
@@ -65,14 +66,47 @@ class ScanRequest(BrutorModel):
     scanners: Optional[List[str]] = Field(None, max_length=8, description="Scanner ids; default every scanner")
 
 
-class EvidenceList(BrutorModel):
-    """One page of a version's scan evidence, newest first."""
+class ScanFinding(BrutorModel):
+    """One normalised finding: what and where, never the content."""
+
+    rule_id: str = Field(..., description="The scanner's rule")
+    category: str
+    severity: Severity
+    analyzer: str
+    file_path: Optional[str] = Field(None, description="The bundle path it is in, when it is about a file")
+    line: Optional[int] = Field(None, ge=1, description="The line, when it is about one")
+
+
+class ScanEvidence(BrutorModel):
+    """The settled result of one scan request (`agent_skill_scan_evidence`)."""
+
+    id: str = Field(..., description="scan-<ULID>")
+    scan_request_id: str
+    skill_id: str
+    content_hash: str = Field(..., description="The content hash of the exact bytes scanned")
+    scanner_id: str
+    scanner_version: Optional[str] = Field(None, description="Null when no analysis ran")
+    rules_digest: Optional[str] = None
+    policy_fingerprint: Optional[str] = None
+    status: ScanStatus
+    error_code: Optional[str] = Field(None, description="Why there is no analysis: a code, never text")
+    max_severity: Optional[Severity] = None
+    findings_count: int = Field(..., ge=0)
+    findings: List[ScanFinding]
+    findings_truncated: bool
+    analyzers: List[str]
+    incomplete_reasons: List[str]
+    trigger: ScanTrigger
+    requested_by: Optional[str] = None
+    started_at: Optional[str] = None
+    completed_at: Optional[str] = None
+    duration_ms: Optional[int] = None
+
+
+class EvidenceList(OffsetPage):
     skill_id: str
     content_hash: Optional[str]
-    evidence: List[Dict[str, Any]]
-    total: int = Field(description="Every scan matching, not only this page's.")
-    limit: int
-    offset: int
+    evidence: List[ScanEvidence]
 
 
 class ScanResponse(BrutorModel):
@@ -246,10 +280,11 @@ def create_agent_skills_admission_router(logger: BrutorLogger) -> APIRouter:
     @router.get(
         "/agent-skills/{skill_id}/scans",
         response_model=EvidenceList,
+        openapi_extra=offset_pagination(items="evidence", limit_max=200),
         summary="Scan evidence of an Agent Skill version",
         description="Every scan of the version, newest first (`current=true`: only of its current content "
-                    "hash). Findings carry rule, category, severity, analyser, file path and line: never "
-                    "the content.",
+                    "hash), a page at a time (`limit`, `offset`; `total` counts them all). Findings carry "
+                    "rule, category, severity, analyser, file path and line: never the content.",
     )
     def list_scans(
         skill_id: str,
@@ -262,10 +297,10 @@ def create_agent_skills_admission_router(logger: BrutorLogger) -> APIRouter:
     ):
         _admin, tenant_id, _t = admin_and_tenant
         skill = _skill(db, tenant_id, skill_id)
-        rows, total = admission.evidence(db, skill, content_hash=skill.content_hash if current else None,
-                                         limit=limit, offset=offset)
-        return EvidenceList(skill_id=skill.id, content_hash=skill.content_hash, evidence=[r.to_dict() for r in rows],
-                            total=total, limit=limit, offset=offset)
+        of = skill.content_hash if current else None
+        rows = admission.evidence(db, skill, content_hash=of, limit=limit, offset=offset)
+        return {"skill_id": skill.id, "content_hash": skill.content_hash, "evidence": [r.to_dict() for r in rows],
+                "total": admission.evidence_count(db, skill, content_hash=of), "limit": limit, "offset": offset}
 
     @router.get(
         "/agent-skills/{skill_id}/admission",

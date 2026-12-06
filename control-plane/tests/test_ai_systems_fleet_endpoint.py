@@ -370,7 +370,6 @@ class TestGovernanceGaps:
         assert set(row["governance_gaps"]) == {
             "owner",
             "intended_use",
-            "lifecycle_stage",
             "eu_ai_act_risk_tier",
         }
 
@@ -403,11 +402,9 @@ class TestStats:
         _seed_fleet(harness)
         stats = harness.fleet("t1").json()["stats"]
         assert stats["by_kind"] == {"agent": 1, "integration": 1, "assistant": 1}
-        assert stats["by_lifecycle_stage"]["active"] == 1
-        assert stats["by_lifecycle_stage"]["proposed"] == 1
-        # Systems with nothing set are counted under an explicit "unset"
-        # bucket rather than being dropped from the breakdown.
-        assert stats["by_lifecycle_stage"]["unset"] == 1
+        # A system created with no stage is born proposed: there is no
+        # "unset" bucket.
+        assert stats["by_lifecycle_stage"] == {"active": 1, "proposed": 2}
 
     def test_stats_span_the_filter_not_the_page(self, harness):
         _seed_fleet(harness)

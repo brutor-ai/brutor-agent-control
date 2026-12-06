@@ -106,7 +106,7 @@ const TenantAdminSessions: React.FC = () => {
                                       {' '}from <code>{s.ip_address}</code>
                                   </>
                               ) : null}
-                              ? The associated JWT will be rejected on its next use.
+                              ? Its token will be rejected on its next use.
                           </>
                       ),
                       variant: 'danger',
@@ -227,6 +227,17 @@ const TenantAdminSessions: React.FC = () => {
                                         {s.admin_email && (
                                             <div className="text-xs text-muted">
                                                 {s.admin_email}
+                                            </div>
+                                        )}
+                                        {s.kind === 'cli' && (
+                                            <div className="mt-1 flex flex-wrap items-center gap-1 text-xs">
+                                                <span
+                                                    className="px-1.5 py-0.5 rounded bg-surface-alt text-default font-medium"
+                                                    title={s.scope ? `Scope: ${s.scope.join(', ')}` : 'Every permission the person holds'}
+                                                >
+                                                    CLI{s.scope ? ' (narrowed)' : ''}
+                                                </span>
+                                                {s.host_label && <span className="text-muted">{s.host_label}</span>}
                                             </div>
                                         )}
                                     </td>

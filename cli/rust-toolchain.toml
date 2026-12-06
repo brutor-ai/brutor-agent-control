@@ -1,0 +1,6 @@
+# Pinned toolchain: the Core Gateway's (core-gateway/rust-toolchain.toml).
+# Bump both together, in their own change.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

@@ -217,6 +217,11 @@ pub const BACKGROUND_TASKS: &[BackgroundTask] = &[
         feature: None,
         start: forwarded_self_test,
     },
+    BackgroundTask {
+        name: "skill_runner_status_log",
+        feature: None,
+        start: skill_runner_status_log,
+    },
 ];
 
 /// Start `tasks` in order. Must be called from inside a Tokio runtime.
@@ -961,4 +966,11 @@ fn forwarded_self_test(ctx: &TaskContext<'_>) {
     ) {
         tracing::error!(error = %e, "forwarded-certificate self-test: not started");
     }
+}
+
+/// The skill runner's state, logged once at the start: the gateway does not
+/// wait for it, and a runner that cannot run skills refuses them alone
+/// (`services::skill_runner_status::log_at_start`).
+fn skill_runner_status_log(_ctx: &TaskContext<'_>) {
+    tokio::spawn(services::skill_runner_status::log_at_start());
 }

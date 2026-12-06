@@ -1,0 +1,7 @@
+Brutor CLI
+Copyright 2026 Brutor AI Ltd.
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The `brutor` binary is built from the Rust crates its Cargo.lock pins, each
+under its own licence; the release's CycloneDX SBOM lists every one of them.

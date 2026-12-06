@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Loan application",
+  "type": "object",
+  "required": ["application_id", "applicant_id", "income", "amount"],
+  "properties": {
+    "application_id": {"type": "string"},
+    "applicant_id": {"type": "string"},
+    "income": {"type": "number", "minimum": 0},
+    "amount": {"type": "number", "exclusiveMinimum": 0},
+    "purpose": {"type": "string"}
+  }
+}

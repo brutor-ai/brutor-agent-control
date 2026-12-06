@@ -22,6 +22,9 @@ import {
     Search,
 } from 'lucide-react';
 import { useGateway } from '../../hooks/useGateway';
+import { useConfigOwnership } from '../../hooks/useConfigOwnership';
+import { ManagedAsCodeBadge } from '../common/ManagedAsCode';
+import { useManagedEditGuard } from '../../hooks/useManagedEditGuard';
 import { useToast } from '../common/Toast';
 import GuardrailForm from './GuardrailForm';
 import BreakGlassPanel from './BreakGlassPanel';
@@ -129,7 +132,10 @@ const GuardrailsTab: React.FC = () => {
         updateGuardrailConfigById,
         deleteGuardrailConfig,
         fetchGuardrailProviders,
+        gatewayClient,
     } = useGateway();
+    const ownership = useConfigOwnership('Guardrail', gatewayClient);
+    const managed = useManagedEditGuard();
 
     const toast = useToast();
 
@@ -533,6 +539,7 @@ const GuardrailsTab: React.FC = () => {
                                                         <span className="text-sm font-semibold text-default truncate">
                                                             {config.name}
                                                         </span>
+                                                    <ManagedAsCodeBadge owner={ownership.ownerOf(config.id)} />
                                                     {config.is_default && (
                                                         <span className="inline-flex items-center space-x-1 px-1.5 py-0.5 text-[10px] font-medium rounded-full bg-amber-100 text-amber-700">
                                                                 <Star className="w-2.5 h-2.5" />
@@ -610,7 +617,7 @@ const GuardrailsTab: React.FC = () => {
                                     <td className="px-6 py-4 whitespace-nowrap text-right">
                                         <div className="flex items-center justify-end space-x-1">
                                             <button
-                                                onClick={asyncHandler(() => handleToggleEnabled(config), 'click')}
+                                                onClick={() => managed.guard(ownership.ownerOf(config.id), 'edit', asyncHandler(() => handleToggleEnabled(config), 'click'))}
                                                 disabled={toggling}
                                                 className={`p-1.5 rounded-lg transition-colors disabled:opacity-50 ${
                                                     config.enabled
@@ -638,7 +645,7 @@ const GuardrailsTab: React.FC = () => {
                                                 <TestTube className="w-4 h-4" />
                                             </button>
                                             <button
-                                                onClick={() => setEditingConfig(config)}
+                                                onClick={() => managed.guard(ownership.ownerOf(config.id), 'edit', () => setEditingConfig(config))}
                                                 disabled={!checkSurfaces}
                                                 className="p-1.5 text-muted hover:text-secondary hover:bg-surface-raised rounded-lg transition-colors"
                                                 title="Edit configuration"
@@ -646,10 +653,10 @@ const GuardrailsTab: React.FC = () => {
                                                 <Edit className="w-4 h-4" />
                                             </button>
                                             <button
-                                                onClick={() => {
+                                                onClick={() => managed.guard(ownership.ownerOf(config.id), 'delete', () => {
                                                     setDeleteTarget(config);
                                                     setDeleteError(null);
-                                                }}
+                                                })}
                                                 className="p-1.5 text-muted hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
                                                 title="Delete configuration"
                                             >
@@ -693,6 +700,8 @@ const GuardrailsTab: React.FC = () => {
                     initialConfigId={testConfigId}
                 />
             )}
+
+            {managed.dialog}
 
             {/* Delete Confirmation */}
             <GenericDeleteConfirmationModal

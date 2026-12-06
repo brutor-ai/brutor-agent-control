@@ -10,9 +10,7 @@
  * route list, the generated types and the recorded permission list do not
  * hold yet.
  *
- * The contract holds everything the console sends and reads today, so every
- * table below is empty. An entry is temporary, and fails once the contract
- * holds it:
+ * An entry is temporary, and fails once the contract holds it:
  *
  *   - a route of `PENDING_ROUTES` that the vendored route list holds fails
  *     the route contract test (`gatewayApiClient.routes.test.ts`), and so

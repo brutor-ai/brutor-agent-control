@@ -21,7 +21,8 @@ import { GroupType, type ResourceGroup } from '../../lib/groupTypes';
 
 export const mockFetchGroupAlerts = vi.fn();
 export const mockAcknowledgeUsageAlert = vi.fn();
-export const mockListPolicyBundles = vi.fn();
+/** The Enterprise banner's question: which policy bundles govern the group (`getEffectivePolicy`). */
+export const mockGetEffectivePolicy = vi.fn();
 
 /** `hooks/useGateway`. */
 export const useGatewayModule = () => ({
@@ -33,7 +34,7 @@ export const useGatewayModule = () => ({
 
 /** `hooks/useAuth`. */
 export const useAuthModule = () => {
-    const gatewayClient = { listPolicyBundles: (...a: unknown[]): unknown => mockListPolicyBundles(...a) };
+    const gatewayClient = { getEffectivePolicy: (...a: unknown[]): unknown => mockGetEffectivePolicy(...a) };
     return { useAuth: () => ({ gatewayClient }) };
 };
 
@@ -67,6 +68,6 @@ export function resetGroupDetailsPanel(): void {
     vi.clearAllMocks();
     mockFetchGroupAlerts.mockResolvedValue({ alerts: [] });
     mockAcknowledgeUsageAlert.mockResolvedValue({});
-    mockListPolicyBundles.mockResolvedValue({ bundles: [] });
+    mockGetEffectivePolicy.mockResolvedValue({ group_id: 'rg-1', group_name: 'engineering', path: [], bundles: [], limits: {} });
     vi.spyOn(console, 'error').mockImplementation(() => {});
 }

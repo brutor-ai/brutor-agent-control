@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ExportedFile",
+  "description": "A file a command wrote.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "ExportedFile"
+    },
+    "path": {
+      "type": "string",
+      "description": "The path written."
+    },
+    "content": {
+      "type": "string",
+      "description": "What it holds (`ai.brutor/evidence-bundle/v1`, `ai.brutor/ai-system-assurance-report`, ...)."
+    },
+    "bytes": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "description": "Its size in bytes."
+    },
+    "sha256": {
+      "type": "string",
+      "description": "The SHA-256 of its bytes, hex."
+    },
+    "facts": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Facts about the content the server stated (an id, a digest)."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "path",
+    "content",
+    "bytes",
+    "sha256",
+    "facts"
+  ]
+}

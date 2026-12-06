@@ -518,7 +518,7 @@ async fn scan_handler(
             &req.scanner,
             StatusCode::SERVICE_UNAVAILABLE,
             "sandbox_unavailable",
-            "the runner's sandbox self-test has not passed; nothing runs until it does".into(),
+            sandbox_unavailable_message(&state.sandbox.status()),
         );
     }
     let scan_slot = match tokio::time::timeout(
@@ -690,6 +690,17 @@ fn content_refusal(state: &AppState, execution_id: &str, signed: &str, r: Refusa
     )
 }
 
+/// The message of a `sandbox_unavailable` refusal: that nothing runs, and
+/// why ([`SandboxStatus::cause`], whose reasons name their remedy).
+pub fn sandbox_unavailable_message(status: &crate::sandbox::SandboxStatus) -> String {
+    format!(
+        "the runner's sandbox self-test has not passed; nothing runs until it does ({})",
+        status
+            .cause()
+            .unwrap_or_else(|| "the self-test has not run yet".to_string())
+    )
+}
+
 /// `503 sandbox_unavailable` (with the failed checks) while the self-test
 /// has not passed.
 fn sandbox_unavailable(state: &AppState) -> Option<Response> {
@@ -710,7 +721,7 @@ fn sandbox_unavailable(state: &AppState) -> Option<Response> {
     Some(envelope(
         StatusCode::SERVICE_UNAVAILABLE,
         "sandbox_unavailable",
-        "the runner's sandbox self-test has not passed; nothing runs until it does".into(),
+        sandbox_unavailable_message(&status),
         details,
     ))
 }

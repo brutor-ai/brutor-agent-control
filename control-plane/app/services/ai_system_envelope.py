@@ -54,6 +54,7 @@ without a variant covers every variant of that outcome.
 
 from __future__ import annotations
 
+import copy
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -78,6 +79,9 @@ from app.services.ai_system_judgement_exclusion import (
     judged_run,
     since_with_floor,
 )
+from app.core.sync_bridge import block_on
+from app.services import admin_audit
+from app.services.cache_invalidation import invalidate_proxy_cache
 
 # ---------------------------------------------------------------------------
 # Term vocabulary
@@ -681,6 +685,56 @@ def contract_envelope_schema() -> Dict[str, Any]:
     return out
 
 
+#: A per-action map's key as `validate_map_term` holds it: an exact
+#: governed action (`mcp:<server>/<tool>`, `system:`, `skill:` or `a2a:` and
+#: a name), never a model's and never a glob.
+ENVELOPE_ACTION_KEY_PATTERN = r"^(mcp:[^/*?]+/[^*?]+|(system|skill|a2a):[^*?]+)$"
+
+
+def config_envelope_schema() -> Dict[str, Any]:
+    """The `envelope` of configuration as code's `AISystem` kind: the
+    contract's envelope object (`contract_envelope_schema`) with what a
+    declaration must also be, as `validate_envelope` holds it: a window is
+    declared with the term it is the window of, and a per-action key is an
+    exact governed action."""
+    out = copy.deepcopy(contract_envelope_schema())
+    out["dependentRequired"] = {
+        term: [spec["requires"]] for term, spec in sorted(ENVELOPE_TERMS.items()) if spec.get("requires")
+    }
+    for term, kind in MAP_KEY_KINDS.items():
+        if kind == "action":
+            out["properties"][term]["propertyNames"] = {
+                "type": "string", "maxLength": ENVELOPE_ACTION_MAX_BYTES, "pattern": ENVELOPE_ACTION_KEY_PATTERN,
+            }
+    if not out["dependentRequired"]:
+        del out["dependentRequired"]
+    return out
+
+
+def term_problems(raw: Any) -> List[Tuple[Optional[str], str]]:
+    """Each problem of a declared envelope as `(term, sentence)`, the term
+    None for the envelope itself: every term on its own, then what the terms
+    require of each other. Empty when `validate_envelope` takes it."""
+    if raw is None:
+        return []
+    if not isinstance(raw, dict):
+        return [(None, "operating_envelope must be an object")]
+    out: List[Tuple[Optional[str], str]] = []
+    for key, value in raw.items():
+        try:
+            validate_envelope({key: value})
+        except EnvelopeValidationError as e:
+            spec = term_spec(str(key)) or {}
+            if spec.get("requires") is None or "declare that too" not in str(e):
+                out.append((str(key), str(e)))
+    if not out:
+        try:
+            validate_envelope(raw)
+        except EnvelopeValidationError as e:
+            out.append((next((str(k) for k in raw if str(e).startswith(f"{k} ")), None), str(e)))
+    return out
+
+
 class EnvelopeValidationError(ValueError):
     """A term the vocabulary does not know, or a value outside its domain."""
 
@@ -785,12 +839,10 @@ def validate_envelope(raw: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]
                     f"{key} is either true or absent: omit the term to remove it"
                 )
             raise EnvelopeValidationError(f"{key} is a flag: declare it as true, or omit it")
-        if isinstance(value, bool):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            # A number, as the schema says: not a string of one.
             raise EnvelopeValidationError(f"{key} must be a number, got {value!r}")
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            raise EnvelopeValidationError(f"{key} must be a number, got {value!r}")
+        number = float(value)
         if spec["unit"] == "rate" and not 0.0 <= number <= 1.0:
             raise EnvelopeValidationError(f"{key} must be between 0 and 1")
         if spec["unit"] == "usd" and number <= 0:
@@ -1367,7 +1419,44 @@ def emit_envelope_violations(
     return created
 
 
+# --- the write (the REST endpoint's and configuration as code's) -------------
+
+
+def put_envelope(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: str,
+                 system: ResourceGroup, operating_envelope: Optional[Dict[str, Any]],
+                 logger: Any) -> Optional[Dict[str, Any]]:
+    """Replace the AI System's operating envelope with `operating_envelope`
+    (validated and normalized; 422 when invalid), audited, and the gateway
+    told at the commit. The caller commits. Answers the stored envelope."""
+    from fastapi import HTTPException
+
+
+    try:
+        normalized = validate_envelope(operating_envelope)
+    except EnvelopeValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    before = {"operating_envelope": system.operating_envelope}
+    system.operating_envelope = normalized
+    admin_audit.record(request, db, admin, admin_type, action="ai_system_envelope_update",
+                       resource_type="ai_system", resource_id=system.id, tenant_id=tenant_id,
+                       before=before, after={"operating_envelope": normalized})
+    db.flush()
+    # The gateway enforces the live envelope from its cached group: tell
+    # every replica (published at the commit).
+    block_on(invalidate_proxy_cache(request, "resource_group", tenant_id, system.id, "update"))
+    logger.info(
+        "AI System operating envelope updated",
+        extra={
+            "tenant_id": tenant_id,
+            "ai_system_id": system.id,
+            "terms": sorted(normalized) if normalized else [],
+            "actor": getattr(admin, "username", None),
+        },
+    )
+    return normalized
+
 __all__ = [
+    "put_envelope",
     "CAUSE_CONTRACT_BREACH",
     "ENVELOPE_TERMS",
     "TERM_MAX_OPEN_RUNS_PER_PRINCIPAL",

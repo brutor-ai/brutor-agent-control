@@ -24,7 +24,7 @@ os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 import pytest
 from ulid import ULID
 
-from app.api.v1.endpoints.admin.resource_groups import (
+from app.services.resource_groups import (
     _compute_inherited_limits,
     _compute_inherited_media_governance,
     _compute_inherited_skill_governance,

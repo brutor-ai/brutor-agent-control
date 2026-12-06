@@ -126,17 +126,17 @@ async fn insert_hop(pool: &PgPool, tenant: &str, id: &str, h: Hop<'_>) {
 async fn seed_system(pool: &PgPool, tenant: &str, id: &str, kind: &str, idle: Option<i32>) {
     sqlx::query(
         "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, inherit_from_parent, \
-         name, is_active, is_system, group_type, system_kind, run_idle_timeout_seconds) \
-         VALUES ($1, $2, 0, true, $1, true, false, 'AI_SYSTEM', $3, $4) \
+         name, is_active, is_system, run_idle_timeout_seconds) \
+         VALUES ($1, $2, 0, true, $1, true, false, $3) \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(id)
     .bind(tenant)
-    .bind(kind)
     .bind(idle)
     .execute(pool)
     .await
     .expect("seed_system");
+    common::make_ai_system(pool, id, Some(kind)).await;
 }
 
 // ---------------------------------------------------------------------------

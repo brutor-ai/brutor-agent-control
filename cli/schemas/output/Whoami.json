@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Whoami",
+  "description": "Who the profile's credential is.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "Whoami"
+    },
+    "principal": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The user name (or the service account)."
+    },
+    "principal_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The administrator's id."
+    },
+    "admin_type": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "`tenant`, `system`, or a contributed kind."
+    },
+    "tenant": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The tenant."
+    },
+    "session_kind": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The session's kind (`cli`, `console`, `service_account`)."
+    },
+    "scope": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      },
+      "description": "The permissions the session may use (`null`: all the principal holds)."
+    },
+    "permissions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The permissions the principal holds."
+    },
+    "expires_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "When the session ends at the latest."
+    },
+    "idle_expires_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "A CLI session: when it ends unless a request comes first."
+    },
+    "channel": {
+      "type": "string",
+      "description": "The audit channel the server records this credential's actions under\n(`cli`, `console`, `automation`)."
+    },
+    "step_up_for_decisions": {
+      "type": "boolean",
+      "description": "Whether a decision (an approval, a contract) made with this session\nneeds a fresh code of the person's authenticator."
+    },
+    "profile": {
+      "type": "string",
+      "description": "The profile."
+    },
+    "read_only": {
+      "type": "boolean",
+      "description": "Whether the profile is read-only."
+    },
+    "credential_source": {
+      "type": "string",
+      "description": "Where the credential came from: `keychain`, `file`, `parent` (the\nparent brutor's credential channel), or the variable."
+    },
+    "control_plane": {
+      "type": "string",
+      "description": "The control plane."
+    },
+    "gateway": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The gateway."
+    },
+    "edition": {
+      "type": "string",
+      "description": "The server's edition."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "permissions",
+    "channel",
+    "step_up_for_decisions",
+    "profile",
+    "read_only",
+    "credential_source",
+    "control_plane",
+    "edition"
+  ]
+}

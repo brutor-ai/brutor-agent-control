@@ -96,6 +96,10 @@
             "null"
           ]
         },
+        "self_approved": {
+          "type": "boolean",
+          "description": "The approver is the person who minted the contract: no second person approved it (allowed only where the installation allows self-approval). Since 1.2."
+        },
         "approved_at": {
           "type": [
             "string",

@@ -324,11 +324,6 @@
       "why": "probe"
     },
     {
-      "in": "LLModelForm",
-      "guards": "cloudMetadata = modelMetadata.trim() ? (JSON.parse(modelMetadata) as u",
-      "why": "local"
-    },
-    {
       "in": "parseJSON",
       "guards": "return JSON.parse(value); }",
       "why": "local"
@@ -357,11 +352,6 @@
     {
       "in": "isServiceAccountKey",
       "guards": "const parsed: unknown = JSON.parse(text); return getString(parsed, 'ty",
-      "why": "local"
-    },
-    {
-      "in": "metadataWithStagingBucket",
-      "guards": "parsed = JSON.parse(metadataText); }",
       "why": "local"
     },
     {

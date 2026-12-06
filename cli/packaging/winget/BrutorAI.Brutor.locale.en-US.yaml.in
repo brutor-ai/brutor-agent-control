@@ -1,0 +1,29 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+
+PackageIdentifier: BrutorAI.Brutor
+PackageVersion: @VERSION@
+PackageLocale: en-US
+Publisher: Brutor AI Ltd
+PublisherUrl: https://brutor.ai
+PublisherSupportUrl: https://github.com/@REPO@/issues
+PackageName: Brutor CLI
+PackageUrl: https://docs.brutor.ai/cli/
+License: Apache-2.0
+LicenseUrl: https://github.com/@REPO@/blob/v@VERSION@/cli/LICENSE
+ShortDescription: One command line for people and agents for Brutor Agent Control.
+Description: Configuration as code, the assurance gate, evidence, approvals and skills for Brutor Agent Control, from a terminal or a CI job.
+Moniker: brutor
+Tags:
+  - ai-governance
+  - cli
+  - mcp
+# The zip winget unpacks carries THIRD_PARTY_LICENSES beside brutor.exe; the
+# same file at the tag:
+Documentations:
+  - DocumentLabel: Third-party licences
+    DocumentUrl: https://github.com/@REPO@/blob/v@VERSION@/cli/THIRD_PARTY_LICENSES
+ReleaseNotesUrl: https://github.com/@REPO@/releases/tag/v@VERSION@
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

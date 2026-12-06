@@ -132,7 +132,7 @@ class EcsDeployment(Base):
             "running_count": self.running_count,
             "pending_count": self.pending_count,
             "environment": dict(self.environment or {}),
-            "secret_store": self.secret_store,
+            "secret_store_kind": self.secret_store,
             "secret_names": list(self.secret_names or []),
             "log_group": self.log_group,
             "log_stream_prefix": self.log_stream_prefix,

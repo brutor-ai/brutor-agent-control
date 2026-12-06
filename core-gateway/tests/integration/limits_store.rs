@@ -110,8 +110,12 @@ async fn a_paused_redis_refuses_the_call_with_503_and_readiness_says_why(pool: P
     let mock = slow_upstream(20, 5).await;
     let t = "t-store-refuse";
     let (rg, key) = topology(&pool, t, &mock).await;
-    common::set_llm_global_limits(&pool, &rg, json!({"frequency": {"max_calls_per_day": 50}}))
-        .await;
+    common::set_llm_global_limits(
+        &pool,
+        &rg,
+        json!({"throughput": {"max_requests_per_day": 50}}),
+    )
+    .await;
     let relay = frozen_redis().await;
     let state = replica_via(&pool, &relay, WithoutRedis::Refuse).await;
 
@@ -187,8 +191,12 @@ async fn a_short_outage_is_alerted_and_resolved(pool: PgPool) {
     let mock = slow_upstream(20, 5).await;
     let t = "t-store-blip";
     let (rg, key) = topology(&pool, t, &mock).await;
-    common::set_llm_global_limits(&pool, &rg, json!({"frequency": {"max_calls_per_day": 50}}))
-        .await;
+    common::set_llm_global_limits(
+        &pool,
+        &rg,
+        json!({"throughput": {"max_requests_per_day": 50}}),
+    )
+    .await;
     let relay = frozen_redis().await;
     let state = replica_via(&pool, &relay, WithoutRedis::Refuse).await;
     relay.freeze();
@@ -208,8 +216,12 @@ async fn divide_mode_admits_each_replicas_share_and_marks_the_rows(pool: PgPool)
     let mock = slow_upstream(20, 5).await;
     let t = "t-store-divide";
     let (rg, key) = topology(&pool, t, &mock).await;
-    common::set_llm_global_limits(&pool, &rg, json!({"frequency": {"max_calls_per_day": 11}}))
-        .await;
+    common::set_llm_global_limits(
+        &pool,
+        &rg,
+        json!({"throughput": {"max_requests_per_day": 11}}),
+    )
+    .await;
     let relay = frozen_redis().await;
     let state = replica_via(&pool, &relay, WithoutRedis::DivideByReplicas).await;
     // Two live replicas.
@@ -284,8 +296,12 @@ async fn divide_mode_without_a_census_refuses(pool: PgPool) {
     let mock = slow_upstream(20, 5).await;
     let t = "t-store-nocensus";
     let (rg, key) = topology(&pool, t, &mock).await;
-    common::set_llm_global_limits(&pool, &rg, json!({"frequency": {"max_calls_per_day": 11}}))
-        .await;
+    common::set_llm_global_limits(
+        &pool,
+        &rg,
+        json!({"throughput": {"max_requests_per_day": 11}}),
+    )
+    .await;
     let relay = frozen_redis().await;
     let state = replica_via(&pool, &relay, WithoutRedis::DivideByReplicas).await;
     assert_eq!(call(&state, &key, t).await.0, StatusCode::OK);

@@ -9,13 +9,11 @@ Multi-Tenant with Unified Audit Logging
 
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from sqlalchemy.orm import Session
-from typing import Optional, Union
+from typing import Optional
 
 from app.core.sync_bridge import block_on
-from app.services.tenant.tenant_service import TenantService
 from app.constants.tenant import TenantResourceTypes
 from app.database import get_db
-from app.database.models.admin import TenantAdmin
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.core.admin_user.dependencies import (
     require_permission,
@@ -32,7 +30,7 @@ from app.api.v1.models.admin.server_config import (
     ServerConfigListResponse,
     ServerConfigStatsResponse
 )
-from app.services.cache_invalidation import invalidate_proxy_cache
+from app.services import server_configs
 from app.core.logging_system import BrutorLogger
 from app.middleware.trusted_proxies import client_ip
 
@@ -229,44 +227,13 @@ def create_admin_server_configs_router(
                 "oauth_client_id": config.oauth_client_id
             })
 
-            created_config = block_on(server_config_manager.create_config(
-                config=config,
-                db=db,
-                tenant_id=tenant_id
-            ))
-
-            # Audit successful creation
-            audit.log(
-                action="server_config_create",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.SERVER_CONFIGS,
-                resource_id=created_config.get('id') if isinstance(created_config, dict) else created_config.id,
-                details={
-                    "mcp_server_id": config.mcp_server_id,
-                    "oauth_client_id": config.oauth_client_id,
-                    "app_type": config.app_type if hasattr(config, 'app_type') else None,
-                    "enabled": config.enabled if hasattr(config, 'enabled') else True,
-                    "groups_count": len(config.group_ids) if hasattr(config, 'group_ids') and config.group_ids else 0
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
+            created_config = server_configs.create(request, db, admin, admin_type, tenant_id, config, audit, logger)
             logger.info("Server config created successfully", context={
                 "admin_id": admin_id,
                 "admin_type": admin_type_value,
                 "tenant_id": tenant_id,
                 "config_id": created_config.get('id') if isinstance(created_config, dict) else created_config.id
             })
-
-            config_id_value = created_config.get('id') if isinstance(created_config, dict) else created_config.id
-            block_on(invalidate_proxy_cache(request, "server_config", tenant_id, config_id_value, "create"))
 
             return ServerConfigResponse(**created_config) if isinstance(created_config, dict) else created_config
 
@@ -363,66 +330,15 @@ def create_admin_server_configs_router(
                     detail=f"Server config '{config_id}' not found"
                 )
 
-            # Store original state for audit
-            original_state = {
-                "enabled": existing_config.get('enabled') if isinstance(existing_config, dict) else getattr(existing_config, 'enabled', None),
-                "mcp_server_id": existing_config.get('mcp_server_id') if isinstance(existing_config, dict) else getattr(existing_config, 'mcp_server_id', None),
-                "oauth_client_id": existing_config.get('oauth_client_id') if isinstance(existing_config, dict) else getattr(existing_config, 'oauth_client_id', None)
-            }
-
-            logger.debug("Updating server config", context={
-                "admin_id": admin_id,
-                "admin_type": admin_type_value,
-                "tenant_id": tenant_id,
-                "config_id": config_id
-            })
-
-            updated_config = block_on(server_config_manager.update_config(
-                config_id=config_id,
-                updates=updates,
-                db=db,
-                tenant_id=tenant_id
-            ))
-
-            # Build changes dict
-            changes = {}
-            update_dict = updates.dict(exclude_unset=True) if hasattr(updates, 'dict') else updates
-            for field, new_value in update_dict.items():
-                if field in original_state and original_state[field] != new_value:
-                    changes[field] = {
-                        "from": original_state[field],
-                        "to": new_value
-                    }
-
-            # Audit successful update
-            audit.log(
-                action="server_config_update",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.SERVER_CONFIGS,
-                resource_id=config_id,
-                details={
-                    "updated_fields": list(update_dict.keys()),
-                    "changes": changes
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
+            updated_config = server_configs.update(request, db, admin, admin_type, tenant_id, existing_config,
+                                                   config_id, updates, audit, logger)
             logger.info("Server config updated successfully", context={
                 "admin_id": admin_id,
                 "admin_type": admin_type_value,
                 "tenant_id": tenant_id,
                 "config_id": config_id,
-                "updated_fields": list(update_dict.keys())
+                "updated_fields": list(updates.model_dump(exclude_unset=True).keys())
             })
-
-            block_on(invalidate_proxy_cache(request, "server_config", tenant_id, config_id, "update"))
 
             return ServerConfigResponse(**updated_config) if isinstance(updated_config, dict) else updated_config
 
@@ -513,48 +429,13 @@ def create_admin_server_configs_router(
                     detail=f"Server config '{config_id}' not found"
                 )
 
-            # Store info for audit before deletion
-            mcp_server_id = existing_config.get('mcp_server_id') if isinstance(existing_config, dict) else getattr(existing_config, 'mcp_server_id', None)
-            oauth_client_id = existing_config.get('oauth_client_id') if isinstance(existing_config, dict) else getattr(existing_config, 'oauth_client_id', None)
-
-            logger.debug("Deleting server config", context={
-                "admin_id": admin_id,
-                "admin_type": admin_type_value,
-                "tenant_id": tenant_id,
-                "config_id": config_id
-            })
-
-            success = block_on(server_config_manager.delete_config(
-                config_id=config_id,
-                db=db,
-                tenant_id=tenant_id
-            ))
-
+            success = server_configs.delete(request, db, admin, admin_type, tenant_id, existing_config, config_id,
+                                            audit, logger)
             if not success:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Server config '{config_id}' not found"
                 )
-
-            # Audit successful deletion
-            audit.log(
-                action="server_config_delete",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.SERVER_CONFIGS,
-                resource_id=config_id,
-                details={
-                    "mcp_server_id": mcp_server_id,
-                    "oauth_client_id": oauth_client_id
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
 
             logger.info("Server config deleted", context={
                 "admin_id": admin_id,
@@ -562,8 +443,6 @@ def create_admin_server_configs_router(
                 "tenant_id": tenant_id,
                 "config_id": config_id
             })
-
-            block_on(invalidate_proxy_cache(request, "server_config", tenant_id, config_id, "delete"))
 
             return {
                 "message": "Server config deleted successfully",

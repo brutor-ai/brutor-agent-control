@@ -125,9 +125,15 @@ class TestTheChallengeNamesItsPrincipal:
         r = _complete(harness, _challenge(harness, kind), secret)
         assert r.status_code == 200, r.text
         body = r.json()
+        # A Console session (`token`), with the password step's members
+        # (`tests/test_sign_in_answers.py`); a tenant administrator's also
+        # carries the suspension reason and the forced password change.
+        tenant_only = {"suspension_reason", "password_change_required"} if kind == "tenant" else set()
         assert set(body) == {
-            "token", "admin", "tenant_id", "tenant_display_name", "is_trial", "trial_ends_at", "suspended",
+            "token", "session_kind", "admin_type", "admin", "tenant_id", "tenant_display_name", "is_trial",
+            "trial_ends_at", "suspended", *tenant_only,
         }
+        assert (body["session_kind"], body["admin_type"]) == ("console", kind)
         claims = read_session(harness.SessionFactory, body["token"])
         assert claims["typ"] == "admin" and claims["admin_type"] == kind
         after = _state(harness)

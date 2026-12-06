@@ -371,7 +371,7 @@ describe('AgentIdentitiesResourceTab', () => {
             await screen.findByText('billing-bot');
             fireEvent.click(screen.getByText('Edit'));
             await waitFor(() => expect(screen.getByLabelText<HTMLSelectElement>('Workload issuer').value).toBe('gh'));
-            expect(screen.getAllByLabelText<HTMLSelectElement>('Claim type').map((s) => s.value)).toEqual(['number', 'string']);
+            expect(screen.getAllByLabelText<HTMLSelectElement>('Claim type').map((s) => s.value)).toEqual(['integer', 'string']);
             while (screen.queryAllByRole('button', { name: /^Remove/ }).length > 0) fireEvent.click(screen.getAllByRole('button', { name: /^Remove/ })[0]);
             fireEvent.click(screen.getByText('Save Changes'));
             await waitFor(() => expect(mockUpdate).toHaveBeenCalledWith('agent-1', expect.objectContaining({ idp_server_id: 'gh', required_claims: null })));

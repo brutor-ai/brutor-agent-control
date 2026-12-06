@@ -9,7 +9,7 @@
  *
  * The gateway recognises short audio (about a minute, 10 MB) with the API key
  * or with the model's Google service account. Longer audio goes through the
- * model's Cloud Storage staging bucket (`model_metadata.gcs_staging_bucket`),
+ * model's Cloud Storage staging bucket (`provider_config.gcs_staging_bucket`),
  * which takes the service account only (`auth_type: gcp_service_account`,
  * `provider_config.gcp_credentials_json`). The key is handled as Vertex AI's
  * is: never filled in from the server, sent only when typed, and what is
@@ -154,25 +154,26 @@ describe('LLModelForm: Google Cloud Speech-to-Text, a new model', () => {
         expect(screen.queryByText(/for Vertex AI only/)).toBeNull();
     });
 
-    it('sends the key as the provider_config the gateway reads, and the bucket in the metadata', async () => {
+    it('sends the key and the bucket as the provider_config the gateway reads', async () => {
         const onSave = await newGoogleStt();
         fireEvent.change(screen.getByLabelText('Authentication Type'), { target: { value: 'gcp_service_account' } });
         type(KEY_LABEL, SA);
         type(BUCKET_LABEL, ' brutor-stt-staging ');
         const sent = await save(onSave);
         expect(sent.auth_type).toBe('gcp_service_account');
-        expect(sent.provider_config).toEqual({ gcp_credentials_json: SA });
-        expect(sent.model_metadata).toEqual({ gcs_staging_bucket: 'brutor-stt-staging' });
+        expect(sent.provider_config).toEqual({ gcp_credentials_json: SA, gcs_staging_bucket: 'brutor-stt-staging' });
+        expect(sent.model_metadata).toBeUndefined();
         expect(sent.api_key).toBeUndefined();
     });
 
-    it('merges the bucket with the other metadata', async () => {
+    it('keeps the bucket out of the operator metadata, which the gateway never reads', async () => {
         const onSave = await newGoogleStt();
         fireEvent.change(screen.getByPlaceholderText('sk-...'), { target: { value: 'unit-api-key' } });
         fireEvent.change(screen.getByPlaceholderText(/"team": "platform"/), { target: { value: '{"team": "voice"}' } });
         type(BUCKET_LABEL, 'brutor-stt');
         const sent = await save(onSave);
-        expect(sent.model_metadata).toEqual({ team: 'voice', gcs_staging_bucket: 'brutor-stt' });
+        expect(sent.model_metadata).toEqual({ team: 'voice' });
+        expect(sent.provider_config).toEqual({ gcs_staging_bucket: 'brutor-stt' });
     });
 
     it('saves an API-key model without a bucket: short audio needs neither', async () => {
@@ -204,13 +205,6 @@ describe('LLModelForm: Google Cloud Speech-to-Text, a new model', () => {
         expect(await refusalShown(onSave, /^Staging bucket must be a Cloud Storage bucket name/)).toBeGreaterThan(0);
     });
 
-    it('refuses metadata JSON that is no object, rather than lose it to the bucket', async () => {
-        const onSave = await newGoogleStt();
-        fireEvent.change(screen.getByPlaceholderText('sk-...'), { target: { value: 'unit-api-key' } });
-        fireEvent.change(screen.getByPlaceholderText(/"team": "platform"/), { target: { value: '{"team": ' } });
-        type(BUCKET_LABEL, 'brutor-stt');
-        expect(await refusalShown(onSave, /^Model metadata must be a JSON object/)).toBeGreaterThan(0);
-    });
 });
 
 describe('LLModelForm: Google Cloud Speech-to-Text, a stored model', () => {
@@ -229,7 +223,8 @@ describe('LLModelForm: Google Cloud Speech-to-Text, a stored model', () => {
         gcp_project_id: null,
         gcp_location: null,
         provider_config_keys: { gcp_credentials_json: true },
-        model_metadata: { team: 'voice', gcs_staging_bucket: 'brutor-stt' },
+        gcs_staging_bucket: 'brutor-stt',
+        model_metadata: { team: 'voice' },
         default_temperature: 0.7,
         default_max_tokens: 4096,
         enabled: true,
@@ -246,7 +241,6 @@ describe('LLModelForm: Google Cloud Speech-to-Text, a stored model', () => {
         expect(screen.getByLabelText(BUCKET_LABEL)).toHaveValue('brutor-stt');
         const metadata = screen.getByPlaceholderText(/"team": "platform"/);
         expect((metadata as HTMLTextAreaElement).value).toContain('voice');
-        expect((metadata as HTMLTextAreaElement).value).not.toContain('gcs_staging_bucket');
     });
 
     it('keeps the stored key when nothing is changed, and keeps the metadata whole', async () => {
@@ -255,7 +249,7 @@ describe('LLModelForm: Google Cloud Speech-to-Text, a stored model', () => {
         const sent = await save(onSave);
         expect(sent.auth_type).toBe('gcp_service_account');
         expect(sent.provider_config).toBeUndefined();
-        expect(sent.model_metadata).toEqual({ team: 'voice', gcs_staging_bucket: 'brutor-stt' });
+        expect(sent.model_metadata).toEqual({ team: 'voice' });
     });
 
     it('removes the bucket when it is cleared', async () => {
@@ -263,6 +257,7 @@ describe('LLModelForm: Google Cloud Speech-to-Text, a stored model', () => {
         openApiTab();
         type(BUCKET_LABEL, '');
         const sent = await save(onSave);
+        expect(sent.provider_config).toEqual({ gcs_staging_bucket: null });
         expect(sent.model_metadata).toEqual({ team: 'voice' });
     });
 

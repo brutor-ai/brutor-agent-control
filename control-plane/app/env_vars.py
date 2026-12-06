@@ -176,6 +176,19 @@ BRUTOR_CONTROL_PLANE_PUBLIC_URL = EnvVar(
     check=_http_url,
 )
 
+BRUTOR_ADMIN_CONSOLE_PUBLIC_URL = EnvVar(
+    name="BRUTOR_ADMIN_CONSOLE_PUBLIC_URL",
+    kind=URL,
+    description=(
+        "Base URL of the Admin Console as a browser reaches it: where the CLI's device sign-in "
+        "sends the person to approve (<url>/device). Unset: the one origin BRUTOR_CORS_ORIGINS "
+        "lists; with several listed, the device sign-in is unavailable (503) until it is set."
+    ),
+    example="https://admin.example.com",
+    accepted="an http:// or https:// URL",
+    check=_http_url,
+)
+
 BRUTOR_VERSION = EnvVar(
     name="BRUTOR_VERSION",
     kind=STRING,
@@ -1247,6 +1260,25 @@ BRUTOR_SKILL_SOURCE_PLATFORM_REPOS = EnvVar(
     accepted="comma-separated GitHub repository names, owner/repo",
 )
 
+# --- separation of duty ----------------------------------------------------------------------------
+
+BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED = EnvVar(
+    name="BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED",
+    kind=BOOLEAN,
+    default="false",
+    description=(
+        "For an installation with a single administrator: let the person who minted an AI "
+        "System's contract approve and promote it. Off: another person holding "
+        "ai_system_contract:approve must (403 self_approval_refused). On: the approval is "
+        "allowed and recorded as self-approved on the contract (self_approved), in its "
+        "document, in the sealed promotion record and in the audit row, and the Admin Console "
+        "shows it. An installation setting only: no tenant setting or API call changes it. A "
+        "service account still never approves; step-up still applies."
+    ),
+    example="true",
+    accepted=_BOOLEAN,
+)
+
 # --- email ---------------------------------------------------------------------------------------------
 
 BRUTOR_RESEND_API_KEY = EnvVar(
@@ -1306,6 +1338,7 @@ VARIABLES = (
     BRUTOR_GATEWAY_INTERNAL_URL,
     BRUTOR_GATEWAY_SERVICE_API_KEY,
     BRUTOR_CONTROL_PLANE_PUBLIC_URL,
+    BRUTOR_ADMIN_CONSOLE_PUBLIC_URL,
     BRUTOR_CORS_ORIGINS,
     BRUTOR_TRUSTED_PROXIES,
     BRUTOR_TRUSTED_PROXIES_STRICT_ENABLED,
@@ -1382,6 +1415,7 @@ VARIABLES = (
     BRUTOR_GITHUB_TOKEN,
     BRUTOR_SKILL_SOURCE_PLATFORM_REPOS,
     BRUTOR_SKILL_RUNNER_EGRESS_PRIVATE_NETWORKS,
+    BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED,
     BRUTOR_RESEND_API_KEY,
     BRUTOR_RESEND_FROM_EMAIL,
     GUNICORN_WORKERS,

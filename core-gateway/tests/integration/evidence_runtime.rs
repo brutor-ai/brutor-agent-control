@@ -93,8 +93,8 @@ pub(crate) fn assert_verifies(record: &Value) {
 pub(crate) async fn seed_ai_system(pool: &PgPool, tenant: &str, id: &str, core: Value) {
     sqlx::query(
         "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, inherit_from_parent, \
-         name, is_active, is_system, group_type, system_kind) \
-         VALUES ($1, $2, 0, false, $1, true, false, 'AI_SYSTEM', 'agent') \
+         name, is_active, is_system) \
+         VALUES ($1, $2, 0, false, $1, true, false) \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(id)
@@ -102,6 +102,7 @@ pub(crate) async fn seed_ai_system(pool: &PgPool, tenant: &str, id: &str, core: 
     .execute(pool)
     .await
     .expect("seed ai system");
+    common::make_ai_system(pool, id, Some("agent")).await;
     sqlx::query(
         "INSERT INTO ai_system_compliance_profiles (ai_system_id, tenant_id, core, frameworks) \
          VALUES ($1, $2, $3, '{}'::jsonb)",

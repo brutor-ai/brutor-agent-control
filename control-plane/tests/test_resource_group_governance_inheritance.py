@@ -26,7 +26,7 @@ down — the depth at which operators actually configure.
 
 import pytest
 
-from app.api.v1.endpoints.admin.resource_groups import (
+from app.services.resource_groups import (
     _GOVERNANCE_RULES,
     _compute_capacity_info,
     _validate_governance_not_less_restrictive,

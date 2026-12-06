@@ -8,7 +8,7 @@
 #
 # Every value this file needs is in .env. A package downloaded from brutor.ai
 # has its secrets already filled in; from a clone of the source repository,
-# run ./start.sh (or .\start.ps1) once and it fills in the empty ones.
+# run ./docker-start.sh (or .\docker-start.ps1) once and it fills in the empty ones.
 #
 # Everything is published on the loopback address only. BIND_ADDRESS in .env
 # opens the three user-facing ports (the Admin Console, the control plane and
@@ -30,7 +30,7 @@ name: brutor-agent-control
 # One connection string for the control plane and the core gateway. Inside
 # the Compose network the database is always postgres:5432; DB_PORT only
 # moves the port published on this host.
-x-database-url: &database-url postgresql://${DB_USER:-brutor}:${DB_PASSWORD:?DB_PASSWORD is empty in .env. Run ./start.sh once, or set it}@postgres:5432/${DB_NAME:-brutor}
+x-database-url: &database-url postgresql://${DB_USER:-brutor}:${DB_PASSWORD:?DB_PASSWORD is empty in .env. Run ./docker-start.sh once, or set it}@postgres:5432/${DB_NAME:-brutor}
 
 services:
 
@@ -42,9 +42,15 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${DB_USER:-brutor}
-      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is empty in .env. Run ./start.sh once, or set it}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is empty in .env. Run ./docker-start.sh once, or set it}
       POSTGRES_DB: ${DB_NAME:-brutor}
-      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --lc-collate=en_US.UTF-8 --lc-ctype=en_US.UTF-8"
+      # Every connection needs its password, scram-sha-256 for local (socket)
+      # and network connections alike, never trust (initdb's default, and its
+      # warning at the first start). PGPASSWORD is the same password for the
+      # tools run in this container (the entrypoint's first set-up,
+      # `docker compose exec postgres pg_dump`), which already hold it.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --lc-collate=en_US.UTF-8 --lc-ctype=en_US.UTF-8 --auth-local=scram-sha-256 --auth-host=scram-sha-256"
+      PGPASSWORD: ${DB_PASSWORD:?DB_PASSWORD is empty in .env. Run ./docker-start.sh once, or set it}
     command: postgres -c max_connections=200
     ports:
       # Loopback only, for psql and backups from this host.
@@ -81,7 +87,7 @@ services:
   # Plane's own crypto, on a host that may have no openssl.
   # ---------------------------------------------------------------------------
   install-ca:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.33}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.34}
     restart: "no"
     user: "0"
     entrypoint:
@@ -179,7 +185,7 @@ services:
   # and seeds the default tenant and its administrator on the first start.
   # ---------------------------------------------------------------------------
   control-plane:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.33}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.34}
     restart: unless-stopped
     # The egress proxy's username:password (.env), when it has one.
     secrets:
@@ -201,22 +207,25 @@ services:
       # Its own Valkey user, which may publish cache invalidations and keep
       # the rate limits (sign-ins, codes, exports) on its own keys, nothing
       # else.
-      REDIS_URL: rediss://control-plane:${REDIS_CONTROL_PLANE_PASSWORD:?REDIS_CONTROL_PLANE_PASSWORD is empty in .env. Run ./start.sh once, or set it (openssl rand -hex 24)}@redis:6379/0
+      REDIS_URL: rediss://control-plane:${REDIS_CONTROL_PLANE_PASSWORD:?REDIS_CONTROL_PLANE_PASSWORD is empty in .env. Run ./docker-start.sh once, or set it (openssl rand -hex 24)}@redis:6379/0
       # Administrators' sessions are signed with the control plane's own
       # issuer keys (Settings -> Keys -> Token issuers): no token secret.
       # Protects stored provider keys. Shared with the core gateway. Never
       # change it once the database holds data.
-      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY is empty in .env. Run ./start.sh once, or set it (openssl rand -hex 32)}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY is empty in .env. Run ./docker-start.sh once, or set it (openssl rand -hex 32)}
       # How the control plane reaches the core gateway, and the key it
       # presents (seeded into the database on the first start).
       BRUTOR_GATEWAY_INTERNAL_URL: http://core:8100
-      BRUTOR_GATEWAY_SERVICE_API_KEY: ${BRUTOR_GATEWAY_SERVICE_API_KEY:?BRUTOR_GATEWAY_SERVICE_API_KEY is empty in .env. Run ./start.sh once}
+      BRUTOR_GATEWAY_SERVICE_API_KEY: ${BRUTOR_GATEWAY_SERVICE_API_KEY:?BRUTOR_GATEWAY_SERVICE_API_KEY is empty in .env. Run ./docker-start.sh once}
       BRUTOR_CONTROL_PLANE_PUBLIC_URL: ${BRUTOR_CONTROL_PLANE_PUBLIC_URL:-http://localhost:${BRUTOR_CONTROL_PLANE_PORT:-5050}}
+      # The Admin Console, as the browser reaches it: where `brutor login`
+      # sends the person to approve the CLI's sign-in.
+      BRUTOR_ADMIN_CONSOLE_PUBLIC_URL: ${BRUTOR_ADMIN_CONSOLE_PUBLIC_URL:-http://localhost:${BRUTOR_ADMIN_CONSOLE_PORT:-3002}}
       BRUTOR_CORS_ORIGINS: ${BRUTOR_CORS_ORIGINS:-http://localhost:${BRUTOR_ADMIN_CONSOLE_PORT:-3002}}
       # Forwarded headers are trusted from no one (no proxy in this package);
       # behind a reverse proxy, set BRUTOR_TRUSTED_PROXIES in .env.
       BRUTOR_TRUSTED_PROXIES: ${BRUTOR_TRUSTED_PROXIES:-}
-      BRUTOR_VERSION: ${BRUTOR_VERSION:-0.11.33}
+      BRUTOR_VERSION: ${BRUTOR_VERSION:-0.11.34}
       # The same entries of .env as the core gateway's below (spire-oidc and
       # spire-server are added to the allow-list for both: see the spire
       # profile).
@@ -231,9 +240,11 @@ services:
       BRUTOR_OUTBOUND_PROXY_CREDENTIALS_FILE: ${BRUTOR_OUTBOUND_PROXY_CREDENTIALS:+/run/secrets/brutor-proxy-credentials}
       BRUTOR_LOG_LEVEL: ${BRUTOR_LOG_LEVEL:-info}
       BRUTOR_LOG_JSON_ENABLED: ${BRUTOR_LOG_JSON_ENABLED:-false}
+      # Whether the person who minted a contract may approve it (.env).
+      BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED: ${BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED:-false}
       # The first sign-in. Read once, when the database is empty.
       BRUTOR_DEFAULT_TENANT_ADMIN_USERNAME: ${BRUTOR_DEFAULT_TENANT_ADMIN_USERNAME:-admin}
-      BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD: ${BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD:?BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD is empty in .env. Run ./start.sh once, or set it}
+      BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD: ${BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD:?BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD is empty in .env. Run ./docker-start.sh once, or set it}
       BRUTOR_DEFAULT_TENANT_ADMIN_EMAIL: ${BRUTOR_DEFAULT_TENANT_ADMIN_EMAIL:-admin@example.com}
       # Registers the bundled witness for the default tenant. Empty turns
       # that off.
@@ -274,7 +285,7 @@ services:
   # is off unless BRUTOR_METRICS_ENABLED=true. It is not published here.
   # ---------------------------------------------------------------------------
   core:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.33}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.34}
     restart: unless-stopped
     # The egress proxy's username:password (.env), when it has one.
     secrets:
@@ -285,9 +296,9 @@ services:
       # The installation's CA and extra_trust, as for the control plane.
       BRUTOR_EXTRA_CA_FILE: /run/brutor/ca/ca.crt
       # Its own Valkey user.
-      REDIS_URL: rediss://core:${REDIS_CORE_PASSWORD:?REDIS_CORE_PASSWORD is empty in .env. Run ./start.sh once, or set it (openssl rand -hex 24)}@redis:6379/0
+      REDIS_URL: rediss://core:${REDIS_CORE_PASSWORD:?REDIS_CORE_PASSWORD is empty in .env. Run ./docker-start.sh once, or set it (openssl rand -hex 24)}@redis:6379/0
       JWT_EXPIRES_IN_SECS: ${JWT_EXPIRES_IN_SECS:-3600}
-      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY is empty in .env. Run ./start.sh once, or set it (openssl rand -hex 32)}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY is empty in .env. Run ./docker-start.sh once, or set it (openssl rand -hex 32)}
       BRUTOR_GATEWAY_PUBLIC_URL: ${BRUTOR_GATEWAY_PUBLIC_URL:-http://localhost:${BRUTOR_GATEWAY_PORT:-8100}}
       BRUTOR_CORS_ORIGINS: ${BRUTOR_CORS_ORIGINS:-http://localhost:${BRUTOR_ADMIN_CONSOLE_PORT:-3002}}
       # Forwarded headers are trusted from no one (no proxy in this package);
@@ -315,12 +326,12 @@ services:
       # Skill runner: the gateway signs a short-lived token per execution and
       # the runner validates it, so both hold the same secret.
       BRUTOR_SKILL_RUNNER_URL: http://skill-runner:8210
-      BRUTOR_SKILL_RUNNER_JWT_SECRET: ${BRUTOR_SKILL_RUNNER_JWT_SECRET:?BRUTOR_SKILL_RUNNER_JWT_SECRET is empty in .env. Run ./start.sh once, or set it (openssl rand -hex 32)}
+      BRUTOR_SKILL_RUNNER_JWT_SECRET: ${BRUTOR_SKILL_RUNNER_JWT_SECRET:?BRUTOR_SKILL_RUNNER_JWT_SECRET is empty in .env. Run ./docker-start.sh once, or set it (openssl rand -hex 32)}
       # Compliance evidence. The signing key is an Ed25519 seed (exactly 64
       # hex characters); without a valid one evidence is silently off. The
       # deployment id is part of every evidence log id: never change it once
       # the database holds data.
-      BRUTOR_EVIDENCE_SIGNING_KEY: ${BRUTOR_EVIDENCE_SIGNING_KEY:?BRUTOR_EVIDENCE_SIGNING_KEY is empty in .env. Run ./start.sh once, or set it (openssl rand -hex 32)}
+      BRUTOR_EVIDENCE_SIGNING_KEY: ${BRUTOR_EVIDENCE_SIGNING_KEY:?BRUTOR_EVIDENCE_SIGNING_KEY is empty in .env. Run ./docker-start.sh once, or set it (openssl rand -hex 32)}
       # Retired evidence public keys (see .env): still trusted for what
       # they signed.
       BRUTOR_EVIDENCE_RETIRED_KEYS: ${BRUTOR_EVIDENCE_RETIRED_KEYS:-}
@@ -329,12 +340,12 @@ services:
       # checkpoints over them, so a wholesale rewrite is detected and the
       # Admin Console reports the chain "verified", not "unattested". To
       # rotate it, put the old public key on BRUTOR_AUDIT_TRUSTED_KEYS first.
-      BRUTOR_AUDIT_SIGNING_KEY: ${BRUTOR_AUDIT_SIGNING_KEY:?BRUTOR_AUDIT_SIGNING_KEY is empty in .env. Run ./start.sh once, or set it (openssl rand -hex 32)}
+      BRUTOR_AUDIT_SIGNING_KEY: ${BRUTOR_AUDIT_SIGNING_KEY:?BRUTOR_AUDIT_SIGNING_KEY is empty in .env. Run ./docker-start.sh once, or set it (openssl rand -hex 32)}
       BRUTOR_AUDIT_TRUSTED_KEYS: ${BRUTOR_AUDIT_TRUSTED_KEYS:-}
       # Both keys above are required: the core refuses to start without them,
       # so the audit chain and the evidence are never silently unsigned.
       BRUTOR_REQUIRE_SIGNED_EVIDENCE_ENABLED: "true"
-      BRUTOR_DEPLOYMENT_ID: ${BRUTOR_DEPLOYMENT_ID:?BRUTOR_DEPLOYMENT_ID is empty in .env. Run ./start.sh once, or set it}
+      BRUTOR_DEPLOYMENT_ID: ${BRUTOR_DEPLOYMENT_ID:?BRUTOR_DEPLOYMENT_ID is empty in .env. Run ./docker-start.sh once, or set it}
       BRUTOR_EVIDENCE_WITNESS_ENABLED: ${BRUTOR_EVIDENCE_WITNESS_ENABLED:-true}
       # Media (uploaded and generated files): the filesystem store, on the
       # volume brutor-media below. The gateway serves their download links
@@ -352,7 +363,7 @@ services:
       # The IP ranges the cloud providers publish, in the folder
       # cloud-ip-ranges/ beside this file: the gateway labels a client
       # address "cloud" when it is inside one (identity findings only; never
-      # used to allow or refuse a call). No range file is shipped: ./start.sh
+      # used to allow or refuse a call). No range file is shipped: ./docker-start.sh
       # downloads them with the cloud-ip-ranges service below (README.md,
       # Cloud IP ranges). An empty folder is no cloud label, nothing else.
       # The gateway reads the folder again within ten minutes of a change.
@@ -375,8 +386,14 @@ services:
         condition: service_healthy
       control-plane:
         condition: service_healthy
+      # Started with it, never waited for: a runner whose sandbox
+      # self-test fails (a kernel without Landlock) stays unhealthy and
+      # refuses every Agent Skill script (sandbox_unavailable), and the
+      # gateway serves LLM, MCP and A2A traffic all the same. The gateway
+      # reaches the runner by name at each call, so it needs no order;
+      # service_started keeps `docker compose up core` starting the runner.
       skill-runner:
-        condition: service_healthy
+        condition: service_started
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8100/health"]
       interval: 30s
@@ -402,20 +419,20 @@ services:
   # terms, checks each one, and writes them with PROVENANCE.json (where each
   # came from, when, its sha256) into cloud-ip-ranges/, all at once. Microsoft
   # publishes the Azure file as a dated download, so it is only ever the one
-  # you give: ./start.sh --azure-file <path>. A file that cannot be fetched
+  # you give: ./docker-start.sh --azure-file <path>. A file that cannot be fetched
   # or does not check keeps the one already there.
   #
-  # ./start.sh runs it before the stack starts, after naming the sources
-  # (--no-cloud-ranges skips it), and ./start.sh --refresh-cloud-ranges runs
+  # ./docker-start.sh runs it before the stack starts, after naming the sources
+  # (--no-cloud-ranges skips it), and ./docker-start.sh --refresh-cloud-ranges runs
   # it alone. By hand, as the folder's owner:
   #   docker compose --profile cloud-ip-ranges run --rm --user "$(id -u):$(id -g)" cloud-ip-ranges
   # and, when the egress proxy has credentials, with a file holding them:
-  #   -v <file>:/run/secrets/brutor-proxy-credentials:ro (./start.sh makes one).
+  #   -v <file>:/run/secrets/brutor-proxy-credentials:ro (./docker-start.sh makes one).
   # It is given no secret: only the gateway's outbound settings (the egress
   # proxy, the trust file), so it goes out the way the gateway does.
   # ---------------------------------------------------------------------------
   cloud-ip-ranges:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.33}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.34}
     profiles:
       - cloud-ip-ranges
     restart: "no"
@@ -467,13 +484,13 @@ services:
   # https://docs.brutor.ai/agent-skills/sandbox/#internet-access.
   # ---------------------------------------------------------------------------
   skill-runner:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-skill-runner:${BRUTOR_VERSION:-0.11.33}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-skill-runner:${BRUTOR_VERSION:-0.11.34}
     restart: unless-stopped
     environment:
       BRUTOR_SKILL_RUNNER_LISTEN_ADDR: 0.0.0.0:8210
       # Must match the core gateway's value. The runner refuses to start if
       # it is shorter than 32 characters.
-      BRUTOR_SKILL_RUNNER_JWT_SECRET: ${BRUTOR_SKILL_RUNNER_JWT_SECRET:?BRUTOR_SKILL_RUNNER_JWT_SECRET is empty in .env. Run ./start.sh once, or set it (openssl rand -hex 32)}
+      BRUTOR_SKILL_RUNNER_JWT_SECRET: ${BRUTOR_SKILL_RUNNER_JWT_SECRET:?BRUTOR_SKILL_RUNNER_JWT_SECRET is empty in .env. Run ./docker-start.sh once, or set it (openssl rand -hex 32)}
       RUST_LOG: ${BRUTOR_LOG_LEVEL:-info}
       BRUTOR_LOG_JSON_ENABLED: ${BRUTOR_LOG_JSON_ENABLED:-false}
       # The private networks and names skills may reach (.env), the same
@@ -537,11 +554,11 @@ services:
   # control plane pinned.
   # ---------------------------------------------------------------------------
   witness:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-witness:${BRUTOR_VERSION:-0.11.33}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-witness:${BRUTOR_VERSION:-0.11.34}
     restart: unless-stopped
     environment:
-      CAPSULE_ANCHOR_SIGNING_KEY: ${BRUTOR_WITNESS_SIGNING_KEY:?BRUTOR_WITNESS_SIGNING_KEY is empty in .env. Run ./start.sh once, or set it (openssl rand -hex 32)}
-      CAPSULE_ANCHOR_DATABASE_URL: postgresql://${DB_USER:-brutor}:${DB_PASSWORD:?DB_PASSWORD is empty in .env. Run ./start.sh once, or set it}@postgres:5432/${WITNESS_DB_NAME:-brutor_witness}
+      CAPSULE_ANCHOR_SIGNING_KEY: ${BRUTOR_WITNESS_SIGNING_KEY:?BRUTOR_WITNESS_SIGNING_KEY is empty in .env. Run ./docker-start.sh once, or set it (openssl rand -hex 32)}
+      CAPSULE_ANCHOR_DATABASE_URL: postgresql://${DB_USER:-brutor}:${DB_PASSWORD:?DB_PASSWORD is empty in .env. Run ./docker-start.sh once, or set it}@postgres:5432/${WITNESS_DB_NAME:-brutor_witness}
       # Display only (the did:web identity); the control plane pins the key.
       CAPSULE_ANCHOR_PUBLIC_HOST: ${WITNESS_PUBLIC_HOST:-brutor-witness.local}
       CAPSULE_ANCHOR_OPERATOR: ${WITNESS_OPERATOR_LABEL:-self-hosted Brutor Agent Control Community Edition}
@@ -573,7 +590,7 @@ services:
   # URLs below are the ones your browser uses, not Compose service names.
   # ---------------------------------------------------------------------------
   admin-console:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-admin-console:${BRUTOR_VERSION:-0.11.33}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-admin-console:${BRUTOR_VERSION:-0.11.34}
     restart: unless-stopped
     environment:
       # The control plane: every call the console makes goes there. It
@@ -601,7 +618,7 @@ services:
   # ===========================================================================
   # Optional: workload identity with SPIRE (profile spire).
   #
-  #   ./start.sh --with-spire        (.\start.ps1 -WithSpire on Windows)
+  #   ./docker-start.sh --with-spire        (.\docker-start.ps1 -WithSpire on Windows)
   #
   # A SPIRE Server for the trust domain brutor.local, its OIDC Discovery
   # Provider, a SPIRE Agent and a sample agent that authenticates to the core

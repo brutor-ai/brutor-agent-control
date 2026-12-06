@@ -167,7 +167,8 @@ export interface AISystemSummary {
     intended_use?: string | null;
     intended_client_labels?: string[] | null;
     intended_client_systems?: string[] | null;
-    lifecycle_stage?: LifecycleStage | null;
+    /** Every AI System has a stage; a new one is `proposed`. */
+    lifecycle_stage: LifecycleStage;
     eu_ai_act_risk_tier?: EuAiActRiskTier | null;
     eu_ai_act_role?: string | null;
     /** The compliance profile's framework blocks (empty without a profile):
@@ -270,7 +271,6 @@ export interface AISystemFleetFilters {
 export const GOVERNANCE_GAP_LABELS: Record<string, string> = {
     owner: 'Owner',
     intended_use: 'Intended use',
-    lifecycle_stage: 'Lifecycle stage',
     eu_ai_act_risk_tier: 'Risk tier',
 };
 
@@ -1471,9 +1471,15 @@ export interface AISystemContract {
     lifecycle_stage_at_promotion?: string | null;
     dry_run_summary?: Record<string, unknown> | null;
     created_by?: string | null;
+    /** Who minted it: a person (`tenant`, `system`) or automation (`service_account`). */
+    created_by_principal?: string | null;
     created_at?: string | null;
     approved_by?: string | null;
+    approved_by_principal?: string | null;
     approved_at?: string | null;
+    /** The person who minted it approved it: no second person did (an
+     *  installation that allows self-approval). */
+    self_approved?: boolean;
     promoted_at?: string | null;
     rejection_reason?: string | null;
     is_active: boolean;
@@ -1488,6 +1494,9 @@ export interface ContractListResponse {
     active_version?: number | null;
     /** Live config no longer matches the active contract (conformance). */
     config_drifted: boolean;
+    /** The installation lets the person who minted a draft approve and
+     *  promote it (BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED). */
+    self_approval_allowed?: boolean;
 }
 
 export interface MintContractResponse {
@@ -1521,7 +1530,7 @@ export interface Succession {
 export interface SuccessorCandidate {
     id: string;
     name: string;
-    lifecycle_stage?: string | null;
+    lifecycle_stage: string;
 }
 
 /** One lifecycle transition as recorded: the declared approver and
@@ -1556,7 +1565,7 @@ export interface LifecycleResponse {
      *  `agent.new_release` for each release a member agent was first seen
      *  running. */
     events?: LifecycleEvent[];
-    current_stage?: string | null;
+    current_stage: string;
     eu_ai_act_risk_tier?: string | null;
     /** The compliance profile's framework blocks, read with the EU tier for
      *  the high-risk floor. */
@@ -2878,7 +2887,7 @@ export interface CompositionSystemFacts {
     /** A `SystemKind` (open on the wire: rendered by label, else slug). */
     system_kind: string | null;
     owner: string | null;
-    lifecycle_stage: string | null;
+    lifecycle_stage: string;
     autonomy_level: string | null;
     active_contract: { id: string; version: number } | null;
     risk_tier_declared: string | null;

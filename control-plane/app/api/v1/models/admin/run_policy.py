@@ -228,6 +228,15 @@ class FactExtractorBody(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    name: Any = Field(
+        None,
+        description=(
+            "The extractor's name, unique per AI System: a slug, ^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$. "
+            "Omitted, a create derives it from the action and the phase (`mcp-crm-get-order-response`) "
+            "and a replace keeps the stored one; a name another extractor has is 409 "
+            "`fact_extractor_name_exists`."
+        ),
+    )
     action: Any = Field(None, description="Exact mcp:<server>/<tool>, skill:<name> or a2a:<card>")
     phase: Any = Field(None, description="response or error")
     facts: Any = Field(None, description="1 to 16 of {name, path, type, sensitive?}")
@@ -239,6 +248,7 @@ class FactExtractorBody(BrutorModel):
 class FactExtractorResponse(BrutorModel):
     id: str
     ai_system_id: str
+    name: str = Field(..., description="The extractor's name, unique per AI System")
     action: str
     phase: str
     facts: List[FactDeclaration]

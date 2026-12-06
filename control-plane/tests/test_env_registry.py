@@ -78,7 +78,7 @@ KEPT_NAMES = {
 
 def test_the_table_is_sound():
     assert COMMUNITY.defects() == []
-    assert len(COMMUNITY.vars) == 89
+    assert len(COMMUNITY.vars) == 91
     assert all(var.edition == BOTH for var in COMMUNITY.vars)
     # Registered once, under the name of its constant.
     for var in COMMUNITY.vars:
@@ -483,7 +483,7 @@ COMMUNITY_ENTRY_POINTS = [
     ("script", "main.py", ["admin-2fa-reset", "admin", "--reason", "lost phone, checked", "--witness", "Jane"]),
     ("script", "main.py", ["--show-config"]),
     ("alembic", "", ["-c", "alembic.ini", "current"]),
-    ("gunicorn-config", "gunicorn.conf.py", ["app.app:create_app", "--config", "gunicorn.conf.py"]),
+    ("gunicorn-config", "gunicorn.conf.py", ["app.app:create_app()", "--config", "gunicorn.conf.py"]),
 ]
 
 

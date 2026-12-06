@@ -28,6 +28,8 @@ import LLModelNotServedBadge from './LLModelNotServedBadge';
 import { ProviderLogo } from './providerLogos';
 import LLModelStatsModal from './LLModelStatsModal';
 import GroupTreeDisplay from '../../common/GroupTreeDisplay.tsx';
+import { ManagedAsCodeBadge } from '../../common/ManagedAsCode';
+import type { OwnedResource } from '../../../lib/configOwnership';
 
 interface LLModelCardProps {
     model: LLModelConfig;
@@ -45,6 +47,8 @@ interface LLModelCardProps {
      * LLModelTab's selectedModelId state.
      */
     isFocused?: boolean;
+    /** The configuration stack that owns the model (managed as code), or undefined. */
+    managedBy?: OwnedResource;
 }
 
 const LLModelCard: React.FC<LLModelCardProps> = ({
@@ -57,6 +61,7 @@ const LLModelCard: React.FC<LLModelCardProps> = ({
                                                      onNavigateToRoutingGroup,
                                                      isTesting,
                                                      isFocused = false,
+                                                     managedBy,
                                                  }) => {
     const [showMenu, setShowMenu] = useState(false);
     const [showStats, setShowStats] = useState(false);
@@ -94,6 +99,7 @@ const LLModelCard: React.FC<LLModelCardProps> = ({
                                 <h3 className="font-semibold text-default truncate" title={model.name}>
                                     {model.name}
                                 </h3>
+                                <ManagedAsCodeBadge owner={managedBy} />
                                 {model.description && (
                                     <p className="text-sm text-secondary line-clamp-2 mt-1">
                                         {model.description}

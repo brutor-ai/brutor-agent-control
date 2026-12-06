@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApiKeyChange",
+  "description": "A key disabled, enabled or revoked.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "ApiKeyChange"
+    },
+    "change": {
+      "type": "string",
+      "description": "Derived: `disabled`, `enabled` or `revoked`: what was done."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "change"
+  ],
+  "additionalProperties": true
+}

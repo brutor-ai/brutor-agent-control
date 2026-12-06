@@ -70,6 +70,7 @@ class TestRevision:
 
 class TestModels:
     def test_the_new_tables_are_models(self):
+        import app.database.models  # noqa: F401  (every model registered, whatever ran before)
         from app.database import Base
 
         for table in ("kb_embedding_spaces", "kb_reembed_items", "kb_change_events",

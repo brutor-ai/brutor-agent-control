@@ -48,7 +48,7 @@ exist?" duplication across four files.
 """
 from __future__ import annotations
 
-from typing import Optional, Union
+from typing import Optional
 
 from fastapi import (
     APIRouter,
@@ -62,8 +62,8 @@ from fastapi import (
 from fastapi.responses import Response
 from sqlalchemy import func
 from sqlalchemy.orm import Session
-from ulid import ULID
 
+from app.core.operation_permissions import PUBLIC
 from app.core.sync_bridge import block_on
 from app.api.v1.models.admin.llm_provider import (
     LLProviderCreate,
@@ -81,9 +81,8 @@ from app.core.admin_user.permissions import Permission
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.core.logging_system import BrutorLogger
 from app.database import get_db
+from app.services import llm_providers
 from app.services.cache_invalidation import invalidate_proxy_cache
-from app.services.tenant.tenant_service import TenantService
-from app.database.models.admin import TenantAdmin
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.database.models.llm_model import LLModel
 from app.database.models.llm_provider import LlmProvider
@@ -241,95 +240,7 @@ def create_llm_providers_router(
         audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
     ) -> LLProviderResponse:
         _admin, tenant_id, _admin_type = admin_and_tenant
-
-        # Feature gate.
-        TenantService.check_feature_access(db, tenant_id, 'models')
-
-        # Slug uniqueness is also enforced by the DB unique
-        # constraint, but a friendly 409 is cheaper than waiting
-        # for sqlalchemy to surface IntegrityError.
-        existing = (
-            db.query(LlmProvider)
-            .filter(
-                LlmProvider.tenant_id == tenant_id,
-                LlmProvider.key == body.key.lower(),
-            )
-            .first()
-        )
-        if existing:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"A provider with key {body.key!r} already exists "
-                    f"for this tenant (id={existing.id})."
-                ),
-            )
-
-        row = LlmProvider(
-            id=f"prov-{ULID()}",
-            tenant_id=tenant_id,
-            key=body.key.lower(),
-            display_name=body.display_name,
-            category=body.category,
-            # Residency region. Omitted here previously, so a provider
-            # created with a region silently came out unscoped — and an
-            # unscoped provider is one the residency check cannot refuse.
-            region=body.region,
-            developer_url=body.developer_url,
-            api_key_url=body.api_key_url,
-            pricing_url=body.pricing_url,
-            model_catalog_url=body.model_catalog_url,
-            icon_url=body.icon_url,
-            default_api_url=body.default_api_url,
-            default_auth_type=body.default_auth_type,
-            notes=body.notes,
-            metadata_=body.metadata,
-            enabled=body.enabled,
-            # Operator-created providers are not is_system. The
-            # only way to mint a system provider is through
-            # `init_llm_providers.create_llm_providers`.
-            is_system=False,
-            # Passed only when supplied, so an omitted version falls
-            # through to the column default ("1.0") rather than NULL.
-            **({"version": body.version} if body.version else {}),
-        )
-        db.add(row)
-        db.commit()
-        db.refresh(row)
-        # Drop the proxy's cached view. A create matters as much as an
-        # edit: ProviderCache negative-caches nothing, but the model
-        # cache stamps the provider slug at load time, so a model bound
-        # to this brand-new provider must not be served from an entry
-        # built before it existed.
-        block_on(invalidate_proxy_cache(request, "llm_provider", tenant_id, row.id, "create"))
-        logger.info(
-            "Created LLM provider",
-            context={
-                "tenant_id": tenant_id,
-                "provider_id": row.id,
-                "key": row.key,
-            },
-        )
-        audit.log(
-            action="llm_provider_create",
-            db=db,
-            admin=_admin,
-            admin_type=_admin_type,
-            success=True,
-            resource_type=TenantResourceTypes.LLM_MODELS.value,
-            resource_id=str(row.id),
-            tenant_id=tenant_id,
-            details={
-                "key": row.key,
-                "display_name": row.display_name,
-                "category": row.category,
-                "enabled": row.enabled,
-            },
-            ip_address=client_ip(request),
-            user_agent=request.headers.get("user-agent"),
-            request_method=request.method,
-            request_path=str(request.url.path),
-        )
+        row = llm_providers.create(request, db, _admin, _admin_type, tenant_id, body, audit, logger)
         return LLProviderResponse(**row.to_dict())
 
     # =========================================================================
@@ -355,59 +266,10 @@ def create_llm_providers_router(
         audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
     ) -> LLProviderResponse:
         _admin, tenant_id, _admin_type = admin_and_tenant
-        row = (
-            db.query(LlmProvider)
-            .filter(
-                LlmProvider.tenant_id == tenant_id,
-                LlmProvider.id == provider_id,
-            )
-            .first()
-        )
+        row = llm_providers.find(db, tenant_id, provider_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Provider not found")
-
-        # Apply only the fields the caller actually sent. Pydantic's
-        # `model_dump(exclude_unset=True)` distinguishes "field
-        # absent" from "field explicitly set to null".
-        patch = body.model_dump(exclude_unset=True)
-        # Map Python's `metadata` keyword to the ORM's `metadata_`
-        # attribute (SQLAlchemy reserves `metadata` on Base).
-        if "metadata" in patch:
-            row.metadata_ = patch.pop("metadata")
-        for k, v in patch.items():
-            setattr(row, k, v)
-        db.commit()
-        db.refresh(row)
-        # Without this the proxy keeps dispatching against the old
-        # default_api_url / auth type / region — and `enabled: false`
-        # does not stop traffic — for the ProviderCache TTL (10 min).
-        block_on(invalidate_proxy_cache(request, "llm_provider", tenant_id, row.id, "update"))
-        logger.info(
-            "Updated LLM provider",
-            context={
-                "tenant_id": tenant_id,
-                "provider_id": row.id,
-                "fields": sorted(patch.keys()),
-            },
-        )
-        audit.log(
-            action="llm_provider_update",
-            db=db,
-            admin=_admin,
-            admin_type=_admin_type,
-            success=True,
-            resource_type=TenantResourceTypes.LLM_MODELS.value,
-            resource_id=str(row.id),
-            tenant_id=tenant_id,
-            details={
-                "key": row.key,
-                "fields_changed": sorted(patch.keys()),
-            },
-            ip_address=client_ip(request),
-            user_agent=request.headers.get("user-agent"),
-            request_method=request.method,
-            request_path=str(request.url.path),
-        )
+        row = llm_providers.update(request, db, _admin, _admin_type, tenant_id, row, body, audit, logger)
         return LLProviderResponse(**row.to_dict())
 
     # =========================================================================
@@ -561,70 +423,10 @@ def create_llm_providers_router(
         audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
     ):
         _admin, tenant_id, _admin_type = admin_and_tenant
-        row = (
-            db.query(LlmProvider)
-            .filter(
-                LlmProvider.tenant_id == tenant_id,
-                LlmProvider.id == provider_id,
-            )
-            .first()
-        )
+        row = llm_providers.find(db, tenant_id, provider_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Provider not found")
-        if row.is_system:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "System providers cannot be deleted. "
-                    "Soft-disable instead by setting `enabled=false`."
-                ),
-            )
-        in_use = (
-            db.query(func.count(LLModel.id))
-            .filter(
-                LLModel.tenant_id == tenant_id,
-                LLModel.provider_id == provider_id,
-            )
-            .scalar()
-            or 0
-        )
-        if in_use:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"Cannot delete: {in_use} model(s) still reference "
-                    "this provider. Reassign or delete them first."
-                ),
-            )
-        deleted_key = row.key
-        db.delete(row)
-        db.commit()
-        block_on(invalidate_proxy_cache(request, "llm_provider", tenant_id, provider_id, "delete"))
-        logger.info(
-            "Deleted LLM provider",
-            context={
-                "tenant_id": tenant_id,
-                "provider_id": provider_id,
-                "key": deleted_key,
-            },
-        )
-        audit.log(
-            action="llm_provider_delete",
-            db=db,
-            admin=_admin,
-            admin_type=_admin_type,
-            success=True,
-            resource_type=TenantResourceTypes.LLM_MODELS.value,
-            resource_id=str(provider_id),
-            tenant_id=tenant_id,
-            details={
-                "key": deleted_key,
-            },
-            ip_address=client_ip(request),
-            user_agent=request.headers.get("user-agent"),
-            request_method=request.method,
-            request_path=str(request.url.path),
-        )
+        llm_providers.delete(request, db, _admin, _admin_type, tenant_id, row, audit, logger)
 
     # =========================================================================
     # ICON STORAGE
@@ -654,6 +456,7 @@ def create_llm_providers_router(
             "clients passing `If-None-Match` get a 304 when the "
             "icon hasn't changed."
         ),
+        openapi_extra=PUBLIC,
     )
     def get_provider_icon(
         provider_id: str,

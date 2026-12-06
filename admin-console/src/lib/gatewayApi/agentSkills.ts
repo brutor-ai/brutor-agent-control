@@ -30,6 +30,7 @@ import type {
     AgentSkillAssetListResponse,
     SkillSourceResponse,
     SkillSourceListResponse,
+    SkillRunnerStatus,
 } from '../agentSkillTypes';
 import { GatewayApiBase } from './base';
 import { everyPage } from '../paging';
@@ -561,6 +562,17 @@ export class AgentSkillsApi extends GatewayApiBase {
             ? `/v1/admin/skill-sources?${qs}`
             : '/v1/admin/skill-sources';
         return this.request<SkillSourceListResponse>(url, { method: 'GET' });
+    }
+
+    /**
+     * The skill runner's state: whether skill scripts can run, and if not why
+     * and what to do. The runner can be up while its sandbox is not.
+     */
+    async getSkillRunnerStatus(): Promise<SkillRunnerStatus> {
+        return this.request<SkillRunnerStatus>(
+            '/v1/admin/agent-skills/runner-status',
+            { method: 'GET' },
+        );
     }
 
     async getSkillSource(id: string): Promise<SkillSourceResponse> {

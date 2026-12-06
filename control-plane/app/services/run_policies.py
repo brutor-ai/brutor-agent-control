@@ -999,17 +999,26 @@ def named_actions(db: Session, tenant_id: str, system_id: str) -> List[Dict[str,
 # --- storage ----------------------------------------------------------------
 
 
-def _context(db: Session, tenant_id: str, system_id: str, *, path_id: Optional[str],
-             excluding: Optional[str], rule: Any = None) -> ValidationContext:
+def _context(db: Session, tenant_id: str, system_id: Optional[str], *, path_id: Optional[str],
+             excluding: Optional[str], rule: Any = None,
+             extractors: Optional[Sequence[Dict[str, Any]]] = None) -> ValidationContext:
+    """What a rule of `system_id` is validated against. `extractors` (stored
+    form) stands in for the system's stored extractors; a `system_id` of
+    None is a system not created yet: no stored rows at all."""
     from app.composition.hooks import RUN_POLICY_PROVENANCES, run_policy_action_prefixes, vocabulary
 
-    extractors = [
-        e.to_dict()
-        for e in db.query(RunFactExtractor)
-        .filter(RunFactExtractor.tenant_id == tenant_id, RunFactExtractor.group_id == system_id)
-        .all()
-    ]
-    others = db.query(RunPolicy).filter(
+    if extractors is not None:
+        extractors = [dict(e) for e in extractors]
+    elif system_id is None:
+        extractors = []
+    else:
+        extractors = [
+            e.to_dict()
+            for e in db.query(RunFactExtractor)
+            .filter(RunFactExtractor.tenant_id == tenant_id, RunFactExtractor.group_id == system_id)
+            .all()
+        ]
+    others = [] if system_id is None else db.query(RunPolicy).filter(
         RunPolicy.tenant_id == tenant_id, RunPolicy.group_id == system_id,
         *(() if excluding is None else (RunPolicy.id != excluding,)),
     ).all()
@@ -1023,7 +1032,7 @@ def _context(db: Session, tenant_id: str, system_id: str, *, path_id: Optional[s
     )
     if isinstance(rule, dict) and rule.get("kind") == "sum_at_most":
         ctx.sensitive_inputs = _sensitive_inputs(others, extractors)
-    if isinstance(rule, dict) and rule.get("kind") == "consumes":
+    if isinstance(rule, dict) and rule.get("kind") == "consumes" and system_id is not None:
         from app.services import run_policy_context
 
         run_policy_context.fill_consumes_context(db, tenant_id, system_id, rule, ctx)
@@ -1065,7 +1074,8 @@ def _conditions_of(rule: Dict[str, Any]) -> Dict[str, Optional[str]]:
 
 
 def assess(db: Session, tenant_id: str, system_id: str, rule: Dict[str, Any], *, enabled: bool,
-           stored: Optional[RunPolicy] = None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+           stored: Optional[RunPolicy] = None,
+           extractors: Optional[Sequence[Dict[str, Any]]] = None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """`(checks, references)`: the save-time verdict on a validated rule: its conditions compiled by
     the core and the limits across rules (a refusal `422 run_policy_invalid`
     on a compile error, `503 condition_evaluator_unavailable` when a rule
@@ -1083,7 +1093,7 @@ def assess(db: Session, tenant_id: str, system_id: str, rule: Dict[str, Any], *,
     system = db.query(ResourceGroup).filter(ResourceGroup.id == system_id, ResourceGroup.tenant_id == tenant_id).one()
     others = [p for p in list_policies(db, tenant_id, system_id) if p.id != rule["id"]]
     stage = checks.stage_of(system)
-    world = checks.load_world(db, system, stages=[stage])
+    world = checks.load_world(db, system, stages=[stage], extractors=extractors)
     rows = [checks.policy_row(p) for p in others]
     mine = checks.draft_row(rule, enabled=enabled)
     compiled = checks.compile_all(tenant_id, world, rows)
@@ -1124,6 +1134,44 @@ def assess(db: Session, tenant_id: str, system_id: str, rule: Dict[str, Any], *,
         refusal.references = references
         raise refusal
     return found_checks, references
+
+
+def refusal_of(refusal: RunPolicyRefusal) -> Any:
+    """The admin API's refusal of a refused run-policy or fact-extractor write."""
+    from app.core.refusal import Refusal
+
+    return Refusal(refusal.status, refusal.code, refusal.message, problems=refusal.problems, **refusal.extra)
+
+
+def check_rule(db: Session, tenant_id: str, system_id: Optional[str], rule: Any, *, enabled: bool,
+               extractors: Optional[Sequence[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """The save-time checks of `rule` as `create_policy` / `update_policy`
+    run them (an `id` a stored rule of the system has is checked as that
+    rule's replacement), writing nothing. `extractors` (stored form, each
+    `{action, phase, facts}`) stands in for the system's stored fact
+    extractors: what a plan will have applied before its run policies.
+    `system_id` None is an AI System not created yet: the rule is validated
+    against no stored rows, and the checks against the system's world
+    (`assess`) wait for the write, which runs them.
+
+    Answers `{rule, warnings, checks, references}` (`rule`: the stored
+    form, `split_rule` of it is what a row holds); raises `RunPolicyRefusal`
+    as the write would (422 `run_policy_invalid` with `.problems`, 422
+    `run_policy_check_failed` with `.extra["checks"]`, 503 when a condition
+    cannot be compiled)."""
+    rid = rule.get("id") if isinstance(rule, dict) else None
+    stored = (get_policy(db, tenant_id, system_id, rid)
+              if system_id is not None and isinstance(rid, str) else None)
+    excluding = stored.id if stored is not None else None
+    valid, warnings = validate_rule_with_warnings(
+        rule, _context(db, tenant_id, system_id, path_id=None, excluding=excluding, rule=rule,
+                       extractors=extractors))
+    found_checks: List[Dict[str, Any]] = []
+    references: Dict[str, Any] = {}
+    if system_id is not None:
+        found_checks, references = assess(db, tenant_id, system_id, valid, enabled=bool(enabled), stored=stored,
+                                          extractors=extractors)
+    return {"rule": valid, "warnings": warnings, "checks": found_checks, "references": references}
 
 
 def dry_run(db: Session, tenant_id: str, system_id: str, rule: Any, *, enabled: bool = True) -> Dict[str, Any]:

@@ -161,6 +161,29 @@ async fn a_community_gateway_says_it_is_the_community_edition(pool: PgPool) {
     let answer = edition_answers(gateway.app, &key).await;
     assert_eq!(answer["edition"], "community", "{answer}");
     assert_eq!(answer["service"], "brutor-gateway-core", "{answer}");
+    // A Community gateway never reports an Enterprise capability.
+    let features = answer["features"].as_object().expect("features");
+    assert_eq!(
+        features.keys().map(String::as_str).collect::<Vec<_>>(),
+        brutor_gateway_core::services::edition::ENTERPRISE_FEATURES
+    );
+    for (feature, capability) in features {
+        assert_eq!(
+            capability,
+            &serde_json::json!({"available": false, "licensed": null}),
+            "{feature}"
+        );
+    }
+    // The document it serves is the Community document, by its digest.
+    assert_eq!(answer["api"]["document"], "core-community", "{answer}");
+    assert_eq!(
+        answer["api"]["sha256"],
+        brutor_gateway_core::services::edition::api_digest(
+            &brutor_gateway_core::builder::GatewayBuilder::openapi_document(&[])
+                .expect("the Community document")
+        ),
+        "{answer}"
+    );
 }
 
 /// The answer is what the process is composed of, not a build flag: the
@@ -173,4 +196,14 @@ async fn the_edition_answer_follows_the_composition(pool: PgPool) {
     let gateway = crate::common::compose(state, Vec::new());
     let answer = edition_answers(gateway.app, &key).await;
     assert_eq!(answer["edition"], "enterprise", "{answer}");
+    // The capability is what is composed, not a list written down.
+    assert_eq!(
+        answer["features"]["portal"],
+        serde_json::json!({"available": true, "licensed": null}),
+        "{answer}"
+    );
+    assert_eq!(
+        answer["features"]["knowledge_base"]["available"], false,
+        "{answer}"
+    );
 }

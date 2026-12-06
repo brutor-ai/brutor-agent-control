@@ -72,7 +72,7 @@ def test_the_prefix_is_the_core_gateways():
 
 
 # The Enterprise package's start script is held where the Enterprise tree is; a Community tree alone has neither.
-PACKAGE_SCRIPTS = ["deploy/compose/start.sh"] + (
+PACKAGE_SCRIPTS = ["deploy/compose/docker-start.sh"] + (
     ["deploy/compose/enterprise/docker-start.sh"] if (CONTROL / "enterprise").is_dir() else []
 )
 

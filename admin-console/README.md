@@ -64,6 +64,7 @@ Read by the build tools and tests:
 | `BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR` | path | none | both | For the contract scripts and the tests that check their output: a directory holding the Control Plane's two OpenAPI documents under their own file names, read instead of the sibling Control Plane working tree; and, for the permission list and its test, the two permission modules at their Control Plane paths. Unset: the sibling working tree. | a directory | `/tmp/control-plane-documents` |
 | `BRUTOR_TEST_SIBLINGS` | string | none | both | For the tests that read a sibling component (the Control Plane, the gateway core) beside the console: `required` makes a sibling that is not there a failure instead of a skip (the private repository's CI sets it); unset or `optional`, such a test is skipped and says so. | optional or required | `required` |
 | `PRIVATE_REFERENCES_REPORT` | boolean | `false` | both | For one test (src/__tests__/noPrivateReferences.test.ts): print what the generated contract files carry. | one of true, false, 1, 0, yes, no, on, off | `1` |
+| `BRUTOR_UPDATE_COMPOSITION_RECORDS` | boolean | `false` | both | For the composition tests (the files listed in scripts/composition-records.mjs): write the console's composition records (navigation, screens, tab ids, slot items, API client modules and methods) instead of comparing with them. Set by npm run record:composition and npm run enterprise:record:composition, which run those tests alone; review the diff and commit it. Unset, a difference fails the test. | one of true, false, 1, 0, yes, no, on, off | `1` |
 
 <!-- env-registry:end -->
 
@@ -84,6 +85,7 @@ Run from this directory after `npm ci` at the repository root.
 | Scan the build for Enterprise routes | `npm run scan:bundle` (after the build) |
 | Check the committed third-party license file | `npm run licenses:check` (after the build); `npm run licenses:update` rewrites it |
 | Regenerate `.env.example` and the tables above | `npm run gen:env-docs` |
+| Record the composition after an intended change | `npm run record:composition` (Enterprise: `npm run enterprise:record:composition`; both: `npm run all:record:composition`) |
 
 `npm run format` and `npm run format:check` run Prettier over `src/`; they are not gates.
 
@@ -96,6 +98,21 @@ What the repository enforces, in the `community-alone` job of `.github/workflows
 - `src/__tests__/noPrivateReferences.test.ts` keeps comments, test names and strings free of references to records a reader cannot open.
 - `npm run scan:bundle` (`scripts/scan-community-bundle.mjs`) fails if the Community build contains an Enterprise Control Plane route or navigation id (`scripts/community-bundle-denylist.json`). The Community Dockerfile runs it too.
 - The generated third-party license file must equal what the build wrote; an unknown or disallowed license fails the build (`scripts/third-party-licenses.json`).
+- The console's composition is held to its records (below): a test run compares them byte for byte and never writes them.
+
+### Composition records
+
+The console's composition is written down as JSON: the navigation tree (ids, labels, icons, gates), the screens and what each claims, the screen that answers every tab id, the slot items in order, and the API client's modules and methods. The Community records are `src/app/__tests__/recorded/composition.community.json` and `apiClient.community.json`, the Enterprise ones `enterprise/src/host/app/__tests__/recorded/composition.shipped.json` and `apiClient.shipped.json`; `scripts/composition-records.mjs` lists them with the tests that hold the console to them. A test run compares, byte for byte, and fails on any difference or on a record that is not there; it never writes a record, and `vitest -u` does not touch these files.
+
+When a change to the composition is intended (a new screen, slot item, API module or method), record it and commit the diff with the change:
+
+```bash
+npm run record:composition              # the Community records
+npm run enterprise:record:composition   # the Enterprise records
+npm run all:record:composition          # Community, then Enterprise
+```
+
+Each command runs only its package's composition tests, with `BRUTOR_UPDATE_COMPOSITION_RECORDS` on: they write that package's records and nothing else (a write to any other path is refused), and still compare the records they only read, so the Enterprise command fails while the Community record disagrees with the shipped console's Community half. It ends by saying which records it rewrote. Review that diff: everything in it must be a change you meant.
 
 ### API types and the route contract
 

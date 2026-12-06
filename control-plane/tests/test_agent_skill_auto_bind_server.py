@@ -57,7 +57,7 @@ def _compile_jsonb_for_sqlite(type_, compiler, **kw):  # pragma: no cover - test
 
 import app.database.models  # noqa: F401  — registers all tables
 
-from app.api.v1.endpoints.admin.agent_skills import (  # noqa: E402
+from app.services.agent_skill_groups import (  # noqa: E402
     _assign_skill_to_groups,
     _ensure_agent_skill_server_bound,
 )

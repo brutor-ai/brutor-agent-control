@@ -6,13 +6,16 @@ LLM Router Pydantic Models for API Requests/Responses
 For router status, routing groups, and testing
 """
 
-from typing import Optional, List, Dict, Any
-from pydantic import Field, field_validator, model_validator, ConfigDict
+from typing import Annotated, Optional, List, Dict, Any, Union
+from pydantic import (Field, StrictFloat, StrictInt, StrictStr, field_validator, model_validator,
+                      ConfigDict)
 from app.core.model_base import BrutorModel
 from enum import Enum
 from app.api.v1.models.admin.resource_fields import ResourceVersionField
 from app.api.v1.models.admin.resource_fields import ResourceMetaFields
 from app.services import release_scope
+from app.api.v1.models.admin.governance_documents import _DescribedBy
+from app.services.config_as_code.kinds.operator_metadata import RoutingGroupMetadata
 
 # Fields of a routing group the gateway does not read: alerting, the
 # pre-call capability check, and the router's own retry and blocking
@@ -168,6 +171,69 @@ class RoutingGroupTiersResponse(BrutorModel):
 STREAM_TIMEOUT_MAX_SECONDS = 1800.0
 
 
+# ── the complexity scorer's settings ─────────────────────────────────────
+
+
+_Weight = Optional[Union[Annotated[StrictInt, Field(ge=0)], Annotated[StrictFloat, Field(ge=0, allow_inf_nan=False)]]]
+_Boundary = Optional[Union[Annotated[StrictInt, Field(ge=0, le=1)],
+                           Annotated[StrictFloat, Field(ge=0, le=1, allow_inf_nan=False)]]]
+_Keywords = Optional[List[Annotated[StrictStr, Field(min_length=1)]]]
+
+
+class ComplexityBoundaries(BrutorModel):
+    """The tier boundaries of the complexity score (0 to 1): a prompt scoring
+    at most `simple_max` is simple, at most `medium_max` medium, at most
+    `complex_max` complex, and above it reasoning."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    simple_max: _Boundary = Field(None, description="The highest score of a simple prompt (default 0.15)")
+    medium_max: _Boundary = Field(None, description="The highest score of a medium prompt (default 0.35)")
+    complex_max: _Boundary = Field(None, description="The highest score of a complex prompt (default 0.60)")
+
+
+class ComplexityWeights(BrutorModel):
+    """The weight of each dimension of the complexity score (0 or more)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    token_count: _Weight = Field(None, description="The prompt's length (default 0.10)")
+    code_presence: _Weight = Field(None, description="Code in the prompt (default 0.30)")
+    reasoning_markers: _Weight = Field(None, description="Reasoning keywords (default 0.25)")
+    technical_terms: _Weight = Field(None, description="Technical keywords (default 0.25)")
+    simple_indicators: _Weight = Field(None, description="Simple keywords, scored down (default 0.05)")
+    multi_step: _Weight = Field(None, description="Multi-step instructions (default 0.03)")
+    question_complexity: _Weight = Field(None, description="Questions in the prompt")
+    tool_presence: _Weight = Field(None, description="Tools offered with the request")
+
+
+class ComplexityConfigDocument(BrutorModel):
+    """Overrides of the complexity scorer's defaults, as the gateway reads
+    them (`llm_router::complexity_config_for`): the tier boundaries, the
+    dimension weights and the keyword lists (matched case-insensitively). A
+    member not stated keeps its default."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    boundaries: Optional[ComplexityBoundaries] = None
+    weights: Optional[ComplexityWeights] = None
+    code_keywords: _Keywords = Field(None, description="Words that mark code")
+    reasoning_keywords: _Keywords = Field(None, description="Words that mark reasoning")
+    technical_keywords: _Keywords = Field(None, description="Words that mark technical content")
+    simple_keywords: _Keywords = Field(None, description="Words that mark a simple prompt")
+
+
+def _complexity_config_closed(value: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The scorer's overrides as the gateway reads them: a member or a value
+    it would ignore (and score with the default instead) is refused."""
+    if value is not None:
+        ComplexityConfigDocument.model_validate(value)
+    return value
+
+
+ComplexityConfig = Annotated[Dict[str, Any], _DescribedBy(ComplexityConfigDocument)]
+
+
 class RoutingGroupCreate(ResourceVersionField):
     """
     Request model for creating a new routing group
@@ -202,11 +268,12 @@ class RoutingGroupCreate(ResourceVersionField):
 
     # Complexity-based routing (only read when routing_strategy is
     # complexity-based-routing; harmless otherwise)
-    complexity_config: Optional[Dict[str, Any]] = Field(
+    complexity_config: Optional[ComplexityConfig] = Field(
         default=None,
-        description="Optional scorer overrides (weights, tier boundaries, keyword "
+        description="Optional scorer overrides (boundaries, weights, keyword "
                     "lists). Omit for the shipped defaults.",
     )
+    _complexity_config = field_validator("complexity_config")(_complexity_config_closed)
     complexity_floor_tier: Optional[ComplexityTier] = Field(
         default=None,
         description="Never route below this tier, whatever the prompt scores.",
@@ -216,10 +283,15 @@ class RoutingGroupCreate(ResourceVersionField):
     cooldown_time: int = Field(default=60, ge=0, description="Cooldown time in seconds")
 
     # Fallback Configuration
-    fallback_models: Optional[List[str]] = Field(None, description="List of fallback routing group IDs")
-    context_window_fallbacks: Optional[List[str]] = Field(None, description="Fallback routing group IDs for context window exceeded")
-    content_policy_fallbacks: Optional[List[str]] = Field(None, description="Fallback routing group IDs for content policy violations")
-    default_fallbacks: Optional[List[str]] = Field(None, description="Default fallback routing group IDs")
+    fallback_models: Optional[List[str]] = Field(None, description=(
+        "Fallbacks tried in order when every member fails: routing groups (id or name) and models (id or model "
+        "name); stored as ids"))
+    context_window_fallbacks: Optional[List[str]] = Field(None, description=(
+        "Fallbacks (routing groups and models, as fallback_models) for context window exceeded"))
+    content_policy_fallbacks: Optional[List[str]] = Field(None, description=(
+        "Fallbacks (routing groups and models, as fallback_models) for content policy violations"))
+    default_fallbacks: Optional[List[str]] = Field(None, description=(
+        "Default fallbacks (routing groups and models, as fallback_models)"))
     max_fallbacks: Optional[int] = Field(None, ge=1, le=20, description="Maximum fallback attempts")
 
     # Not available in this release (ROUTING_GROUP_UNAVAILABLE_FIELDS)
@@ -257,7 +329,7 @@ class RoutingGroupCreate(ResourceVersionField):
 
     # Status
     enabled: bool = Field(default=True, description="Whether routing group is enabled")
-    custom_metadata: Optional[Dict[str, Any]] = Field(None, description="Custom metadata")
+    custom_metadata: Optional[RoutingGroupMetadata] = None
 
     @model_validator(mode="after")
     def _in_this_release(self):
@@ -286,7 +358,8 @@ class RoutingGroupUpdate(ResourceVersionField):
         ),
     )
     routing_strategy: Optional[RoutingStrategy] = None
-    complexity_config: Optional[Dict[str, Any]] = None
+    complexity_config: Optional[ComplexityConfig] = None
+    _complexity_config = field_validator("complexity_config")(_complexity_config_closed)
     complexity_floor_tier: Optional[ComplexityTier] = None
     cooldown_time: Optional[int] = Field(None, ge=0)
     fallback_models: Optional[List[str]] = None
@@ -320,7 +393,7 @@ class RoutingGroupUpdate(ResourceVersionField):
     tpm_limit: Optional[int] = Field(None, ge=1)
     router_settings: Optional[Dict[str, Any]] = Field(None, description=_UNAVAILABLE)
     enabled: Optional[bool] = None
-    custom_metadata: Optional[Dict[str, Any]] = None
+    custom_metadata: Optional[RoutingGroupMetadata] = None
 
     @model_validator(mode="after")
     def _in_this_release(self):
@@ -379,7 +452,7 @@ class RoutingGroupResponse(ResourceMetaFields):
 
     # Status
     enabled: bool
-    custom_metadata: Optional[Dict[str, Any]]
+    custom_metadata: Optional[Dict[str, Any]] = Field(None, description="Metadata the operator keeps on the routing group; never read by the product")
 
     # Statistics
     num_models: int = Field(default=0, description="Number of models in this routing group")
@@ -819,6 +892,14 @@ class RouterErrorResponse(BrutorModel):
 class RouterCacheConfigResponse(BrutorModel):
     """GET /v1/admin/llm-router/cache-config response shape."""
 
+    tenant_id: str = Field(
+        ...,
+        description=(
+            "The tenant whose settings these are: the resource id of its "
+            "`RoutingGroupCache` configuration document (what "
+            "`GET /v1/admin/config/ownership` names)."
+        ),
+    )
     enabled: bool = Field(
         ...,
         description=(

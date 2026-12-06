@@ -58,7 +58,7 @@ use std::path::Path;
 
 /// The files with governed surfaces: the identity-policy surface guard's
 /// list, and the services that act on a run's steps for them.
-const FILES: [&str; 27] = [
+const FILES: [&str; 28] = [
     "src/services/llm_preflight.rs",
     "src/services/multimodal_pipeline.rs",
     "src/services/service_auth.rs",
@@ -67,6 +67,7 @@ const FILES: [&str; 27] = [
     "src/routes/gemini.rs",
     "src/routes/mcp.rs",
     "src/routes/vmcp.rs",
+    "src/routes/mcp_catalog.rs",
     "src/routes/skills.rs",
     "src/routes/a2a.rs",
     "src/routes/a2a_v1.rs",

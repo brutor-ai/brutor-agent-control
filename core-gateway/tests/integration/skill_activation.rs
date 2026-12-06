@@ -64,16 +64,7 @@ async fn skill(pool: &PgPool, id: &str, name: &str, notes: &str) {
 
 async fn world(pool: &PgPool) -> World {
     common::seed_tenant(pool, T).await;
-    sqlx::query(
-        "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, inherit_from_parent, \
-         name, is_active, is_system, group_type, system_kind) \
-         VALUES ($1, $2, 0, true, $1, true, false, 'AI_SYSTEM', 'agent')",
-    )
-    .bind(SYS)
-    .bind(T)
-    .execute(pool)
-    .await
-    .expect("ai system");
+    common::seed_ai_system(pool, SYS, T, Some("agent")).await;
     for u in [9921, 9922] {
         common::seed_end_user(pool, u, T).await;
         common::add_direct_membership(pool, u, SYS, T).await;

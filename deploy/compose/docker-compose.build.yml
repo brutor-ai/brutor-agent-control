@@ -11,9 +11,9 @@
 # gives. PostgreSQL and Valkey are pulled as usual.
 #
 # The images are tagged under local names (brutor-agent-control-local/...),
-# never under the published ones. Run ./start.sh once first, or fill the empty
+# never under the published ones. Run ./docker-start.sh once first, or fill the empty
 # secrets in .env yourself; with COMPOSE_FILE set to
-# docker-compose.yml:docker-compose.build.yml, ./start.sh builds and starts
+# docker-compose.yml:docker-compose.build.yml, ./docker-start.sh builds and starts
 # in one step and waits until every service is healthy.
 #
 # To build the images alone, under the names they are published with, see

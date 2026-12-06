@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from app.api.v1.endpoints.admin import resource_groups as rg_routes
+from app.services import resource_groups as rg_service
 from app.api.v1.endpoints.admin.compliance_registry import create_compliance_registry_router
 from app.api.v1.endpoints.admin.resource_groups import create_resource_groups_router
 from app.constants import risk_tier
@@ -91,7 +91,7 @@ def notified(monkeypatch):
         events.append((resource_type, tenant_id, resource_id, action))
         return True
 
-    monkeypatch.setattr(rg_routes, "invalidate_proxy_cache", record)
+    monkeypatch.setattr(rg_service, "invalidate_proxy_cache", record)
     from app.api.v1.endpoints.admin import compliance_registry
 
     monkeypatch.setattr(compliance_registry, "invalidate_proxy_cache", record)
@@ -368,17 +368,14 @@ INPUTS = {
 #: Every function that assigns one of them to a stored row, and the write
 #: path (with its dry run) it serves.
 WRITERS = {
-    ("app/api/v1/endpoints/admin/resource_groups.py", "update_resource_group"): ("PATCH", "/v1/admin/resource-groups/{group_id}"),
+    ("app/services/resource_groups.py", "_update"): ("PATCH", "/v1/admin/resource-groups/{group_id}"),
     ("app/services/compliance/profile.py", "stage"): ("PUT", "/v1/admin/compliance/ai-systems/{ai_system_id}/profile"),
 }
 
-#: The Enterprise Edition's writers: Policy-as-Code sets a resource group's
-#: EU AI Act tier from a bundle. Its plan (`POST .../dry-run`, the preview in
-#: a rolled-back savepoint) and its apply answer the floor change.
-ENTERPRISE_WRITERS = {
-    ("enterprise/brutor_enterprise/policy_as_code/services/policy/policy_engine.py", "_apply_resource_group"),
-    ("enterprise/brutor_enterprise/policy_as_code/services/policy/policy_engine.py", "_floor_change_preview"),
-}
+#: The Enterprise Edition's writers: none. Policy-as-Code applies its
+#: bundles through the configuration engine, whose kinds write a group
+#: through the Community services above.
+ENTERPRISE_WRITERS: set = set()
 
 
 def _assignments(root: Path):
@@ -429,6 +426,3 @@ def test_every_enterprise_write_of_an_input_answers_the_floor_change():
         pytest.skip("the Enterprise Edition is not here")
     found = {(path, fn) for path, fn, _attr in _assignments(root)}
     assert found == ENTERPRISE_WRITERS, sorted(found ^ ENTERPRISE_WRITERS)
-    from brutor_enterprise.policy_as_code.models.policy import ApplyResult, DryRunResult
-
-    assert "identity_floor_change" in DryRunResult.model_fields and "identity_floor_change" in ApplyResult.model_fields

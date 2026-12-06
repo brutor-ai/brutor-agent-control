@@ -84,6 +84,12 @@
 //! cells; the row is no longer listed open); a skill named by a caller of
 //! no group is refused 403 before it is looked up (4 cells). No other cell
 //! changed.
+//! Recorded again for one row, `GET /v1/proxy/mcp` (the MCP servers a
+//! credential may use), appended last so every other row keeps its shard:
+//! 73 cells, the answers of an authenticated list (200 to each credential
+//! the MCP routes accept, 403 where its tenant or AI System refuses it, 401
+//! otherwise; a store that cannot be read 500 or 503 as on the other routes).
+//! No other cell changed (compared cell by cell with the recording before).
 //!
 //! ## How the surfaces are enumerated
 //!
@@ -103,8 +109,10 @@
 //! refused credential answers 401 (or 403, 500, 503) where an accepted one
 //! answers something else.
 //!
-//! Re-record (only on purpose, and say why in the change):
-//! `CREDENTIAL_MATRIX_RECORD=1 cargo nextest run --features db-tests -E 'test(credential_surface_matrix)'`
+//! Re-record (only on purpose, and say why in the change), from the
+//! Enterprise workspace, whose full composition writes the recording
+//! (`enterprise/tests/integration/full_credential_surface_matrix.rs`):
+//! `cd enterprise && CREDENTIAL_MATRIX_RECORD=1 cargo nextest run --features db-tests -E 'test(credential_surface_matrix_is_as_recorded)'`
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -1334,6 +1342,11 @@ pub(crate) const ROUTES: &[Route] = &[
         "DELETE",
         NONE,
     ),
+    // Rows added after the table was last completed go last, so the rows
+    // before keep their shard (`SHARDS`) and the recording changes by the
+    // new rows alone.
+    // The MCP servers a credential may use (`brutor mcp available`).
+    r("mcp.rs", "/v1/proxy/mcp", "/", "GET", NONE),
 ];
 
 /// Route modules whose routes are not part of `app::router`: `/metrics` is
@@ -2188,15 +2201,7 @@ pub(crate) async fn seed_world(pool: &PgPool) -> World {
         (LOWERED_SYSTEM, "active"),
     ] {
         common::seed_resource_group(pool, system, TENANT).await;
-        sqlx::query(
-            "UPDATE resource_groups SET group_type = 'AI_SYSTEM', lifecycle_stage = $2 \
-             WHERE id = $1",
-        )
-        .bind(system)
-        .bind(stage)
-        .execute(pool)
-        .await
-        .expect("AI System");
+        common::make_ai_system_in_stage(pool, system, None, stage).await;
     }
     common::seed_unbound_system_group(pool, "rg-matrix-unbound", TENANT).await;
     common::seed_end_user(pool, USER, TENANT).await;

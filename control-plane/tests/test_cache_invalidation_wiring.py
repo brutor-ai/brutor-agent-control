@@ -110,8 +110,39 @@ def _route_methods_and_paths(node: ast.AST) -> tuple[set[str], list[str]]:
     return methods, paths
 
 
-def _calls_publisher(node: ast.AST) -> bool:
-    """True if the handler body calls a cache-invalidation publisher."""
+#: The write services the admin endpoints share with configuration as code
+#: (`/v1/admin/config/apply`): a handler that calls one of their functions
+#: publishes when that function does.
+SHARED_WRITE_SERVICES = {
+    "argument_policies": "app/services/argument_policies.py",
+    "semantic_policies": "app/services/semantic_policies.py",
+    "configs": "app/services/guardrails/configs.py",
+    "llm_providers": "app/services/llm_providers.py",
+    "llm_models": "app/services/llm_models.py",
+    "mcp_servers": "app/services/mcp_servers.py",
+    "groups_service": "app/services/resource_groups.py",
+    "ip": "app/services/identity_policy.py",
+    "run_policy_writes": "app/services/run_policy_writes.py",
+    "extractors_service": "app/services/run_fact_extractors.py",
+    "envelope_service": "app/services/ai_system_envelope.py",
+    "run_continuity": "app/services/run_continuity.py",
+    "skill_groups": "app/services/agent_skill_groups.py",
+    "agent_cards": "app/services/agent_cards.py",
+}
+_CONTROL_PLANE = pathlib.Path(__file__).resolve().parents[1]
+
+
+def _service_function_publishes(module: str, function: str) -> bool:
+    tree = ast.parse((_CONTROL_PLANE / SHARED_WRITE_SERVICES[module]).read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == function:
+            return _calls_publisher(node, follow=False)
+    return False
+
+
+def _calls_publisher(node: ast.AST, follow: bool = True) -> bool:
+    """True if the handler body calls a cache-invalidation publisher, itself
+    or through a function of a shared write service."""
     for sub in ast.walk(node):
         if not isinstance(sub, ast.Call):
             continue
@@ -122,6 +153,10 @@ def _calls_publisher(node: ast.AST) -> bool:
             else None
         )
         if name in PUBLISHERS:
+            return True
+        if (follow and isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+                and func.value.id in SHARED_WRITE_SERVICES
+                and _service_function_publishes(func.value.id, func.attr)):
             return True
     return False
 

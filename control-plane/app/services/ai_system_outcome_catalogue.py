@@ -30,7 +30,10 @@ catalogue hash identically.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Annotated, Any, Dict, Iterable, List, Literal, Optional, Sequence, Tuple
+
+from pydantic import ConfigDict, Field, StrictBool, StrictFloat, StrictInt, field_validator
+from app.core.model_base import BrutorModel
 
 from app.constants.outcomes import (
     BASIS_FIELDS,
@@ -56,8 +59,10 @@ from app.constants.outcomes import (
     MAX_VALIDITY_SECONDS,
     MAX_VARIANTS,
     OUTCOME_ID_RE,
+    OUTCOME_PART_PATTERN,
     OUTCOME_PART_RE,
 )
+from app.services import admin_audit
 
 Loc = Tuple[Any, ...]
 
@@ -85,6 +90,81 @@ BUCKETED_METRICS = (
 #: The categorical metric over success runs' outcome ids: a change
 #: of any baseline flag changes its population, so it re-learns on 'all'.
 OUTCOME_MIX_METRIC = "outcome_mix"
+
+
+# ---------------------------------------------------------------------------
+# The document's model
+# ---------------------------------------------------------------------------
+#
+# The catalogue as a closed model: its members, their types and bounds, and
+# nothing else. Configuration as code validates an `AISystem`'s `outcomes`
+# through it when it reads the document and publishes its schema; the
+# normalisation and the checks across members (an id twice, a capability
+# both required and forbidden) are `validate_catalogue`'s.
+# `tests/test_closed_config_schemas.py` holds the two to each other.
+
+_Id = Annotated[str, Field(pattern=f"^{OUTCOME_PART_PATTERN}$", description="[a-z0-9_-]{1,48}")]
+_Label = Annotated[str, Field(min_length=1, max_length=LABEL_MAX, pattern=r"\S")]
+_Description = Annotated[str, Field(max_length=DESCRIPTION_MAX)]
+_Capability = Annotated[str, Field(min_length=1, pattern=r"\S")]
+
+
+class _Closed(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class OutcomeExpect(_Closed):
+    """The evidence a run reporting the outcome must show."""
+
+    max_actions: Optional[Annotated[StrictInt, Field(ge=0)]] = Field(None, description="Governed actions, at most")
+    max_model_calls: Optional[Annotated[StrictInt, Field(ge=0)]] = Field(None, description="Model calls, at most")
+    max_cost_usd: Optional[Annotated[StrictFloat, Field(ge=0)]] = Field(
+        None, description="Dollars, at most")
+    requires_capabilities: Optional[List[_Capability]] = Field(None, description="Capabilities the run must have used")
+    forbids_capabilities: Optional[List[_Capability]] = Field(None, description="Capabilities the run must not have used")
+
+
+class OutcomeBasis(_Closed):
+    """What a delegate must report its outcome rests on, and for how long a caller may rely on it."""
+
+    require: List[Literal[BASIS_FIELDS]] = Field(  # type: ignore[valid-type]
+        ..., min_length=1, max_length=len(BASIS_FIELDS), json_schema_extra={"uniqueItems": True},
+        description="The basis fields the delegate reports")
+    max_validity_seconds: Annotated[StrictInt, Field(ge=1, le=MAX_VALIDITY_SECONDS)] = Field(
+        ..., description="How long a caller may rely on it, at most")
+    require_signature: Optional[StrictBool] = Field(None, description="Whether the delegate signs it")
+
+    @field_validator("require")
+    @classmethod
+    def _distinct(cls, value: List[str]) -> List[str]:
+        if len(set(value)) != len(value):
+            raise ValueError(BASIS_REQUIRE_MSG)
+        return value
+
+
+class OutcomeVariant(_Closed):
+    """A domain state of an outcome."""
+
+    id: _Id
+    label: _Label
+    description: Optional[_Description] = None
+    expect: Optional[OutcomeExpect] = None
+
+
+class Outcome(_Closed):
+    """How a run may end."""
+
+    id: _Id
+    label: _Label
+    description: Optional[_Description] = None
+    counts_toward_baseline: StrictBool = Field(..., description="Whether the outcome counts toward the baseline")
+    expect: Optional[OutcomeExpect] = None
+    variants: Optional[List[OutcomeVariant]] = Field(None, max_length=MAX_VARIANTS)
+    basis: Optional[OutcomeBasis] = None
+
+
+#: The catalogue: at most `MAX_OUTCOMES` outcomes.
+Catalogue = Annotated[List[Outcome], Field(max_length=MAX_OUTCOMES)]
 
 
 class CatalogueValidationError(ValueError):
@@ -663,7 +743,40 @@ def changed_buckets(before: Optional[List[Dict[str, Any]]], after: Optional[List
     return changed, flag_changed
 
 
+# --- the write (the REST endpoint's and configuration as code's) -------------
+
+
+def put_outcomes(request: Any, db: Any, admin: Any, admin_type: Any, tenant_id: str, system: Any,
+                 outcomes: Any, logger: Any) -> Optional[List[Dict[str, Any]]]:
+    """Replace the AI System's declared outcome catalogue with `outcomes`
+    (validated and normalized; 422 with the problems when invalid), audited.
+    The caller commits. Answers the stored catalogue."""
+    from fastapi import HTTPException
+
+
+    try:
+        normalized = validate_catalogue(outcomes)
+    except CatalogueValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors)
+    before = {"declared_outcomes": system.declared_outcomes}
+    system.declared_outcomes = normalized
+    admin_audit.record(request, db, admin, admin_type, action="ai_system_outcomes_update",
+                       resource_type="ai_system", resource_id=system.id, tenant_id=tenant_id,
+                       before=before, after={"declared_outcomes": normalized})
+    db.flush()
+    logger.info(
+        "AI System outcome catalogue updated",
+        extra={
+            "tenant_id": tenant_id,
+            "ai_system_id": system.id,
+            "outcomes": [o["id"] for o in normalized or []],
+            "actor": getattr(admin, "username", None),
+        },
+    )
+    return normalized
+
 __all__ = [
+    "put_outcomes",
     "BUCKETED_METRICS",
     "CatalogueValidationError",
     "OUTCOME_MIX_METRIC",

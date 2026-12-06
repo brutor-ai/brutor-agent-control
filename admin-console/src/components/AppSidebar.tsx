@@ -482,7 +482,7 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
                 transition: isResizing.current ? 'none' : 'width 200ms ease-in-out',
             }}
         >
-            {navGates.map((gate) => (
+            {navGates.filter((gate) => isTenantAdmin || !gate.requiresTenantAdmin).map((gate) => (
                 <gate.Probe key={gate.id} onChange={(open) => reportGate(gate.id, open)} />
             ))}
             {/* ── Resize handle ──────────────────────────────────────── */}

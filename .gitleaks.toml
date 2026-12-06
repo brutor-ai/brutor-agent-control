@@ -18,6 +18,55 @@ paths = ['''^core-gateway/tests/integration/workload_identity\.rs$''']
 regexes = ['''F9LLn0pyq9GYm6eljkgVhoSqZtdAVlhR''']
 
 [[allowlists]]
+description = "The CLI's key and redaction tests: made-up runtime keys (sk_brutor_api_ and a counting or self-describing body) the tests prove are cut from output and never stored in plain."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^cli/crates/brutor-cli/src/redact\.rs$''', '''^cli/crates/brutor-cli/src/commands/keys\.rs$''', '''^cli/crates/brutor-cli/tests/admin\.rs$''']
+regexes = ['''^sk_brutor_api_Q7vX2mP9kL4nR8tW1yZ6bC3dF5gH0jKa$''', '''^sk_brutor_api_0123456789abcdef0123456789abcdef$''', '''^sk_brutor_api_012345$''', '''^sk_brutor_api_Q7vX2m$''']
+
+[[allowlists]]
+description = "The configuration-as-code fallback and server-configuration test: a sentinel API key (sk-f10b-SENTINEL-...) the test proves never appears in a plan, an export or a log."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^control-plane/tests/test_config_as_code_fallbacks_and_server_configs\.py$''']
+regexes = ['''^sk-f10b-SENTINEL-0123456789$''']
+
+[[allowlists]]
+description = "The configuration-as-code routing group test: a made-up API key (sk-f21e-SENTINEL-...) the test supplies as the value of the secret references its model documents name; it was never a credential anywhere."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^control-plane/tests/test_config_as_code_routing_groups\.py$''']
+regexes = ['''^sk-f21e-SENTINEL-0123456789$''']
+
+[[allowlists]]
+description = "The CLI configuration answers recording: a made-up, self-describing third-party API key the CLI resolves from an env secretRef, which the test proves is never recorded."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^control-plane/tests/test_cli_config_answers\.py$''']
+regexes = ['''^lakera\-recorded\-secret\-0123456789$''']
+
+[[allowlists]]
+description = "The configuration-as-code group bindings test: a made-up API key (sk-f28-SENTINEL-...) the test supplies as the value of the secret references its model documents name; it was never a credential anywhere."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^control-plane/tests/test_config_as_code_group_bindings\.py$''']
+regexes = ['''^sk-f28-SENTINEL-0123456789$''']
+
+[[allowlists]]
+description = "The model and skill tenant limits test: a made-up OpenAI-style key (sk-test- and the digits 0-9) the test passes as the secret its Model document references; it was never a credential anywhere."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^control-plane/tests/test_model_skill_tenant_limits\.py$''']
+regexes = ['''^sk-test-0123456789$''']
+
+[[allowlists]]
+description = "The CLI output contract's redaction test: a made-up client secret and bearer token the test proves no renderer prints, self-describing test values."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^cli/crates/brutor-cli/tests/output_contract\.rs$''']
+regexes = ['''^cs-0123456789$''', '''^abc123def456ghi$''']
+
+[[allowlists]]
 description = "The self-signed certificate and 2048-bit RSA key the Entra ID client-certificate tests of the core sign their client assertions with; generated for the tests (CN brutor-entra-test-only), trusted by no Entra tenant. Allowed in this file only, and only this key (a fragment of its body)."
 targetRules = ["private-key"]
 condition = "AND"
@@ -243,11 +292,11 @@ paths = ['''^control-plane/tests/test_run_handle\.py$''']
 regexes = ['''^VECTOR_HANDLE_KEY_HEX = "[0-9a-f]{64}"$''']
 
 [[allowlists]]
-description = "The admin session token of the session interoperability fixture, written by the control plane's test and read by the core's: signed by a test key under the file's own test master key (master_key), for a fixed past now. Allowed in this file only, for this rule only, and only a token with this header ({\"alg\":\"ES256\",\"kid\":...,\"typ\":\"brutor-admin+jwt\"}, the kid of the file's test key)."
+description = "The admin session token of the session interoperability fixture, written by the control plane's test and read by the core's: signed by a test key under the file's own test master key (master_key), for a fixed past now. Allowed in this file only, for this rule only, and only a token with one of the two headers the file has had ({\"alg\":\"ES256\",\"kid\":...,\"typ\":\"brutor-admin+jwt\"}, the kid of the file's test key: VkQYidsZ... as first recorded, mA7VCC9t... since the session lost its permission list; the history keeps both)."
 targetRules = ["jwt"]
 condition = "AND"
 paths = ['''^control-plane/tests/fixtures/session_interop_v1\.json$''']
-regexes = ['''^eyJhbGciOiJFUzI1NiIsImtpZCI6IlZrUVlpZHNaR2t3UzVCRHByMTNpMXBBQzRjTEo1N3dZRmdhWnBoX005c3ciLCJ0eXAiOiJicnV0b3ItYWRtaW4rand0In0\.''']
+regexes = ['''^eyJhbGciOiJFUzI1NiIsImtpZCI6IlZrUVlpZHNaR2t3UzVCRHByMTNpMXBBQzRjTEo1N3dZRmdhWnBoX005c3ciLCJ0eXAiOiJicnV0b3ItYWRtaW4rand0In0\.''', '''^eyJhbGciOiJFUzI1NiIsImtpZCI6Im1BN1ZDQzl0el9nc25UY1kzdFBKWkV4NXpVSTdrOVhPemVETmFlODUxNGMiLCJ0eXAiOiJicnV0b3ItYWRtaW4rand0In0\.''']
 
 [[allowlists]]
 description = "The sample nonce of RFC 6455 section 1.3 (base64 of \"the sample nonce\") as the Sec-WebSocket-Key of an upgrade request in the mTLS listener test. Allowed in this file only, for this rule only, and only this value."

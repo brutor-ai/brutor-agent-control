@@ -30,6 +30,7 @@ import {
     describeScreens,
     describeSlots,
 } from '../../test/describeComposition';
+import { expectRecord } from '../../test/compositionRecords';
 import { BUILTIN_API_MODULES } from '../../lib/gatewayApi/modules';
 import { GatewayApiClient } from '../../lib/gatewayApiClient';
 import { BUILTIN_SLOTS } from '../builtinSlots';
@@ -39,6 +40,9 @@ import { SCREENS } from '../screens';
 
 const RECORDED = path.resolve(__dirname, 'recorded');
 const recorded = <T,>(file: string): T => JSON.parse(readFileSync(path.join(RECORDED, file), 'utf8')) as T;
+// These tests write the two Community records when recording (`npm run record:composition`).
+const COMPOSITION_RECORD = 'src/app/__tests__/recorded/composition.community.json';
+const API_CLIENT_RECORD = 'src/app/__tests__/recorded/apiClient.community.json';
 
 interface RecordedComposition {
     navigation: unknown[];
@@ -52,7 +56,7 @@ describe('the console composed with no extension', () => {
 
     it.each([['composeAdmin()', () => composeAdmin()], ['composeAdmin([])', () => composeAdmin([])]])(
         '%s is the recorded Community navigation, screens, tab ids and slot items',
-        async (_how, compose) => {
+        (_how, compose) => {
             const composition = compose();
             const described = {
                 navigation: describeNavigation(composition),
@@ -62,7 +66,7 @@ describe('the console composed with no extension', () => {
                 resolves: describeResolution(composition.screens, Object.keys(community.resolves)),
                 slots: describeSlots(composition),
             };
-            await expect(asRecord(described)).toMatchFileSnapshot(path.join(RECORDED, 'composition.community.json'));
+            expectRecord(asRecord(described), COMPOSITION_RECORD, { writes: true });
             expect(composition.extensions).toEqual([]);
         },
     );
@@ -74,9 +78,9 @@ describe('the console composed with no extension', () => {
         expect(composition.slots).toEqual(BUILTIN_SLOTS);
     });
 
-    it('has an API client of the Community modules alone: the recorded modules and methods', async () => {
+    it('has an API client of the Community modules alone: the recorded modules and methods', () => {
         composeAdmin([]);
-        await expect(asRecord(describeApiClient(GatewayApiClient))).toMatchFileSnapshot(path.join(RECORDED, 'apiClient.community.json'));
+        expectRecord(asRecord(describeApiClient(GatewayApiClient)), API_CLIENT_RECORD, { writes: true });
         expect(describeApiClient(GatewayApiClient).modules).toEqual(BUILTIN_API_MODULES.map((mod) => mod.name));
     });
 

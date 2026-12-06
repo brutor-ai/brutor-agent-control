@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SkillScaffold",
+  "description": "A skill directory `skills init` wrote.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "SkillScaffold"
+    },
+    "path": {
+      "type": "string",
+      "description": "The directory written."
+    },
+    "name": {
+      "type": "string",
+      "description": "The skill's name."
+    },
+    "version": {
+      "type": "string",
+      "description": "Its first version."
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The files written, relative to the directory."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "path",
+    "name",
+    "version",
+    "files"
+  ]
+}

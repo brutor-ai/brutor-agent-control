@@ -50,19 +50,16 @@ from app.core.admin_user.dependencies import (
 from app.core.admin_user.permissions import Permission
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.core.logging_system import BrutorLogger
-from app.core.sync_bridge import block_on
 from app.database import get_db
 from app.database.models.resource_group import ResourceGroup
-from app.middleware.trusted_proxies import client_ip
 from app.services import core_identity_client
 from app.services import identity_policy as ip
 from app.services.identity_detection import views as network_views
 from app.services.identity_policy import SUBTREE_CTE, since_clause
 from app.services.governed_calls import is_identity_call_sql
-from app.services.cache_invalidation import invalidate_proxy_cache
 from app.services.compliance.profile import system_frameworks
 
-AUDIT_ACTION = "resource_group.identity_policy.update"
+AUDIT_ACTION = ip.AUDIT_ACTION
 
 #: Between an X.509-SVID's SPIFFE ID and the first 16 hex digits of its
 #: leaf's SHA-256, in its reference (`x509:<spiffe_id>#<hex>`).
@@ -98,15 +95,7 @@ def identity_policy_response(db: Session, group: ResourceGroup, resolution: Dict
     }
 
 
-def refuse_unknown_issuers(db: Session, tenant_id: str, issuers) -> None:
-    unknown = ip.unknown_issuers(db, tenant_id, issuers)
-    if unknown:
-        raise Refusal(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "identity_policy_unknown_issuer",
-            "allowed_issuers names identity providers that are not workload issuers of this tenant",
-            issuers=unknown,
-        )
+refuse_unknown_issuers = ip.refuse_unknown_issuers
 
 
 def create_identity_policy_router(logger: BrutorLogger) -> APIRouter:
@@ -179,53 +168,7 @@ def create_identity_policy_router(logger: BrutorLogger) -> APIRouter:
     ):
         _, admin_type = admin_and_type
         group = _group(db, tenant_id, group_id)
-        new = body.policy.model_dump() if body.policy is not None else None
-        if new is not None:
-            refuse_unknown_issuers(db, tenant_id, new["allowed_issuers"])
-
-            groups = ip.group_chain(group)
-            names = {g.id: g.name for g in groups}
-            floor = ip.resolve_chain(db, tenant_id, groups, without_own_policy=True)
-            refused = ip.looser_fields(new, floor["effective"])
-            if refused:
-                sources = ip.named_sources(floor["sources"], names)
-                problems = [
-                    {
-                        "field": field,
-                        "requested": new[field],
-                        "floor": floor["effective"][field],
-                        "source": sources[field],
-                    }
-                    for field in refused
-                ]
-                raise Refusal(
-                    status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    "identity_policy_below_floor",
-                    "The policy relaxes what this group inherits: " + ", ".join(refused),
-                    problems=problems,
-                )
-
-        before = group.identity_policy
-        group.identity_policy = new
-        db.flush()
-
-        block_on(invalidate_proxy_cache(request, "resource_group", tenant_id, group.id, action="update"))
-        audit.log(
-            action=AUDIT_ACTION,
-            admin=admin,
-            admin_type=admin_type,
-            tenant_id=tenant_id,
-            success=True,
-            resource_type="resource_group",
-            resource_id=group.id,
-            details={"group_name": group.name, "before": before, "after": new},
-            ip_address=client_ip(request),
-            user_agent=request.headers.get("user-agent"),
-            request_method=request.method,
-            request_path=str(request.url.path),
-            db=db,
-        )
-        logger.info("Identity policy updated", context={"group_id": group.id, "cleared": new is None})
+        ip.set_group_policy(request, db, admin, admin_type, tenant_id, group, body.policy, audit, logger)
         return identity_policy_response(db, group, ip.resolve_group(db, group))
 
     # ------------------------------------------------------------------

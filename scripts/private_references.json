@@ -1,9 +1,13 @@
 {
  "names": {
+  "brutor-cli": "the CLI's crate (cli/crates/brutor-cli) and the name its Agent Skill will ship under: public, in this repository's cli/ (the private repository of that name is superseded by it)",
   "brutor-license": "the private crate the Enterprise Edition depends on for its licence check: editions.yaml names it in the licence feature's entry (the dependency is the Enterprise workspace's only), and check_editions.py checks that the Community manifest and lock file do not name it"
  },
  "rfcs": {
   "3161": "Internet X.509 Public Key Infrastructure Time-Stamp Protocol (TSP)",
-  "6455": "The WebSocket Protocol"
+  "6455": "The WebSocket Protocol",
+  "6962": "Certificate Transparency (the CLI's evidence record proofs are its Merkle audit paths)",
+  "6979": "Deterministic Usage of DSA and ECDSA (the rfc6979 crate, named in the CLI's third-party licences)",
+  "7468": "Textual Encodings of PKIX, PKCS, and CMS Structures (the pem-rfc7468 crate, named in the CLI's third-party licences)"
  }
 }

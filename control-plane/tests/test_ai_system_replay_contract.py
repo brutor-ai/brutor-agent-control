@@ -50,6 +50,7 @@ from app.database.models.ai_system_replay import (
 from app.database.models.resource_group import resource_group_server_configs
 from app.database.models.server_config import ServerConfig
 from app.services import ai_system_contract_service as contracts
+from tests.contract_actors import person
 from app.services import ai_system_lifecycle_gate as gate
 from app.services.ai_system_closure import CLOSURE_SCHEMA_VERSION, resolve_closure
 from tests.core_repo import core_repo_path, core_revision
@@ -220,7 +221,7 @@ class TestTheGateBindsToTheContractBeingPromoted:
         sys = make_system(db, lifecycle_stage="approved", owner="team", intended_use="x")
         bind_model(db, "sys", "m1")
         v1, _ = contracts.mint(db, sys)
-        contracts.approve(db, v1, approved_by="alice")
+        contracts.approve(db, v1, approver=person("alice"))
         db.add(AISystemLivenessExpectation(
             id="lv-1", tenant_id="t1", ai_system_id="sys", mode="on_demand", enabled=True,
         ))
@@ -232,7 +233,7 @@ class TestTheGateBindsToTheContractBeingPromoted:
         bind_model(db, "sys", "m2")
         v2, created = contracts.mint(db, sys)
         assert created
-        contracts.approve(db, v2, approved_by="alice")
+        contracts.approve(db, v2, approver=person("alice"))
         db.commit()
         return v2
 
@@ -382,50 +383,50 @@ class TestPromotingIntoProductionNeedsTheReplay:
         sys = make_system(db, lifecycle_stage="active", owner="team", intended_use="x")
         bind_model(db, "sys", "m1")
         v1, _ = contracts.mint(db, sys)
-        contracts.approve(db, v1, approved_by="alice")
-        contracts.promote(db, v1)
+        contracts.approve(db, v1, approver=person("alice"))
+        contracts.promote(db, v1, promoter=person("promoter"))
         if bind:
             _suite(db, sys)
         bind_model(db, "sys", "m2")
         v2, _ = contracts.mint(db, sys)
-        contracts.approve(db, v2, approved_by="alice")
+        contracts.approve(db, v2, approver=person("alice"))
         db.commit()
         return sys, v1, v2
 
     def test_a_contract_never_replayed_is_refused(self, db):
         _, _, v2 = self._active_system_with_a_new_version(db)
         with pytest.raises(contracts.ContractError, match=f"never been run against contract v{v2.version}"):
-            contracts.promote(db, v2)
+            contracts.promote(db, v2, promoter=person("promoter"))
 
     def test_a_passing_replay_of_another_contract_does_not_count(self, db):
         _, v1, v2 = self._active_system_with_a_new_version(db)
         _run(db, v1, "rr-1", 1.0)
         with pytest.raises(contracts.ContractError, match="never been run"):
-            contracts.promote(db, v2)
+            contracts.promote(db, v2, promoter=person("promoter"))
 
     def test_a_failing_replay_of_it_is_refused(self, db):
         _, _, v2 = self._active_system_with_a_new_version(db)
         _run(db, v2, "rr-2", 0.5)
         with pytest.raises(contracts.ContractError, match="below the 90% threshold"):
-            contracts.promote(db, v2)
+            contracts.promote(db, v2, promoter=person("promoter"))
 
     def test_a_passing_replay_of_it_lets_it_through(self, db):
         _, v1, v2 = self._active_system_with_a_new_version(db)
         _run(db, v2, "rr-2", 1.0)
-        contracts.promote(db, v2)
+        contracts.promote(db, v2, promoter=person("promoter"))
         assert v2.status == "active" and v1.status == "superseded"
 
     def test_with_no_suite_bound_nothing_is_replayed_and_nothing_refused(self, db):
         _, _, v2 = self._active_system_with_a_new_version(db, bind=False)
-        contracts.promote(db, v2)
+        contracts.promote(db, v2, promoter=person("promoter"))
         assert v2.status == "active"
 
     def test_before_production_the_lifecycle_gate_is_where_replay_is_asked(self, db):
         sys = make_system(db, lifecycle_stage="approved", owner="team", intended_use="x")
         bind_model(db, "sys", "m1")
         v1, _ = contracts.mint(db, sys)
-        contracts.approve(db, v1, approved_by="alice")
+        contracts.approve(db, v1, approver=person("alice"))
         _suite(db, sys)
         db.commit()
-        contracts.promote(db, v1)
+        contracts.promote(db, v1, promoter=person("promoter"))
         assert v1.status == "active"

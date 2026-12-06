@@ -434,6 +434,86 @@ pub async fn seed_resource_group(pool: &PgPool, id: &str, tenant_id: &str) {
     .expect("seed_resource_group");
 }
 
+/// The lifecycle stage an AI System is born in: the control plane creates
+/// every AI System `proposed` and only its lifecycle gate moves it. The table
+/// holds the rule as `ck_resource_groups_ai_system_lifecycle_stage` (an AI
+/// System always has a stage). Not a production stage
+/// (`identity_policy::PRODUCTION_STAGES`), so a system a test does not place
+/// is judged as no stage was ever set.
+pub const AI_SYSTEM_BIRTH_STAGE: &str = "proposed";
+
+/// Make the existing group `id` an AI System of `kind` (`None`: no kind), in
+/// [`AI_SYSTEM_BIRTH_STAGE`]. The one way a test makes an AI System
+/// (`tests/ai_system_seed_guard.rs`): a group seeded however the test needs,
+/// then this.
+pub async fn make_ai_system(pool: &PgPool, id: &str, kind: Option<&str>) {
+    make_ai_system_in_stage(pool, id, kind, AI_SYSTEM_BIRTH_STAGE).await;
+}
+
+/// Insert a top-level AI System `id` of `kind` (named `id`, inheriting from
+/// its parent, active), in [`AI_SYSTEM_BIRTH_STAGE`]. Idempotent, as
+/// [`seed_resource_group`].
+pub async fn seed_ai_system(pool: &PgPool, id: &str, tenant_id: &str, kind: Option<&str>) {
+    sqlx::query(
+        "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, \
+         inherit_from_parent, name, is_active, is_system) \
+         VALUES ($1, $2, 0, true, $1, true, false) \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(id)
+    .bind(tenant_id)
+    .execute(pool)
+    .await
+    .expect("seed_ai_system");
+    make_ai_system(pool, id, kind).await;
+}
+
+/// [`make_ai_system`] in a lifecycle stage of the test's choosing.
+pub async fn make_ai_system_in_stage(pool: &PgPool, id: &str, kind: Option<&str>, stage: &str) {
+    let made = sqlx::query(
+        "UPDATE resource_groups SET group_type = 'AI_SYSTEM', system_kind = $2, \
+         lifecycle_stage = $3 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(kind)
+    .bind(stage)
+    .execute(pool)
+    .await
+    .expect("make_ai_system");
+    assert_eq!(made.rows_affected(), 1, "make_ai_system: no group {id}");
+}
+
+/// Insert a fact extractor of the AI System `group_id`: the values read out
+/// of `action`'s result in `phase`. `name` is the extractor's name, unique in
+/// its system (`uq_run_fact_extractors_name`, `ck_run_fact_extractors_name`:
+/// lowercase letters, digits and inner hyphens). Returns its id.
+pub async fn seed_run_fact_extractor(
+    pool: &PgPool,
+    tenant_id: &str,
+    group_id: &str,
+    name: &str,
+    action: &str,
+    phase: &str,
+    facts: &serde_json::Value,
+) -> String {
+    let id = format!("rfx_{}", ulid::Ulid::new().to_string().to_lowercase());
+    sqlx::query(
+        "INSERT INTO run_fact_extractors (id, tenant_id, group_id, name, action, phase, facts) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(&id)
+    .bind(tenant_id)
+    .bind(group_id)
+    .bind(name)
+    .bind(action)
+    .bind(phase)
+    .bind(facts)
+    .execute(pool)
+    .await
+    .expect("seed_run_fact_extractor");
+    id
+}
+
 pub async fn seed_end_user(pool: &PgPool, id: i32, tenant_id: &str) {
     sqlx::query(
         "INSERT INTO end_users (id, tenant_id, username, password_hash, \
@@ -803,21 +883,46 @@ pub async fn seed_llm_model_with_api_url(
     model_name: &str,
     api_url: &str,
 ) {
+    seed_named_llm_model_with_api_url(
+        pool,
+        id,
+        tenant_id,
+        provider_id,
+        model_name,
+        model_name,
+        api_url,
+    )
+    .await;
+}
+
+/// [`seed_llm_model_with_api_url`] with a name of its own: a model's name is
+/// unique in its tenant (`uq_llm_model_tenant_name`), so two models that call
+/// the same upstream model (the members of a routing group) need two names.
+pub async fn seed_named_llm_model_with_api_url(
+    pool: &PgPool,
+    id: &str,
+    tenant_id: &str,
+    provider_id: &str,
+    name: &str,
+    model_name: &str,
+    api_url: &str,
+) {
     sqlx::query(
         "INSERT INTO llm_model \
          (id, tenant_id, name, provider_id, model_name, mode, \
           api_url, api_url_auto_discovered, thinking_enabled, enabled, health_status) \
-         VALUES ($1, $2, $3, $4, $3, 'chat', $5, false, false, true, 'healthy') \
+         VALUES ($1, $2, $3, $4, $5, 'chat', $6, false, false, true, 'healthy') \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(id)
     .bind(tenant_id)
-    .bind(model_name)
+    .bind(name)
     .bind(provider_id)
+    .bind(model_name)
     .bind(api_url)
     .execute(pool)
     .await
-    .expect("seed_llm_model_with_api_url");
+    .expect("seed_named_llm_model_with_api_url");
 }
 
 /// Seed an `llm_model` with a custom `mode` (chat / embedding / image /
@@ -2686,4 +2791,67 @@ pub async fn set_skills_mcp_extension(pool: &PgPool, tenant_id: &str, on: bool) 
         .execute(pool)
         .await
         .expect("set_skills_mcp_extension");
+}
+
+/// Seed the MCP servers, skills and agent cards a run policy's exact
+/// actions name (`mcp:<server name>/...`, `skill:<name>`, `a2a:<name>`) that
+/// the tenant does not have yet: an enforced policy naming what the tenant
+/// does not have refuses the steps it may apply to (fail closed), and a
+/// fixture's policy is about the objects it names, which a real tenant has.
+pub async fn seed_names_a_policy_names(pool: &PgPool, tenant_id: &str, rule: &serde_json::Value) {
+    let mut actions: Vec<String> = ["applies_to", "event", "invalidated_by", "per"]
+        .iter()
+        .filter_map(|k| rule[*k]["action"].as_str().map(str::to_owned))
+        .collect();
+    if let Some(sides) = rule["sides"].as_array() {
+        actions.extend(
+            sides
+                .iter()
+                .filter_map(|s| s["action"].as_str().map(str::to_owned)),
+        );
+    }
+    for action in actions {
+        let (table, name) = if let Some(rest) = action.strip_prefix("mcp:") {
+            (
+                "mcp_servers",
+                rest.split_once('/').map_or(rest, |(s, _)| s).to_owned(),
+            )
+        } else if let Some(rest) = action.strip_prefix("skill:") {
+            ("agent_skills", rest.to_owned())
+        } else if let Some(rest) = action.strip_prefix("a2a:") {
+            ("agent_cards", rest.to_owned())
+        } else {
+            continue;
+        };
+        if name.is_empty() || name.contains(['*', '?']) {
+            continue;
+        }
+        let sql = match table {
+            "mcp_servers" => {
+                "SELECT EXISTS (SELECT 1 FROM mcp_servers WHERE tenant_id = $1 AND name = $2)"
+            }
+            "agent_skills" => {
+                "SELECT EXISTS (SELECT 1 FROM agent_skills WHERE tenant_id = $1 AND name = $2)"
+            }
+            _ => "SELECT EXISTS (SELECT 1 FROM agent_cards WHERE tenant_id = $1 AND name = $2)",
+        };
+        let exists: bool = sqlx::query_scalar(sql)
+            .bind(tenant_id)
+            .bind(&name)
+            .fetch_one(pool)
+            .await
+            .expect("read the names");
+        if exists {
+            continue;
+        }
+        let id = format!("named-{table}-{tenant_id}-{name}");
+        match table {
+            "mcp_servers" => {
+                seed_mcp_server_with_base_url(pool, &id, tenant_id, &name, "http://named.invalid")
+                    .await
+            }
+            "agent_skills" => seed_agent_skill(pool, &id, tenant_id, &name, "# s", "d").await,
+            _ => seed_agent_card(pool, &id, tenant_id, &name).await,
+        }
+    }
 }

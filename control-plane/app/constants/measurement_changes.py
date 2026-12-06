@@ -142,6 +142,19 @@ REGISTRY: Tuple[MeasurementChange, ...] = (
         ),
         introduced_in_version="0.11.33",
     ),
+    MeasurementChange(
+        id="m0007_client_header_product",
+        metric_keys=("client_mix",),
+        bases=("runs",),
+        reason=(
+            "A run's client label is now the product name of an X-Brutor-Client header "
+            "written as a product token and its comment ('nightly-sync/2.3.0 (ci)' -> "
+            "'nightly-sync'). Such a header used to be dropped as no name, and the "
+            "User-Agent's product name used instead. client_mix is measured differently for "
+            "clients that send one; what called the system did not change."
+        ),
+        introduced_in_version="0.12.0",
+    ),
 )
 
 #: The newest entry — the core pins the same id beside the hash of its

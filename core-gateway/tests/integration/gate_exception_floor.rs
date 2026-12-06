@@ -29,14 +29,7 @@ const SYS: &str = "rg-gx-active";
 async fn world(pool: &PgPool) -> SharedState {
     common::seed_tenant(pool, T).await;
     common::seed_resource_group(pool, SYS, T).await;
-    sqlx::query(
-        "UPDATE resource_groups SET group_type = 'AI_SYSTEM', lifecycle_stage = 'active' \
-         WHERE id = $1",
-    )
-    .bind(SYS)
-    .execute(pool)
-    .await
-    .expect("an active AI System");
+    common::make_ai_system_in_stage(pool, SYS, None, "active").await;
     common::build_test_state(pool.clone())
 }
 

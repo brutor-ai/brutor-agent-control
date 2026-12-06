@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
+from app.core.operation_permissions import credential
 from app.api.v1.models.integrations import ExternalFindingAccepted, request_body_document
 from app.core.sync_bridge import block_on
 from app.database import get_db
@@ -101,7 +102,10 @@ def create_integrations_router() -> APIRouter:
             "the same `external_id` answers 200 and counts on the same finding."
         ),
         responses=RESPONSES,
-        openapi_extra=request_body_document(),
+        openapi_extra={
+            **request_body_document(),
+            **credential("a partner's integration credential: a workload-identity token or a `brutor_int_` secret"),
+        },
     )
     def post_finding(request: Request, db: Session = Depends(get_db)):
         return handle(request, db, ingest.PUBLIC)

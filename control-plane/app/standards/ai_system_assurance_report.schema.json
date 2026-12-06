@@ -166,9 +166,10 @@
         "basis": {
           "enum": [
             "signed_envelope",
-            "observed_history"
+            "observed_history",
+            "reported_telemetry"
           ],
-          "description": "Added in 1.2. What the verdict was measured against. observed_history means no approved envelope was in force: the verdict is conditional and formal assurance is incomplete."
+          "description": "Added in 1.2. What the verdict was measured against. observed_history means no approved envelope was in force: the verdict is conditional and formal assurance is incomplete. reported_telemetry means every run in the period was ingested from external telemetry: the gateway witnessed none of them, so the verdict rests on the exporter's account."
         }
       }
     },
@@ -1036,7 +1037,8 @@
                 "enum": [
                   "accepted_change",
                   "false_positive",
-                  "measurement_change"
+                  "measurement_change",
+                  "catalogue_change"
                 ]
               },
               "drift_event_id": {

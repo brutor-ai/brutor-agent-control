@@ -648,15 +648,15 @@
    },
    "resource_group_llm_models": {
     "added": [
-     {"auto_bound": false, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
-     {"auto_bound": false, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
-     {"auto_bound": false, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
-     {"auto_bound": false, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
-     {"auto_bound": false, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
-     {"auto_bound": false, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
-     {"auto_bound": false, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
-     {"auto_bound": false, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
-     {"auto_bound": false, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"}
+     {"auto_bound": false, "bound_via_routing_group_id": null, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
+     {"auto_bound": false, "bound_via_routing_group_id": null, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
+     {"auto_bound": false, "bound_via_routing_group_id": null, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
+     {"auto_bound": false, "bound_via_routing_group_id": null, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
+     {"auto_bound": false, "bound_via_routing_group_id": null, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
+     {"auto_bound": false, "bound_via_routing_group_id": null, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
+     {"auto_bound": false, "bound_via_routing_group_id": null, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
+     {"auto_bound": false, "bound_via_routing_group_id": null, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
+     {"auto_bound": false, "bound_via_routing_group_id": null, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"}
     ],
     "removed": [
     ]
@@ -749,10 +749,9 @@
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "ai_asset:read", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "ai_asset:read", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "ai_asset:write", "role_id": "role-<hex>"},
+     {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "ai_system_contract:approve", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "argument_policy:create", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "argument_policy:delete", "role_id": "role-<hex>"},
-     {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "argument_policy:export", "role_id": "role-<hex>"},
-     {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "argument_policy:import", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "argument_policy:read", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "argument_policy:update", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "assurance_check:manage", "role_id": "role-<hex>"},
@@ -767,6 +766,8 @@
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "compliance:read", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "compliance:read", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "compliance:read", "role_id": "role-<hex>"},
+     {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "config_stack:manage", "role_id": "role-<hex>"},
+     {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "config_stack:read", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "currency_rate:manage", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "currency_rate:read", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "data:erasure", "role_id": "role-<hex>"},
@@ -1130,15 +1131,15 @@
    },
    "resource_group_llm_models": {
     "added": [
-     {"auto_bound": false, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
-     {"auto_bound": false, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
-     {"auto_bound": false, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
-     {"auto_bound": false, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
-     {"auto_bound": false, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
-     {"auto_bound": false, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
-     {"auto_bound": false, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
-     {"auto_bound": false, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
-     {"auto_bound": false, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"}
+     {"auto_bound": false, "bound_via_routing_group_id": null, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
+     {"auto_bound": false, "bound_via_routing_group_id": null, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
+     {"auto_bound": false, "bound_via_routing_group_id": null, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
+     {"auto_bound": false, "bound_via_routing_group_id": null, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
+     {"auto_bound": false, "bound_via_routing_group_id": null, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
+     {"auto_bound": false, "bound_via_routing_group_id": null, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
+     {"auto_bound": false, "bound_via_routing_group_id": null, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
+     {"auto_bound": false, "bound_via_routing_group_id": null, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"},
+     {"auto_bound": false, "bound_via_routing_group_id": null, "created_at": "<timestamp>", "created_by": null, "id": "<uuid>", "limits": null, "llm_model_id": "llm-<ulid>", "portal_visible": true, "resource_group_id": "group-<ulid>"}
     ],
     "removed": [
     ]
@@ -1231,10 +1232,9 @@
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "ai_asset:read", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "ai_asset:read", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "ai_asset:write", "role_id": "role-<hex>"},
+     {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "ai_system_contract:approve", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "argument_policy:create", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "argument_policy:delete", "role_id": "role-<hex>"},
-     {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "argument_policy:export", "role_id": "role-<hex>"},
-     {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "argument_policy:import", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "argument_policy:read", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "argument_policy:update", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "assurance_check:manage", "role_id": "role-<hex>"},
@@ -1249,6 +1249,8 @@
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "compliance:read", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "compliance:read", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "compliance:read", "role_id": "role-<hex>"},
+     {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "config_stack:manage", "role_id": "role-<hex>"},
+     {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "config_stack:read", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "currency_rate:manage", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "currency_rate:read", "role_id": "role-<hex>"},
      {"created_at": "<timestamp>", "id": "perm-<hex>", "permission": "data:erasure", "role_id": "role-<hex>"},

@@ -1,6 +1,7 @@
 [
   {"id": "inbox", "component": "AssuranceInboxPage", "flag": null, "disabledName": null, "padded": false},
   {"id": "approvals", "component": "ApprovalsPage", "flag": null, "disabledName": null, "padded": false},
+  {"id": "device-sign-in", "component": "DeviceSignInPage", "flag": null, "disabledName": null, "padded": false},
   {"id": "mission-control", "component": "MissionControlDashboard", "flag": null, "disabledName": null, "padded": false},
   {"id": "mission-control-metrics", "component": "MissionControl", "flag": null, "disabledName": null, "padded": false},
   {"id": "llm-providers", "component": "ProvidersTab", "flag": "models", "disabledName": "Providers & Models", "padded": false},

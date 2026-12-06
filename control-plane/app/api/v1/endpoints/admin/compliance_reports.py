@@ -33,6 +33,8 @@ from app.api.v1.endpoints.admin._compliance_http import (
     parse_window,
     seal_status,
 )
+from app.api.v1.models.admin.evidence_documents import EvidenceBundleDocument, ReportRowOut, ReportSummaryDoc
+from app.api.v1.pagination import OffsetPage, offset_pagination
 from app.core.admin_user.dependencies import (
     get_audit_logger,
     get_current_admin,
@@ -59,11 +61,11 @@ class ReportSummaryOut(BrutorModel):
     period_end: Optional[str] = None
     catalog_version: str
     status: str
-    summary: Dict[str, Any] = Field(default_factory=dict)
+    summary: ReportSummaryDoc = Field(default_factory=ReportSummaryDoc)
     error: Optional[str] = None
     record_id: Optional[str] = None
     bundle_id: Optional[str] = None
-    countersignatures: List[Any] = Field(default_factory=list)
+    countersignatures: List[Dict[str, str]] = Field(default_factory=list)
     countersignature_status: str = "none"
     permalink: Optional[str] = None
     generated_by: Optional[str] = None
@@ -71,16 +73,16 @@ class ReportSummaryOut(BrutorModel):
 
 
 class ReportOut(ReportSummaryOut):
-    rows: List[Dict[str, Any]] = Field(default_factory=list)
+    rows: List[ReportRowOut] = Field(default_factory=list)
 
 
-class ReportListResponse(BrutorModel):
-    """One page of the generated reports, newest period first."""
+#: Reports: one per framework, system (or the estate), cadence and period;
+#: a tenant's whole history is a few hundred at most (monthly, daily at worst).
+REPORTS_LIMIT_MAX = 500
 
+
+class ReportListResponse(OffsetPage):
     items: List[ReportSummaryOut]
-    total: int = Field(description="Every report matching the filters, not only this page's.")
-    limit: int
-    offset: int
 
 
 class ReportGenerateRequest(BrutorModel):
@@ -148,12 +150,17 @@ def create_compliance_reports_router(logger: BrutorLogger) -> APIRouter:
         b = db.get(EvidenceBundle, row.bundle_id)
         return b if b is not None and b.tenant_id == row.tenant_id else None
 
-    @router.get("/reports", response_model=ReportListResponse, summary="Generated Evidence Reports")
+    @router.get(
+        "/reports",
+        response_model=ReportListResponse,
+        summary="Generated Evidence Reports",
+        openapi_extra=offset_pagination(items="items", limit_max=REPORTS_LIMIT_MAX),
+    )
     def list_reports(
         framework: Optional[str] = Query(None),
         ai_system_id: Optional[str] = Query(None, description="A system id, or 'estate' for estate-wide only"),
         cadence: Optional[str] = Query(None),
-        limit: int = Query(100, ge=1, le=500),
+        limit: int = Query(100, ge=1, le=REPORTS_LIMIT_MAX),
         offset: int = Query(0, ge=0),
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
@@ -176,9 +183,7 @@ def create_compliance_reports_router(logger: BrutorLogger) -> APIRouter:
         total = q.count()
         rows = (
             q.order_by(
-                ComplianceReport.period_start.desc(),
-                ComplianceReport.created_at.desc(),
-                ComplianceReport.id,
+                ComplianceReport.period_start.desc(), ComplianceReport.created_at.desc(), ComplianceReport.id
             )
             .offset(offset)
             .limit(limit)
@@ -260,7 +265,21 @@ def create_compliance_reports_router(logger: BrutorLogger) -> APIRouter:
     @router.get(
         "/reports/{report_id}/bundle",
         summary="The report's evidence bundle (ai.brutor/evidence-bundle/v1 JSON)",
-        responses={200: {"content": {"application/json": {}}}},
+        # JSON, served exactly as stored (its digest is in the header): the
+        # model only describes the document, nothing filters it.
+        responses={
+            200: {
+                "model": EvidenceBundleDocument,
+                "description": "The evidence bundle, unaltered",
+                "headers": {
+                    "X-Brutor-Bundle-Digest": {
+                        "description": "hex SHA-256 of the bundle without its countersignatures",
+                        "schema": {"type": "string"},
+                    },
+                    "Content-Disposition": {"schema": {"type": "string"}},
+                },
+            }
+        },
     )
     def get_report_bundle(
         report_id: str,

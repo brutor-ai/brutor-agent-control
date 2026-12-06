@@ -42,7 +42,9 @@ import pytest
 
 from tests.core_repo import core_revision, core_source
 
-from app.api.v1.endpoints.admin.resource_groups import _GOVERNANCE_RULES
+from app.services.resource_groups import (
+    _GOVERNANCE_RULES,
+)
 from app.database.models.resource_group import (
     LIMIT_DOCUMENT_FAMILIES,
     MEDIA_GOVERNANCE_FIELD_RULES,

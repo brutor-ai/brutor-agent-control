@@ -19,9 +19,9 @@ from __future__ import annotations
 import pathlib
 
 import pytest
-import yaml
 
 from app.api.v1.endpoints.admin.argument_policies import create_argument_policies_router
+from app.api.v1.endpoints.admin.config import create_config_router
 from app.core.logging_system import BrutorLogger
 from app.database.models.argument_policy import ArgumentPolicy
 from tests.admin_endpoint_harness import build_admin_harness, throwaway_pg_database, patch_at_current_revision
@@ -39,8 +39,9 @@ BYPASS = "bypassed by omitting"
 @pytest.fixture(scope="module")
 def h():
     for url in throwaway_pg_database("arg_policy_guard"):
+        log = BrutorLogger("test-arg-policy-guard")
         harness = build_admin_harness(
-            [create_argument_policies_router(BrutorLogger("test-arg-policy-guard"))], database_url=url
+            [create_argument_policies_router(log), create_config_router(log)], database_url=url
         )
         yield harness
         harness.close()
@@ -199,42 +200,44 @@ class TestTheGuardMustDenyOverHttp:
         assert _row(h, p["id"]) == before
 
 
-class TestImportRunsTheGuard:
-    def _import(self, h, entries):
-        return h.client.post(
-            f"{BASE}/import.yaml", content=yaml.safe_dump({"policies": entries}), headers=h.headers("t1")
-        )
+class TestConfigurationAsCodeRunsTheGuard:
+    """An apply of `ArgumentPolicy` documents (`/v1/admin/config`) writes
+    through the same service, so it runs the same guard: refused at plan
+    time, nothing written."""
 
-    def _entry(self, **over) -> dict:
-        return _body(**over)
+    def _apply(self, h, body, adopt=False):
+        from pydantic.alias_generators import to_camel
 
-    def test_a_bare_threshold_is_reported_and_not_written(self, h):
-        entry = self._entry(rules=[THRESHOLD])
-        r = self._import(h, [entry])
-        assert r.status_code == 200, r.text
-        body = r.json()
-        assert body["created"] == [] and BYPASS in body["errors"][0]["error"]
-        assert _by_name(h, entry["name"]) is None
+        spec = {to_camel(k): v for k, v in body.items() if k != "name"}
+        spec["rules"] = [{to_camel(k): v for k, v in rule.items()} for rule in spec["rules"]]
+        doc = {"apiVersion": "ai.brutor/config/v1", "kind": "ArgumentPolicy",
+               "metadata": {"name": body["name"]}, "spec": spec}
+        return h.client.post("/v1/admin/config/apply", json={"documents": [doc], "stack": "guard", "adopt": adopt},
+                             headers=h.headers("t1"))
 
-    def test_an_import_cannot_strip_the_guard_from_a_saved_policy(self, h):
+    def test_a_bare_threshold_is_refused_and_not_written(self, h):
+        body = _body(rules=[THRESHOLD])
+        r = self._apply(h, body)
+        assert r.status_code == 422 and BYPASS in r.text, r.text
+        assert _by_name(h, body["name"]) is None
+
+    def test_an_apply_cannot_strip_the_guard_from_a_saved_policy(self, h):
         p = _guarded(h)
         before = _row(h, p["id"])
-        entry = self._entry(name=p["name"], rules=[THRESHOLD])
-        body = self._import(h, [entry]).json()
-        assert body["updated"] == [] and BYPASS in body["errors"][0]["error"]
+        r = self._apply(h, _body(name=p["name"], rules=[THRESHOLD]), adopt=True)
+        assert r.status_code == 422 and BYPASS in r.text, r.text
         assert _row(h, p["id"]) == before
 
-    def test_a_guard_that_only_warns_is_reported_and_not_written(self, h):
-        entry = self._entry(rules=[{**PRESENT, "severity": "warn"}, THRESHOLD])
-        body = self._import(h, [entry]).json()
-        assert body["created"] == [] and BYPASS in body["errors"][0]["error"]
-        assert _by_name(h, entry["name"]) is None
+    def test_a_guard_that_only_warns_is_refused_and_not_written(self, h):
+        body = _body(rules=[{**PRESENT, "severity": "warn"}, THRESHOLD])
+        r = self._apply(h, body)
+        assert r.status_code == 422 and BYPASS in r.text, r.text
+        assert _by_name(h, body["name"]) is None
 
-    def test_an_import_cannot_turn_a_saved_guard_into_a_warning(self, h):
+    def test_an_apply_cannot_turn_a_saved_guard_into_a_warning(self, h):
         p = _guarded(h)
-        entry = self._entry(name=p["name"], severity="warn")
-        body = self._import(h, [entry]).json()
-        assert body["updated"] == [] and BYPASS in body["errors"][0]["error"]
+        r = self._apply(h, _body(name=p["name"], severity="warn"), adopt=True)
+        assert r.status_code == 422 and BYPASS in r.text, r.text
         assert _row(h, p["id"])["severity"] == "deny"
 
 

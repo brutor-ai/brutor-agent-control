@@ -1,0 +1,1265 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docs.brutor.ai/schemas/config/v1/AgentIdentity.json",
+  "title": "AgentIdentity",
+  "description": "An agent identity: its memberships, credential binding, grants and release declaration (/v1/admin/agent-identities)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "spec"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "ai.brutor/config/v1"
+    },
+    "kind": {
+      "const": "AgentIdentity"
+    },
+    "metadata": {
+      "additionalProperties": false,
+      "description": "A configuration document's `metadata`.",
+      "properties": {
+        "name": {
+          "description": "The natural key: unique per tenant and kind",
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]{0,253}[^\\s\\x00-\\x1f\\x7f])?$",
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "labels": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Labels, kept with the resource's ownership and written back by an export. The `ai.brutor/` prefix is reserved: only `ai.brutor/generated-by` (`<tool>[/<version>]`, or `<Kind>/<name>` of the provider document a document was expanded from) may be set.",
+          "title": "Labels"
+        },
+        "stack": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The stack the document belongs to",
+          "title": "Stack"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "ConfigMetadata",
+      "type": "object"
+    },
+    "spec": {
+      "additionalProperties": false,
+      "description": "An agent identity; `metadata.name` is its name.",
+      "properties": {
+        "memberOf": {
+          "description": "The groups it is a member of",
+          "items": {
+            "$ref": "#/$defs/AgentMembership"
+          },
+          "title": "Memberof",
+          "type": "array"
+        },
+        "credential": {
+          "$ref": "#/$defs/AgentCredential",
+          "description": "How it authenticates"
+        },
+        "grants": {
+          "description": "What it may do",
+          "items": {
+            "$ref": "#/$defs/AgentGrantSpec"
+          },
+          "title": "Grants",
+          "type": "array"
+        },
+        "implementationName": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The implementation name this identity's software must declare (lower-cased, [a-z0-9._-]{1,64}); null = not declared. Describes; never decides access.",
+          "title": "Implementationname"
+        },
+        "approvedVersions": {
+          "description": "The release versions an approver accepts: exact versions or a prefix ending in '.*' (e.g. '1.4.*'). Stored sorted and de-duplicated. Empty = observe only. Part of the contract closure of every AI System the identity is a member of.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Approvedversions",
+          "type": "array"
+        },
+        "approvedBuilds": {
+          "description": "The builds an approver accepts, beside the versions: content digests of the agent's prompts, context and procedure, each 'sha256:' and 64 lower-case hex digits, at most 64. Stored sorted and de-duplicated. Empty = builds not pinned (only versions are checked). Part of the contract closure of every AI System the identity is a member of.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Approvedbuilds",
+          "type": "array"
+        },
+        "requireRelease": {
+          "default": false,
+          "description": "A run that carries no implementation name/version is a finding.",
+          "title": "Requirerelease",
+          "type": "boolean"
+        },
+        "defaultDeny": {
+          "default": true,
+          "description": "Whether an action no grant matches is denied",
+          "title": "Defaultdeny",
+          "type": "boolean"
+        },
+        "enforcementMode": {
+          "default": "enforce",
+          "description": "enforce, or dry_run (decisions logged only)",
+          "enum": [
+            "enforce",
+            "dry_run"
+          ],
+          "title": "Enforcementmode",
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether the identity authenticates",
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "expiresAt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "When the identity lapses (ISO 8601)",
+          "title": "Expiresat"
+        },
+        "owner": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentOwner"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Who answers for it"
+        }
+      },
+      "title": "AgentIdentitySpec",
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "AgentCredential": {
+      "additionalProperties": false,
+      "description": "How the identity authenticates (not secret: exported in clear).",
+      "properties": {
+        "binding": {
+          "default": "any",
+          "description": "Which credential forms authenticate the identity",
+          "enum": [
+            "any",
+            "token",
+            "mtls",
+            "pop"
+          ],
+          "title": "Binding",
+          "type": "string"
+        },
+        "issuerRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NameRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The identity provider issuing its workload tokens"
+        },
+        "subject": {
+          "anyOf": [
+            {
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Its subject at that issuer",
+          "title": "Subject"
+        },
+        "requiredClaims": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "maxLength": 1024,
+                    "type": "string"
+                  },
+                  {
+                    "maximum": 18446744073709551615,
+                    "minimum": -9223372036854775808,
+                    "type": "integer",
+                    "x-brutor-exact-integer": true
+                  },
+                  {
+                    "type": "boolean"
+                  }
+                ]
+              },
+              "description": "The claims a workload token must carry, exactly: 1 to 20, keyed by the claim's name as the issuer writes it (1 to 128 characters; iss, aud, exp, iat, nbf and jti cannot be pinned), each a string (at most 1024 characters), an integer or a boolean, compared with the token's value and type. A number with a decimal point or an exponent (1.0, 1e3) is refused: write the integer (1)",
+              "maxProperties": 20,
+              "minProperties": 1,
+              "propertyNames": {
+                "maxLength": 128,
+                "minLength": 1,
+                "not": {
+                  "enum": [
+                    "aud",
+                    "exp",
+                    "iat",
+                    "iss",
+                    "jti",
+                    "nbf"
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The claims a workload token must carry, exactly: 1 to 20, keyed by the claim's name as the issuer writes it (1 to 128 characters; iss, aud, exp, iat, nbf and jti cannot be pinned), each a string (at most 1024 characters), an integer or a boolean, compared with the token's value and type. A number with a decimal point or an exponent (1.0, 1e3) is refused: write the integer (1)",
+          "title": "Requiredclaims"
+        }
+      },
+      "title": "AgentCredential",
+      "type": "object"
+    },
+    "AgentGrantSpec": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "actionType": {
+                "const": "a2a_call"
+              }
+            },
+            "required": [
+              "actionType"
+            ]
+          },
+          "then": {
+            "properties": {
+              "constraints": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "description": "The constraints of a grant whose targets have risk classes.",
+                    "properties": {
+                      "maxDelegationDepth": {
+                        "default": null,
+                        "description": "Delegation hops allowed, 0 to 32",
+                        "maximum": 32,
+                        "minimum": 0,
+                        "title": "Max Delegation Depth",
+                        "type": "integer"
+                      },
+                      "rate": {
+                        "additionalProperties": false,
+                        "default": null,
+                        "description": "At most `max` actions a `window` (an hour by default).",
+                        "properties": {
+                          "max": {
+                            "description": "Actions allowed a window",
+                            "maximum": 1000000000,
+                            "minimum": 1,
+                            "title": "Max",
+                            "type": "integer"
+                          },
+                          "window": {
+                            "default": null,
+                            "description": "hour (the default), day or month",
+                            "enum": [
+                              "hour",
+                              "day",
+                              "month"
+                            ],
+                            "title": "Window",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "max"
+                        ],
+                        "title": "GrantRate",
+                        "type": "object"
+                      },
+                      "timeWindow": {
+                        "additionalProperties": false,
+                        "default": null,
+                        "description": "When the grant applies: days of the week and a time of day (UTC).",
+                        "properties": {
+                          "days": {
+                            "default": null,
+                            "description": "Days of the week, 0 (Sunday) to 6 (Saturday), each once",
+                            "items": {
+                              "maximum": 6,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "minItems": 1,
+                            "title": "Days",
+                            "type": "array",
+                            "uniqueItems": true
+                          },
+                          "start": {
+                            "default": null,
+                            "description": "From this time (HH:MM)",
+                            "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$",
+                            "title": "Start",
+                            "type": "string"
+                          },
+                          "end": {
+                            "default": null,
+                            "description": "Until this time (HH:MM)",
+                            "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$",
+                            "title": "End",
+                            "type": "string"
+                          }
+                        },
+                        "title": "GrantTimeWindow",
+                        "type": "object"
+                      },
+                      "denyToolRisk": {
+                        "default": null,
+                        "description": "Risk classes a target must not have: destructive, idempotent, open_world, read_only",
+                        "items": {
+                          "enum": [
+                            "destructive",
+                            "idempotent",
+                            "open_world",
+                            "read_only"
+                          ],
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "title": "Deny Tool Risk",
+                        "type": "array",
+                        "uniqueItems": true
+                      }
+                    },
+                    "title": "RiskGrantConstraints",
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "actionType": {
+                "const": "llm_call"
+              }
+            },
+            "required": [
+              "actionType"
+            ]
+          },
+          "then": {
+            "properties": {
+              "constraints": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "description": "The constraints every grant takes.",
+                    "properties": {
+                      "maxDelegationDepth": {
+                        "default": null,
+                        "description": "Delegation hops allowed, 0 to 32",
+                        "maximum": 32,
+                        "minimum": 0,
+                        "title": "Max Delegation Depth",
+                        "type": "integer"
+                      },
+                      "rate": {
+                        "additionalProperties": false,
+                        "default": null,
+                        "description": "At most `max` actions a `window` (an hour by default).",
+                        "properties": {
+                          "max": {
+                            "description": "Actions allowed a window",
+                            "maximum": 1000000000,
+                            "minimum": 1,
+                            "title": "Max",
+                            "type": "integer"
+                          },
+                          "window": {
+                            "default": null,
+                            "description": "hour (the default), day or month",
+                            "enum": [
+                              "hour",
+                              "day",
+                              "month"
+                            ],
+                            "title": "Window",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "max"
+                        ],
+                        "title": "GrantRate",
+                        "type": "object"
+                      },
+                      "timeWindow": {
+                        "additionalProperties": false,
+                        "default": null,
+                        "description": "When the grant applies: days of the week and a time of day (UTC).",
+                        "properties": {
+                          "days": {
+                            "default": null,
+                            "description": "Days of the week, 0 (Sunday) to 6 (Saturday), each once",
+                            "items": {
+                              "maximum": 6,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "minItems": 1,
+                            "title": "Days",
+                            "type": "array",
+                            "uniqueItems": true
+                          },
+                          "start": {
+                            "default": null,
+                            "description": "From this time (HH:MM)",
+                            "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$",
+                            "title": "Start",
+                            "type": "string"
+                          },
+                          "end": {
+                            "default": null,
+                            "description": "Until this time (HH:MM)",
+                            "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$",
+                            "title": "End",
+                            "type": "string"
+                          }
+                        },
+                        "title": "GrantTimeWindow",
+                        "type": "object"
+                      }
+                    },
+                    "title": "GrantConstraints",
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "actionType": {
+                "const": "mcp_tool"
+              }
+            },
+            "required": [
+              "actionType"
+            ]
+          },
+          "then": {
+            "properties": {
+              "constraints": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "description": "The constraints of a grant whose targets have risk classes.",
+                    "properties": {
+                      "maxDelegationDepth": {
+                        "default": null,
+                        "description": "Delegation hops allowed, 0 to 32",
+                        "maximum": 32,
+                        "minimum": 0,
+                        "title": "Max Delegation Depth",
+                        "type": "integer"
+                      },
+                      "rate": {
+                        "additionalProperties": false,
+                        "default": null,
+                        "description": "At most `max` actions a `window` (an hour by default).",
+                        "properties": {
+                          "max": {
+                            "description": "Actions allowed a window",
+                            "maximum": 1000000000,
+                            "minimum": 1,
+                            "title": "Max",
+                            "type": "integer"
+                          },
+                          "window": {
+                            "default": null,
+                            "description": "hour (the default), day or month",
+                            "enum": [
+                              "hour",
+                              "day",
+                              "month"
+                            ],
+                            "title": "Window",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "max"
+                        ],
+                        "title": "GrantRate",
+                        "type": "object"
+                      },
+                      "timeWindow": {
+                        "additionalProperties": false,
+                        "default": null,
+                        "description": "When the grant applies: days of the week and a time of day (UTC).",
+                        "properties": {
+                          "days": {
+                            "default": null,
+                            "description": "Days of the week, 0 (Sunday) to 6 (Saturday), each once",
+                            "items": {
+                              "maximum": 6,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "minItems": 1,
+                            "title": "Days",
+                            "type": "array",
+                            "uniqueItems": true
+                          },
+                          "start": {
+                            "default": null,
+                            "description": "From this time (HH:MM)",
+                            "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$",
+                            "title": "Start",
+                            "type": "string"
+                          },
+                          "end": {
+                            "default": null,
+                            "description": "Until this time (HH:MM)",
+                            "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$",
+                            "title": "End",
+                            "type": "string"
+                          }
+                        },
+                        "title": "GrantTimeWindow",
+                        "type": "object"
+                      },
+                      "denyToolRisk": {
+                        "default": null,
+                        "description": "Risk classes a target must not have: destructive, idempotent, open_world, read_only",
+                        "items": {
+                          "enum": [
+                            "destructive",
+                            "idempotent",
+                            "open_world",
+                            "read_only"
+                          ],
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "title": "Deny Tool Risk",
+                        "type": "array",
+                        "uniqueItems": true
+                      }
+                    },
+                    "title": "RiskGrantConstraints",
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "actionType": {
+                "const": "skill_exec"
+              }
+            },
+            "required": [
+              "actionType"
+            ]
+          },
+          "then": {
+            "properties": {
+              "constraints": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "description": "The constraints of a grant whose targets have risk classes.",
+                    "properties": {
+                      "maxDelegationDepth": {
+                        "default": null,
+                        "description": "Delegation hops allowed, 0 to 32",
+                        "maximum": 32,
+                        "minimum": 0,
+                        "title": "Max Delegation Depth",
+                        "type": "integer"
+                      },
+                      "rate": {
+                        "additionalProperties": false,
+                        "default": null,
+                        "description": "At most `max` actions a `window` (an hour by default).",
+                        "properties": {
+                          "max": {
+                            "description": "Actions allowed a window",
+                            "maximum": 1000000000,
+                            "minimum": 1,
+                            "title": "Max",
+                            "type": "integer"
+                          },
+                          "window": {
+                            "default": null,
+                            "description": "hour (the default), day or month",
+                            "enum": [
+                              "hour",
+                              "day",
+                              "month"
+                            ],
+                            "title": "Window",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "max"
+                        ],
+                        "title": "GrantRate",
+                        "type": "object"
+                      },
+                      "timeWindow": {
+                        "additionalProperties": false,
+                        "default": null,
+                        "description": "When the grant applies: days of the week and a time of day (UTC).",
+                        "properties": {
+                          "days": {
+                            "default": null,
+                            "description": "Days of the week, 0 (Sunday) to 6 (Saturday), each once",
+                            "items": {
+                              "maximum": 6,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "minItems": 1,
+                            "title": "Days",
+                            "type": "array",
+                            "uniqueItems": true
+                          },
+                          "start": {
+                            "default": null,
+                            "description": "From this time (HH:MM)",
+                            "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$",
+                            "title": "Start",
+                            "type": "string"
+                          },
+                          "end": {
+                            "default": null,
+                            "description": "Until this time (HH:MM)",
+                            "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$",
+                            "title": "End",
+                            "type": "string"
+                          }
+                        },
+                        "title": "GrantTimeWindow",
+                        "type": "object"
+                      },
+                      "denyToolRisk": {
+                        "default": null,
+                        "description": "Risk classes a target must not have: destructive, idempotent, open_world, read_only",
+                        "items": {
+                          "enum": [
+                            "destructive",
+                            "idempotent",
+                            "open_world",
+                            "read_only"
+                          ],
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "title": "Deny Tool Risk",
+                        "type": "array",
+                        "uniqueItems": true
+                      }
+                    },
+                    "title": "RiskGrantConstraints",
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "not": {
+              "properties": {
+                "actionType": {
+                  "enum": [
+                    "a2a_call",
+                    "llm_call",
+                    "mcp_tool",
+                    "skill_exec"
+                  ]
+                }
+              },
+              "required": [
+                "actionType"
+              ]
+            }
+          },
+          "then": {
+            "properties": {
+              "constraints": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "description": "The constraints every grant takes.",
+                    "properties": {
+                      "maxDelegationDepth": {
+                        "default": null,
+                        "description": "Delegation hops allowed, 0 to 32",
+                        "maximum": 32,
+                        "minimum": 0,
+                        "title": "Max Delegation Depth",
+                        "type": "integer"
+                      },
+                      "rate": {
+                        "additionalProperties": false,
+                        "default": null,
+                        "description": "At most `max` actions a `window` (an hour by default).",
+                        "properties": {
+                          "max": {
+                            "description": "Actions allowed a window",
+                            "maximum": 1000000000,
+                            "minimum": 1,
+                            "title": "Max",
+                            "type": "integer"
+                          },
+                          "window": {
+                            "default": null,
+                            "description": "hour (the default), day or month",
+                            "enum": [
+                              "hour",
+                              "day",
+                              "month"
+                            ],
+                            "title": "Window",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "max"
+                        ],
+                        "title": "GrantRate",
+                        "type": "object"
+                      },
+                      "timeWindow": {
+                        "additionalProperties": false,
+                        "default": null,
+                        "description": "When the grant applies: days of the week and a time of day (UTC).",
+                        "properties": {
+                          "days": {
+                            "default": null,
+                            "description": "Days of the week, 0 (Sunday) to 6 (Saturday), each once",
+                            "items": {
+                              "maximum": 6,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "minItems": 1,
+                            "title": "Days",
+                            "type": "array",
+                            "uniqueItems": true
+                          },
+                          "start": {
+                            "default": null,
+                            "description": "From this time (HH:MM)",
+                            "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$",
+                            "title": "Start",
+                            "type": "string"
+                          },
+                          "end": {
+                            "default": null,
+                            "description": "Until this time (HH:MM)",
+                            "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$",
+                            "title": "End",
+                            "type": "string"
+                          }
+                        },
+                        "title": "GrantTimeWindow",
+                        "type": "object"
+                      }
+                    },
+                    "title": "GrantConstraints",
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "description": "What the identity may do: one grant, keyed by its action type and target.",
+      "properties": {
+        "actionType": {
+          "description": "The action the grant decides",
+          "enum": [
+            "llm_call",
+            "mcp_tool",
+            "a2a_call",
+            "skill_exec"
+          ],
+          "title": "Actiontype",
+          "type": "string"
+        },
+        "target": {
+          "default": "*",
+          "description": "What it applies to: `*`, or a name; an mcp_tool target is `<server name>/<tool>`, the server an MCPServer's name or `*`, the tool a name or a glob of one; a skill_exec target a Skill's name (`<skill name>[/<script>]`, every version), an a2a_call target an AgentCard's name, an llm_call target a Model's name",
+          "maxLength": 512,
+          "minLength": 1,
+          "title": "Target",
+          "type": "string"
+        },
+        "effect": {
+          "description": "allow, deny or approval_required",
+          "enum": [
+            "allow",
+            "deny",
+            "approval_required"
+          ],
+          "title": "Effect",
+          "type": "string"
+        },
+        "constraints": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "description": "The constraints of a grant whose targets have risk classes.",
+              "properties": {
+                "maxDelegationDepth": {
+                  "default": null,
+                  "description": "Delegation hops allowed, 0 to 32",
+                  "maximum": 32,
+                  "minimum": 0,
+                  "title": "Max Delegation Depth",
+                  "type": "integer"
+                },
+                "rate": {
+                  "additionalProperties": false,
+                  "default": null,
+                  "description": "At most `max` actions a `window` (an hour by default).",
+                  "properties": {
+                    "max": {
+                      "description": "Actions allowed a window",
+                      "maximum": 1000000000,
+                      "minimum": 1,
+                      "title": "Max",
+                      "type": "integer"
+                    },
+                    "window": {
+                      "default": null,
+                      "description": "hour (the default), day or month",
+                      "enum": [
+                        "hour",
+                        "day",
+                        "month"
+                      ],
+                      "title": "Window",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "max"
+                  ],
+                  "title": "GrantRate",
+                  "type": "object"
+                },
+                "timeWindow": {
+                  "additionalProperties": false,
+                  "default": null,
+                  "description": "When the grant applies: days of the week and a time of day (UTC).",
+                  "properties": {
+                    "days": {
+                      "default": null,
+                      "description": "Days of the week, 0 (Sunday) to 6 (Saturday), each once",
+                      "items": {
+                        "maximum": 6,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "minItems": 1,
+                      "title": "Days",
+                      "type": "array",
+                      "uniqueItems": true
+                    },
+                    "start": {
+                      "default": null,
+                      "description": "From this time (HH:MM)",
+                      "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$",
+                      "title": "Start",
+                      "type": "string"
+                    },
+                    "end": {
+                      "default": null,
+                      "description": "Until this time (HH:MM)",
+                      "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$",
+                      "title": "End",
+                      "type": "string"
+                    }
+                  },
+                  "title": "GrantTimeWindow",
+                  "type": "object"
+                },
+                "denyToolRisk": {
+                  "default": null,
+                  "description": "Risk classes a target must not have: destructive, idempotent, open_world, read_only",
+                  "items": {
+                    "enum": [
+                      "destructive",
+                      "idempotent",
+                      "open_world",
+                      "read_only"
+                    ],
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "title": "Deny Tool Risk",
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "title": "RiskGrantConstraints",
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The constraints every grant takes.",
+              "properties": {
+                "maxDelegationDepth": {
+                  "default": null,
+                  "description": "Delegation hops allowed, 0 to 32",
+                  "maximum": 32,
+                  "minimum": 0,
+                  "title": "Max Delegation Depth",
+                  "type": "integer"
+                },
+                "rate": {
+                  "additionalProperties": false,
+                  "default": null,
+                  "description": "At most `max` actions a `window` (an hour by default).",
+                  "properties": {
+                    "max": {
+                      "description": "Actions allowed a window",
+                      "maximum": 1000000000,
+                      "minimum": 1,
+                      "title": "Max",
+                      "type": "integer"
+                    },
+                    "window": {
+                      "default": null,
+                      "description": "hour (the default), day or month",
+                      "enum": [
+                        "hour",
+                        "day",
+                        "month"
+                      ],
+                      "title": "Window",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "max"
+                  ],
+                  "title": "GrantRate",
+                  "type": "object"
+                },
+                "timeWindow": {
+                  "additionalProperties": false,
+                  "default": null,
+                  "description": "When the grant applies: days of the week and a time of day (UTC).",
+                  "properties": {
+                    "days": {
+                      "default": null,
+                      "description": "Days of the week, 0 (Sunday) to 6 (Saturday), each once",
+                      "items": {
+                        "maximum": 6,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "minItems": 1,
+                      "title": "Days",
+                      "type": "array",
+                      "uniqueItems": true
+                    },
+                    "start": {
+                      "default": null,
+                      "description": "From this time (HH:MM)",
+                      "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$",
+                      "title": "Start",
+                      "type": "string"
+                    },
+                    "end": {
+                      "default": null,
+                      "description": "Until this time (HH:MM)",
+                      "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$",
+                      "title": "End",
+                      "type": "string"
+                    }
+                  },
+                  "title": "GrantTimeWindow",
+                  "type": "object"
+                }
+              },
+              "title": "GrantConstraints",
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The action type's closed constraints (camelCase): maxDelegationDepth (0 to 32), rate (max, window: hour, day or month), timeWindow (days 0-6, start and end HH:MM), and denyToolRisk (destructive, idempotent, open_world, read_only) for mcp_tool, skill_exec, a2a_call grants",
+          "title": "Constraints"
+        },
+        "expiresAt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "When the grant lapses (ISO 8601)",
+          "title": "Expiresat"
+        }
+      },
+      "required": [
+        "actionType",
+        "effect"
+      ],
+      "title": "AgentGrantSpec",
+      "type": "object"
+    },
+    "AgentMembership": {
+      "additionalProperties": false,
+      "description": "One group the identity is a member of: an AI System or another group.",
+      "properties": {
+        "systemRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NameRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "An AISystem, by name"
+        },
+        "groupRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NameRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A ResourceGroup, by name"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "maxLength": 50,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The identity's role in the group",
+          "title": "Role"
+        }
+      },
+      "title": "AgentMembership",
+      "type": "object"
+    },
+    "AgentOwner": {
+      "additionalProperties": false,
+      "description": "Who answers for the identity.",
+      "properties": {
+        "userRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NameRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "An end user, by username"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "maxLength": 255,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A sponsor, as text",
+          "title": "Label"
+        }
+      },
+      "title": "AgentOwner",
+      "type": "object"
+    },
+    "NameRef": {
+      "additionalProperties": false,
+      "description": "A reference to another resource, by its name.",
+      "properties": {
+        "name": {
+          "maxLength": 255,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "NameRef",
+      "type": "object"
+    }
+  },
+  "examples": [
+    {
+      "apiVersion": "ai.brutor/config/v1",
+      "kind": "AgentIdentity",
+      "metadata": {
+        "name": "refund-bot",
+        "description": "Issues refunds within policy"
+      },
+      "spec": {
+        "memberOf": [
+          {
+            "systemRef": {
+              "name": "refund-agent"
+            },
+            "role": "worker"
+          }
+        ],
+        "credential": {
+          "binding": "token"
+        },
+        "grants": [
+          {
+            "actionType": "llm_call",
+            "target": "*",
+            "effect": "allow"
+          },
+          {
+            "actionType": "mcp_tool",
+            "target": "crm/issue_refund",
+            "effect": "approval_required"
+          }
+        ],
+        "implementationName": "refund-bot",
+        "approvedVersions": [
+          "2.4.*"
+        ],
+        "requireRelease": true,
+        "owner": {
+          "label": "Payments team"
+        }
+      }
+    }
+  ],
+  "x-brutor-unmanaged": {
+    "spec.grants": "a grant of an action type an Enterprise feature adds is written by that feature's routes",
+    "spec.memberOf": "a membership of a built-in group (Default) is the console's: an apply leaves it as it is",
+    "spec.status": "revoked or suspended: an action (POST /v1/admin/agent-identities/{id}/revoke), not configuration"
+  }
+}

@@ -34,22 +34,15 @@ from app.core.admin_user.permissions import Permission
 from app.core.logging_system import BrutorLogger
 from app.database import get_db
 from app.database.models.admin import TenantAdmin
-from app.database.models.ai_system_liveness import (
-    DEFAULT_GRACE_SECONDS,
-    DEFAULT_WINDOW_SECONDS,
-    LIVENESS_MODES,
-    AISystemLivenessExpectation,
-)
+from app.database.models.ai_system_liveness import AISystemLivenessExpectation
 from app.database.models.resource_group import GroupType, ResourceGroup
 from app.services import admin_audit
+from app.services import ai_system_liveness_expectation as liveness_expectation
 from app.services.ai_system_liveness_state import (
     DEFAULT_LIVENESS_WINDOW_HOURS,
     liveness_state,
 )
-from app.services.liveness_learning import (
-    default_mode_for,
-    liveness_learning_service,
-)
+from app.services.liveness_learning import liveness_learning_service
 
 
 # One tenant-scoping rule for every admin route — see
@@ -93,27 +86,7 @@ def create_ai_system_liveness_router(logger: BrutorLogger) -> APIRouter:
     ) -> AISystemLivenessExpectation:
         """The stored expectation, or an unsaved one carrying the
         kind-derived default so a GET never 404s on 'not configured yet'."""
-        existing = (
-            db.query(AISystemLivenessExpectation)
-            .filter(
-                AISystemLivenessExpectation.tenant_id == tenant_id,
-                AISystemLivenessExpectation.ai_system_id == system.id,
-            )
-            .first()
-        )
-        if existing:
-            return existing
-        return AISystemLivenessExpectation(
-            id="",  # unsaved
-            tenant_id=tenant_id,
-            ai_system_id=system.id,
-            mode=default_mode_for(system.system_kind),
-            expected_min_runs=1,
-            window_seconds=DEFAULT_WINDOW_SECONDS,
-            grace_seconds=DEFAULT_GRACE_SECONDS,
-            enabled=True,
-            accepted_from_learned=False,
-        )
+        return liveness_expectation.get_or_default(db, tenant_id, system)
 
     # ------------------------------------------------------------------
     # Read
@@ -193,59 +166,13 @@ def create_ai_system_liveness_router(logger: BrutorLogger) -> APIRouter:
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         system = _require_ai_system(db, resolved, ai_system_id)
 
-        if payload.mode is not None and payload.mode not in LIVENESS_MODES:
-            raise HTTPException(
-                status_code=422,
-                detail=f"mode must be one of {sorted(LIVENESS_MODES)}",
-            )
-
-        row = (
-            db.query(AISystemLivenessExpectation)
-            .filter(
-                AISystemLivenessExpectation.tenant_id == resolved,
-                AISystemLivenessExpectation.ai_system_id == ai_system_id,
-            )
-            .first()
+        row = liveness_expectation.put_liveness(
+            request, db, admin, admin_type, resolved, system,
+            {f: getattr(payload, f) for f in liveness_expectation.FIELDS if f in payload.model_fields_set},
+            logger,
         )
-        before = admin_audit.snapshot(row)
-        if row is None:
-            row = AISystemLivenessExpectation(
-                id=f"live-{ULID()}",
-                tenant_id=resolved,
-                ai_system_id=ai_system_id,
-                mode=default_mode_for(system.system_kind),
-                created_by=getattr(admin, "username", None),
-            )
-            db.add(row)
-
-        for field in (
-            "mode",
-            "expected_min_runs",
-            "window_seconds",
-            "grace_seconds",
-            "enabled",
-            "max_quiet_processed_seconds",
-        ):
-            if field in payload.model_fields_set:
-                setattr(row, field, getattr(payload, field))
-
-        # Typing values by hand means this is no longer the learned
-        # proposal, and the UI should stop claiming it is.
-        row.accepted_from_learned = False
-
-        admin_audit.record(request, db, admin, admin_type, action="ai_system_liveness_update",
-                           resource_type="ai_system_liveness", before=before, after=row)
         db.commit()
         db.refresh(row)
-
-        logger.info(
-            "Liveness expectation updated",
-            context={
-                "tenant_id": resolved,
-                "ai_system_id": ai_system_id,
-                "mode": row.mode,
-            },
-        )
         return LivenessExpectationResponse(**row.to_dict())
 
     # ------------------------------------------------------------------

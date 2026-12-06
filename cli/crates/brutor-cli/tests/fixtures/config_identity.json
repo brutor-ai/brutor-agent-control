@@ -1,0 +1,358 @@
+{
+  "about": "A configuration document's identity: the key the server plans, owns and lists the resource by (`Kind/<qualified name>`), for documents of each kind. The control plane holds its kinds' `natural_key` and its engine's qualified names to these vectors (`control-plane/tests/test_config_kind_natural_keys.py`), and the CLI keys documents by them (`cli/crates/brutor-cli/src/config/identity.rs`).",
+  "vectors": [
+    {
+      "document": {
+        "apiVersion": "ai.brutor/config/v1",
+        "kind": "Stack",
+        "metadata": {
+          "name": "lending",
+          "description": "The lending team's configuration"
+        },
+        "spec": {
+          "include": [
+            "config/**/*.yaml"
+          ],
+          "prune": true
+        }
+      },
+      "key": "Stack/lending"
+    },
+    {
+      "document": {
+        "apiVersion": "ai.brutor/config/v1",
+        "kind": "Stack",
+        "metadata": {
+          "name": "agents-loan-screener",
+          "labels": {
+            "ai.brutor/generated-by": "Agent/loan-screener"
+          }
+        },
+        "spec": {
+          "prune": true
+        }
+      },
+      "key": "Stack/agents-loan-screener"
+    },
+    {
+      "document": {
+        "apiVersion": "ai.brutor/config/v1",
+        "kind": "Guardrail",
+        "metadata": {
+          "name": "pii-strict"
+        },
+        "spec": {
+          "surfaces": [
+            "chat_input",
+            "mcp_input"
+          ],
+          "builtin": {
+            "pii": {
+              "enabled": true
+            }
+          },
+          "providers": [
+            {
+              "provider": "lakera",
+              "apiKey": {
+                "secretRef": {
+                  "env": "LAKERA_API_KEY"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "key": "Guardrail/pii-strict"
+    },
+    {
+      "document": {
+        "apiVersion": "ai.brutor/config/v1",
+        "kind": "AgentCard",
+        "metadata": {
+          "name": "refund-agent",
+          "description": "Issues refunds within policy"
+        },
+        "spec": {
+          "version": "2.4.0",
+          "card": {
+            "name": "Refund agent",
+            "description": "Issues refunds within policy",
+            "url": "https://agents.example.com/refund",
+            "version": "2.4.0",
+            "capabilities": {
+              "streaming": true
+            },
+            "defaultInputModes": [
+              "text/plain"
+            ],
+            "defaultOutputModes": [
+              "text/plain"
+            ],
+            "skills": [
+              {
+                "id": "refund",
+                "name": "Refund",
+                "description": "Refund an order",
+                "tags": [
+                  "payments"
+                ]
+              }
+            ]
+          },
+          "requireSignedCards": false,
+          "tenantLimits": {
+            "invocations": {
+              "dailyLimit": 500
+            }
+          }
+        }
+      },
+      "key": "AgentCard/refund-agent"
+    },
+    {
+      "document": {
+        "apiVersion": "ai.brutor/config/v1",
+        "kind": "RunPolicy",
+        "metadata": {
+          "name": "refund-after-kyc"
+        },
+        "spec": {
+          "systemRef": {
+            "name": "refund-agent"
+          },
+          "rule": {
+            "kind": "requires",
+            "appliesTo": {
+              "action": "mcp:crm/issue_refund"
+            },
+            "event": {
+              "action": "mcp:crm/verify_identity",
+              "phase": "response",
+              "where": {
+                "fact": "verified",
+                "eq": true
+              }
+            },
+            "correlate": {
+              "eventFact": "customer_id",
+              "actionArg": "/customer_id"
+            },
+            "within": "PT30M",
+            "effect": "deny"
+          }
+        }
+      },
+      "key": "RunPolicy/refund-agent/refund-after-kyc"
+    },
+    {
+      "document": {
+        "apiVersion": "ai.brutor/config/v1",
+        "kind": "RunPolicy",
+        "metadata": {
+          "name": "refund-after-kyc"
+        },
+        "spec": {
+          "systemRef": {
+            "name": "refund-agent-staging"
+          },
+          "rule": {
+            "kind": "requires",
+            "appliesTo": {
+              "action": "mcp:crm/issue_refund"
+            },
+            "event": {
+              "action": "mcp:crm/verify_identity",
+              "phase": "response",
+              "where": {
+                "fact": "verified",
+                "eq": true
+              }
+            },
+            "correlate": {
+              "eventFact": "customer_id",
+              "actionArg": "/customer_id"
+            },
+            "within": "PT30M",
+            "effect": "deny"
+          }
+        }
+      },
+      "key": "RunPolicy/refund-agent-staging/refund-after-kyc"
+    },
+    {
+      "document": {
+        "apiVersion": "ai.brutor/config/v1",
+        "kind": "FactExtractor",
+        "metadata": {
+          "name": "kyc"
+        },
+        "spec": {
+          "systemRef": {
+            "name": "refund-agent"
+          },
+          "action": "mcp:crm/verify_identity",
+          "phase": "response",
+          "facts": [
+            {
+              "name": "verified",
+              "path": "/verified",
+              "type": "boolean"
+            },
+            {
+              "name": "customer_id",
+              "path": "/customer_id",
+              "type": "string",
+              "sensitive": true
+            }
+          ]
+        }
+      },
+      "key": "FactExtractor/refund-agent/kyc"
+    },
+    {
+      "document": {
+        "apiVersion": "ai.brutor/config/v1",
+        "kind": "AIAsset",
+        "metadata": {
+          "name": "support-chat"
+        },
+        "spec": {
+          "subjectKind": "Model",
+          "owner": "ml-platform",
+          "lifecycleStage": "approved",
+          "intendedUse": "Answers customer questions about their orders",
+          "gpaiClassification": "gpai",
+          "operatedBy": "third_party",
+          "tags": [
+            "customer-facing"
+          ]
+        }
+      },
+      "key": "AIAsset/Model/support-chat"
+    },
+    {
+      "document": {
+        "apiVersion": "ai.brutor/config/v1",
+        "kind": "AIAsset",
+        "metadata": {
+          "name": "support-chat"
+        },
+        "spec": {
+          "subjectKind": "MCPServer",
+          "owner": "ml-platform",
+          "lifecycleStage": "approved",
+          "intendedUse": "Answers customer questions about their orders",
+          "gpaiClassification": "gpai",
+          "operatedBy": "third_party",
+          "tags": [
+            "customer-facing"
+          ]
+        }
+      },
+      "key": "AIAsset/MCPServer/support-chat"
+    },
+    {
+      "document": {
+        "apiVersion": "ai.brutor/config/v1",
+        "kind": "AIAsset",
+        "metadata": {
+          "name": "vendor-x/claims-scorer"
+        },
+        "spec": {
+          "external": {
+            "assetKind": "llm_model"
+          },
+          "displayName": "Claims scorer (hosted by the vendor)",
+          "owner": "claims-team",
+          "lifecycleStage": "proposed",
+          "operatedBy": "third_party"
+        }
+      },
+      "key": "AIAsset/external:llm_model/vendor-x/claims-scorer"
+    },
+    {
+      "document": {
+        "apiVersion": "ai.brutor/config/v1",
+        "kind": "TenantQuota",
+        "metadata": {
+          "name": "acme"
+        },
+        "spec": {
+          "maxLlmModels": 25,
+          "maxMcpServers": 40,
+          "maxAgentSkills": 200,
+          "mediaStorageQuotaBytes": 10737418240
+        }
+      },
+      "key": "TenantQuota/acme"
+    },
+    {
+      "document": {
+        "apiVersion": "ai.brutor/config/v1",
+        "kind": "CacheConfig",
+        "metadata": {
+          "name": "support-faq",
+          "description": "Answers repeated support questions from the cache"
+        },
+        "spec": {
+          "enabled": true,
+          "semanticMatch": {
+            "similarityThreshold": 0.97
+          },
+          "timeBucketing": "hourly",
+          "sharedPool": {
+            "enabled": true,
+            "contribute": true,
+            "consume": true,
+            "modelRefs": [
+              {
+                "name": "support-chat"
+              }
+            ]
+          },
+          "groupRefs": [
+            {
+              "name": "payments"
+            }
+          ]
+        }
+      },
+      "key": "CacheConfig/support-faq"
+    },
+    {
+      "document": {
+        "apiVersion": "ai.brutor/config/v1",
+        "kind": "PromptCachePolicy",
+        "metadata": {
+          "name": "support-prompts",
+          "description": "Caches the support agents' tools and system prompt"
+        },
+        "spec": {
+          "strategy": "tools_and_system",
+          "ttlSeconds": 3600,
+          "groupRefs": [
+            {
+              "name": "payments"
+            }
+          ]
+        }
+      },
+      "key": "PromptCachePolicy/support-prompts"
+    },
+    {
+      "document": {
+        "apiVersion": "ai.brutor/config/v1",
+        "kind": "RoutingGroupCache",
+        "metadata": {
+          "name": "acme"
+        },
+        "spec": {
+          "enabled": true,
+          "ttlSecs": 60
+        }
+      },
+      "key": "RoutingGroupCache/acme"
+    }
+  ]
+}

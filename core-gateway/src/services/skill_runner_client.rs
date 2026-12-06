@@ -201,6 +201,7 @@ pub async fn execute(
                 Some(code) if code == DISPATCH_REVOKED => {
                     format!("The skill version is revoked: {}", e.message)
                 }
+                Some(code) if code == SANDBOX_UNAVAILABLE => sandbox_unavailable_text(&e.message),
                 Some(_) => format!("The skill runner refused the skill: {}", e.message),
                 None => format!("Skill runner unavailable: {}", e.message),
             };
@@ -224,8 +225,29 @@ pub const RUNNER_REFUSALS: [&str; 6] = [
     "content_hash_mismatch",
     "content_file_mismatch",
     "content_path_refused",
-    "sandbox_unavailable",
+    SANDBOX_UNAVAILABLE,
 ];
+
+/// How much of a runner's refusal message the gateway keeps: a sandbox that
+/// is not ready names each failing check's reason and its remedy (Landlock's
+/// alone is about 500 characters), which the caller and the execution's
+/// record must read whole.
+pub const RUNNER_MESSAGE_CHARS: usize = 2000;
+
+/// The runner's refusal when its sandbox self-test has not passed: no skill
+/// script runs, whatever the skill.
+pub const SANDBOX_UNAVAILABLE: &str = "sandbox_unavailable";
+
+/// What the caller reads when the runner refused for want of a sandbox:
+/// the code, that nothing ran, and the runner's cause, which names the
+/// remedy.
+pub fn sandbox_unavailable_text(runner_message: &str) -> String {
+    format!(
+        "Agent Skill scripts are refused ({SANDBOX_UNAVAILABLE}), so nothing ran: \
+         {runner_message}. The Admin Console shows the skill runner's state under System \
+         Operations, Overview."
+    )
+}
 
 /// Why a runner call produced no result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,7 +296,11 @@ fn runner_http_failure(status: reqwest::StatusCode, body: &[u8]) -> RunnerFailur
         && RUNNER_REFUSALS.contains(&envelope.error.as_str())
     {
         return RunnerFailure {
-            message: envelope.message.chars().take(500).collect(),
+            message: envelope
+                .message
+                .chars()
+                .take(RUNNER_MESSAGE_CHARS)
+                .collect(),
             refusal: Some(envelope.error),
         };
     }

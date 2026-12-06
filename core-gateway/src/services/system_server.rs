@@ -2619,6 +2619,11 @@ async fn handle_run_script(
                 Some(code) if code == skill_runner_client::DISPATCH_REVOKED => {
                     (code, constants::proxy_subtype::SKILL_REVOKED, 403)
                 }
+                // No sandbox: the runner is up and refuses every script
+                // until its self-test passes. Unavailable, not a bad gateway.
+                Some(code) if code == skill_runner_client::SANDBOX_UNAVAILABLE => {
+                    (code, constants::proxy_subtype::SKILL_CONTENT_REFUSED, 503)
+                }
                 Some(code) => (code, constants::proxy_subtype::SKILL_CONTENT_REFUSED, 502),
                 None => ("skill_runner_error", SKILL_RUN, 502),
             };
@@ -2656,6 +2661,11 @@ async fn handle_run_script(
             );
             if status == 403 {
                 return Ok(err_result(&format!("Refused: {}", failure.message)));
+            }
+            if status == 503 {
+                return Ok(err_result(&skill_runner_client::sandbox_unavailable_text(
+                    &failure.message,
+                )));
             }
             return Ok(err_result(&format!("Skill runner error: {e}")));
         }

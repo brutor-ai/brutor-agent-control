@@ -403,3 +403,32 @@ def community(h):
         yield SimpleNamespace(app=app, client=TestClient(app, raise_server_exceptions=False), tokens=tokens)
 
 
+
+
+# --- A CLI session by password ------------------------------------------------
+
+
+def test_a_cli_session_by_password_is_refused_unless_the_principal_says_so():
+    """Fail closed: a principal that does not say gets its CLI sessions from
+    the device sign-in only, and only a principal with sessions of a kind
+    may allow the password sign-in to issue one."""
+    from app.core.admin_user import cli_sessions
+    from app.core.refusal import Refusal
+
+    assert _spec().cli_password_sign_in is False
+    assert PRINCIPALS.get("tenant").cli_password_sign_in is True
+    for refused in (None, _spec(), _spec(session_model=lambda: TenantAdminSession), SimpleNamespace()):
+        with pytest.raises(Refusal) as e:
+            cli_sessions.refuse_password_cli(refused)
+        assert e.value.status_code == 403 and e.value.detail["code"] == "device_sign_in_required"
+    # A truthy value that is not True is not a decision.
+    with pytest.raises(Refusal):
+        cli_sessions.refuse_password_cli(SimpleNamespace(cli_password_sign_in=1))
+    cli_sessions.refuse_password_cli(PRINCIPALS.get("tenant"))
+
+
+@pytest.mark.parametrize("value,session_model", [(True, None), (1, lambda: TenantAdminSession), ("yes", None)])
+def test_a_cli_session_by_password_needs_sessions_of_a_kind(value, session_model):
+    with pytest.raises(ValueError, match="CLI session by password"):
+        PrincipalRegistry([_spec(cli_password_sign_in=value, session_model=session_model)])
+    PrincipalRegistry([_spec(cli_password_sign_in=True, session_model=lambda: TenantAdminSession)])

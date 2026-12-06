@@ -79,7 +79,8 @@ def bind_model(h, sid, name):
     model = _id("model")
 
     def fn(s):
-        s.add(LLModel(id=model, tenant_id=T1, name=name, model_name=name, provider_id=_provider(s)))
+        # A model's name is unique in the tenant; the grants match `model_name`.
+        s.add(LLModel(id=model, tenant_id=T1, name=f"{name}-{model}", model_name=name, provider_id=_provider(s)))
         s.flush()
         s.execute(resource_group_llm_models.insert().values(
             id=_id("b"), resource_group_id=sid, llm_model_id=model))

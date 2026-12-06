@@ -60,17 +60,26 @@ def scan(db: Session, skill, *, scanner_ids: Optional[Sequence[str]] = None, req
     return rows
 
 
-def evidence(db: Session, skill, *, content_hash: Optional[str] = None, limit: int = 50,
-             offset: int = 0) -> Tuple[List[AgentSkillScanEvidence], int]:
-    """One page of the version's scan evidence, newest first, and how much there is."""
+def _evidence_query(db: Session, skill, content_hash: Optional[str]):
     q = db.query(AgentSkillScanEvidence).filter(
         AgentSkillScanEvidence.tenant_id == skill.tenant_id, AgentSkillScanEvidence.skill_id == skill.id)
     if content_hash:
         q = q.filter(AgentSkillScanEvidence.content_hash == content_hash)
-    total = q.count()
-    rows = (q.order_by(AgentSkillScanEvidence.completed_at.desc(), AgentSkillScanEvidence.id.desc())
+    return q
+
+
+def evidence(db: Session, skill, *, content_hash: Optional[str] = None, limit: int = 50,
+             offset: int = 0) -> List[AgentSkillScanEvidence]:
+    """One page of the version's scan evidence, newest first: a total order
+    (`completed_at`, then the unique `id`), so pages never overlap or skip."""
+    return (_evidence_query(db, skill, content_hash)
+            .order_by(AgentSkillScanEvidence.completed_at.desc(), AgentSkillScanEvidence.id.desc())
             .offset(offset).limit(limit).all())
-    return rows, total
+
+
+def evidence_count(db: Session, skill, *, content_hash: Optional[str] = None) -> int:
+    """Every evidence row `evidence` pages through."""
+    return _evidence_query(db, skill, content_hash).count()
 
 
 def principal_ids(admin) -> List[str]:

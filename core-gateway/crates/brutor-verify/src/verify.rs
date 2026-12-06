@@ -104,6 +104,47 @@ fn resolve_key(s: &CoseSign1, keys: &TrustedKeys, r: &mut Report, what: &str) ->
     }
 }
 
+/// Whether what `kid` signed, dated `dated`, falls inside the window the
+/// trust set gives the kid (`valid_until`). Pushes `signed_after_key_retired`
+/// or `signing_time_unreadable` and returns false when it does not.
+fn within_window(
+    keys: &TrustedKeys,
+    kid: &str,
+    dated: Option<&str>,
+    r: &mut Report,
+    what: &str,
+) -> bool {
+    let Some(until) = keys
+        .info(&kid.to_ascii_lowercase())
+        .and_then(|i| i.valid_until)
+    else {
+        return true;
+    };
+    match dated.and_then(|d| brutor_time::UtcDateTime::parse_rfc3339(d).ok()) {
+        None => {
+            r.find(
+                SIGNING_TIME_UNREADABLE,
+                Severity::Error,
+                format!("{what} is signed under retired kid {kid} and carries no date to compare to its retirement"),
+            );
+            false
+        }
+        Some(at) if at >= until => {
+            r.find(
+                SIGNED_AFTER_KEY_RETIRED,
+                Severity::Error,
+                format!(
+                    "{what} is dated {} under kid {kid}, which signs nothing from {}",
+                    at.to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true),
+                    until.to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true)
+                ),
+            );
+            false
+        }
+        Some(_) => true,
+    }
+}
+
 fn key_phrase(keys: &TrustedKeys, kid: &str) -> String {
     if keys.is_pinned() {
         format!("valid under trusted kid {}", short(kid))
@@ -195,8 +236,16 @@ fn statement_layer(raw: &[u8], record: Option<&Value>, keys: &TrustedKeys, r: &m
             Outcome::Ok,
             "COSE_Sign1, hash-envelope mode (258 = SHA-256, 259 = action-record+json, no label 3)",
         );
+        let dated = record
+            .and_then(|rec| rec.get("timestamp"))
+            .and_then(Value::as_str);
         match resolve_key(&s, keys, r, "statement") {
             None => r.check("signature", Outcome::Skipped, "kid not accepted"),
+            Some(_) if !within_window(keys, &kid, dated, r, "statement") => r.check(
+                "signature",
+                Outcome::Failed,
+                "dated outside the window of the key it names",
+            ),
             Some(key) => match s.verify(&key, None) {
                 Ok(()) => r.check("signature", Outcome::Ok, key_phrase(keys, &kid)),
                 Err(e) => {
@@ -420,6 +469,18 @@ fn head_layer(raw: &[u8], keys: &TrustedKeys, r: &mut Report, what: &str) -> Opt
     let kid = s.kid().map(hex::encode).unwrap_or_default();
     let key = resolve_key(&s, keys, r, what)?;
     match TreeHead::verify(raw, &key) {
+        Ok((head, _)) if !within_window(keys, &kid, Some(&head.issued_at), r, what) => {
+            r.check(
+                if what == "tree head" {
+                    "head signature"
+                } else {
+                    "previous head signature"
+                },
+                Outcome::Failed,
+                "issued outside the window of the key it names",
+            );
+            None
+        }
         Ok((head, _)) => {
             r.check(
                 if what == "tree head" {
@@ -758,6 +819,7 @@ pub fn verify_bundle(bundle: &Value, opts: &BundleOptions) -> Report {
         bundle,
         &brutor_evidence::bundle::VerifyOptions {
             trusted_kids: opts.keys.kid_set(),
+            key_valid_until: opts.keys.valid_until(),
             expected_digest: opts.expected_digest.clone(),
         },
     );

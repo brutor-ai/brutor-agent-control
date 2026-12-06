@@ -57,7 +57,6 @@ def _svc(key: str = MASTER) -> EncryptionService:
 #: A row for values the tests keep outside the sealed columns.
 X = Row("k3_values", "secret", "x", None)
 GR = Row("guardrail_configs", "providers", "k3-gr", "default")
-PB = Row("policy_bundles", "yaml_content", "k3-pb", "default")
 
 
 def MCP(ident: str) -> Row:
@@ -93,7 +92,6 @@ def fresh(engine):
         c.execute(text("DELETE FROM keyring_reencryption_status"))
         c.execute(text("DELETE FROM mcp_servers WHERE id LIKE 'k3-%'"))
         c.execute(text("DELETE FROM guardrail_configs WHERE id LIKE 'k3-%'"))
-        c.execute(text("DELETE FROM policy_bundles WHERE id LIKE 'k3-%'"))
         c.execute(text("DELETE FROM brutor_token_keys"))
     previous = keyring_runtime.runtime()
     keyring_runtime.configure(reader=_reader(engine), reload_every=30, source="tests: keyring_versions")
@@ -141,10 +139,6 @@ def _seed(engine, svc: EncryptionService, n: int = 12) -> Dict[str, str]:
                              "region": "eu-west-1"}}]
     _insert(engine, "guardrail_configs", {"id": "'k3-gr'", "name": "'k3-gr'", "providers": "CAST(:p AS json)"},
             {"p": json.dumps(providers)})
-    yaml = (f"spec:\n  providers:\n    - api_key: \"{svc.seal_row(PB.at('/spec/providers/0/api_key'), 'yaml-key')}\""
-            "  # the key\n      region: eu\n")
-    _insert(engine, "policy_bundles", {"id": "'k3-pb'", "name": "'k3-pb'", "yaml_content": ":y",
-                                       "scope_group_id": "(SELECT id FROM resource_groups WHERE tenant_id = 'default' LIMIT 1)"}, {"y": yaml})
     return plain
 
 
@@ -319,7 +313,6 @@ def test_a_rotation_moves_every_sealed_column_and_retires_the_old_version(fresh)
     reports = _pass(fresh, svc)
     assert reports["mcp_servers.auth_token"].rewrapped == len(plain)
     assert reports["guardrail_configs.providers"].rewrapped == 1
-    assert reports["policy_bundles.yaml_content"].rewrapped == 1
     assert reports["brutor_token_keys.private_key_encrypted"].rewrapped == 1
     assert all(r.remaining_total() == 0 for r in reports.values())
 
@@ -333,12 +326,6 @@ def test_a_rotation_moves_every_sealed_column_and_retires_the_old_version(fresh)
     with pytest.raises(ValueError):
         svc.open_row(GR.at("/0/config/aws_secret_access_key"), providers[0]["api_key"])
     assert providers[0]["config"]["region"] == "eu-west-1"
-    yaml = _value(fresh, "policy_bundles", "yaml_content", "id", "k3-pb")
-    import yaml as yaml_parser
-
-    token = yaml_parser.safe_load(yaml)["spec"]["providers"][0]["api_key"]
-    assert key_id(token) == new and svc.open_row(PB.at("/spec/providers/0/api_key"), token) == "yaml-key"
-    assert "region: eu" in yaml and "# the key" in yaml
     # The token key: still sealed for its row, now under the new version.
     from app.services.brutor_token_keys import private_key_context
     with fresh.connect() as c:
@@ -389,7 +376,7 @@ def test_every_column_that_holds_an_envelope_is_listed(fresh):
 def test_every_listed_column_holds_an_envelope_or_null(fresh):
     """No clear text and no stand-in in a sealed column: after the install's
     seed and the writers above, every value of every listed column is an
-    envelope or NULL (in a JSON or YAML column: every secret key)."""
+    envelope or NULL (in a JSON column: every secret key)."""
     svc = _svc()
     _seed(fresh, svc, n=1)
     _token_key(fresh, svc)
@@ -405,9 +392,7 @@ def test_every_listed_column_holds_an_envelope_or_null(fresh):
     ("llm_model.api_key", "", ["(the value)"]),
     ("guardrail_configs.providers", '[{"api_key": "sk-clear", "config": {"aws_session_token": ""}}]', ["/0/api_key"]),
     ("audit_export_destinations.config", '{"token_encrypted": "clear", "bucket": "b"}', ["/token_encrypted"]),
-    ("policy_bundles.yaml_content", "spec:\n  - api_key: sk-clear\n", ["/spec/0/api_key"]),
-    # Not a document the scan can read: each line that names a secret.
-    ("policy_bundles.yaml_content", "spec: [\n  api_key: sk-clear\n", ["api_key"]),
+    ("guardrail_configs.providers", "[not json", ["(not JSON)"]),
 ])
 def test_the_clear_text_scan_finds_each_shape(name, value, found):
     assert reencrypt.clear_text(by_name()[name], value) == found
@@ -626,39 +611,17 @@ def test_the_job_writes_each_value_bound_to_its_own_row(fresh):
 def test_an_envelope_moved_to_another_place_of_its_document_is_refused(fresh):
     """Inside a document, each envelope is sealed again for its own place:
     one copied from one place to another (a provider's key into another
-    entry, a YAML secret under another key) does not open there and is
-    reported, and the document is left as it is."""
+    entry) does not open there and is reported, and the document is left as
+    it is."""
     svc = _svc()
     first = svc.seal_row(GR.at("/0/api_key"), "gr-key")
     providers = [{"provider": "a", "api_key": first}, {"provider": "b", "api_key": first}]
     _insert(fresh, "guardrail_configs", {"id": "'k3-gr'", "name": "'k3-gr'", "providers": "CAST(:p AS json)"},
             {"p": json.dumps(providers)})
-    token = svc.seal_row(PB.at("/spec/a/api_key"), "yaml-key")
-    yaml = f"spec:\n  a:\n    api_key: {token}\n  b:\n    api_key: {token}\n"
-    _insert(fresh, "policy_bundles", {"id": "'k3-pb'", "name": "'k3-pb'", "yaml_content": ":y",
-                                     "scope_group_id": "(SELECT id FROM resource_groups WHERE tenant_id = 'default' LIMIT 1)"},
-            {"y": yaml})
     _rotate_to_active(fresh, svc)
-    reports = _pass(fresh, svc, [by_name()["guardrail_configs.providers"], by_name()["policy_bundles.yaml_content"]])
-    for name in ("guardrail_configs.providers", "policy_bundles.yaml_content"):
-        assert (reports[name].rewrapped, reports[name].failed) == (0, 1), reports[name]
+    report = _pass(fresh, svc, [by_name()["guardrail_configs.providers"]])["guardrail_configs.providers"]
+    assert (report.rewrapped, report.failed) == (0, 1), report
     assert json.loads(_value(fresh, "guardrail_configs", "providers", "id", "k3-gr")) == providers
-    assert _value(fresh, "policy_bundles", "yaml_content", "id", "k3-pb") == yaml
-
-
-def test_a_yaml_document_whose_envelopes_have_no_place_each_is_reported(fresh):
-    """An alias puts one envelope at two places: it is not sealed again,
-    and the pass says why."""
-    svc = _svc()
-    token = svc.seal_row(PB.at("/spec/a/api_key"), "yaml-key")
-    yaml = f"spec:\n  a:\n    api_key: &k {token}\n  b:\n    api_key: *k\n"
-    _insert(fresh, "policy_bundles", {"id": "'k3-pb'", "name": "'k3-pb'", "yaml_content": ":y",
-                                     "scope_group_id": "(SELECT id FROM resource_groups WHERE tenant_id = 'default' LIMIT 1)"},
-            {"y": yaml})
-    _rotate_to_active(fresh, svc)
-    report = _pass(fresh, svc, [by_name()["policy_bundles.yaml_content"]])["policy_bundles.yaml_content"]
-    assert (report.rewrapped, report.failed) == (0, 1)
-    assert _value(fresh, "policy_bundles", "yaml_content", "id", "k3-pb") == yaml
 
 
 def test_a_value_under_another_key_is_reported_left_and_never_written(fresh):
@@ -826,8 +789,7 @@ def test_the_verification_opens_every_shape_and_writes_nothing(fresh):
     svc = _svc()
     _seed(fresh, svc, n=3)
     _token_key(fresh, svc)
-    names = ("mcp_servers.auth_token", "guardrail_configs.providers", "policy_bundles.yaml_content",
-             "brutor_token_keys.private_key_encrypted")
+    names = ("mcp_servers.auth_token", "guardrail_configs.providers", "brutor_token_keys.private_key_encrypted")
     columns = [by_name()[n] for n in names if n in by_name()]
     assert len(columns) >= 3
     before = _snapshot(fresh, columns)
@@ -835,7 +797,6 @@ def test_the_verification_opens_every_shape_and_writes_nothing(fresh):
     assert set(reports) == {c.name for c in columns}
     assert reports["mcp_servers.auth_token"].opened >= 3
     assert reports["guardrail_configs.providers"].opened == 2  # both envelopes of the document
-    assert reports["policy_bundles.yaml_content"].opened == 1
     assert all(r.failed == 0 for r in reports.values()), {n: r.to_dict() for n, r in reports.items()}
     assert _snapshot(fresh, columns) == before
 

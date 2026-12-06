@@ -85,7 +85,8 @@ proofs and bundle digests from it — `tests/test_evidence_rust_interop.py`).
   "issuer": "urn:brutor:deployment:vectors",
   "keys": [ { "kid": "<64 hex>", "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA",
               "x": "<base64url of the same 32 bytes>", "use": "sig",
-              "issuer": "...", "status": "active" | "retired", "scope": "deployment" },
+              "issuer": "...", "status": "active" | "retired", "scope": "deployment",
+              "valid_until": "<RFC 3339, required when retired>" },
             { "kid": "<182 hex: the P-256 SPKI DER>", "kty": "EC", "crv": "P-256", "alg": "ES256",
               "x": "<base64url, 32 bytes>", "y": "<base64url, 32 bytes>", "use": "sig",
               "issuer": "...", "status": "active", "scope": "deployment" } ],
@@ -95,7 +96,14 @@ proofs and bundle digests from it — `tests/test_evidence_rust_interop.py`).
 }
 ```
 
-A retired key stays trusted for what it signed (`kid_retired`, info). A kid
+A retired key stays trusted for what it signed while it signed
+(`kid_retired`, info): its `valid_until` is the instant from which it signs
+nothing, and a record dated (its `timestamp`), or a tree head issued (its
+`issued_at`), at or after that instant is refused
+(`signed_after_key_retired`, error). A retired key without `valid_until`
+makes the keys document invalid: it would be trusted for a signature dated
+any time. The window has no lower bound (a key may seal records of earlier
+actions). A kid
 not in the document is `untrusted_kid` (error). With no document at all, a
 verifier checks the signature under the key the statement itself names and
 reports `kid_not_pinned` (warning): a self-consistency check, not an
@@ -193,7 +201,7 @@ Fixed order; structured result; never throws; no clock, network or model.
 | 7 claims never above derived | `expect.effect_mode` is derived from the effect block, never from what the record claims | (asserted through `effect_mode`) |
 | 8 unknown vocabulary | a verdict or decision outside the known set is info, never an error, never graded up | `unknown_vocabulary_value` (info) |
 | honesty | `human_disposed: true` with `approver: policy` | `dishonest_human_disposed` (warning) |
-| statement | kid rules, trust and binding, above | `alg_unsupported`, `kid_invalid`, `untrusted_kid`, `kid_retired` (info), `signature_invalid`, `statement_payload_mismatch` |
+| statement | kid rules, trust and binding, above | `alg_unsupported`, `kid_invalid`, `untrusted_kid`, `kid_retired` (info), `signed_after_key_retired`, `signature_invalid`, `statement_payload_mismatch` |
 
 The full code list, with severities, is in
 `crates/brutor-evidence/src/verify.rs` (records) and
@@ -394,8 +402,9 @@ directory proves about it:
 3. **Bind** the statement to the artefact: hash envelope payload ==
    `record_id` (records); Full-Content payload decodes to a head whose
    `log_id`/`tree_size` match `iss`/`sub` (heads).
-4. **Trust** from a keys document; status `retired` is trusted, unknown is
-   not; no document is a warning, not a pass.
+4. **Trust** from a keys document; status `retired` is trusted for what is
+   dated before its `valid_until`, unknown is not; no document is a
+   warning, not a pass.
 5. **Semantic rules** 1–8 and the honesty check (`records/`), in order, all
    collected, only errors gate.
 6. **Merkle** (`logs/`): RFC 6962 hashing, RFC 9162 iterative verification

@@ -214,29 +214,43 @@ class TestPolicyModels:
         assert self._create(surface="llm_output_tool_calls", target="transfer_funds",
                             rules=[]).target == "transfer_funds"
 
-    def test_the_import_refuses_it_through_the_same_model(self):
-        # The YAML import builds each entry as an `ArgumentPolicyCreateRequest`.
+    def test_configuration_as_code_refuses_it_through_the_same_model(self):
+        # The YAML import is gone: an ArgumentPolicy document (and a policy
+        # bundle, whose documents are configuration documents) is built as an
+        # `ArgumentPolicyCreateRequest`, so it is refused the same way.
         import inspect
 
-        from app.api.v1.endpoints.admin import argument_policies
+        from app.services.config_as_code.kinds import argument_policy
 
-        assert "ArgumentPolicyCreateRequest(" in inspect.getsource(argument_policies)
+        assert "ArgumentPolicyCreateRequest(" in inspect.getsource(argument_policy)
 
 
-class TestPolicyAsCode:
-    def test_a_bundle_grant_that_names_no_server_is_refused(self):
-        bundle = pytest.importorskip("brutor_enterprise.policy_as_code.models.policy")
-        with pytest.raises(ValueError, match="names its server"):
-            bundle.PolicyAgentGrant(action_type="mcp_tool", target="delete_record", effect="allow")
-        assert bundle.PolicyAgentGrant(action_type="mcp_tool", target=f"{A}/x", effect="allow")
-        assert bundle.PolicyAgentGrant(action_type="llm_call", target="*", effect="allow")
+class TestConfigurationAsCode:
+    """Policy-as-Code bundles are sets of configuration documents: a bundle's
+    grant is an AgentIdentity document's, its policy an ArgumentPolicy
+    document's, refused where those are."""
 
-    def test_a_bundle_policy_that_names_no_server_is_refused(self):
-        bundle = pytest.importorskip("brutor_enterprise.policy_as_code.models.policy")
+    def test_a_documents_grant_that_names_no_server_is_refused(self):
+        import inspect
+
+        from app.core.refusal import Refusal
+        from app.services import agent_identities
+        from app.services.config_as_code.kinds import agent_identity
+
+        with pytest.raises(Refusal) as e:
+            agent_identities.check_grant("mcp_tool", "delete_record", "allow", None)
+        assert "names its server" in str(e.value.detail if hasattr(e.value, "detail") else e.value)
+        agent_identities.check_grant("mcp_tool", f"{A}/x", "allow", None)
+        agent_identities.check_grant("llm_call", "*", "allow", None)
+        assert "service.check_grant(" in inspect.getsource(agent_identity)
+
+    def test_a_documents_policy_that_names_no_server_is_refused(self):
+        from app.api.v1.models.admin.argument_policy import ArgumentPolicyCreateRequest
+
         base = dict(name="p", surface="mcp_input", argument_key="*", analyzer="json", rules=[])
         with pytest.raises(ValueError, match="names its server"):
-            bundle.PolicyArgumentPolicy(target="transfer_funds", **base)
-        assert bundle.PolicyArgumentPolicy(target=f"{A}/transfer_funds", **base)
+            ArgumentPolicyCreateRequest(target="transfer_funds", **base)
+        assert ArgumentPolicyCreateRequest(target=f"{A}/transfer_funds", **base)
 
 
 class TestChangeOps:

@@ -25,6 +25,7 @@ import re
 import socket
 import sys
 import threading
+import time
 
 CREATE = re.compile(r"^POST (?:/v[0-9.]+)?/(containers|networks|volumes)/create(?:\?\S*)? HTTP/1\.[01]$")
 HEAD_LIMIT = 1 << 20
@@ -185,6 +186,18 @@ def serve(conn, upstream, labels, pick_port=None):
                 s.close()
 
 
+def watch_parent(pid, listen):
+    """Exit once the parent is gone (this process is then another's child): a ci-local killed
+    outright leaves no job socket behind."""
+    while os.getppid() == pid:
+        time.sleep(1)
+    try:
+        os.unlink(listen)
+    except OSError:
+        pass
+    os._exit(0)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     p.add_argument("--listen", required=True)
@@ -192,7 +205,11 @@ def main(argv=None):
     p.add_argument("--label", action="append", default=[], help="key=value, repeated")
     p.add_argument("--pick-ports", action="store_true",
                    help="choose each host port a create leaves to Docker, in this network namespace")
+    p.add_argument("--parent", type=int,
+                   help="end when this process (ci-local, which started it) is gone, however it ended")
     args = p.parse_args(argv)
+    if args.parent:
+        threading.Thread(target=watch_parent, args=(args.parent, args.listen), daemon=True).start()
     labels = dict(kv.split("=", 1) for kv in args.label)
     try:
         os.unlink(args.listen)

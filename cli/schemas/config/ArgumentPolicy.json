@@ -1,0 +1,715 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docs.brutor.ai/schemas/config/v1/ArgumentPolicy.json",
+  "title": "ArgumentPolicy",
+  "description": "An AST-aware policy over a tool call's arguments (/v1/admin/argument-policies)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "spec"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "ai.brutor/config/v1"
+    },
+    "kind": {
+      "const": "ArgumentPolicy"
+    },
+    "metadata": {
+      "additionalProperties": false,
+      "description": "A configuration document's `metadata`.",
+      "properties": {
+        "name": {
+          "description": "The natural key: unique per tenant and kind",
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]{0,253}[^\\s\\x00-\\x1f\\x7f])?$",
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "labels": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Labels, kept with the resource's ownership and written back by an export. The `ai.brutor/` prefix is reserved: only `ai.brutor/generated-by` (`<tool>[/<version>]`, or `<Kind>/<name>` of the provider document a document was expanded from) may be set.",
+          "title": "Labels"
+        },
+        "stack": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The stack the document belongs to",
+          "title": "Stack"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "ConfigMetadata",
+      "type": "object"
+    },
+    "spec": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "analyzer": {
+                "const": "sql"
+              }
+            },
+            "required": [
+              "analyzer"
+            ]
+          },
+          "then": {
+            "properties": {
+              "analyzerConfig": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "description": "The sql analyzer's settings: the dialect it parses (generic when none).",
+                    "properties": {
+                      "dialect": {
+                        "anyOf": [
+                          {
+                            "enum": [
+                              "generic",
+                              "ansi",
+                              "postgres",
+                              "postgresql",
+                              "mysql",
+                              "sqlite",
+                              "mssql",
+                              "sqlserver",
+                              "snowflake"
+                            ],
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null,
+                        "description": "The SQL dialect (default generic)",
+                        "title": "Dialect"
+                      }
+                    },
+                    "title": "SqlAnalyzerConfig",
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "analyzer": {
+                "const": "json"
+              }
+            },
+            "required": [
+              "analyzer"
+            ]
+          },
+          "then": {
+            "properties": {
+              "analyzerConfig": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "description": "The json analyzer's settings: the paths required, whether a quoted\nnumber stays a string, and the limits of the analysis.",
+                    "properties": {
+                      "schema": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "required": {
+                                "description": "Paths of the argument that must be present (a missing one trips a schema_invalid rule)",
+                                "items": {
+                                  "type": "string"
+                                },
+                                "title": "Required",
+                                "type": "array"
+                              }
+                            },
+                            "required": [
+                              "required"
+                            ],
+                            "title": "JsonRequiredFields",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null,
+                        "description": "The argument's required paths"
+                      },
+                      "strictNumbers": {
+                        "anyOf": [
+                          {
+                            "type": "boolean"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null,
+                        "description": "A quoted number is a string, not a number",
+                        "title": "Strict Numbers"
+                      },
+                      "maxLeaves": {
+                        "anyOf": [
+                          {
+                            "maximum": 4096,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null,
+                        "description": "An integer from 1 to 4096 (default 512)",
+                        "title": "Max Leaves"
+                      },
+                      "maxDepth": {
+                        "anyOf": [
+                          {
+                            "maximum": 32,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null,
+                        "description": "An integer from 1 to 32 (default 8)",
+                        "title": "Max Depth"
+                      },
+                      "maxArrayElements": {
+                        "anyOf": [
+                          {
+                            "maximum": 1024,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null,
+                        "description": "An integer from 1 to 1024 (default 64)",
+                        "title": "Max Array Elements"
+                      }
+                    },
+                    "title": "JsonAnalyzerConfig",
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "analyzer": {
+                "const": "url"
+              }
+            },
+            "required": [
+              "analyzer"
+            ]
+          },
+          "then": {
+            "properties": {
+              "analyzerConfig": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "maxProperties": 0,
+                    "type": "object"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "analyzer": {
+                "const": "shell"
+              }
+            },
+            "required": [
+              "analyzer"
+            ]
+          },
+          "then": {
+            "properties": {
+              "analyzerConfig": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "maxProperties": 0,
+                    "type": "object"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "analyzer": {
+                "const": "path"
+              }
+            },
+            "required": [
+              "analyzer"
+            ]
+          },
+          "then": {
+            "properties": {
+              "analyzerConfig": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "maxProperties": 0,
+                    "type": "object"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "not": {
+              "properties": {
+                "analyzer": {
+                  "enum": [
+                    "sql",
+                    "json",
+                    "url",
+                    "shell",
+                    "path"
+                  ]
+                }
+              },
+              "required": [
+                "analyzer"
+              ]
+            }
+          },
+          "then": {
+            "properties": {
+              "analyzerConfig": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "maxProperties": 0,
+                    "type": "object"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "surface": {
+          "description": "Where the policy runs: llm_output_tool_calls, mcp_input, skill_input",
+          "title": "Surface",
+          "type": "string"
+        },
+        "target": {
+          "description": "What the policy judges: on mcp_input `<server name>/<tool>`, the server an MCPServer's name or `*`, the tool a name or `*`; else the tool's or skill's name, or `*`",
+          "maxLength": 255,
+          "minLength": 1,
+          "title": "Target",
+          "type": "string"
+        },
+        "argumentKey": {
+          "description": "The argument the analyzer reads",
+          "maxLength": 255,
+          "minLength": 1,
+          "title": "Argumentkey",
+          "type": "string"
+        },
+        "analyzer": {
+          "enum": [
+            "sql",
+            "url",
+            "shell",
+            "path",
+            "json"
+          ],
+          "title": "Analyzer",
+          "type": "string"
+        },
+        "analyzerConfig": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "description": "The sql analyzer's settings: the dialect it parses (generic when none).",
+              "properties": {
+                "dialect": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "generic",
+                        "ansi",
+                        "postgres",
+                        "postgresql",
+                        "mysql",
+                        "sqlite",
+                        "mssql",
+                        "sqlserver",
+                        "snowflake"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "The SQL dialect (default generic)",
+                  "title": "Dialect"
+                }
+              },
+              "title": "SqlAnalyzerConfig",
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The json analyzer's settings: the paths required, whether a quoted\nnumber stays a string, and the limits of the analysis.",
+              "properties": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "required": {
+                          "description": "Paths of the argument that must be present (a missing one trips a schema_invalid rule)",
+                          "items": {
+                            "type": "string"
+                          },
+                          "title": "Required",
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "required"
+                      ],
+                      "title": "JsonRequiredFields",
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "The argument's required paths"
+                },
+                "strictNumbers": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "A quoted number is a string, not a number",
+                  "title": "Strict Numbers"
+                },
+                "maxLeaves": {
+                  "anyOf": [
+                    {
+                      "maximum": 4096,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "An integer from 1 to 4096 (default 512)",
+                  "title": "Max Leaves"
+                },
+                "maxDepth": {
+                  "anyOf": [
+                    {
+                      "maximum": 32,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "An integer from 1 to 32 (default 8)",
+                  "title": "Max Depth"
+                },
+                "maxArrayElements": {
+                  "anyOf": [
+                    {
+                      "maximum": 1024,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "An integer from 1 to 1024 (default 64)",
+                  "title": "Max Array Elements"
+                }
+              },
+              "title": "JsonAnalyzerConfig",
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The analyzer's own settings (camelCase), closed per analyzer: sql takes dialect; json takes schema ({required: [paths]}), strictNumbers and the limits of its analysis (maxLeaves, maxDepth, maxArrayElements); url, shell and path take none",
+          "title": "Analyzerconfig"
+        },
+        "rules": {
+          "items": {
+            "$ref": "#/$defs/ArgumentPolicyRuleSpec"
+          },
+          "title": "Rules",
+          "type": "array"
+        },
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "severity": {
+          "default": "deny",
+          "enum": [
+            "deny",
+            "approval_required",
+            "warn"
+          ],
+          "title": "Severity",
+          "type": "string"
+        },
+        "duringSkill": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9*?-]{1,128}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Only while a skill this names (a glob) scopes the call",
+          "title": "Duringskill"
+        }
+      },
+      "required": [
+        "surface",
+        "target",
+        "argumentKey",
+        "analyzer"
+      ],
+      "title": "ArgumentPolicySpec",
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "ArgumentPolicyRuleSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "denyIf": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A predicate that, when true, refuses the call",
+          "title": "Denyif"
+        },
+        "allowOnlyIf": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A predicate that, when false, refuses the call",
+          "title": "Allowonlyif"
+        },
+        "values": {
+          "anyOf": [
+            {
+              "items": {},
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The predicate's list operand",
+          "title": "Values"
+        },
+        "field": {
+          "anyOf": [
+            {
+              "maxLength": 256,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A dotted path into the arguments",
+          "title": "Field"
+        },
+        "value": {
+          "anyOf": [
+            {},
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The comparison predicates' operand",
+          "title": "Value"
+        },
+        "severity": {
+          "anyOf": [
+            {
+              "enum": [
+                "deny",
+                "approval_required",
+                "warn"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The rule's own severity (over the policy's)",
+          "title": "Severity"
+        },
+        "message": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Shown to the caller when the rule refuses",
+          "title": "Message"
+        }
+      },
+      "title": "ArgumentPolicyRuleSpec",
+      "type": "object"
+    }
+  },
+  "examples": [
+    {
+      "apiVersion": "ai.brutor/config/v1",
+      "kind": "ArgumentPolicy",
+      "metadata": {
+        "name": "no-sql-writes"
+      },
+      "spec": {
+        "surface": "mcp_input",
+        "target": "crm/query",
+        "argumentKey": "sql",
+        "analyzer": "sql",
+        "rules": [
+          {
+            "denyIf": "writes",
+            "message": "The CRM is read-only for agents"
+          }
+        ]
+      }
+    }
+  ]
+}

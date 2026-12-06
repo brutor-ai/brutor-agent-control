@@ -1,6 +1,8 @@
 # Copyright 2026 Brutor AI Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
+from app.core.operation_permissions import PUBLIC
+from app.api.v1.pagination import offset_pagination
 from app.core.sync_bridge import block_on
 from app.database.models import IdPServer
 
@@ -9,9 +11,8 @@ MCP Server Management Endpoints
 Multi-Tenant with Audit Logging
 """
 
-from ulid import ULID
 from datetime import datetime, timezone
-from typing import Any, Union, Optional, List
+from typing import Any, Optional, List
 
 from fastapi import (APIRouter, Body, HTTPException, Depends, Query, Request, UploadFile, File, Form)
 from fastapi.responses import Response
@@ -20,23 +21,13 @@ from app.services.guardrails import metadata_review
 from sqlalchemy.orm import Session
 
 from app.constants.tenant import TenantResourceTypes
-from app.constants.admin import AdminType
 from app.database import get_db
 from app.services.outbound_http import error_text
 from app.services.outbound_policy import assert_allowed_url
-from app.database.models.mcp_server import MCPServer, BEARER_AUTH_TYPE, SERVICE_TOKEN_AUTH_TYPE
-from app.services.mcp.server import service_client
+from app.database.models.mcp_server import MCPServer, SERVICE_TOKEN_AUTH_TYPE
 from app.services.mcp.server.service_client import SERVICE_TOKEN_NOT_HERE
 
-TOKEN_IS_A_BEARER_SERVERS = (
-    "auth_token is the static token of a server with auth_type 'bearer': it is not stored for "
-    "another auth type. Send auth_type 'bearer' with it, or leave it out. (Saving a server with "
-    "another auth type removes a token stored for it.)"
-)
-from app.database.models.virtual_server import VirtualServer
-from app.database.models.admin import TenantAdmin
 from app.core.admin_user.admin_principal import AdminPrincipal
-from app.composition.hooks import HOOKS, MCP_SERVER_DEPLOYMENT_TEARDOWN
 from app.core.admin_user.permissions import Permission
 from app.core.admin_user.dependencies import (
     acting_tenant_id,
@@ -58,57 +49,18 @@ from app.services import currency_rates
 from app.services.pricing import decimal_text, mcp_pricing
 from app.services.mcp.server.mcp_server_manager import MCPServerManager
 from app.services.mcp.server.icon_manager import IconManager, icon_url_failure
-from app.services.tenant.tenant_service import TenantService
+from app.services import mcp_servers
 from app.services.cache_invalidation import invalidate_proxy_cache
-from app.services import admin_audit, fact_source_trust
+from app.services import fact_source_trust
 from app.api.v1.models.admin.run_policy import ToolFactTrust, ToolFactTrustBody, ToolFactTrustResponse
-from app.api.v1.models.admin.in_use import IN_USE_RESPONSE, in_use
+from app.api.v1.models.admin.in_use import IN_USE_RESPONSE
 from app.core.logging_system import BrutorLogger
 from app.middleware.trusted_proxies import client_ip
 
 
-def _require_tenant_idp(db: Session, tenant_id: str, idp_id: Optional[str]) -> None:
-    """An `idp_id` names an identity provider of the tenant, or the save
-    is refused: the gateway pairs a server with its tenant's providers
-    only, so any other value can never be used."""
-    from app.services.mcp.server.oauth_pairing import tenant_has_idp
-
-    if idp_id and not tenant_has_idp(db, tenant_id, idp_id):
-        raise HTTPException(status_code=400, detail=f"Identity provider '{idp_id}' not found")
-
-
-def _settle_service_client(db: Session, tenant_id: str, server: MCPServer, update_data: dict) -> None:
-    """The service client an update leaves the server with, in `update_data`.
-
-    A server saved with the service-token auth type keeps its client unless
-    the update names another, and its identity provider is the client's; a
-    server saved with any other auth type has none. When the client changes
-    (or goes), the token the gateway held for the server is removed: it was
-    obtained with a client the server no longer uses."""
-    final_auth_type = update_data.get("auth_type", server.auth_type)
-    if final_auth_type == SERVICE_TOKEN_AUTH_TYPE:
-        final_client = update_data.get("service_oauth_client_id", server.service_oauth_client_id)
-        # Held again when the client or the auth type changes, or an identity
-        # provider is named: a save that leaves both as they were is not
-        # refused for what has changed at the client since.
-        if (
-            final_client != server.service_oauth_client_id
-            or server.auth_type != SERVICE_TOKEN_AUTH_TYPE
-            or "idp_id" in update_data
-        ):
-            update_data["idp_id"] = service_client.resolve(
-                db, tenant_id, auth_type=final_auth_type, service_oauth_client_id=final_client,
-                idp_id=update_data.get("idp_id"),
-            )
-        update_data["service_oauth_client_id"] = final_client
-    else:
-        service_client.resolve(
-            db, tenant_id, auth_type=final_auth_type,
-            service_oauth_client_id=update_data.get("service_oauth_client_id"), idp_id=None,
-        )
-        update_data["service_oauth_client_id"] = None
-    if update_data["service_oauth_client_id"] != server.service_oauth_client_id:
-        service_client.drop_held_token(db, server.id)
+#: The most servers one page of the list holds; also the default page, so a
+#: tenant's whole set (the Admin Console reads it whole) is one call.
+MCP_SERVER_LIST_LIMIT_MAX = 500
 
 
 def create_mcp_server_router(
@@ -205,9 +157,11 @@ def create_mcp_server_router(
     @router.get(
         "",
         response_model=ServerListResponse,
+        openapi_extra=offset_pagination(items="servers", limit_max=MCP_SERVER_LIST_LIMIT_MAX),
         summary="List MCP servers",
         description="""
-        List MCP servers.
+        List MCP servers, newest first, a page at a time (`limit`, `offset`;
+        `total` counts every match over all pages).
         
         Tenant isolation:
         - Tenant admins: Only see their tenant's servers
@@ -217,6 +171,8 @@ def create_mcp_server_router(
     def list_servers(
         request: Request,
         tenant_id: Optional[str] = Query(None, description="Filter by tenant (system admins only)"),
+        limit: int = Query(MCP_SERVER_LIST_LIMIT_MAX, ge=1, le=MCP_SERVER_LIST_LIMIT_MAX, description="Page size"),
+        offset: int = Query(0, ge=0, description="Matching servers to skip"),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         admin: AdminPrincipal = Depends(require_permission(Permission.MCP_SERVER_READ))
@@ -247,7 +203,12 @@ def create_mcp_server_router(
                 query = query.filter(MCPServer.tenant_id == effective_tenant_id)
 
             # Execute query and get results with IdP names
-            results = query.all()
+            total = query.order_by(None).count()
+            # A total order (the unique id last): pages never overlap or skip.
+            results = (
+                query.order_by(MCPServer.created_at.desc(), MCPServer.id.desc())
+                .offset(offset).limit(limit).all()
+            )
 
             logger.debug("MCP servers listed", context={
                 "admin_id": admin_id,
@@ -257,13 +218,18 @@ def create_mcp_server_router(
             })
 
             # Build response dictionary
-            return ServerListResponse(
-                servers={
+            # The handler's own dict: the response model filters it (an
+            # answer built as the model would drop undeclared members
+            # before anything could notice).
+            return {
+                "servers": {
                     server.id: server_manager.to_response(server, idp_name=idp_name)
                     for server, idp_name in results
                 },
-                total=len(results)
-            )
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+            }
 
         except HTTPException:
             raise
@@ -382,111 +348,14 @@ def create_mcp_server_router(
 
         try:
             # Feature + quota gates
-            TenantService.check_feature_access(db, tenant_id, 'mcp_servers')
-            TenantService.check_quota(db, tenant_id, TenantResourceTypes.MCP_SERVERS)
-            assert_allowed_url(server_request.base_url, "MCP server base URL")
-            _require_tenant_idp(db, tenant_id, server_request.idp_id)
-            # A service-token server's client must be usable for the grant;
-            # the server's identity provider is the client's.
-            server_idp_id = service_client.resolve(
-                db, tenant_id,
-                auth_type=server_request.auth_type,
-                service_oauth_client_id=server_request.service_oauth_client_id,
-                idp_id=server_request.idp_id,
-            )
-            if server_request.trusted_fact_source:
-                fact_source_trust.require_trust_permission(admin, Permission.MCP_SERVER_UPDATE)
-
-            # Check if MCP server already exists in this tenant
-            # It is considered that the server already exists if it has a matching base URL + MCP protocol endpoint path
-            # and is in the same tenant.
-            # If it does, return 409 (Conflict) with a message indicating the server already exists
-            existing = db.query(MCPServer).filter_by(
-                base_url=server_request.base_url,
-                mcp_endpoint_path=server_request.mcp_endpoint_path,
-                tenant_id=tenant_id
-            ).first()
-
-            if existing:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Server '{server_request.base_url}/{server_request.mcp_endpoint_path}' already exists in this tenant"
-                )
-
-            logger.debug("Server creation requested", context={
-                "admin_id": admin_id,
-                "admin_type": admin_type_value,
-                "tenant_id": tenant_id,
-                "base_url": server_request.base_url,
-                "mcp_endpoint_path": server_request.mcp_endpoint_path,
-                "ip_address": client_ip(request)
-            })
-
-            # Encrypted before anything is written; refused (503) where
-            # this control plane cannot encrypt.
-            # A token is a bearer server's: one sent for another auth type
-            # is refused, not dropped.
-            if server_request.auth_token and server_request.auth_type != BEARER_AUTH_TYPE:
-                raise HTTPException(status_code=422, detail=TOKEN_IS_A_BEARER_SERVERS)
-            # Generate MCP server ID, Result: 'mcp-01ARZ3NDEKTSV4RRFFQ69G5FAV'
-            server_id = f"mcp-{ULID()}"
-            stored_token = server_token.seal(encryption_service, server_id, tenant_id, server_request.auth_token)
-
-            # Create server with tenant_id
-            server = MCPServer(
-                id=server_id,
-                tenant_id=tenant_id,
-                name=server_request.name,
-                description=server_request.description,
-                base_url=server_request.base_url,
-                mcp_endpoint_path=server_request.mcp_endpoint_path,
-                auth_type=server_request.auth_type,
-                auth_token=stored_token,
-                idp_id=server_idp_id,
-                service_oauth_client_id=(
-                    server_request.service_oauth_client_id
-                    if server_request.auth_type == SERVICE_TOKEN_AUTH_TYPE else None
-                ),
-                timeout=server_request.timeout,
-                max_concurrent_requests=server_request.max_concurrent_requests,
-                enabled=server_request.enabled,
-                mcp_apps_enabled=server_request.mcp_apps_enabled,
-                # Seed wants_listener from the operator's
-                # choice; the first capability discovery
-                # overwrites it with the gateway-derived value.
-                # Safe to take the create-form default here
-                # because the column is NOT NULL.
-                wants_listener=server_request.wants_listener,
-                tenant_limits=server_request.tenant_limits,
-                tenant_governance=server_request.tenant_governance,
-                # Data residency. The Rust residency check reads the
-                # column: a server without it is unscoped and a
-                # block_global tenant cannot use it.
-                region=server_request.region,
-                # Declared prices in their stored form: converted to US
-                # dollars at the tenant's rate, or refused with 422.
-                tool_pricing=currency_rates.normalise_table(
-                    db, tenant_id, currency_rates.KIND_MCP_SERVER, server_request.tool_pricing,
-                ),
-                trusted_fact_source=bool(server_request.trusted_fact_source),
-                created_at=datetime.now(timezone.utc),
-                updated_at=datetime.now(timezone.utc),
-                # Passed only when supplied, so an omitted version falls
-                # through to the column default ("1.0") rather than NULL.
-                **({"version": server_request.version} if server_request.version else {}),
-            )
-
-            db.add(server)
-            db.flush()
-            db.refresh(server)
-
-            # Optionally discover capabilities, only useful for non-oauth servers
-            capabilities_discovered = False
             poison_findings: list = []
             review_out: dict = {}
-            if discover_capabilities and server.enabled:
+
+            def _discover(server: MCPServer) -> bool:
+                # Only useful for non-OAuth servers; a catalog that breaks the
+                # tool-metadata baseline, with no review covering it, refuses the create.
                 try:
-                    capabilities_discovered = block_on(server_manager.discover_capabilities(
+                    return block_on(server_manager.discover_capabilities(
                         server=server,
                         db=db,
                         out_poison_findings=poison_findings,
@@ -495,38 +364,17 @@ def create_mcp_server_router(
                         out_review=review_out,
                     ))
                 except metadata_review.ToolMetadataRefused as refused:
-                    # Not registered: the catalog breaks the baseline and
-                    # no review covers it.
                     raise metadata_review.refusal(refused) from None
                 except Exception as e:
                     logger.warning("Capability discovery failed during creation", context={
                         "server_id": server.id,
                         "error": error_text(e, server.mcp_url, "MCP server URL")
                     })
+                    return False
 
-            logger.info("Server created successfully", context={
-                "server_id": server.id,
-                "tenant_id": tenant_id,
-                "admin_id": admin_id,
-                "capabilities_discovered": capabilities_discovered
-            })
-
-            # Audit successful creation
-            admin_audit.record(
-                request, db, admin, admin_type,
-                action="mcp_server_create",
-                resource_type=TenantResourceTypes.MCP_SERVERS.value,
-                resource_id=server.id,
-                tenant_id=tenant_id,
-                after=server,
-                details={
-                    "server_name": server.name,
-                    "server_url": server.mcp_url,
-                    "auth_type": server.auth_type,
-                    "enabled": server.enabled,
-                    "capabilities_discovered": capabilities_discovered,
-                    "tool_pricing": server.tool_pricing,
-                },
+            server = mcp_servers.create(
+                request, db, admin, admin_type, tenant_id, server_request, logger, encryption_service,
+                discover=_discover if discover_capabilities else None,
             )
 
             if review_out.get("outcome") is not None:
@@ -536,13 +384,6 @@ def create_mcp_server_router(
                     request=request, db=db,
                 )
 
-            block_on(invalidate_proxy_cache(request, "mcp_server", tenant_id, server.id, "create"))
-            if server.trusted_fact_source:
-                fact_source_trust.record_change(
-                    request, db, admin, admin_type, source_kind=fact_source_trust.SOURCE_MCP, source_id=server.id,
-                    before=False, after=True, tenant_id=tenant_id,
-                )
-                block_on(fact_source_trust.publish(request, tenant_id))
 
             # Surface THREAT-01 findings inline so the admin UI
             # can show a warning modal on click. The findings are
@@ -612,110 +453,11 @@ def create_mcp_server_router(
 
         try:
             # Filter by tenant_id in query
-            server = db.query(MCPServer).filter(
-                MCPServer.id == server_id,
-                MCPServer.tenant_id == tenant_id
-            ).first()
-
+            server = mcp_servers.find(db, tenant_id, server_id)
             if not server:
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"Server {server_id} not found"
-                )
-
-            before_state = admin_audit.snapshot(server)
-
-            # Track changes for audit
-            changes = {}
-            update_data = server_update.dict(exclude_unset=True)
-
-            _require_tenant_idp(db, tenant_id, update_data.get("idp_id"))
-            _settle_service_client(db, tenant_id, server, update_data)
-
-            # Trust changes what enforce run policies rest on: it needs
-            # run_policy:manage as well, and is recorded on its own.
-            trust_change = None
-            if "trusted_fact_source" in update_data:
-                wanted = update_data.pop("trusted_fact_source")
-                if wanted is not None and bool(wanted) != bool(server.trusted_fact_source):
-                    fact_source_trust.require_trust_permission(admin, Permission.MCP_SERVER_UPDATE)
-                    trust_change = (bool(server.trusted_fact_source), bool(wanted))
-                    changes["trusted_fact_source"] = {"old": trust_change[0], "new": trust_change[1]}
-                    server.trusted_fact_source = bool(wanted)
-
-            # The MCP server quota counts enabled rows: switching a row on
-            # is one more of them, and is asked as a creation is.
-            if update_data.get("enabled") is True and not server.enabled:
-                TenantService.check_quota(db, tenant_id, TenantResourceTypes.MCP_SERVERS)
-
-            # The static token: not named leaves it, empty removes it, a
-            # value replaces it (encrypted). The audit row says that it
-            # changed and never what it was or is.
-            # A token is a bearer server's: a server saved with another
-            # auth type keeps none, whatever the request carries.
-            final_auth_type = update_data.get("auth_type", server.auth_type)
-            if final_auth_type != BEARER_AUTH_TYPE:
-                if update_data.pop("auth_token", None):
-                    raise HTTPException(status_code=422, detail=TOKEN_IS_A_BEARER_SERVERS)
-                if server.auth_token:
-                    changes["auth_token"] = {"old": "***", "new": None}
-                    server.auth_token = None
-            if "auth_token" in update_data:
-                new_token = server_token.seal(encryption_service, server.id, server.tenant_id, update_data.pop("auth_token"))
-                if new_token is not None or server.auth_token:
-                    changes["auth_token"] = {"old": "***", "new": "***"}
-                    server.auth_token = new_token
-
-            # Declared prices: converted to US dollars at the tenant's rate
-            # in effect (or refused with 422) before they are compared.
-            if "tool_pricing" in update_data:
-                update_data["tool_pricing"] = currency_rates.normalise_table(
-                    db, tenant_id, currency_rates.KIND_MCP_SERVER, update_data["tool_pricing"],
-                )
-
-            for field, value in update_data.items():
-                if hasattr(server, field):
-                    old_value = getattr(server, field)
-                    if old_value != value:
-                        changes[field] = {"old": old_value, "new": value}
-                        setattr(server, field, value)
-
-            if changes:
-                server.updated_at = datetime.now(timezone.utc)
-                db.flush()
-                db.refresh(server)
-
-                logger.info("Server updated successfully", context={
-                    "server_id": server_id,
-                    "tenant_id": server.tenant_id,
-                    "admin_id": admin_id,
-                    "admin_type": admin_type_value,
-                    "changes": list(changes.keys())
-                })
-
-                # Audit successful update
-                admin_audit.record(
-                    request, db, admin, admin_type,
-                    action="mcp_server_update",
-                    resource_type=TenantResourceTypes.MCP_SERVERS.value,
-                    resource_id=server_id,
-                    tenant_id=server.tenant_id,
-                    before=before_state,
-                    after=server,
-                    details={"server_name": server.name, "changes": changes},
-                )
-            else:
-                logger.debug("No changes for server update", context={
-                    "server_id": server_id
-                })
-
-            block_on(invalidate_proxy_cache(request, "mcp_server", tenant_id, server_id, "update"))
-            if trust_change is not None:
-                fact_source_trust.record_change(
-                    request, db, admin, admin_type, source_kind=fact_source_trust.SOURCE_MCP, source_id=server_id,
-                    before=trust_change[0], after=trust_change[1], tenant_id=tenant_id,
-                )
-                block_on(fact_source_trust.publish(request, tenant_id))
+                raise HTTPException(status_code=404, detail=f"Server {server_id} not found")
+            server, changes = mcp_servers.update(request, db, admin, admin_type, tenant_id, server, server_update,
+                                                 logger, encryption_service)
 
             return ServerUpdateResponse(
                 server=server_manager.to_response(server),
@@ -1104,105 +846,10 @@ def create_mcp_server_router(
         admin_type_value = admin_type.value if hasattr(admin_type, 'value') else str(admin_type)
 
         try:
-            # Filter by tenant_id in query
-            server = db.query(MCPServer).filter(
-                MCPServer.id == server_id,
-                MCPServer.tenant_id == tenant_id
-            ).first()
-
+            server = mcp_servers.find(db, tenant_id, server_id)
             if not server:
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"Server {server_id} not found"
-                )
-
-            # Store info for audit before deletion
-            server_name = server.name
-            server_url = server.mcp_url
-            tenant_id = server.tenant_id
-            had_icon = server.has_icon()
-
-            # Check for linked virtual servers
-            # Get all virtual servers in this tenant
-            virtual_servers = db.query(VirtualServer).filter(
-                VirtualServer.tenant_id == tenant_id,
-                VirtualServer.enabled == True
-            ).all()
-
-            # Filter to find which ones reference this server
-            affected_virtual_servers = []
-            for vs in virtual_servers:
-                if server_id in vs.get_referenced_servers():
-                    affected_virtual_servers.append(vs)
-
-            # Referenced by virtual servers - cannot delete
-            if affected_virtual_servers:
-                virtual_server_names = [vs.name for vs in affected_virtual_servers]
-
-                # Prevent deletion
-                raise in_use(
-                    f"Cannot delete server. It is referenced by {len(affected_virtual_servers)} virtual server(s): "
-                    f"{', '.join(virtual_server_names)}",
-                    virtual_servers=affected_virtual_servers,
-                )
-
-            # Tear down the live deployment BEFORE deleting the DB row: the
-            # cascade removes the deployment rows, not the container / pod /
-            # task they describe. The teardown belongs to the Enterprise
-            # Edition's deployment feature and is a behaviour hook
-            # (`composition/hooks.py`); a composition without it has no
-            # deployments, and nothing is torn down.
-            #
-            # Best-effort: a teardown failure is logged but does not
-            # block the DB delete — better an orphan container the
-            # operator can `docker rm -f` than a phantom DB row the
-            # admin UI can't act on.
-            for teardown in HOOKS.all(MCP_SERVER_DEPLOYMENT_TEARDOWN):
-                try:
-                    teardown(server=server, logger=logger)
-                except Exception as exc:
-                    logger.warning("Container teardown failed during MCP server delete (non-fatal)", context={
-                        "server_id": server_id,
-                        "error": str(exc),
-                    })
-
-            # Delete server (cascades to icon data + deployment rows)
-            db.delete(server)
-            db.flush()
-
-            logger.info("Server deleted successfully", context={
-                "server_id": server_id,
-                "server_name": server_name,
-                "tenant_id": tenant_id,
-                "admin_id": admin_id,
-                "admin_type": admin_type_value
-            })
-
-            # Successful deletion
-            audit.log(
-                action="mcp_server_delete",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.MCP_SERVERS.value,
-                resource_id=server_id,
-                details={
-                    "server_name": server_name,
-                    "server_url": server_url,
-                    "had_icon": had_icon,
-                    "auth_type": server.auth_type if hasattr(server, 'auth_type') else None,
-                    "checked_virtual_servers": len(virtual_servers),
-                    "affected_virtual_servers": 0  # Successfully deleted, so none affected
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            block_on(invalidate_proxy_cache(request, "mcp_server", tenant_id, server_id, "delete"))
+                raise HTTPException(status_code=404, detail=f"Server {server_id} not found")
+            mcp_servers.delete(request, db, admin, admin_type, tenant_id, server, audit, logger)
 
             return None
 
@@ -1478,7 +1125,7 @@ def create_mcp_server_router(
                 detail=f"Bulk health check failed: {str(e)}"
             )
 
-    @router.get("/{server_id}/icon")
+    @router.get("/{server_id}/icon", openapi_extra=PUBLIC)
     def get_server_icon(
             server_id: str,
             db: Session = Depends(get_db)

@@ -16,6 +16,10 @@
     <ProjectReference Include="../../src/Brutor.AgentAuth.Aws/Brutor.AgentAuth.Aws.csproj" />
     <PackageReference Include="xunit.v3" />
     <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" />
+    <!-- testconfig.json turns off the coverage extension's dynamic instrumentation (a CLR profiler,
+         x64 only): coverage is collected by static instrumentation on every runner, as on arm64,
+         which has no such profiler. Under x86-64 emulation (Rosetta) the profiler crashes the test
+         host before the first test. -->
     <PackageReference Include="Microsoft.Testing.Extensions.CodeCoverage" />
     <PackageReference Include="Grpc.AspNetCore" />
     <!-- The fake Workload API serves the same vendored definition. -->

@@ -47,6 +47,9 @@ pub struct ProviderCredentials {
     // Storage locations (`gs://bucket/prefix`).
     pub gcp_batch_input_gcs_uri: Option<String>,
     pub gcp_batch_output_gcs_uri: Option<String>,
+    // Google Cloud Speech-to-Text (`routes::audio_transcribe`): the Cloud
+    // Storage bucket long audio is staged in.
+    pub gcs_staging_bucket: Option<String>,
 }
 
 /// Names the fields that are set, never a value: the struct holds secrets.

@@ -121,13 +121,84 @@ class TestEffectMode:
         assert r.json()["items"][0]["record_id"] == "rec-pruned"
 
 
+ENV_ACTIVE = "c1" * 32
+ENV_RETIRED = "c2" * 32
+ENV_RETIRED_UNTIL = "2026-08-01T00:00:00.000Z"
+STORED_RETIRED_UNTIL = "2026-08-15T10:01:00.000Z"
+
+
+def published(*extra):
+    """The core's published key document: the environment's deployment keys
+    (no row), the stored keys with their windows, another tenant's key by
+    log id, and a member no public key document may carry."""
+    return {
+        "issuer": "urn:brutor:deployment:test",
+        "keys": [
+            {"kid": ENV_ACTIVE, "status": "active", "scope": "deployment", "kty": "OKP", "d": "private"},
+            {"kid": ENV_RETIRED, "status": "retired", "scope": "deployment", "valid_until": ENV_RETIRED_UNTIL},
+            {"kid": "d1" * 32, "status": "retired", "scope": "deployment", "valid_until": STORED_RETIRED_UNTIL},
+            {"kid": "e1" * 32, "status": "active", "scope": "tenant", "log_id": LOG_ID},
+            {"kid": "f1" * 32, "status": "active", "scope": "tenant", "log_id": "other-log"},
+            *extra,
+        ],
+    }
+
+
 class TestKeys:
+    @pytest.fixture(autouse=True)
+    def core_keys(self, monkeypatch):
+        monkeypatch.setattr(core_client, "published_keys", lambda **kw: published())
+
+    def test_lists_the_environments_deployment_keys_with_their_windows(self, harness):
+        body = harness.client.get(KEYS, headers=harness.headers()).json()
+        kids = {k["kid"]: k for k in body["items"]}
+        assert set(kids) == {ENV_ACTIVE, ENV_RETIRED, "d1" * 32, "e1" * 32}
+        assert (kids[ENV_ACTIVE]["status"], kids[ENV_ACTIVE]["scope"], kids[ENV_ACTIVE]["source"]) == ("active", "deployment", "environment")
+        assert kids[ENV_ACTIVE]["valid_until"] is None
+        assert kids[ENV_RETIRED]["status"] == "retired" and kids[ENV_RETIRED]["valid_until"] == ENV_RETIRED_UNTIL
+        assert kids[ENV_RETIRED]["source"] == "environment"
+        # A stored key's window is the core's (its retirement plus the cache
+        # a replica may still sign from), never recomputed here.
+        assert kids["d1" * 32]["source"] == "stored" and kids["d1" * 32]["valid_until"] == STORED_RETIRED_UNTIL
+        assert body["total"] == 4
+        assert "private" not in str(body), "only public members are relayed"
+
+    def test_a_retired_key_the_core_gives_no_window_is_listed_without_one(self, harness, monkeypatch):
+        doc = published()
+        doc["keys"][2].pop("valid_until")
+        monkeypatch.setattr(core_client, "published_keys", lambda **kw: doc)
+        kids = {k["kid"]: k for k in harness.client.get(KEYS, headers=harness.headers()).json()["items"]}
+        assert kids["d1" * 32]["valid_until"] is None
+
+    def test_another_tenants_key_in_the_core_document_is_never_listed(self, harness):
+        kids = {k["kid"] for k in harness.client.get(KEYS, headers=harness.headers()).json()["items"]}
+        assert "f1" * 32 not in kids
+
+    @pytest.mark.parametrize("result", [
+        {"error": "core_unreachable", "detail": "down"},
+        {"issuer": "x"},
+        {"keys": "not-a-list"},
+    ])
+    def test_without_the_cores_keys_the_list_is_refused_never_partial(self, harness, monkeypatch, result):
+        monkeypatch.setattr(core_client, "published_keys", lambda **kw: result)
+        r = harness.client.get(KEYS, headers=harness.headers())
+        assert r.status_code == 503, r.text
+        assert "offline verification" in r.json()["detail"]
+
+    def test_pages_cover_stored_and_environment_keys_once(self, harness):
+        seen = []
+        for offset in range(0, 4, 3):
+            page = harness.client.get(KEYS, params={"limit": 3, "offset": offset}, headers=harness.headers()).json()
+            assert page["total"] == 4
+            seen += [k["kid"] for k in page["items"]]
+        assert sorted(seen) == sorted({ENV_ACTIVE, ENV_RETIRED, "d1" * 32, "e1" * 32})
+
     def test_lists_deployment_and_own_tenant_keys_without_seeds(self, harness):
         r = harness.client.get(KEYS, headers=harness.headers())
         assert r.status_code == 200, r.text
         body = r.json()
         kids = {k["kid"]: k for k in body["items"]}
-        assert set(kids) == {"d1" * 32, "e1" * 32}, "another tenant's key never listed"
+        assert set(kids) == {ENV_ACTIVE, ENV_RETIRED, "d1" * 32, "e1" * 32}, "another tenant's key never listed"
         assert kids["d1" * 32]["scope"] == "deployment" and kids["d1" * 32]["status"] == "retired"
         assert kids["e1" * 32]["scope"] == "tenant" and kids["e1" * 32]["status"] == "active"
         assert "secret-seed" not in r.text and "encrypted_seed" not in r.text
@@ -145,7 +216,7 @@ class TestKeys:
     def test_other_tenant_sees_no_log(self, harness):
         body = harness.client.get(KEYS, headers=harness.headers(OTHER)).json()
         assert body["log_kid"] is None
-        assert {k["kid"] for k in body["items"]} == {"d1" * 32, "f1" * 32}
+        assert {k["kid"] for k in body["items"]} == {ENV_ACTIVE, ENV_RETIRED, "d1" * 32, "f1" * 32}
 
     def test_unauthenticated(self, harness):
         assert harness.client.get(KEYS).status_code in (401, 403)

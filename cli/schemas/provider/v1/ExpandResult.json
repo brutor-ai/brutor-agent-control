@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ExpandResult",
+  "description": "The answer of `expand`.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "const": "ai.brutor/provider/v1",
+      "description": "`ai.brutor/provider/v1`"
+    },
+    "kind": {
+      "const": "ExpandResult"
+    },
+    "inputDigest": {
+      "description": "The request's `inputDigest`.",
+      "type": "string"
+    },
+    "stacks": {
+      "description": "Every stack the generated documents belong to.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ExpandStack"
+      }
+    },
+    "documents": {
+      "description": "Agent Control documents, each labelled `ai.brutor/generated-by:\n<Kind>/<name>` with `metadata.stack` one of `stacks`, and one\n`Stack` document per stack.",
+      "type": "array",
+      "items": true
+    },
+    "outputDigest": {
+      "description": "`sha256:<hex>` over the RFC 8785 canonical JSON of `documents`.",
+      "type": "string"
+    },
+    "warnings": {
+      "description": "Warnings, rendered by `diff`.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ExpandWarning"
+      },
+      "default": []
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "inputDigest",
+    "stacks",
+    "documents",
+    "outputDigest"
+  ],
+  "$defs": {
+    "ExpandStack": {
+      "description": "A stack the generated documents belong to.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "The stack's name.",
+          "type": "string"
+        },
+        "owner": {
+          "description": "The provider document it is generated from: `Kind/name`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "owner"
+      ]
+    },
+    "ExpandWarning": {
+      "description": "A warning of an expansion, shown by `diff`.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "description": "A code (`snake_case`).",
+          "type": "string"
+        },
+        "message": {
+          "description": "One sentence.",
+          "type": "string"
+        },
+        "document": {
+          "description": "The provider document it concerns: `Kind/name`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message"
+      ]
+    }
+  },
+  "$id": "https://docs.brutor.ai/schemas/provider/v1/ExpandResult.json"
+}

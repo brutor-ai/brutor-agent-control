@@ -17,6 +17,7 @@ from app.database.models.admin import (
     TenantAdminSession
 )
 from app.database.models.admin_stream_ticket import AdminStreamTicket
+from app.database.models.admin_device_authorization import AdminDeviceAuthorization
 from app.database.models.admin_mfa import AdminMfaReset, AdminRecoveryCode
 from app.database.models.dcr import DcrInitialAccessToken
 from app.database.models.service_account import ServiceAccount, ServiceAccountToken
@@ -164,7 +165,7 @@ from app.database.models.agent_skill_activation import AgentSkillActivation
 from app.database.models.agent_skill_active_version import AgentSkillActiveVersion
 from app.database.models.batch_job import BatchJob
 from app.database.models.batch_request import BatchRequest
-from app.database.models.policy_bundle import PolicyBundle, PolicyBundleEvent, PolicyTemplate
+from app.database.models.policy_bundle import PolicyBundle, PolicyBundleVersion, PolicyTemplate
 from app.database.models.tool_approval_request import ToolApprovalRequest
 from app.database.models.kb_collection import KbCollection, resource_group_kb_collections
 from app.database.models.kb_document import KbDocument
@@ -426,6 +427,8 @@ from app.database.models.idp_trust_bundle_snapshot import IdPTrustBundleSnapshot
 from app.database.models.agent_certificate_denial import AgentCertificateDenial
 # Observed releases of an agent identity's software.
 from app.database.models.agent_implementation_release import AgentImplementationRelease
+from app.database.models.config_ownership import ConfigOwnership
+from app.database.models.config_stack import ConfigStack
 from app.database.models.semantic_policy import (
     SemanticPolicy,
     resource_group_semantic_policies,
@@ -500,6 +503,7 @@ from app.database.models.compliance_documentation_export import (
 
 
 __all__ = [
+    "AdminDeviceAuthorization",
     "AdminStreamTicket",
     "AdminMfaReset",
     "AdminRecoveryCode",
@@ -719,7 +723,7 @@ __all__ = [
 
     # Policy-as-Code
     'PolicyBundle',
-    'PolicyBundleEvent',
+    'PolicyBundleVersion',
     'PolicyTemplate',
 
     # Tool Approvals
@@ -961,6 +965,10 @@ __all__ = [
     'CHAIN_BROKEN',
     'MAX_REOPENS_BEFORE_FRAGMENTED',
     'DEFAULT_RUN_IDLE_TIMEOUT_SECONDS',
+
+    # Configuration as code: which stack owns each applied resource
+    'ConfigOwnership',
+    'ConfigStack',
 
     # Semantic Governance Policy — LLM-judged natural-language policy
     'SemanticPolicy',

@@ -349,14 +349,64 @@ fn client_label_cases() {
         Some("portal")
     );
     assert!(d.0.is_empty());
+    // The CLI's label: its product.
+    assert_eq!(
+        client_label(
+            Some("brutor/0.12.0 (darwin-arm64; agent=claude-code)"),
+            Some("brutor/0.12.0 (darwin-arm64; agent=claude-code)"),
+            &mut d
+        )
+        .as_deref(),
+        Some("brutor")
+    );
+    assert!(d.0.is_empty());
     // An illegal explicit label is dropped (counted) and the UA answers.
     assert_eq!(
-        client_label(Some("not a label"), Some("curl/8"), &mut d).as_deref(),
+        client_label(Some("<script>"), Some("curl/8"), &mut d).as_deref(),
         Some("curl")
     );
     assert_eq!(d.0.len(), 1);
+    // A legal label whose product is no name: dropped too.
+    assert_eq!(
+        client_label(Some("(darwin-arm64)"), Some("curl/8"), &mut d).as_deref(),
+        Some("curl")
+    );
+    assert_eq!(d.0.len(), 2);
     assert_eq!(client_label(None, None, &mut d), None);
     assert_eq!(client_label(None, Some("   "), &mut d), None);
+}
+
+/// The grammar both servers hold `X-Brutor-Client` to, pinned with the
+/// control plane (`control-plane/tests/test_audit_attribution.py` reads the
+/// same fixture): what each keeps of each header.
+#[test]
+fn client_header_cases_shared_with_the_control_plane() {
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/client_label_cases.json")).unwrap();
+    let cases = cases["cases"].as_array().unwrap();
+    assert!(cases.len() >= 10);
+    for c in cases {
+        let header = c["header"].as_str().unwrap();
+        let kept = normalise_client_header(Some(header)).ok().flatten();
+        assert_eq!(kept.as_deref(), c["kept"].as_str(), "kept of {header:?}");
+        let mut d = Drops::default();
+        let label = client_label(Some(header), None, &mut d);
+        assert_eq!(
+            label.as_deref(),
+            c["core_client_label"].as_str(),
+            "label of {header:?}"
+        );
+    }
+}
+
+proptest! {
+    #[test]
+    fn a_kept_client_header_is_always_in_the_grammar(raw in "[ -~\\t]{0,200}") {
+        if let Ok(Some(v)) = normalise_client_header(Some(&raw)) {
+            prop_assert!(v.len() <= MAX_CLIENT_HEADER_LEN);
+            prop_assert!(regex::Regex::new(CLIENT_LABEL_PATTERN).unwrap().is_match(&v));
+        }
+    }
 }
 
 // -- carriers ---------------------------------------------------------------

@@ -42,6 +42,10 @@ RUN_EVENT_DURABILITIES: Tuple[str, ...] = ("sync", "async")
 #: validators refuse it, `run_fact_extractors.validate_extractor`).
 FACT_EXTRACTOR_PHASES: Tuple[str, ...] = ("response", "error")
 FACT_EXTRACTOR_ACTION_PATTERN = "^(mcp:[^/]+/.+|skill:.+|a2a:.+|host:.+)$"
+#: A fact extractor's name: a slug, unique per AI System (its natural key in
+#: configuration as code). The admin API derives one from the action and the
+#: phase when a request names none.
+FACT_EXTRACTOR_NAME_PATTERN = "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$"
 
 #: The published limit of events per run.
 RUN_HISTORY_MAX_EVENTS = 100_000

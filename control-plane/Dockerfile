@@ -144,4 +144,4 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
     CMD curl -f http://localhost:5050/health || exit 1
 
 # The edition is the application factory named here: Community.
-CMD ["gunicorn", "app.app:create_app", "--config", "gunicorn.conf.py"]
+CMD ["gunicorn", "app.app:create_app()", "--config", "gunicorn.conf.py"]

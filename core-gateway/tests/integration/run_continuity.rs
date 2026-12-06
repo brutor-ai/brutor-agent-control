@@ -40,14 +40,15 @@ async fn seed(pool: &PgPool) {
     common::seed_tenant(pool, T).await;
     sqlx::query(
         "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, inherit_from_parent, \
-         name, is_active, is_system, group_type, system_kind) \
-         VALUES ($1, $2, 0, true, 'Runs System', true, false, 'AI_SYSTEM', 'agent')",
+         name, is_active, is_system) \
+         VALUES ($1, $2, 0, true, 'Runs System', true, false)",
     )
     .bind(SYS)
     .bind(T)
     .execute(pool)
     .await
     .expect("seed system");
+    common::make_ai_system(pool, SYS, Some("agent")).await;
 }
 
 /// The running gateway's keyring, with an active version that issues

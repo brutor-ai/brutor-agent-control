@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DoctorReport",
+  "description": "The report.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "DoctorReport"
+    },
+    "profile": {
+      "type": "string",
+      "description": "The profile checked."
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Check"
+      },
+      "description": "The checks, in the order run."
+    },
+    "failed": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "description": "How many failed."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "profile",
+    "checks",
+    "failed"
+  ],
+  "$defs": {
+    "Check": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Its id."
+        },
+        "status": {
+          "$ref": "#/$defs/Status",
+          "description": "Its outcome."
+        },
+        "detail": {
+          "type": "string",
+          "description": "What was found."
+        },
+        "hint": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What to do, for a warning or a failure."
+        },
+        "code": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The error code, for a failure."
+        }
+      },
+      "required": [
+        "name",
+        "status",
+        "detail"
+      ],
+      "description": "One check."
+    },
+    "Status": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "ok",
+          "description": "Fine."
+        },
+        {
+          "type": "string",
+          "const": "warn",
+          "description": "Works, with something to know."
+        },
+        {
+          "type": "string",
+          "const": "fail",
+          "description": "Does not work."
+        },
+        {
+          "type": "string",
+          "const": "skip",
+          "description": "Not checked (what it needs is not configured)."
+        }
+      ],
+      "description": "A check's outcome."
+    }
+  }
+}

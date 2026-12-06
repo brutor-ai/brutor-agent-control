@@ -54,7 +54,7 @@ import type {
 import { identityFloorChangesOf, type IdentityFloorChange } from '../identityFloorChange';
 import { getBoolean } from '../narrow';
 import { GatewayApiBase } from './base';
-import { everyPage, pageQuery } from '../paging';
+import { everyPage, fetchEveryPage, pageQuery, withPage } from '../paging';
 
 /** The largest page the trajectory and consequence routes answer. */
 export const TRAJECTORY_PAGE_MAX = 500;
@@ -83,7 +83,7 @@ export class ResourceGroupsApi extends GatewayApiBase {
      * The Control Plane scopes the list to the caller's tenant.
      */
     async searchAISystems(query: string, limit = 20): Promise<ApiResponse<'/v1/admin/resource-groups', 'get'>> {
-        const params = new URLSearchParams({ group_type: 'ai_system', is_active: 'true', page_size: String(limit) });
+        const params = new URLSearchParams({ group_type: 'ai_system', is_active: 'true', limit: String(limit) });
         if (query.trim()) params.set('q', query.trim());
         return this.request<ApiResponse<'/v1/admin/resource-groups', 'get'>>(`/v1/admin/resource-groups?${params.toString()}`);
     }
@@ -312,8 +312,13 @@ export class ResourceGroupsApi extends GatewayApiBase {
 
     /** Drift findings for one AI System. */
     async fetchAISystemDrift(aiSystemId: string, periodHours = 720): Promise<DriftListResponse> {
-        return this.request<DriftListResponse>(
-            `/v1/admin/ai-systems/${aiSystemId}/drift?period_hours=${periodHours}`
+        // Every page: a noisy system may hold more findings than one page serves.
+        return fetchEveryPage(
+            (page) =>
+                this.request<DriftListResponse>(
+                    `/v1/admin/ai-systems/${aiSystemId}/drift${withPage(`?period_hours=${periodHours}`, page)}`
+                ),
+            'events',
         );
     }
 

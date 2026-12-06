@@ -211,16 +211,15 @@ describe('AssuranceBand', () => {
         expect(screen.getByText(/Open in AI Systems/)).toBeInTheDocument();
     });
 
-    it('flags a missing owner and a missing stage instead of hiding them', () => {
+    it('flags a missing owner instead of hiding it', () => {
         render(
             <AssuranceBand
                 systemId="sys-1"
-                system={system({ owner: null, lifecycle_stage: null })}
+                system={system({ owner: null })}
                 stats={null}
             />
         );
         expect(screen.getByText('no owner')).toBeInTheDocument();
-        expect(screen.getByText('no stage')).toBeInTheDocument();
     });
 
     it('falls back to the raw id when the system is not in the fleet yet', () => {

@@ -99,6 +99,21 @@ OUTCOME_SIGNING_JWKS_SHAPE_CHECK = (
 )
 
 
+def card_as_stored(document: Any) -> Any:
+    """A card body as it is stored: without a `signatures` member when it
+    has no signatures (`null` or `[]`), every other member as given.
+
+    The gateway reads a stored body as an A2A v1.0 AgentCard, whose
+    `signatures` is an array: it refuses `null` there (serde), which proto3
+    JSON, and so the control plane's card models, read as none. A card with
+    none is therefore stored without the member, so the gateway can publish
+    it. A partner card that carries signatures is published from the bytes
+    it was received as (`received_card`), never from this body."""
+    if isinstance(document, dict) and "signatures" in document and document["signatures"] in (None, []):
+        return {k: v for k, v in document.items() if k != "signatures"}
+    return document
+
+
 class AgentCard(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     """A2A Agent Card — one row per registered agent."""
 
@@ -335,6 +350,10 @@ class AgentCard(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
             name="ck_agent_cards_outcome_signing_jwks_shape",
         ).ddl_if(dialect="postgresql"),
     )
+
+    @validates("card_json", "extended_card_json")
+    def _store_without_no_signatures(self, _key: str, value: Any) -> Any:
+        return card_as_stored(value)
 
     @validates("trust_tier")
     def _validate_trust_tier(self, _key: str, value: str) -> str:

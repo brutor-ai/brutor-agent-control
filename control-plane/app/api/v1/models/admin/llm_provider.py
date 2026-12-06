@@ -29,6 +29,8 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import ConfigDict, Field, field_validator
 from app.core.model_base import BrutorModel
+
+from app.services.config_as_code.kinds.operator_metadata import ProviderMetadata
 from app.services.llm.drop_param_paths import DropParamPaths
 from app.api.v1.models.admin.resource_fields import ResourceVersionField
 from app.api.v1.models.admin.resource_fields import ResourceMetaFields
@@ -181,7 +183,7 @@ class LLProviderCreate(ResourceVersionField):
         ),
     )
     notes: Optional[str] = None
-    metadata: Optional[Dict[str, Any]] = None
+    metadata: Optional[ProviderMetadata] = None
     enabled: bool = Field(True, description=PROVIDER_ENABLED_DESCRIPTION)
 
     @field_validator(
@@ -258,7 +260,7 @@ class LLProviderUpdate(ResourceVersionField):
     default_auth_type: Optional[str] = None
     additional_drop_params: Optional[DropParamPaths] = None
     notes: Optional[str] = None
-    metadata: Optional[Dict[str, Any]] = None
+    metadata: Optional[ProviderMetadata] = None
     enabled: Optional[bool] = Field(None, description=PROVIDER_ENABLED_DESCRIPTION)
 
     # `key` is editable only via a separate, explicitly-named endpoint
@@ -336,7 +338,7 @@ class LLProviderResponse(ResourceMetaFields):
     default_auth_type: Optional[str] = None
     additional_drop_params: Optional[List[str]] = None
     notes: Optional[str] = None
-    metadata: Optional[Dict[str, Any]] = None
+    metadata: Optional[Dict[str, Any]] = Field(None, description="Metadata the operator keeps on the provider; never read by the product")
     enabled: bool
     is_system: bool
     # Icon storage metadata. The icon bytes are never

@@ -89,15 +89,13 @@ import {
     googleSttCredentialErrors,
     googleSttProviderConfig,
     isGoogleSttModel,
-    metadataTextWithoutStagingBucket,
-    metadataWithStagingBucket,
     offersServiceAccount,
-    storedStagingBucket,
+    stagingBucketConfig,
     apiUrlRefusal,
     catalogRequiresApiUrl,
     type BedrockCredentialInput,
 } from './providerConnection';
-import { failureSentence, errorKind } from '../../../lib/narrow';
+import { failureSentence, errorKind, getRecord } from '../../../lib/narrow';
 import { useReadFailures } from '../../../hooks/useRead';
 import ReadFailureNotice from '../../common/ReadFailureNotice';
 import { withoutRefused } from '../../../lib/refusedSettings';
@@ -261,12 +259,13 @@ const MEDIA_MODES: ReadonlyArray<string> = [
     'video_generation',
 ];
 
-// Modes whose tenant-wide Limits/Policies use the media-style forms
-// (MediaLimitsForm / MediaGovernanceForm) rather than the chat LLM forms.
-// Embedding is included here — even though it is NOT in MEDIA_MODES (which
-// gates the Media *tab* of image/audio/video generation params) — because
-// embeddings have their own limit/governance fields (batch size, per-item
-// tokens, dimension whitelist), exactly as rendered under RG → Governance.
+// Modes whose tenant-wide Policies use the media-style form
+// (MediaGovernanceForm) rather than the chat LLM form. Embedding is
+// included here — even though it is NOT in MEDIA_MODES (which gates the
+// Media *tab* of image/audio/video generation params) — because embeddings
+// have their own governance fields (batch size, per-item tokens, dimension
+// whitelist), exactly as rendered under RG → Governance. Their limits are
+// the LLM ones: the gateway counts embeddings against the LLM limits.
 const MEDIA_FORM_MODES: ReadonlyArray<string> = [...MEDIA_MODES, 'embedding'];
 
 // Chat-style modes that share generation parameters (temperature,
@@ -756,18 +755,14 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
 
     // Monitoring
     const [userIdentifier, setUserIdentifier] = useState(model?.user_identifier || '');
-    // A Google Speech-to-Text model's staging bucket has a field of its own
-    // (API tab), and the metadata JSON field shows the rest of the metadata;
-    // the two are merged when the model is saved.
-    const loadedAsGoogleStt = isGoogleSttModel(model?.provider, model?.mode);
+    // The operator's metadata: kept on the model, never read by the gateway.
     const [modelMetadata, setModelMetadata] = useState<string>(
-        loadedAsGoogleStt
-            ? metadataTextWithoutStagingBucket(model?.model_metadata)
-            : model?.model_metadata ? JSON.stringify(model.model_metadata, null, 2) : ''
+        model?.model_metadata ? JSON.stringify(model.model_metadata, null, 2) : ''
     );
-    const [stagingBucket, setStagingBucket] = useState<string>(
-        loadedAsGoogleStt ? storedStagingBucket(model?.model_metadata) : ''
-    );
+    // A Google Speech-to-Text model's staging bucket (API tab): a key of its
+    // provider config, which the answer shows as `gcs_staging_bucket`.
+    const storedBucket = model?.gcs_staging_bucket ?? '';
+    const [stagingBucket, setStagingBucket] = useState<string>(storedBucket);
     // Whether the provider's dropped-parameters list applies to this model.
     // A model that states nothing gets it: that is how the gateway reads it.
     const [dropParams, setDropParams] = useState<boolean>(model?.drop_params ?? true);
@@ -1020,16 +1015,8 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
     // project: one way to authenticate, as for Bedrock, and never an API key.
     const isVertex = !isCatalog && isVertexProvider(provider);
     const effectiveAuthType = isBedrock ? 'aws_iam' : isVertex ? 'gcp_service_account' : authType;
-    // The gateway also reads the region, the project and the location from
-    // the model's metadata, as it is typed in the form now.
-    let cloudMetadata: unknown;
-    try {
-        cloudMetadata = modelMetadata.trim() ? (JSON.parse(modelMetadata) as unknown) : undefined;
-    } catch {
-        cloudMetadata = undefined;
-    }
     const awsErrors = isBedrock
-        ? bedrockCredentialErrors(awsCredential, { stored: awsStored, enabled, apiUrl: autoDiscoverUrl ? '' : apiUrl, metadata: cloudMetadata })
+        ? bedrockCredentialErrors(awsCredential, { stored: awsStored, enabled, apiUrl: autoDiscoverUrl ? '' : apiUrl })
         : {};
     // A Google Speech-to-Text model may authenticate with its own service
     // account instead of the API key: it needs one for audio over about a
@@ -1039,15 +1026,13 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
         ? vertexCredentialErrors(gcpCredential, {
               stored: gcpStored,
               enabled,
-              metadata: cloudMetadata,
               // A Claude model with an API URL is sent to that address.
               addressGiven: !autoDiscoverUrl && apiUrl.trim() !== '' && modelName.toLowerCase().includes('claude'),
           })
         : isGoogleStt
             ? googleSttCredentialErrors(gcpCredential, { stored: gcpStored, enabled, authType: effectiveAuthType })
             : {};
-    const googleSttMetadata = isGoogleStt ? metadataWithStagingBucket(modelMetadata, stagingBucket) : undefined;
-    const stagingBucketError = isGoogleStt ? (gcsBucketNameError(stagingBucket) ?? googleSttMetadata?.error) : undefined;
+    const stagingBucketError = isGoogleStt ? gcsBucketNameError(stagingBucket) : undefined;
     // A stored Google Speech-to-Text service account key is deleted when the
     // model is saved with another way to sign in.
     const deletesStoredGoogleKey =
@@ -1278,7 +1263,10 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                               batchStagingConfig(vertexBatch, vertexBatchStored, 'gs'),
                           )
                         : isGoogleStt
-                            ? googleSttProviderConfig(gcpCredential, gcpStored, effectiveAuthType)
+                            ? mergeConfigPatches(
+                                  googleSttProviderConfig(gcpCredential, gcpStored, effectiveAuthType),
+                                  stagingBucketConfig(stagingBucket, storedBucket),
+                              )
                             : isEntra
                                 ? entraProviderConfig(entra, entraStored)
                                 : undefined,
@@ -1302,9 +1290,7 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                 tool_choice: toolChoice !== 'auto' ? toolChoice : undefined,
                 parallel_tool_calls: parallelToolCalls,
                 user_identifier: userIdentifier.trim(),
-                // A Google Speech-to-Text model: the metadata JSON field
-                // with the staging bucket merged in (or removed).
-                model_metadata: googleSttMetadata ? googleSttMetadata.metadata : parseJSON(modelMetadata),
+                model_metadata: parseJSON(modelMetadata),
                 drop_params: dropParams,
                 additional_drop_params: additionalDropParams ? additionalDropParams.split(',').map(s => s.trim()).filter(Boolean) : undefined,
                 thinking_enabled: thinkingEnabled,
@@ -2947,7 +2933,7 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                                                 <div>
                                                     <label htmlFor="gcsStagingBucket" className="block text-sm font-medium text-secondary mb-1">Speech-to-Text staging bucket</label>
                                                     <input id="gcsStagingBucket" type="text" autoComplete="off" value={stagingBucket} onChange={(e) => { setStagingBucket(e.target.value); setErrors(prev => ({ ...prev, gcsStagingBucket: undefined })); }} className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 text-sm" placeholder="my-stt-staging" />
-                                                    <p className="mt-1 text-xs text-muted">The name of a Cloud Storage bucket (not a gs:// URL), saved as <code>gcs_staging_bucket</code> in the model metadata. Needed only for audio over about one minute or 10 MB; leave empty otherwise.</p>
+                                                    <p className="mt-1 text-xs text-muted">The name of a Cloud Storage bucket (not a gs:// URL), saved as <code>gcs_staging_bucket</code> in the model's provider config. Needed only for audio over about one minute or 10 MB; leave empty otherwise.</p>
                                                     <FieldError error={errors.gcsStagingBucket} />
                                                 </div>
                                             </div>
@@ -3109,7 +3095,7 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                                             </p>
                                         </div>
 
-                                        {/* Arbitrary metadata logged with each request. JSON object. */}
+                                        {/* Metadata the operator keeps on the model. JSON object. */}
                                         <div>
                                             <label className="block text-sm font-medium text-secondary mb-2">
                                                 Model Metadata (JSON)
@@ -3121,7 +3107,10 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                                                 className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 font-mono text-sm"
                                                 placeholder={'{\n  "team": "platform"\n}'}
                                             />
-                                            <p className="text-xs text-muted mt-1">JSON object of custom metadata attached to logs for this model.{isGoogleStt && ' The Speech-to-Text staging bucket is set in its own field above, not here.'}</p>
+                                            <p className="text-xs text-muted mt-1">
+                                                A JSON object you keep on the model (owner, cost centre, ...). The gateway never reads it, and
+                                                it is exported in plain text: no secrets. At most 64 members per object, 4 levels deep, 16 KiB.
+                                            </p>
                                         </div>
                                     </div>
                                 )}
@@ -3978,11 +3967,14 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                                             stricter value wins (min-wins). The fields shown match
                                             this model&apos;s mode.
                                         </InfoBanner>
-                                        {MEDIA_FORM_MODES.includes(mode) ? (
+                                        {/* A media model's limits hold its mode's media limits at the
+                                            top level, as the gateway reads them; every other model's
+                                            (embeddings included) are an LLM limits document. */}
+                                        {MEDIA_MODES.includes(mode) ? (
                                             <MediaLimitsForm
                                                 mode={mode as MediaMode}
-                                                value={tenantLimits}
-                                                onChange={setTenantLimits}
+                                                value={{ [mode]: tenantLimits }}
+                                                onChange={(next) => setTenantLimits((next[mode] as Record<string, unknown> | undefined) ?? {})}
                                             />
                                         ) : (
                                             <LLMLimitsForm
@@ -4003,10 +3995,13 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                                             The fields shown match this model&apos;s mode.
                                         </InfoBanner>
                                         {MEDIA_FORM_MODES.includes(mode) ? (
+                                            // A model's tenant governance is its mode's flat field
+                                            // map (the gateway folds it in as `{mode: fields}`); the
+                                            // form edits a group's mode-keyed document.
                                             <MediaGovernanceForm
                                                 mode={mode as MediaMode}
-                                                value={tenantGovernance}
-                                                onChange={setTenantGovernance}
+                                                value={{ [mode]: tenantGovernance }}
+                                                onChange={(next) => setTenantGovernance(getRecord(next, mode) ?? {})}
                                             />
                                         ) : (
                                             <LLMGovernanceForm

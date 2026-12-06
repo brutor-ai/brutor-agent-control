@@ -93,8 +93,8 @@ def engine():
             ))
             c.execute(text(
                 "INSERT INTO resource_groups (id, tenant_id, name, hierarchy_level, "
-                "inherit_from_parent, is_active, is_system, group_type) "
-                "VALUES ('sys','t1','sys',0,true,true,false,'AI_SYSTEM')"
+                "inherit_from_parent, is_active, is_system, group_type, lifecycle_stage) "
+                "VALUES ('sys','t1','sys',0,true,true,false,'AI_SYSTEM','proposed')"
             ))
             c.execute(text(
                 "INSERT INTO ai_system_contracts (id, tenant_id, ai_system_id, version, "

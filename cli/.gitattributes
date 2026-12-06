@@ -1,0 +1,8 @@
+# Every text file of the CLI is LF on every OS, the Windows runners' checkouts
+# (core.autocrlf=true) included: the tests compare goldens, schemas, the
+# generated client and ledger, the generated docs pages and the skill byte for
+# byte (`cargo xtask codegen --check`, the output and provider contracts, the
+# command tree), and the binary embeds templates and schemas it writes out
+# (`include_str!`). A CRLF checkout failed every one of them on windows-2025.
+# This covers cli/enterprise/ too.
+* text=auto eol=lf

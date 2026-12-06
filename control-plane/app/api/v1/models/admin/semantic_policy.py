@@ -68,6 +68,7 @@ class SemanticPolicyCreateRequest(BrutorModel):
     mode: PolicyMode = "shadow"
     surfaces: Optional[List[str]] = None
     judge_model_id: Optional[str] = None
+    enabled: bool = True
     resource_group_ids: Optional[List[str]] = None
 
 

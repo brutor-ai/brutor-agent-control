@@ -1,0 +1,26 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+
+PackageIdentifier: BrutorAI.Brutor
+PackageVersion: @VERSION@
+InstallerType: zip
+NestedInstallerType: portable
+Commands:
+  - brutor
+ReleaseDate: @RELEASE_DATE@
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/@REPO@/releases/download/v@VERSION@/brutor-@VERSION@-windows-x64.zip
+    InstallerSha256: @SHA256_WINDOWS_X64@
+    NestedInstallerFiles:
+      - RelativeFilePath: brutor-@VERSION@-windows-x64\brutor.exe
+        PortableCommandAlias: brutor
+  - Architecture: arm64
+    InstallerUrl: https://github.com/@REPO@/releases/download/v@VERSION@/brutor-@VERSION@-windows-arm64.zip
+    InstallerSha256: @SHA256_WINDOWS_ARM64@
+    NestedInstallerFiles:
+      - RelativeFilePath: brutor-@VERSION@-windows-arm64\brutor.exe
+        PortableCommandAlias: brutor
+ManifestType: installer
+ManifestVersion: 1.10.0

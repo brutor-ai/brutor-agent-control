@@ -10,14 +10,18 @@ from datetime import datetime
 from pydantic import Field, field_validator, model_validator, validator, ConfigDict
 from app.core.model_base import BrutorModel
 
+from app.api.v1.models.admin import limits_documents
 from app.api.v1.models.admin.mcp_limits_document import McpLimits
 from app.api.v1.models.admin.governance_documents import (
     A2AGovernance,
     LlmGovernance,
     McpGovernance,
+    MediaGovernance,
+    MediaGovernanceDocument,
     SkillGovernance,
+    _DescribedBy,
 )
-from typing import Optional, List, Dict, Any, Literal
+from typing import Annotated, Optional, List, Dict, Any, Literal
 
 # EU AI Act risk tiers. Closed enum at the API
 # boundary: the tagging engine emits `eu_ai_act.<tier>` and the
@@ -36,7 +40,7 @@ from enum import Enum
 from app.api.v1.models.admin.llm_model import LLMModelHealthStatusResponse
 from app.api.v1.models.admin.resource_fields import ResourceVersionField
 from app.api.v1.models.admin.server_config import MCPServerInfo
-from app.services import release_scope
+from app.api.v1.pagination import OffsetPage
 
 # ============================================================================
 # ENUM DEFINITIONS
@@ -173,6 +177,12 @@ class LLModelInfo(BrutorModel):
     # picker. None for inherited rows (the flag lives on the ancestor
     # binding). Does not affect access.
     portal_visible: Optional[bool] = None
+    bound_via_routing_group: Optional[str] = Field(
+        None,
+        description="The routing group (its id) the model is bound through: the group (or the ancestor that binds "
+                    "it) binds that routing group and the model is its member. Null: bound directly or by a "
+                    "feature. Such a binding follows the routing group and is not removed on its own.",
+    )
 
 class GroupHierarchyInfo(BrutorModel):
     """Compact group information for hierarchy views"""
@@ -182,6 +192,21 @@ class GroupHierarchyInfo(BrutorModel):
     group_type: Optional[ResourceGroupType]
     hierarchy_level: int
     is_active: bool
+
+
+class GroupStats(BrutorModel):
+    """What `include_stats` adds: counts of a group's members and bindings"""
+    member_count: int
+    member_count_with_descendants: int
+    server_config_count: int
+    server_config_count_with_inherited: int
+    llm_model_count: int
+    llm_model_count_with_inherited: int
+    api_key_count: int
+    direct_children_count: int
+    total_descendants_count: int
+    agent_skill_count: int
+    agent_skill_count_with_inherited: int
 
 
 class GroupServerConfigRef(BrutorModel):
@@ -640,7 +665,7 @@ class ResourceGroupResponse(BrutorModel):
     updated_by: Optional[str] = None
 
     # Optional detailed data (controlled by query params)
-    stats: Optional[Dict[str, int]] = None
+    stats: Optional[GroupStats] = None
     server_configs: Optional[List[GroupServerConfigRef]] = None
     llm_models: Optional[List[GroupLlmModelRef]] = None
 
@@ -687,10 +712,9 @@ class ResourceGroupResponse(BrutorModel):
         from_attributes = True
 
 
-class ResourceGroupListResponse(BrutorModel):
-    """Schema for list of resource groups"""
+class ResourceGroupPage(OffsetPage):
+    """One page of the tenant's resource groups"""
     groups: List[ResourceGroupResponse]
-    total: int
 
 
 class ResourceGroupStatsResponse(BrutorModel):
@@ -1049,21 +1073,22 @@ class SkillGlobalLimitsResponse(BrutorModel):
 class MediaGlobalLimitsUpdate(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
-    media_global_limits: Dict[str, Any] = Field(
+    media_global_limits: Annotated[Dict[str, Any], _DescribedBy(limits_documents.MediaGlobalLimitsDocument)] = Field(
         ...,
         description=(
-            "Per-mode media usage limits keyed by LLModelMode value: requests, billing units and "
-            "dollars per day (`daily_*`) and per month (`monthly_*`), and the percentages at which "
-            "an alert warns (`daily_warning_percent`, `monthly_warning_percent`; 0 is no warning). "
-            "Refused: `hard_stop: false` (every media limit blocks when reached) and every key of "
-            "the `embedding` mode (embeddings are counted against the group's LLM limits)."
+            "Each media mode's limits, keyed by the mode (audio_speech, audio_transcription, "
+            "image_generation, video_generation): requests, the mode's billing units and dollars per "
+            "day (`daily_*`) and per month (`monthly_*`), and the percentages at which an alert warns "
+            "(`daily_warning_percent`, `monthly_warning_percent`; 0 is no warning). Closed: a key the "
+            "gateway does not read is refused, as are `hard_stop: false` (every media limit blocks when "
+            "reached) and the other modes (embeddings are counted against the group's LLM limits)."
         ),
     )
 
     @field_validator("media_global_limits")
     @classmethod
-    def _in_this_release(cls, value: Dict[str, Any]) -> Dict[str, Any]:
-        problem = release_scope.media_limits_problem(value)
+    def _closed(cls, value: Dict[str, Any]) -> Dict[str, Any]:
+        problem = limits_documents.problem(limits_documents.MediaGlobalLimitsDocument, value)
         if problem:
             raise ValueError(problem)
         return value
@@ -1085,10 +1110,12 @@ class MediaGlobalLimitsResponse(BrutorModel):
 class MediaGlobalGovernanceUpdate(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
-    media_global_governance: Dict[str, Any] = Field(
+    media_global_governance: MediaGovernance = Field(
         ...,
         description=(
-            "Per-mode behavioral governance keyed by LLModelMode value. Not available in this "
+            "Per-mode behavioral governance keyed by the media mode (audio_speech, audio_transcription, "
+            "image_generation, video_generation, embedding); each mode's members are the ones the gateway "
+            "enforces, any other mode or member is refused. Not available in this "
             "release, and refused: `embedding.max_input_tokens_per_item`, and "
             "`audio_transcription.require_prompt_guardrail: false` (the guardrails always check "
             "the prompt of a transcription)."
@@ -1098,9 +1125,9 @@ class MediaGlobalGovernanceUpdate(BrutorModel):
     @field_validator("media_global_governance")
     @classmethod
     def _in_this_release(cls, value: Dict[str, Any]) -> Dict[str, Any]:
-        problem = release_scope.media_governance_problem(value)
-        if problem:
-            raise ValueError(problem)
+        # The closed per-mode document the gateway enforces: a mode or a
+        # member it does not read is refused, not stored.
+        MediaGovernanceDocument.model_validate(value)
         return value
 
 
@@ -1863,13 +1890,18 @@ class APIKeyListResponse(BrutorModel):
 # GROUP-SPECIFIC API KEY MODELS
 # ============================================================================
 
-class GroupAPIKeysResponse(BrutorModel):
-    """Response for keys scoped to a specific group"""
+class GroupAPIKeysResponse(OffsetPage):
+    """One page of the keys scoped to a specific group (revoked ones are not listed)"""
     group_id: str
     group_name: str
     group_type: Optional[str]
     keys: List[APIKeySummary]
-    total: int
+
+
+class APIKeyActionResponse(BrutorModel):
+    """The answer of enabling, disabling or revoking an API key"""
+    message: str
+    key_id: str
 
 
 class GroupAPIKeyUsageResponse(BrutorModel):

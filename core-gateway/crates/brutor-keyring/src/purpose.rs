@@ -92,11 +92,16 @@ pub enum Purpose {
     /// acknowledged as splitting every asserted run and session, moves it
     /// ([`crate::rotation::RetirementCheck::split_asserted_ids`]).
     AssertedId,
+    /// The per-tenant MAC key of configuration as code: the fingerprint of
+    /// a secret a configuration document names and the signature of a saved
+    /// plan. Made and checked by the control plane alone; listed here
+    /// because the purposes are one list.
+    ConfigAsCode,
 }
 
 impl Purpose {
     /// Every purpose, in code order.
-    pub const ALL: [Purpose; 20] = [
+    pub const ALL: [Purpose; 21] = [
         Purpose::AtRest,
         Purpose::TokenSigningKey,
         Purpose::CardSigningKey,
@@ -117,6 +122,7 @@ impl Purpose {
         Purpose::SkillActivation,
         Purpose::CarriedContinuity,
         Purpose::AssertedId,
+        Purpose::ConfigAsCode,
     ];
 
     /// The label bound into every key of this purpose.
@@ -142,6 +148,7 @@ impl Purpose {
             Purpose::SkillActivation => "skill-activation",
             Purpose::CarriedContinuity => "carried-continuity",
             Purpose::AssertedId => "asserted-id",
+            Purpose::ConfigAsCode => "config-as-code",
         }
     }
 
@@ -168,6 +175,7 @@ impl Purpose {
             Purpose::SkillActivation => 30,
             Purpose::CarriedContinuity => 31,
             Purpose::AssertedId => 32,
+            Purpose::ConfigAsCode => 33,
         }
     }
 
@@ -219,6 +227,9 @@ impl Purpose {
             // A carried continuity is accepted within its lifetime of the
             // call it rides on, plus 60 s of clock skew.
             Purpose::CarriedContinuity => CARRIED_CONTINUITY_LIFETIME_SECS + 60,
+            // A saved configuration plan is applied within its validity,
+            // plus 60 s of clock skew.
+            Purpose::ConfigAsCode => SAVED_PLAN_LIFETIME_MAX_SECS + 60,
             _ => 0,
         }
     }
@@ -273,6 +284,9 @@ pub const SKILL_ACTIVATION_LIFETIME_MAX_SECS: i64 = 24 * 3600;
 /// How long a carried continuity is accepted after the gateway made it, in
 /// seconds: the one hop of the gateway's own delegated call.
 pub const CARRIED_CONTINUITY_LIFETIME_SECS: i64 = 60;
+/// How long a saved configuration plan may be applied after the control
+/// plane made it, in seconds.
+pub const SAVED_PLAN_LIFETIME_MAX_SECS: i64 = 3600;
 
 /// The longest an approval's content binding is checked after it was made,
 /// in seconds: a hold waits at most seven days for its decision, and the
@@ -372,6 +386,7 @@ mod tests {
                 (30, "skill-activation"),
                 (31, "carried-continuity"),
                 (32, "asserted-id"),
+                (33, "config-as-code"),
             ]
         );
     }

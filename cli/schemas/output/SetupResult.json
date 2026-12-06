@@ -1,0 +1,368 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SetupResult",
+  "description": "What setup did, would do, or undid.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "SetupResult"
+    },
+    "action": {
+      "type": "string",
+      "description": "`setup`, `undo` or `connect`."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "Nothing was written (`--dry-run`)."
+    },
+    "gateway": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The gateway the tools are pointed at."
+    },
+    "profile": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The profile the credential helpers name."
+    },
+    "servers": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The MCP servers configured (their entry names in the tools' files)."
+    },
+    "tools": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ToolOutcome"
+      },
+      "description": "Each tool."
+    },
+    "agent_skill": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AgentSkillOutcome"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The Agent Skill and the read-only profile (`--agent-skill`)."
+    },
+    "state_file": {
+      "type": "string",
+      "description": "Where setup records what it changed (for `--undo`)."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "action",
+    "dry_run",
+    "servers",
+    "tools",
+    "state_file"
+  ],
+  "$defs": {
+    "ToolOutcome": {
+      "type": "object",
+      "properties": {
+        "tool": {
+          "type": "string",
+          "description": "The tool's id (`--tool`)."
+        },
+        "label": {
+          "type": "string",
+          "description": "Its name."
+        },
+        "detected": {
+          "type": "boolean",
+          "description": "Whether it was found on this machine."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FileOutcome"
+          },
+          "description": "Its files."
+        },
+        "shell": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Lines for the shell profile (`~/.zshrc`, `~/.bashrc`): setup writes no\nshell file. None holds the key itself: it is read when the shell starts."
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Steps in the tool's own settings, for what no file holds."
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Anything else to know."
+        }
+      },
+      "required": [
+        "tool",
+        "label",
+        "detected",
+        "files",
+        "shell",
+        "steps",
+        "notes"
+      ],
+      "description": "One tool's outcome."
+    },
+    "FileOutcome": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "The file."
+        },
+        "purpose": {
+          "type": "string",
+          "description": "What it is for."
+        },
+        "action": {
+          "$ref": "#/$defs/FileAction",
+          "description": "What happened."
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The members setup sets (key paths, dot-joined)."
+        },
+        "conflicts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The members that hold a value that is not setup's (a conflict), or\nthat changed since setup wrote them (left by `--undo`)."
+        },
+        "backup": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The backup of the file before setup first changed it."
+        },
+        "diff": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The unified diff (`--dry-run`; empty when nothing changes)."
+        },
+        "docs": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The tool's documentation of the file."
+        }
+      },
+      "required": [
+        "path",
+        "purpose",
+        "action",
+        "members",
+        "conflicts"
+      ],
+      "description": "The outcome for one file."
+    },
+    "FileAction": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "created",
+          "description": "Created."
+        },
+        {
+          "type": "string",
+          "const": "modified",
+          "description": "Changed."
+        },
+        {
+          "type": "string",
+          "const": "unchanged",
+          "description": "Already as wanted."
+        },
+        {
+          "type": "string",
+          "const": "conflict",
+          "description": "Not written: a member setup would replace holds a value that is not setup's."
+        },
+        {
+          "type": "string",
+          "const": "restored",
+          "description": "Put back byte for byte (`--undo`)."
+        },
+        {
+          "type": "string",
+          "const": "removed",
+          "description": "Removed: setup created it and nothing changed it since (`--undo`)."
+        },
+        {
+          "type": "string",
+          "const": "reverted",
+          "description": "Setup's members put back, the file's other changes kept (`--undo`)."
+        }
+      ],
+      "description": "What happened (or would happen) to one file."
+    },
+    "AgentSkillOutcome": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "The skill's name (`brutor-cli`)."
+        },
+        "version": {
+          "type": "string",
+          "description": "The skill's version: this CLI's."
+        },
+        "digest": {
+          "type": "string",
+          "description": "The skill's portable bundle digest (`sha256:<hex>`)."
+        },
+        "installs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentSkillInstall"
+          },
+          "description": "Each skills directory, with the tools that load it."
+        },
+        "profile": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentProfile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The read-only profile for the agent (none on `--undo`)."
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "What the person does next, by hand."
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Anything else to know."
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "digest",
+        "installs",
+        "steps",
+        "notes"
+      ],
+      "description": "What `--agent-skill` did, would do, or undid."
+    },
+    "AgentSkillInstall": {
+      "type": "object",
+      "properties": {
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The tools that load skills from it (`--tool` ids)."
+        },
+        "dir": {
+          "type": "string",
+          "description": "The skill's directory (`<skills dir>/brutor-cli`)."
+        },
+        "action": {
+          "type": "string",
+          "description": "`installed`, `updated`, `unchanged`, `conflict` (a directory of that\nname brutor did not install: left as it is) or `removed` (`--undo`)."
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why, for a conflict."
+        }
+      },
+      "required": [
+        "tools",
+        "dir",
+        "action"
+      ],
+      "description": "The skill in one skills directory."
+    },
+    "AgentProfile": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Its name."
+        },
+        "action": {
+          "type": "string",
+          "description": "`created`, `unchanged` (it exists and is read-only) or `conflict`\n(it exists and is not read-only: left as it is)."
+        },
+        "copied_from": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The profile it was copied from."
+        },
+        "control_plane": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Its control plane."
+        },
+        "read_only": {
+          "type": "boolean",
+          "description": "Whether it is read-only (false only for a conflict)."
+        },
+        "signed_in": {
+          "type": "boolean",
+          "description": "Whether a credential is stored for it."
+        }
+      },
+      "required": [
+        "name",
+        "action",
+        "read_only",
+        "signed_in"
+      ],
+      "description": "The agent's read-only profile."
+    }
+  }
+}

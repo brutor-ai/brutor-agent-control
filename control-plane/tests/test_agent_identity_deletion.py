@@ -68,9 +68,9 @@ def published(monkeypatch):
         sent.append((kind, tenant_id, resource_id, action))
 
     monkeypatch.setattr(agent_routes, "invalidate_proxy_cache", _record)
-    from app.api.v1.endpoints.admin import agent_identity_deletion
+    from app.services import agent_identities as service
 
-    monkeypatch.setattr(agent_identity_deletion, "invalidate_proxy_cache", _record)
+    monkeypatch.setattr(service, "invalidate_proxy_cache", _record)
     return sent
 
 

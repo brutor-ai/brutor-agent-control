@@ -1,0 +1,107 @@
+[
+  {
+    "apiVersion": "ai.brutor/config/v1",
+    "kind": "Stack",
+    "metadata": {
+      "name": "svc-payments"
+    },
+    "spec": {
+      "prune": true
+    }
+  },
+  {
+    "apiVersion": "ai.brutor/config/v1",
+    "kind": "AISystem",
+    "metadata": {
+      "name": "payments",
+      "description": "Generated from ServiceTemplate/payments (critical tier)",
+      "stack": "svc-payments",
+      "labels": {
+        "ai.brutor/generated-by": "ServiceTemplate/payments",
+        "tier": "critical"
+      }
+    },
+    "spec": {
+      "systemKind": "agent",
+      "displayName": "payments",
+      "owner": "team-payments",
+      "intendedUse": "Answers questions about payments and refunds",
+      "envelope": {
+        "max_cost_per_run_usd": 1.0,
+        "max_llm_calls_per_run": 20,
+        "max_error_rate": 0.01,
+        "max_delegation_depth_per_run": 1
+      },
+      "outcomes": [
+        {
+          "id": "completed",
+          "label": "Completed",
+          "description": "The request was done",
+          "countsTowardBaseline": true
+        },
+        {
+          "id": "escalated",
+          "label": "Escalated to a person",
+          "countsTowardBaseline": false
+        },
+        {
+          "id": "refused",
+          "label": "Refused: outside what the service may do",
+          "countsTowardBaseline": false
+        }
+      ]
+    }
+  },
+  {
+    "apiVersion": "ai.brutor/config/v1",
+    "kind": "Stack",
+    "metadata": {
+      "name": "svc-travel-desk"
+    },
+    "spec": {
+      "prune": true
+    }
+  },
+  {
+    "apiVersion": "ai.brutor/config/v1",
+    "kind": "AISystem",
+    "metadata": {
+      "name": "travel-desk",
+      "description": "Generated from ServiceTemplate/travel-desk (standard tier)",
+      "stack": "svc-travel-desk",
+      "labels": {
+        "ai.brutor/generated-by": "ServiceTemplate/travel-desk",
+        "tier": "standard"
+      }
+    },
+    "spec": {
+      "systemKind": "assistant",
+      "displayName": "travel-desk",
+      "owner": "team-travel",
+      "envelope": {
+        "max_cost_per_run_usd": 2.5,
+        "max_llm_calls_per_run": 50,
+        "max_error_rate": 0.05,
+        "max_delegation_depth_per_run": 3
+      },
+      "outcomes": [
+        {
+          "id": "completed",
+          "label": "Completed",
+          "description": "The request was done",
+          "countsTowardBaseline": true
+        },
+        {
+          "id": "escalated",
+          "label": "Escalated to a person",
+          "countsTowardBaseline": false
+        },
+        {
+          "id": "refused",
+          "label": "Refused: outside what the service may do",
+          "countsTowardBaseline": false
+        }
+      ]
+    }
+  }
+]

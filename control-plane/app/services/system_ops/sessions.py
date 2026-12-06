@@ -75,6 +75,7 @@ from typing import Any, Dict, List, Literal, Optional, Tuple
 from sqlalchemy import desc, func, or_
 from sqlalchemy.orm import Session
 
+from app.core.admin_user import cli_sessions
 from app.database.models.admin import (
     TenantAdminSession,
 )
@@ -224,6 +225,9 @@ def list_admin_sessions(
         TenantAdminSession.tenant_id == tenant_id,
         TenantAdminSession.is_active.is_(True),
         TenantAdminSession.expires_at > cutoff,
+        # An ended CLI session (idle) is not one that can act now: filtered
+        # in the query, so the page and `total` agree.
+        cli_sessions.not_idle(TenantAdminSession, cutoff),
     )
     total = q.count()
     rows = (
@@ -250,10 +254,24 @@ def list_admin_sessions(
             ip=row.ip_address,
             user_agent=row.user_agent,
             tenant_id=row.tenant_id,
-            extra={"risk_score": float(row.risk_score or 0.0)},
+            # The session's kind (`console`, `cli`), its scope, the
+            # client and host it was issued to, and a CLI session's idle
+            # deadline.
+            extra={"risk_score": float(row.risk_score or 0.0), **_kind_fields(row)},
         )
         for row in rows
     ], total
+
+
+def _kind_fields(row: Any) -> Dict[str, Any]:
+    idle = cli_sessions.idle_expires_at(row)
+    return {
+        "session_kind": row.kind,
+        "scope": list(row.scope) if row.scope is not None else None,
+        "client": row.client,
+        "host_label": row.host_label,
+        "idle_expires_at": idle.isoformat() if idle else None,
+    }
 
 
 # ---------------------------------------------------------------------------

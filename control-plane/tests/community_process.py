@@ -70,6 +70,7 @@ def become_community_process() -> list:
     is needed to put them back (`_restore`)."""
     import importlib
 
+    from app.composition.config_kinds import CONFIG_KINDS
     from app.composition.extensions import PROVISIONING, SEEDING
     from app.composition.hooks import HOOKS
     from app.composition.identity import IDENTITY_PROTOCOLS
@@ -87,7 +88,7 @@ def become_community_process() -> list:
         registry._steps = _community_only(registry._steps)
         saved.append((registry, "register", _DELETE))
         keep_enterprise_out(registry)
-    for registry in (PERMISSIONS, PRINCIPALS, HOOKS, IDENTITY_PROTOCOLS, INBOX_CATEGORY_REGISTRY):
+    for registry in (PERMISSIONS, PRINCIPALS, HOOKS, IDENTITY_PROTOCOLS, INBOX_CATEGORY_REGISTRY, CONFIG_KINDS):
         saved.append((registry, "register", _DELETE))
         keep_enterprise_out(registry)
         saved.append((registry, "_specs", registry._specs))
@@ -122,6 +123,7 @@ def fresh_registries():
     test: without this, a Community run would be an Enterprise process from
     that test on. Unlike `community_composition()`, which also keeps the
     Enterprise extension from registering again."""
+    from app.composition.config_kinds import CONFIG_KINDS
     from app.composition.extensions import PROVISIONING, SEEDING
     from app.composition.hooks import HOOKS
     from app.composition.identity import IDENTITY_PROTOCOLS
@@ -138,6 +140,7 @@ def fresh_registries():
         (HOOKS, "_specs"),
         (IDENTITY_PROTOCOLS, "_specs"),
         (INBOX_CATEGORY_REGISTRY, "_specs"),
+        (CONFIG_KINDS, "_specs"),
     ):
         held = getattr(registry, attr)
         saved.append((registry, attr, held))

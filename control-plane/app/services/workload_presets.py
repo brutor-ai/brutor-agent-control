@@ -35,6 +35,7 @@ checked by the same code.
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
@@ -94,6 +95,35 @@ RESERVED_CLAIMS = frozenset({"iss", "aud", "exp", "iat", "nbf", "jti"})
 MAX_REQUIRED_CLAIMS = 20
 MAX_CLAIM_NAME = 128
 MAX_CLAIM_STRING = 1024
+#: The integers a pinned claim may hold: those the gateway reads as JSON
+#: integers (a 64-bit signed or unsigned one), never a float.
+MIN_CLAIM_INTEGER = -(2**63)
+MAX_CLAIM_INTEGER = 2**64 - 1
+
+#: The published schema of a set of pinned claims: a map keyed by claim
+#: names, as the issuer names them, of string, integer or boolean values.
+#: A JSON Schema `integer` also takes 1.0; the CLI and the Control Plane
+#: refuse it (`x-brutor-exact-integer`): the gateway compares a pinned value
+#: with the token's by JSON type, and a token's 1 never equals a pinned 1.0.
+REQUIRED_CLAIMS_DESCRIPTION = (
+    f"The claims a workload token must carry, exactly: 1 to {MAX_REQUIRED_CLAIMS}, keyed by the claim's name as "
+    f"the issuer writes it (1 to {MAX_CLAIM_NAME} characters; iss, aud, exp, iat, nbf and jti cannot be pinned), "
+    f"each a string (at most {MAX_CLAIM_STRING} characters), an integer or a boolean, compared with the token's "
+    "value and type. A number with a decimal point or an exponent (1.0, 1e3) is refused: write the integer (1)"
+)
+REQUIRED_CLAIMS_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "description": REQUIRED_CLAIMS_DESCRIPTION,
+    "minProperties": 1,
+    "maxProperties": MAX_REQUIRED_CLAIMS,
+    "propertyNames": {"minLength": 1, "maxLength": MAX_CLAIM_NAME, "not": {"enum": sorted(RESERVED_CLAIMS)}},
+    "additionalProperties": {"anyOf": [
+        {"type": "string", "maxLength": MAX_CLAIM_STRING},
+        {"type": "integer", "minimum": MIN_CLAIM_INTEGER, "maximum": MAX_CLAIM_INTEGER,
+         "x-brutor-exact-integer": True},
+        {"type": "boolean"},
+    ]},
+}
 
 #: At most this many agent identities are named in a 409.
 MAX_ORPHANS_NAMED = 50
@@ -343,9 +373,30 @@ def _check_spiffe_issuer(row: Mapping[str, Any], audiences: List[Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
+def claim_value_problem(claim: Any) -> Optional[str]:
+    """Why `claim` is not a value a claim can be pinned to; None when it is.
+    A float is refused, 1.0 too: the gateway compares the pinned value with
+    the token's by JSON type, so a pinned 1.0 never equals a token's 1."""
+    if isinstance(claim, bool):
+        return None
+    if isinstance(claim, str):
+        return None if len(claim) <= MAX_CLAIM_STRING else f"a string value has at most {MAX_CLAIM_STRING} characters"
+    if isinstance(claim, int):
+        if MIN_CLAIM_INTEGER <= claim <= MAX_CLAIM_INTEGER:
+            return None
+        return f"an integer value is between {MIN_CLAIM_INTEGER} and {MAX_CLAIM_INTEGER}"
+    if isinstance(claim, float):
+        only = "a pinned claim is a string, an integer or a boolean only (a token's value is compared with its type)"
+        if math.isfinite(claim) and claim.is_integer():
+            return f"{claim!r} is a decimal number: {only}; write the integer {int(claim)}"
+        return f"{claim!r} is not an integer: {only}"
+    return "the value must be a string, an integer or a boolean"
+
+
 def check_required_claims(value: Any) -> None:
     """Refuse (`RequiredClaimsInvalid`) a `required_claims` value that is
-    not null and not an object of 1 to 20 scalar members."""
+    not null and not an object of 1 to 20 members, each a string, an
+    integer or a boolean."""
     if value is None:
         return
     if not isinstance(value, dict):
@@ -360,11 +411,10 @@ def check_required_claims(value: Any) -> None:
             problems.append({"member": str(name)[:MAX_CLAIM_NAME], "problem": f"a name has 1 to {MAX_CLAIM_NAME} characters"})
         elif name in RESERVED_CLAIMS:
             problems.append({"member": name, "problem": "is checked by the verifier and cannot be pinned"})
-        elif isinstance(claim, str):
-            if len(claim) > MAX_CLAIM_STRING:
-                problems.append({"member": name, "problem": f"a string value has at most {MAX_CLAIM_STRING} characters"})
-        elif not isinstance(claim, (bool, int, float)):
-            problems.append({"member": name, "problem": "the value must be a string, a number or a boolean"})
+        else:
+            problem = claim_value_problem(claim)
+            if problem:
+                problems.append({"member": name, "problem": problem})
     if problems:
         raise RequiredClaimsInvalid(problems)
 

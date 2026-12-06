@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ExpandRequest",
+  "description": "The request of `expand`.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "const": "ai.brutor/provider/v1",
+      "description": "`ai.brutor/provider/v1`"
+    },
+    "kind": {
+      "const": "ExpandRequest"
+    },
+    "tenant": {
+      "description": "The profile's tenant (`null` on Community).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "documents": {
+      "description": "The documents of the provider's kinds that expand, secrets still as\n`secretRef` (never resolved).",
+      "type": "array",
+      "items": true
+    },
+    "inputDigest": {
+      "description": "`sha256:<hex>` over the RFC 8785 canonical JSON of `documents`.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "documents",
+    "inputDigest"
+  ],
+  "$id": "https://docs.brutor.ai/schemas/provider/v1/ExpandRequest.json"
+}

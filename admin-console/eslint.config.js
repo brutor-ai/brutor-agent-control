@@ -15,6 +15,15 @@
 // known debt; the cap is pinned at their count so the build is green but one
 // more warning fails it. When you clear warnings, lower the number to
 // match — never raise it.
+//
+// NOTE ON `NODE_OPTIONS=--max-old-space-size=4096` in the lint scripts: the
+// TypeScript program this config hands the parser (tsconfig.eslint.json, the
+// sources, the tests and the generated API types) takes about 1.8 GB on its
+// own (`tsc -p tsconfig.eslint.json --extendedDiagnostics`), and the lint
+// holds every file's tree beside it: about 2.6 GB of heap. Node's default
+// heap is a quarter of the machine's memory, 2 GB on a hosted CI runner, and
+// there the lint ran out of heap. The scripts name the heap they need, so the
+// lint behaves the same on every machine.
 import js from '@eslint/js';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
@@ -133,6 +142,12 @@ export default tseslint.config(
   {
     files: ['**/*.{test,spec}.{ts,tsx}', 'src/test/**/*.{ts,tsx}'],
     ...vitest.configs.recommended,
+    rules: {
+      ...vitest.configs.recommended.rules,
+      // A test asserts with `expect`, or holds the console to a composition record
+      // with `expectRecord` (src/test/compositionRecords.ts), which fails it on any difference.
+      'vitest/expect-expect': ['error', { assertFunctionNames: ['expect', 'expectRecord'] }],
+    },
   },
 
   // Plain JS (build config, perf scripts): no types to check against.

@@ -225,33 +225,11 @@ class AssetRegistryService:
         ref_id = (ref_id or "").strip()
         if not ref_id:
             raise AssetRegistryError("invalid_ref_id", "ref_id must not be empty")
-        if lifecycle_stage is not None:
-            self._require_in(lifecycle_stage, LIFECYCLE_STAGES, "lifecycle_stage")
-        if risk_tier is not None:
-            if asset_kind != ASSET_KIND_AI_SYSTEM:
-                raise AssetRegistryError(
-                    "risk_tier_system_only",
-                    "risk_tier is a property of the AI System (Annex III "
-                    "classifies by purpose). Component assets derive their "
-                    "exposure from the systems that bind them.",
-                )
-            self._require_in(risk_tier, RISK_TIERS, "risk_tier")
-        if gpai_classification is not None:
-            if asset_kind != ASSET_KIND_LLM_MODEL:
-                raise AssetRegistryError(
-                    "gpai_llm_model_only",
-                    "gpai_classification applies to llm_model assets — the "
-                    "Art 53–55 track attaches to the model, not the system.",
-                )
-            self._require_in(
-                gpai_classification, GPAI_CLASSIFICATIONS, "gpai_classification"
-            )
-            if gpai_classification == GPAI_NONE:
-                gpai_classification = None
-        if operated_by is not None:
-            self._require_in(operated_by, OPERATED_BY, "operated_by")
-        if enforcement_mode is not None:
-            self._require_in(enforcement_mode, ENFORCEMENT_MODES, "enforcement_mode")
+        lifecycle_stage, risk_tier, gpai_classification = self._checked_governance(
+            asset_kind, lifecycle_stage=lifecycle_stage, risk_tier=risk_tier,
+            gpai_classification=gpai_classification, operated_by=operated_by,
+            enforcement_mode=enforcement_mode,
+        )
 
         existing = db.execute(
             select(AiAsset.id).where(
@@ -276,7 +254,7 @@ class AssetRegistryService:
             lifecycle_stage=lifecycle_stage or LIFECYCLE_ACTIVE,
             risk_tier=risk_tier,
             intended_use=intended_use,
-            gpai_classification=gpai_classification,
+            gpai_classification=None if gpai_classification == GPAI_NONE else gpai_classification,
             operated_by=operated_by,
             enforcement_mode=enforcement_mode if enforcement_mode is not None else "off",
             tags=tags,
@@ -311,50 +289,28 @@ class AssetRegistryService:
         """Partial update of governance fields. Only provided fields are
         set. 404 if the asset is missing."""
         asset = self.get_asset(db, tenant_id, asset_id)
-
+        lifecycle_stage, risk_tier, gpai_classification = self._checked_governance(
+            asset.asset_kind, lifecycle_stage=lifecycle_stage, risk_tier=risk_tier,
+            gpai_classification=gpai_classification, operated_by=operated_by,
+            enforcement_mode=enforcement_mode,
+        )
         if display_name is not None:
             asset.display_name = display_name
         if owner is not None:
             asset.owner = owner
         if lifecycle_stage is not None:
-            self._require_in(lifecycle_stage, LIFECYCLE_STAGES, "lifecycle_stage")
             asset.lifecycle_stage = lifecycle_stage
         if risk_tier is not None:
-            # Annex III classifies by SYSTEM purpose. A risk class on a
-            # model or MCP server in the abstract is meaningless — the
-            # editable tier lives on ai_system rows only; component rows
-            # DERIVE theirs from the systems that bind them.
-            if asset.asset_kind != ASSET_KIND_AI_SYSTEM:
-                raise AssetRegistryError(
-                    "risk_tier_system_only",
-                    "risk_tier is a property of the AI System (Annex III "
-                    "classifies by purpose). Component assets derive their "
-                    "exposure from the systems that bind them.",
-                )
-            self._require_in(risk_tier, RISK_TIERS, "risk_tier")
             asset.risk_tier = risk_tier
         if gpai_classification is not None:
-            if asset.asset_kind != ASSET_KIND_LLM_MODEL:
-                raise AssetRegistryError(
-                    "gpai_llm_model_only",
-                    "gpai_classification applies to llm_model assets — the "
-                    "Art 53–55 track attaches to the model, not the system.",
-                )
-            self._require_in(
-                gpai_classification, GPAI_CLASSIFICATIONS, "gpai_classification"
-            )
-            # 'none' is the explicit not-GPAI assertion; store NULL as the
-            # unassessed state so the two stay distinguishable in filters.
-            asset.gpai_classification = (
-                None if gpai_classification == GPAI_NONE else gpai_classification
-            )
+            # 'none' is the explicit not-GPAI assertion; stored as NULL, the
+            # unassessed state (`_checked_governance`).
+            asset.gpai_classification = None if gpai_classification == GPAI_NONE else gpai_classification
         if operated_by is not None:
-            self._require_in(operated_by, OPERATED_BY, "operated_by")
             asset.operated_by = operated_by
         if intended_use is not None:
             asset.intended_use = intended_use
         if enforcement_mode is not None:
-            self._require_in(enforcement_mode, ENFORCEMENT_MODES, "enforcement_mode")
             asset.enforcement_mode = enforcement_mode
         if tags is not None:
             asset.tags = tags
@@ -364,6 +320,72 @@ class AssetRegistryService:
 
         db.flush()
         return asset
+
+    def replace_governance(
+        self,
+        db: Session,
+        tenant_id: str,
+        asset: AiAsset,
+        *,
+        owner: Optional[str],
+        lifecycle_stage: str,
+        risk_tier: Optional[str],
+        intended_use: Optional[str],
+        gpai_classification: Optional[str],
+        operated_by: Optional[str],
+        enforcement_mode: str,
+        tags: Optional[List[str]],
+        display_name: Any = None,
+        set_display_name: bool = False,
+    ) -> AiAsset:
+        """Make every operator-owned governance field of `asset` what is
+        given: an absent value (None) is cleared, not left as it is (the
+        declarative write of an `AIAsset` document). The checks are
+        `create_asset`'s and `update_asset`'s. `display_name` is written
+        only when `set_display_name` (a manual asset's: a discovered one's
+        is the sync's)."""
+        if asset.tenant_id != tenant_id:
+            raise AssetRegistryError("not_found", f"AI asset {asset.id!r} not found in tenant")
+        lifecycle_stage, risk_tier, gpai_classification = self._checked_governance(
+            asset.asset_kind, lifecycle_stage=lifecycle_stage, risk_tier=risk_tier,
+            gpai_classification=gpai_classification, operated_by=operated_by,
+            enforcement_mode=enforcement_mode,
+        )
+        asset.owner = owner
+        asset.lifecycle_stage = lifecycle_stage
+        asset.risk_tier = risk_tier
+        asset.intended_use = intended_use
+        asset.gpai_classification = None if gpai_classification == GPAI_NONE else gpai_classification
+        asset.operated_by = operated_by
+        asset.enforcement_mode = enforcement_mode
+        asset.tags = list(tags) if tags else None
+        if set_display_name:
+            asset.display_name = display_name
+        db.flush()
+        return asset
+
+    def discover(self, db: Session, tenant_id: str, asset_kind: str, ref_id: str) -> Optional[AiAsset]:
+        """The asset of one source row, as `sync_tenant` makes or refreshes
+        it (the same code): None when `asset_kind` has no source table or
+        the row is not one of the tenant's."""
+        for entry in _DISCOVERY_SOURCES:
+            if entry[0] != asset_kind:
+                continue
+            _, model, display_attr, enabled_attr = entry[:4]
+            opts = entry[4] if len(entry) > 4 else {}
+            stmt = select(model).where(model.tenant_id == tenant_id, model.id == ref_id)
+            if opts.get("filter") is not None:
+                stmt = stmt.where(opts["filter"])
+            row = db.execute(stmt).scalars().first()
+            if row is None:
+                return None
+            existing = db.execute(select(AiAsset).where(
+                AiAsset.tenant_id == tenant_id, AiAsset.asset_kind == asset_kind, AiAsset.ref_id == str(row.id),
+            )).scalars().first()
+            asset, _ = self._discovered(db, tenant_id, asset_kind, row, display_attr, enabled_attr, opts, existing, {})
+            db.flush()
+            return asset
+        return None
 
     def delete_asset(self, db: Session, tenant_id: str, asset_id: str) -> None:
         """Hard-delete. 404 if missing."""
@@ -412,76 +434,15 @@ class AssetRegistryService:
                 stmt = stmt.where(opts["filter"])
             source_rows = db.execute(stmt).scalars().all()
             for row in source_rows:
-                ref_id = str(row.id)
-                key = (asset_kind, ref_id)
+                key = (asset_kind, str(row.id))
                 live_keys.add(key)
-                display_name = getattr(row, display_attr, None)
-                source_enabled = (
-                    getattr(row, enabled_attr, None)
-                    if enabled_attr else None
+                asset, outcome = self._discovered(
+                    db, tenant_id, asset_kind, row, display_attr, enabled_attr, opts, by_key.get(key),
+                    provider_icon_cache,
                 )
-                # Observability-only: an LLM model discovered via Traffic Data
-                # Import (source='import') that hasn't been promoted/enabled is
-                # tracked for cost/usage but NOT governed inline. Once enabled,
-                # it's proxied → governed, so observed flips back to False.
-                observed = bool(
-                    asset_kind == ASSET_KIND_LLM_MODEL
-                    and getattr(row, "source", None) == "import"
-                    and source_enabled is False
-                )
-                icon_url = self._resolve_icon_url(
-                    db, asset_kind, row, provider_icon_cache
-                )
-
-                existing = by_key.get(key)
-                if existing is None:
-                    # Seed governance fields from the source ONLY on first
-                    # discovery (thereafter operator-owned, never stomped).
-                    seed_risk = (
-                        getattr(row, opts["risk_attr"], None)
-                        if opts.get("risk_attr") else None
-                    ) or None
-                    seed_owner = (
-                        getattr(row, opts["owner_attr"], None)
-                        if opts.get("owner_attr") else None
-                    ) or None
-                    asset = AiAsset(
-                        id=f"aiasset-{ULID()}",
-                        tenant_id=tenant_id,
-                        asset_kind=asset_kind,
-                        ref_id=ref_id,
-                        display_name=display_name,
-                        icon_url=icon_url,
-                        source_enabled=source_enabled,
-                        observed=observed,
-                        lifecycle_stage=LIFECYCLE_ACTIVE,
-                        status=STATUS_OK,
-                        source=SOURCE_DISCOVERED,
-                        risk_tier=seed_risk,
-                        owner=seed_owner,
-                    )
-                    db.add(asset)
-                    by_key[key] = asset
-                    created += 1
-                else:
-                    # Refresh sync-owned presentation fields only — never
-                    # stomp operator-set governance fields. Count an update
-                    # when any of them actually changed.
-                    changed = False
-                    if existing.display_name != display_name:
-                        existing.display_name = display_name
-                        changed = True
-                    if existing.icon_url != icon_url:
-                        existing.icon_url = icon_url
-                        changed = True
-                    if existing.source_enabled != source_enabled:
-                        existing.source_enabled = source_enabled
-                        changed = True
-                    if bool(existing.observed) != observed:
-                        existing.observed = observed
-                        changed = True
-                    if changed:
-                        updated += 1
+                by_key[key] = asset
+                created += outcome == "created"
+                updated += outcome == "updated"
 
         # Flag orphans: discovered rows whose source no longer exists.
         # Manual rows are left alone — they have no source to vanish.
@@ -696,6 +657,111 @@ class AssetRegistryService:
         if callable(has_icon) and has_icon() and prov_id:
             return f"/v1/admin/providers/{prov_id}/icon"
         return None
+
+    def _discovered(
+        self,
+        db: Session,
+        tenant_id: str,
+        asset_kind: str,
+        row: Any,
+        display_attr: str,
+        enabled_attr: Optional[str],
+        opts: Dict[str, Any],
+        existing: Optional[AiAsset],
+        provider_icon_cache: Dict[str, Optional[str]],
+    ) -> Tuple[AiAsset, Optional[str]]:
+        """The asset of one source row: a new one (governance seeded from
+        the source on first discovery only), or `existing` with its
+        sync-owned presentation fields refreshed. Answers the asset and
+        `created`, `updated` or None (nothing changed)."""
+        ref_id = str(row.id)
+        display_name = getattr(row, display_attr, None)
+        source_enabled = getattr(row, enabled_attr, None) if enabled_attr else None
+        # Observability-only: an LLM model discovered via Traffic Data
+        # Import (source='import') that hasn't been promoted/enabled is
+        # tracked for cost/usage but NOT governed inline. Once enabled,
+        # it's proxied → governed, so observed flips back to False.
+        observed = bool(
+            asset_kind == ASSET_KIND_LLM_MODEL
+            and getattr(row, "source", None) == "import"
+            and source_enabled is False
+        )
+        icon_url = self._resolve_icon_url(db, asset_kind, row, provider_icon_cache)
+        if existing is None:
+            # Seed governance fields from the source ONLY on first
+            # discovery (thereafter operator-owned, never stomped).
+            seed_risk = (getattr(row, opts["risk_attr"], None) if opts.get("risk_attr") else None) or None
+            seed_owner = (getattr(row, opts["owner_attr"], None) if opts.get("owner_attr") else None) or None
+            asset = AiAsset(
+                id=f"aiasset-{ULID()}",
+                tenant_id=tenant_id,
+                asset_kind=asset_kind,
+                ref_id=ref_id,
+                display_name=display_name,
+                icon_url=icon_url,
+                source_enabled=source_enabled,
+                observed=observed,
+                lifecycle_stage=LIFECYCLE_ACTIVE,
+                status=STATUS_OK,
+                source=SOURCE_DISCOVERED,
+                risk_tier=seed_risk,
+                owner=seed_owner,
+            )
+            db.add(asset)
+            return asset, "created"
+        # Refresh sync-owned presentation fields only — never stomp
+        # operator-set governance fields.
+        changed = False
+        for attr, value in (("display_name", display_name), ("icon_url", icon_url),
+                            ("source_enabled", source_enabled)):
+            if getattr(existing, attr) != value:
+                setattr(existing, attr, value)
+                changed = True
+        if bool(existing.observed) != observed:
+            existing.observed = observed
+            changed = True
+        return existing, "updated" if changed else None
+
+    def _checked_governance(
+        self,
+        asset_kind: str,
+        *,
+        lifecycle_stage: Optional[str],
+        risk_tier: Optional[str],
+        gpai_classification: Optional[str],
+        operated_by: Optional[str],
+        enforcement_mode: Optional[str],
+    ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """The operator-owned governance values of an asset of `asset_kind`,
+        checked (a None value is not checked): every writer's checks."""
+        if lifecycle_stage is not None:
+            self._require_in(lifecycle_stage, LIFECYCLE_STAGES, "lifecycle_stage")
+        if risk_tier is not None:
+            # Annex III classifies by SYSTEM purpose. A risk class on a
+            # model or MCP server in the abstract is meaningless — the
+            # editable tier lives on ai_system rows only; component rows
+            # DERIVE theirs from the systems that bind them.
+            if asset_kind != ASSET_KIND_AI_SYSTEM:
+                raise AssetRegistryError(
+                    "risk_tier_system_only",
+                    "risk_tier is a property of the AI System (Annex III "
+                    "classifies by purpose). Component assets derive their "
+                    "exposure from the systems that bind them.",
+                )
+            self._require_in(risk_tier, RISK_TIERS, "risk_tier")
+        if gpai_classification is not None:
+            if asset_kind != ASSET_KIND_LLM_MODEL:
+                raise AssetRegistryError(
+                    "gpai_llm_model_only",
+                    "gpai_classification applies to llm_model assets — the "
+                    "Art 53–55 track attaches to the model, not the system.",
+                )
+            self._require_in(gpai_classification, GPAI_CLASSIFICATIONS, "gpai_classification")
+        if operated_by is not None:
+            self._require_in(operated_by, OPERATED_BY, "operated_by")
+        if enforcement_mode is not None:
+            self._require_in(enforcement_mode, ENFORCEMENT_MODES, "enforcement_mode")
+        return lifecycle_stage, risk_tier, gpai_classification
 
     @staticmethod
     def _require_in(value: str, allowed: frozenset, field: str) -> None:

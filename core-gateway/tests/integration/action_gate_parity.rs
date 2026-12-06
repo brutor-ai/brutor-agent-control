@@ -134,14 +134,12 @@ async fn call(pool: &PgPool, surface: Surface, caller: Caller, setup: Setup) -> 
         .expect("abort the run");
     }
     if setup.suspend {
-        sqlx::query(
-            "UPDATE resource_groups SET group_type = 'AI_SYSTEM', system_kind = 'agent', \
-             autonomy_level = 'suspended' WHERE id = $1",
-        )
-        .bind(&rg)
-        .execute(pool)
-        .await
-        .expect("suspend the system");
+        common::make_ai_system(pool, &rg, Some("agent")).await;
+        sqlx::query("UPDATE resource_groups SET autonomy_level = 'suspended' WHERE id = $1")
+            .bind(&rg)
+            .execute(pool)
+            .await
+            .expect("suspend the system");
     }
     if setup.scope {
         brutor_gateway_core::services::data_scope::invalidate_all();
@@ -370,13 +368,7 @@ fn family(surface: Surface) -> &'static str {
 /// verification nobody made in the run before any step of the surface's
 /// family.
 async fn seed_requirement(pool: &PgPool, rg: &str, surface: Surface, mode: &str) {
-    sqlx::query(
-        "UPDATE resource_groups SET group_type = 'AI_SYSTEM', system_kind = 'agent' WHERE id = $1",
-    )
-    .bind(rg)
-    .execute(pool)
-    .await
-    .expect("an AI System");
+    common::make_ai_system(pool, rg, Some("agent")).await;
     let rule = json!({
         "id": "verify-first", "kind": "requires",
         "applies_to": {"action": family(surface)},

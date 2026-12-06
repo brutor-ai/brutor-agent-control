@@ -849,6 +849,10 @@ impl DecisionRecord {
 /// script of it ([`grant_covers`]).
 const SKILL_EXEC: &str = "skill_exec";
 
+/// The action type of a model call, whose target is the model's name
+/// ([`with_model_names`]).
+const LLM_CALL: &str = "llm_call";
+
 /// The action type of an MCP capability call, whose target names the server
 /// and the capability: `<server id>/<capability>` ([`mcp_target`]).
 pub const MCP_TOOL: &str = "mcp_tool";
@@ -912,6 +916,72 @@ fn grant_covers(action_type: &str, pattern: &str, target: &str) -> bool {
             && target
                 .split_once('/')
                 .is_some_and(|(skill, _)| glob_match(pattern, skill)))
+}
+
+/// The `skill_exec` grants of `grants` as they are matched, given the
+/// tenant's skills (`(skill id, skill name)`, one per version).
+///
+/// A skill's call target is its version's id (`<skill id>[/<script>]`, the
+/// id of the version that runs). A grant may name the skill instead, by its
+/// name (`<skill name>` or `<skill name>/<script>`): the identity a skill
+/// keeps across its versions, the one configuration as code writes. Such a
+/// grant covers every version of the name: it is matched as one copy per
+/// version, its target the version's id (the same grant: its id, effect and
+/// constraints, so a rate is one counter). A version added later is covered
+/// as soon as it exists, so a deny or a hold by name never misses a new
+/// version. The version a group reaches stays a separate control (pins,
+/// assignments). A target that names no skill of the tenant by name (an id,
+/// a glob) is matched as it is written.
+pub fn with_skill_versions(grants: Vec<Grant>, skills: &[(String, String)]) -> Vec<Grant> {
+    let mut out = Vec::with_capacity(grants.len());
+    for g in grants {
+        if g.action_type == SKILL_EXEC {
+            let (skill, script) = match g.target.split_once('/') {
+                Some((skill, script)) => (skill, Some(script)),
+                None => (g.target.as_str(), None),
+            };
+            if !skill.contains(['*', '?']) {
+                for (id, _) in skills.iter().filter(|(_, name)| name == skill) {
+                    let mut copy = g.clone();
+                    copy.target = match script {
+                        Some(script) => format!("{id}/{script}"),
+                        None => id.clone(),
+                    };
+                    out.push(copy);
+                }
+            }
+        }
+        out.push(g);
+    }
+    out
+}
+
+/// The `llm_call` grants of `grants` as they are matched, given the
+/// tenant's models (`(model name, provider model name)`).
+///
+/// A model call is decided against the model's own name, unique in the
+/// tenant. A grant may name it so (what configuration as code writes, a
+/// Model's name), or name the provider model it calls (`gpt-4o*`, the
+/// admin API's long-standing form): such a grant is matched as one more
+/// copy per model whose provider model name it matches, its target that
+/// model's name (the same grant: its id, effect and constraints). A grant
+/// on one Model's name never reaches another Model that calls the same
+/// provider model.
+pub fn with_model_names(grants: Vec<Grant>, models: &[(String, String)]) -> Vec<Grant> {
+    let mut out = Vec::with_capacity(grants.len());
+    for g in grants {
+        if g.action_type == LLM_CALL {
+            for (name, provider_model) in models {
+                if glob_match(&g.target, provider_model) && !glob_match(&g.target, name) {
+                    let mut copy = g.clone();
+                    copy.target = name.clone();
+                    out.push(copy);
+                }
+            }
+        }
+        out.push(g);
+    }
+    out
 }
 
 /// Decide whether an agent may perform `action_type` against `target`.
@@ -1713,6 +1783,27 @@ impl AgentGate {
                 },
             )
             .collect();
+        // A skill named by its name covers every version of it, read now:
+        // a version added since the grant was written is covered.
+        let grants = if action_type == LLM_CALL {
+            // A grant on the provider model a Model calls covers that Model,
+            // read now: a model added since the grant was written is covered.
+            let models: Vec<(String, String)> =
+                sqlx::query_as("SELECT name, model_name FROM llm_model WHERE tenant_id = $1")
+                    .bind(tenant_id)
+                    .fetch_all(pool)
+                    .await?;
+            with_model_names(grants, &models)
+        } else if action_type == SKILL_EXEC {
+            let skills: Vec<(String, String)> =
+                sqlx::query_as("SELECT id, name FROM agent_skills WHERE tenant_id = $1")
+                    .bind(tenant_id)
+                    .fetch_all(pool)
+                    .await?;
+            with_skill_versions(grants, &skills)
+        } else {
+            grants
+        };
 
         Ok(Self {
             action_type: action_type.to_string(),
@@ -1945,6 +2036,133 @@ mod tests {
         assert_eq!(
             decide(&g, "skill_exec", "skill-a/scripts/rm.py", 0, true, None).decision,
             Decision::Deny
+        );
+    }
+
+    fn skills() -> Vec<(String, String)> {
+        [
+            ("skill-01A", "refunds"),
+            ("skill-01B", "refunds"),
+            ("skill-01C", "ledger"),
+        ]
+        .iter()
+        .map(|(id, name)| (id.to_string(), name.to_string()))
+        .collect()
+    }
+
+    #[test]
+    fn a_skill_grant_by_name_covers_every_version_and_no_other_skill() {
+        let g = with_skill_versions(
+            vec![
+                grant("any", SKILL_EXEC, "*", Decision::Allow),
+                grant("name", SKILL_EXEC, "refunds", Decision::Deny),
+            ],
+            &skills(),
+        );
+        for version in ["skill-01A", "skill-01B"] {
+            let o = decide(&g, SKILL_EXEC, version, 0, true, None);
+            assert_eq!(o.decision, Decision::Deny, "{version}");
+            assert_eq!(o.matched_grant_id.as_deref(), Some("name"), "one grant");
+        }
+        assert_eq!(
+            decide(&g, SKILL_EXEC, "skill-01C", 0, true, None).decision,
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn a_skill_grant_by_name_and_script_covers_that_script_of_every_version() {
+        let g = with_skill_versions(
+            vec![grant(
+                "s",
+                SKILL_EXEC,
+                "refunds/scripts/pay.py",
+                Decision::Allow,
+            )],
+            &skills(),
+        );
+        assert_eq!(
+            decide(&g, SKILL_EXEC, "skill-01B/scripts/pay.py", 0, true, None).decision,
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(&g, SKILL_EXEC, "skill-01B/scripts/other.py", 0, true, None).decision,
+            Decision::Deny
+        );
+        assert_eq!(
+            decide(&g, SKILL_EXEC, "skill-01B", 0, true, None).decision,
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn a_version_id_a_glob_or_another_action_type_is_matched_as_written() {
+        let written = vec![
+            grant("id", SKILL_EXEC, "skill-01A", Decision::Allow),
+            grant("glob", SKILL_EXEC, "refund*", Decision::Allow),
+            grant("card", "a2a_call", "refunds", Decision::Allow),
+        ];
+        let g = with_skill_versions(written.clone(), &skills());
+        assert_eq!(g.len(), written.len(), "nothing named a skill: {g:?}");
+        assert_eq!(
+            decide(&g, SKILL_EXEC, "skill-01B", 0, true, None).decision,
+            Decision::Deny
+        );
+    }
+
+    fn models() -> Vec<(String, String)> {
+        [
+            ("support-chat", "gpt-5.2"),
+            ("batch-chat", "gpt-5.2"),
+            ("small", "gpt-5.2-mini"),
+        ]
+        .iter()
+        .map(|(n, m)| (n.to_string(), m.to_string()))
+        .collect()
+    }
+
+    #[test]
+    fn an_llm_grant_on_a_models_name_decides_that_model_only() {
+        let g = with_model_names(
+            vec![
+                grant("any", LLM_CALL, "*", Decision::Allow),
+                grant("name", LLM_CALL, "support-chat", Decision::Deny),
+            ],
+            &models(),
+        );
+        assert_eq!(
+            decide(&g, LLM_CALL, "support-chat", 0, true, None).decision,
+            Decision::Deny
+        );
+        assert_eq!(
+            decide(&g, LLM_CALL, "batch-chat", 0, true, None).decision,
+            Decision::Allow,
+            "a grant on one Model's name reached another Model of the same provider model"
+        );
+    }
+
+    #[test]
+    fn an_llm_grant_on_the_provider_model_decides_every_model_that_calls_it() {
+        let g = with_model_names(
+            vec![grant("p", LLM_CALL, "gpt-5.2", Decision::Allow)],
+            &models(),
+        );
+        for name in ["support-chat", "batch-chat"] {
+            let o = decide(&g, LLM_CALL, name, 0, true, None);
+            assert_eq!(o.decision, Decision::Allow, "{name}");
+            assert_eq!(o.matched_grant_id.as_deref(), Some("p"));
+        }
+        assert_eq!(
+            decide(&g, LLM_CALL, "small", 0, true, None).decision,
+            Decision::Deny
+        );
+        let g = with_model_names(
+            vec![grant("glob", LLM_CALL, "gpt-5.2*", Decision::Allow)],
+            &models(),
+        );
+        assert_eq!(
+            decide(&g, LLM_CALL, "small", 0, true, None).decision,
+            Decision::Allow
         );
     }
 

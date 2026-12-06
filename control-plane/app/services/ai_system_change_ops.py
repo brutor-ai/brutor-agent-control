@@ -309,21 +309,30 @@ def apply_changes(db: Session, system: ResourceGroup, ops: List[Any], *, actor: 
             )
             if model is None:
                 raise _refuse(index, name, f"LLM model {op.llm_model_id!r} does not exist", 404)
-            if db.execute(
-                resource_group_llm_models.select().where(
-                    resource_group_llm_models.c.resource_group_id == system.id,
-                    resource_group_llm_models.c.llm_model_id == op.llm_model_id,
-                )
-            ).first():
-                raise _refuse(index, name, f"model {model.name!r} is already bound to this AI System", 409)
-            db.execute(
-                resource_group_llm_models.insert().values(
-                    resource_group_id=system.id,
-                    llm_model_id=op.llm_model_id,
-                    created_by=actor,
-                    portal_visible=portal_visible_for(db, system, model),
-                )
+            from app.services import routing_group_bindings
+
+            where = (
+                (resource_group_llm_models.c.resource_group_id == system.id)
+                & (resource_group_llm_models.c.llm_model_id == op.llm_model_id)
             )
+            present = db.execute(resource_group_llm_models.select().where(where)).first()
+            if present is not None and present.bound_via_routing_group_id is None:
+                raise _refuse(index, name, f"model {model.name!r} is already bound to this AI System", 409)
+            if present is not None:
+                # Bound so far through a routing group: now directly.
+                db.execute(resource_group_llm_models.update().where(where).values(
+                    bound_via_routing_group_id=None, created_by=actor,
+                    portal_visible=portal_visible_for(db, system, model)))
+            else:
+                db.execute(
+                    resource_group_llm_models.insert().values(
+                        resource_group_id=system.id,
+                        llm_model_id=op.llm_model_id,
+                        created_by=actor,
+                        portal_visible=portal_visible_for(db, system, model),
+                    )
+                )
+            routing_group_bindings.sync(db, system.tenant_id, actor=actor)
             effect.after = {"model_id": model.id, "model_name": model.name}
             effect.invalidations = [("model", model.id), ("resource_group", system.id)]
 
@@ -332,14 +341,22 @@ def apply_changes(db: Session, system: ResourceGroup, ops: List[Any], *, actor: 
                 (resource_group_llm_models.c.resource_group_id == system.id)
                 & (resource_group_llm_models.c.llm_model_id == op.llm_model_id)
             )
-            if not db.execute(resource_group_llm_models.select().where(where)).first():
+            present = db.execute(resource_group_llm_models.select().where(where)).first()
+            if not present:
                 raise _refuse(
                     index, name,
                     f"model {op.llm_model_id!r} is not bound to this AI System itself "
                     "(an inherited binding is removed where it is made)",
                     404,
                 )
+            if present.bound_via_routing_group_id is not None:
+                raise _refuse(index, name, f"model {op.llm_model_id!r} is bound through routing group "
+                              f"{present.bound_via_routing_group_id!r}, which the AI System binds: unbind the "
+                              "routing group", 409)
             db.execute(resource_group_llm_models.delete().where(where))
+            from app.services import routing_group_bindings
+
+            routing_group_bindings.sync(db, system.tenant_id, actor=actor)
             effect.before = {"model_id": op.llm_model_id}
             effect.invalidations = [("model", op.llm_model_id), ("resource_group", system.id)]
 

@@ -39,6 +39,15 @@ export interface TenantAdminSession {
     deactivation_reason: string | null;
     /** The session this request was made with. */
     is_current: boolean;
+    /** The session's kind: `console` (the console's, or a script's), `cli` (the Brutor CLI's). */
+    kind: string;
+    /** The permissions the session may use; null: every one the person holds. */
+    scope: string[] | null;
+    /** Self-reported at sign-in: the client's label and the machine's name. */
+    client: string | null;
+    host_label: string | null;
+    /** A CLI session: when it ends unless a request comes first. */
+    idle_expires_at: string | null;
 }
 
 /** One page of the sessions of a tenant's administrators, with the `total` matching. */

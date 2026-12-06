@@ -1,0 +1,38 @@
+apiVersion: ai.brutor/config/v1
+kind: EvalSuite
+metadata: {name: smoke}
+spec:
+  agentRef: {name: loan-screener}
+  environment: staging
+  repeat: 1
+  concurrency: 4
+  cases:
+    - id: affordable-low-risk
+      tags: [happy-path]
+      input: {application_id: APP-1001, amount: 8000}
+      fixtures:
+        mcp: {applications: evals/fixtures/applications/app-1001.json}
+      expect:
+        state: completed
+        outcome: application_processed.loan_approved
+        visited: [intake, credit_report, affordability, classify, fraud_screen, decide, record]
+        notVisited: [resolve_exceptions]
+        maxCostUsd: 0.4
+    - id: unaffordable
+      input: {application_id: APP-1002, amount: 90000}
+      fixtures:
+        mcp: {applications: evals/fixtures/applications/app-1002.json}
+      expect:
+        state: completed
+        outcome: application_processed.loan_rejected
+        visited: [record_decline]
+        notVisited: [classify, decide]
+        held: true
+  graders:
+    - id: reasons-cite-policy
+      model: strong
+      rubric: {file: evals/rubrics/reasons.md}
+      on: "actions.decide.output"
+      threshold: 0.8
+      scale: 1-5
+  pass: {cases: 1.0, graders: 0.9, maxCostDeltaPct: 10}

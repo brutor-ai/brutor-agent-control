@@ -119,6 +119,15 @@ SYSTEM_ACTOR_TCLASS = "system:tokenomics"
 
 
 
+#: What a verdict was measured against (`verdict.basis` of the report). The
+#: report standard's enum and the answer model's literal are tied to this
+#: tuple by `tests/test_standard_enums.py`.
+BASIS_SIGNED_ENVELOPE = "signed_envelope"
+BASIS_OBSERVED_HISTORY = "observed_history"
+BASIS_REPORTED_TELEMETRY = "reported_telemetry"
+VERDICT_BASES = (BASIS_SIGNED_ENVELOPE, BASIS_OBSERVED_HISTORY, BASIS_REPORTED_TELEMETRY)
+
+
 def _run_policies_block(db, system, *, since, period_hours):
     section = run_policies_section(db, system, since=since, period_hours=period_hours)
     return {"run_policies": section} if section is not None else {}
@@ -885,10 +894,28 @@ _STATUS_BASIS_NOTES = {
 }
 
 
+#: The statuses a claim of assurance can rest on, strongest first: assured
+#: over a signed envelope, then with exceptions, then measured only against
+#: the system's own history. `violations` and `insufficient_evidence` are not
+#: on it: no requirement is ever met by either. A release gate's `require`
+#: names one of these and is met by it or any status before it.
+ASSURED_STATUS_ORDER = ("assured", "assured_with_exceptions", "conditionally_assured")
+
+
+def status_meets(status: str, required: str) -> bool:
+    """Whether the assurance status `status` (an `_assurance_status` code)
+    meets `required` (one of `ASSURED_STATUS_ORDER`)."""
+    if required not in ASSURED_STATUS_ORDER:
+        raise ValueError(f"not a status a requirement can name: {required!r}")
+    if status not in ASSURED_STATUS_ORDER:
+        return False
+    return ASSURED_STATUS_ORDER.index(status) <= ASSURED_STATUS_ORDER.index(required)
+
+
 def _assurance_status(verdict: Dict[str, Any]) -> Dict[str, str]:
     status = verdict["status"]
     if status in ("assured", "assured_with_exceptions") and (
-        verdict.get("basis") in ("observed_history", "reported_telemetry")
+        verdict.get("basis") in (BASIS_OBSERVED_HISTORY, BASIS_REPORTED_TELEMETRY)
     ):
         code = "conditionally_assured"
     else:
@@ -2279,9 +2306,9 @@ def _verdict(
             "verdict rests on the exporter's account of the system's behaviour."
         )
     basis = (
-        "reported_telemetry"
+        BASIS_REPORTED_TELEMETRY
         if reported_only
-        else ("signed_envelope" if under_signature else "observed_history")
+        else (BASIS_SIGNED_ENVELOPE if under_signature else BASIS_OBSERVED_HISTORY)
     )
 
     return {
@@ -3181,10 +3208,12 @@ def certificate_document(row: AISystemAssuranceReport) -> Dict[str, Any]:
 
 
 __all__ = [
+    "ASSURED_STATUS_ORDER",
     "DEFAULT_PERIOD_HOURS",
     "build_report",
     "capture",
     "certificate_document",
     "compute_health",
+    "status_meets",
     "upsert_health",
 ]

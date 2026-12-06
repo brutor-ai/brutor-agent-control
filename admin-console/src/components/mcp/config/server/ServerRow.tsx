@@ -37,6 +37,8 @@ import { runBackground } from '../../../../lib/asyncSafe';
 import { oauthPairingOf } from '../../../../lib/oauthPairing';
 import type { ServerHealthStatus } from '../../../../lib/serverHealth';
 import ServerHealthBadge from '../../ServerHealthBadge';
+import { ManagedAsCodeBadge } from '../../../common/ManagedAsCode';
+import type { OwnedResource } from '../../../../lib/configOwnership';
 import { MAX_CONCURRENT_REQUESTS_DEFAULT, MAX_CONCURRENT_REQUESTS_LABEL } from '../../../../lib/mcpServerConcurrency';
 
 interface ServerRowProps {
@@ -87,6 +89,8 @@ interface ServerRowProps {
     /** Prices one item of a server under its stored table (the capability viewer's resource reads). */
     onResolveToolPrice?: (serverId: string, query: ToolPriceQuery) => Promise<ToolPricePreview>;
     gatewayBaseUrl?: string;
+    /** The configuration stack that owns the server (managed as code), or undefined. */
+    managedBy?: OwnedResource;
 }
 
 const ServerRow: React.FC<ServerRowProps> = ({
@@ -101,6 +105,7 @@ const ServerRow: React.FC<ServerRowProps> = ({
                                                  onRefreshCapabilities,
                                                  onShowOAuthInfo,
                                                  onResolveToolPrice,
+                                                 managedBy,
                                                  // The Core Gateway's address: the MCP endpoint is a
                                                  // route of the gateway, not of the Control Plane.
                                                  // ServersTab passes it; this default is for a
@@ -241,6 +246,7 @@ const ServerRow: React.FC<ServerRowProps> = ({
                         <div className="ml-1 min-w-0">
                             <div className="flex items-center space-x-2">
                                 <span className="text-sm font-medium text-default truncate">{server.name}</span>
+                                <ManagedAsCodeBadge owner={managedBy} />
                                 <ServerHealthBadge shape="tag" health={server.health_status} />
                                 <button
                                     onClick={() => setShowEndpoint(true)}

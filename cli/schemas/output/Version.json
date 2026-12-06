@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Version",
+  "description": "The versions.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "Version"
+    },
+    "cli": {
+      "$ref": "#/$defs/CliInfo",
+      "description": "This CLI."
+    },
+    "control_plane": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ServerInfo"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The control plane, when the profile names one."
+    },
+    "gateway": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ServerInfo"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The gateway, when the profile names one."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "cli"
+  ],
+  "$defs": {
+    "CliInfo": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "string",
+          "description": "Its version."
+        },
+        "build": {
+          "type": "string",
+          "description": "Which build it is: `community` (every Community command group) or\n`enterprise` (those and the Enterprise groups)."
+        },
+        "platform": {
+          "type": "string",
+          "description": "`<os>-<arch>`."
+        },
+        "client_label": {
+          "type": "string",
+          "description": "What it sends as `User-Agent` and `X-Brutor-Client`."
+        },
+        "control_plane_api": {
+          "$ref": "#/$defs/ApiDocument",
+          "description": "The control plane document it was generated from."
+        },
+        "runtime_api": {
+          "$ref": "#/$defs/ApiDocument",
+          "description": "The gateway document it was generated from."
+        }
+      },
+      "required": [
+        "version",
+        "build",
+        "platform",
+        "client_label",
+        "control_plane_api",
+        "runtime_api"
+      ],
+      "description": "This CLI."
+    },
+    "ApiDocument": {
+      "type": "object",
+      "properties": {
+        "document": {
+          "type": "string",
+          "description": "Its name (`control-plane-community`)."
+        },
+        "sha256": {
+          "type": "string",
+          "description": "The SHA-256 of its canonical text."
+        }
+      },
+      "required": [
+        "document",
+        "sha256"
+      ],
+      "description": "The API document a server serves."
+    },
+    "ServerInfo": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "Its URL."
+        },
+        "edition": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`community` or `enterprise`."
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Its version (known signed in only)."
+        },
+        "api": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApiDocument"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The API document it serves."
+        },
+        "signed_in": {
+          "type": "boolean",
+          "description": "Whether a credential let the CLI ask its version."
+        },
+        "compatible": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Same major.minor as this CLI (`null`: not known)."
+        },
+        "api_matches": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "It serves the document this CLI was generated from (`null`: another\nedition's, or not known)."
+        }
+      },
+      "required": [
+        "url",
+        "signed_in"
+      ],
+      "description": "A server, compared with this CLI."
+    }
+  }
+}

@@ -1,0 +1,710 @@
+{
+  "$defs": {
+    "ConfigBundle": {
+      "additionalProperties": false,
+      "description": "A bundle as the server received it (the digest covers its bytes).",
+      "properties": {
+        "filename": {
+          "description": "`<name>.zip`",
+          "title": "Filename",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "`sha256:<hex>` of the archive's bytes",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "bytes": {
+          "description": "The archive's size",
+          "title": "Bytes",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "filename",
+        "sha256",
+        "bytes"
+      ],
+      "title": "ConfigBundle",
+      "type": "object"
+    },
+    "ConfigFieldChange": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "description": "The field, as a path into the document (`spec.builtin.pii.action`)",
+          "title": "Path",
+          "type": "string"
+        },
+        "before": {
+          "default": null,
+          "description": "The live value (absent for a create); a secret as its fingerprint",
+          "title": "Before"
+        },
+        "after": {
+          "default": null,
+          "description": "The value the documents state (absent for a delete); a secret as its fingerprint",
+          "title": "After"
+        },
+        "secret": {
+          "default": false,
+          "description": "The field is a secret: `before` and `after` are fingerprints, never values",
+          "title": "Secret",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "title": "ConfigFieldChange",
+      "type": "object"
+    },
+    "ConfigFollowup": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "description": "`proxy_cache_invalidation`: the core reloads what changed (published at the commit); `mcp_capability_discovery`: the control plane discovers the MCP server's tools, resources and prompts (run after the commit); `contract_mint`: a draft contract of the AI System is minted from its resolved configuration when that changed (run after the commit, asked for with `mint_contracts`); `skill_scan`: admission's scanners scan the version the apply validated (queued after the commit, run by the Core Gateway); `skill_publication`: a version the documents publish waits on admission (state pending until an apply after it clears)",
+          "enum": [
+            "proxy_cache_invalidation",
+            "mcp_capability_discovery",
+            "contract_mint",
+            "skill_scan",
+            "skill_publication"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "resource": {
+          "$ref": "#/$defs/ConfigResourceRef"
+        },
+        "state": {
+          "description": "planned (in a plan), queued (published at the commit), pending (waits on something outside the apply: admission; apply again when it clears), done, skipped (nothing to do, `detail` says why) or failed (`detail` and `code` say why; the commit stands)",
+          "enum": [
+            "planned",
+            "queued",
+            "pending",
+            "done",
+            "skipped",
+            "failed"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "detail": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Why it was skipped or failed; never a secret",
+          "title": "Detail"
+        },
+        "code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The refusal code of a failed follow-up",
+          "title": "Code"
+        }
+      },
+      "required": [
+        "kind",
+        "resource",
+        "state"
+      ],
+      "title": "ConfigFollowup",
+      "type": "object"
+    },
+    "ConfigPlanSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "create": {
+          "default": 0,
+          "title": "Create",
+          "type": "integer"
+        },
+        "update": {
+          "default": 0,
+          "title": "Update",
+          "type": "integer"
+        },
+        "delete": {
+          "default": 0,
+          "title": "Delete",
+          "type": "integer"
+        },
+        "adopt": {
+          "default": 0,
+          "title": "Adopt",
+          "type": "integer"
+        },
+        "noop": {
+          "default": 0,
+          "title": "Noop",
+          "type": "integer"
+        },
+        "pending": {
+          "default": 0,
+          "title": "Pending",
+          "type": "integer"
+        },
+        "conflict": {
+          "default": 0,
+          "title": "Conflict",
+          "type": "integer"
+        },
+        "retained": {
+          "default": 0,
+          "description": "Resources the stack owns that the documents no longer name, kept (no prune)",
+          "title": "Retained",
+          "type": "integer"
+        }
+      },
+      "title": "ConfigPlanSummary",
+      "type": "object"
+    },
+    "ConfigPlannedResource": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "action": {
+          "description": "pending: the documents differ from the live resource only in what waits on something outside the apply (`deferred`: a skill version admission has not cleared); the apply writes nothing for it",
+          "enum": [
+            "create",
+            "update",
+            "delete",
+            "adopt",
+            "noop",
+            "pending",
+            "conflict"
+          ],
+          "title": "Action",
+          "type": "string"
+        },
+        "resource_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The live resource's id (absent for a create)",
+          "title": "Resource Id"
+        },
+        "owner_stack": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The stack that owns the live resource, if any",
+          "title": "Owner Stack"
+        },
+        "live_digest": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Digest of the live resource's normalized document",
+          "title": "Live Digest"
+        },
+        "desired_digest": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Digest of the document's normalized form",
+          "title": "Desired Digest"
+        },
+        "changed_outside": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The live resource differs from what the stack last applied: someone changed it another way. Null when unknown (not owned, or the fingerprints' key version has been retired).",
+          "title": "Changed Outside"
+        },
+        "generated_by": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The `ai.brutor/generated-by` label of the document",
+          "title": "Generated By"
+        },
+        "changes": {
+          "items": {
+            "$ref": "#/$defs/ConfigFieldChange"
+          },
+          "title": "Changes",
+          "type": "array"
+        },
+        "dependents": {
+          "description": "For a delete: what refers to the resource (bindings that go with it)",
+          "items": {
+            "$ref": "#/$defs/ConfigResourceRef"
+          },
+          "title": "Dependents",
+          "type": "array"
+        },
+        "effects": {
+          "description": "What else the write changes (another resource stops being the default)",
+          "items": {
+            "type": "string"
+          },
+          "title": "Effects",
+          "type": "array"
+        },
+        "conflict": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "For a conflict: `owned_by_other_stack`",
+          "title": "Conflict"
+        },
+        "deferred": {
+          "description": "The fields of `changes` the apply leaves for later, and why (`spec.publish: pending_admission`): a version admission has not cleared is never published, selected or pinned",
+          "items": {
+            "type": "string"
+          },
+          "title": "Deferred",
+          "type": "array"
+        },
+        "skill": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigSkillPlan"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "For a `Skill`: the version, its bundle and admission"
+        },
+        "required_permission": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The permission the write needs",
+          "title": "Required Permission"
+        },
+        "additional_permissions": {
+          "description": "The other permissions the write needs: of a part of the resource another permission guards, of another resource the write changes (a policy a group attaches, a skill version it pins)",
+          "items": {
+            "type": "string"
+          },
+          "title": "Additional Permissions",
+          "type": "array"
+        },
+        "unmanaged": {
+          "description": "Fields of the live resource the kind does not manage, with their live values: not managed by files, never changed by an apply. Part of `live_digest`, so a change to one since the last apply makes `changed_outside` true.",
+          "items": {
+            "$ref": "#/$defs/ConfigUnmanagedField"
+          },
+          "title": "Unmanaged",
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "name",
+        "action"
+      ],
+      "title": "ConfigPlannedResource",
+      "type": "object"
+    },
+    "ConfigResourceKey": {
+      "additionalProperties": false,
+      "description": "A resource by its natural key.",
+      "properties": {
+        "kind": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]{0,253}[^\\s\\x00-\\x1f\\x7f])?$",
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "name"
+      ],
+      "title": "ConfigResourceKey",
+      "type": "object"
+    },
+    "ConfigResourceRef": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "resource_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Resource Id"
+        }
+      },
+      "required": [
+        "kind",
+        "name"
+      ],
+      "title": "ConfigResourceRef",
+      "type": "object"
+    },
+    "ConfigSkillAdmission": {
+      "additionalProperties": false,
+      "description": "Admission's decision on the version the document delivers, as the\nproduct's publish would take it (`POST /agent-skills/{id}/publish`).",
+      "properties": {
+        "state": {
+          "description": "published (the version is already), admitted (the apply publishes it), pending (a requirement waits on a scan that has not run or finished, or on the version's first validation: the apply leaves the publication, and what rests on it, for an apply after admission clears it), refused (a requirement is not met: findings, an untrusted origin, a publisher who is an author; the apply leaves the publication for later too), not_requested (`publish: false`)",
+          "enum": [
+            "published",
+            "admitted",
+            "pending",
+            "refused",
+            "not_requested"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "requirements": {
+          "description": "Each requirement of the admission policy: requirement, satisfied, state, detail",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Requirements",
+          "type": "array"
+        },
+        "policy_version": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Policy Version"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "title": "ConfigSkillAdmission",
+      "type": "object"
+    },
+    "ConfigSkillPlan": {
+      "additionalProperties": false,
+      "description": "What a `Skill` document delivers.",
+      "properties": {
+        "version": {
+          "description": "The version, from the bundle's `brutor.skill.yaml`",
+          "title": "Version",
+          "type": "string"
+        },
+        "new_version": {
+          "description": "The apply imports it (no version of that number exists)",
+          "title": "New Version",
+          "type": "boolean"
+        },
+        "bundle": {
+          "$ref": "#/$defs/ConfigBundle"
+        },
+        "bundle_digest": {
+          "description": "The portable bundle digest of the content the version holds",
+          "title": "Bundle Digest",
+          "type": "string"
+        },
+        "settings_digest": {
+          "description": "The digest of the version's `brutor.skill.yaml` settings",
+          "title": "Settings Digest",
+          "type": "string"
+        },
+        "content_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The version's content hash, as the database computes it when the version leaves draft",
+          "title": "Content Hash"
+        },
+        "admission": {
+          "$ref": "#/$defs/ConfigSkillAdmission"
+        }
+      },
+      "required": [
+        "version",
+        "new_version",
+        "bundle",
+        "bundle_digest",
+        "settings_digest",
+        "admission"
+      ],
+      "title": "ConfigSkillPlan",
+      "type": "object"
+    },
+    "ConfigUnmanagedField": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "description": "The field, as a path into the document (`spec.routingGroup`)",
+          "title": "Path",
+          "type": "string"
+        },
+        "value": {
+          "default": null,
+          "description": "Its live value",
+          "title": "Value"
+        },
+        "reason": {
+          "description": "Why files do not manage it: the writer that does",
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "reason"
+      ],
+      "title": "ConfigUnmanagedField",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "A plan (`ai.brutor/config-plan/v1`, kind `ConfigPlan`). Nothing is written\nto make one. A saved plan is this document, applied as it is.",
+  "properties": {
+    "api_version": {
+      "const": "ai.brutor/config-plan/v1",
+      "default": "ai.brutor/config-plan/v1",
+      "title": "Api Version",
+      "type": "string"
+    },
+    "kind": {
+      "const": "Plan",
+      "default": "Plan",
+      "title": "Kind",
+      "type": "string"
+    },
+    "tenant_id": {
+      "title": "Tenant Id",
+      "type": "string"
+    },
+    "stack": {
+      "title": "Stack",
+      "type": "string"
+    },
+    "prune": {
+      "title": "Prune",
+      "type": "boolean"
+    },
+    "prune_only": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/ConfigResourceKey"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The only owned resources the plan may prune (null: every one the documents no longer name)",
+      "title": "Prune Only"
+    },
+    "adopt": {
+      "title": "Adopt",
+      "type": "boolean"
+    },
+    "mint_contracts": {
+      "default": false,
+      "description": "Whether the apply mints draft contracts after the commit",
+      "title": "Mint Contracts",
+      "type": "boolean"
+    },
+    "generated_at": {
+      "title": "Generated At",
+      "type": "string"
+    },
+    "expires_at": {
+      "title": "Expires At",
+      "type": "string"
+    },
+    "fingerprint_kid": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The key version of the plan's secret fingerprints",
+      "title": "Fingerprint Kid"
+    },
+    "plan_digest": {
+      "description": "Digest of everything the plan decides (not its times or signature)",
+      "title": "Plan Digest",
+      "type": "string"
+    },
+    "signature": {
+      "description": "The server's signature of the digest, tenant and expiry",
+      "title": "Signature",
+      "type": "string"
+    },
+    "resources": {
+      "items": {
+        "$ref": "#/$defs/ConfigPlannedResource"
+      },
+      "title": "Resources",
+      "type": "array"
+    },
+    "retained": {
+      "description": "Owned resources the documents no longer name, kept (no prune)",
+      "items": {
+        "$ref": "#/$defs/ConfigResourceRef"
+      },
+      "title": "Retained",
+      "type": "array"
+    },
+    "forgotten": {
+      "description": "Ownership of resources deleted another way: the apply removes it",
+      "items": {
+        "$ref": "#/$defs/ConfigResourceRef"
+      },
+      "title": "Forgotten",
+      "type": "array"
+    },
+    "summary": {
+      "$ref": "#/$defs/ConfigPlanSummary"
+    },
+    "required_permissions": {
+      "description": "What an apply of this plan needs",
+      "items": {
+        "type": "string"
+      },
+      "title": "Required Permissions",
+      "type": "array"
+    },
+    "missing_permissions": {
+      "description": "What of that the caller lacks: an apply refuses with 403 `permissions_missing`",
+      "items": {
+        "type": "string"
+      },
+      "title": "Missing Permissions",
+      "type": "array"
+    },
+    "warnings": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Warnings",
+      "type": "array"
+    },
+    "followups": {
+      "items": {
+        "$ref": "#/$defs/ConfigFollowup"
+      },
+      "title": "Followups",
+      "type": "array"
+    }
+  },
+  "required": [
+    "tenant_id",
+    "stack",
+    "prune",
+    "adopt",
+    "generated_at",
+    "expires_at",
+    "plan_digest",
+    "signature",
+    "resources",
+    "summary"
+  ],
+  "title": "ConfigPlan",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docs.brutor.ai/schemas/provider/v1/Plan.json"
+}

@@ -18,7 +18,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List
+from typing import Annotated, Any, Dict, List, Literal
+
+from pydantic import AfterValidator, ConfigDict, Field, StrictInt, StrictStr
+from app.core.model_base import BrutorModel
 
 from app.core.refusal import Refusal
 
@@ -155,6 +158,66 @@ def validate(action_type: str, constraints: Any) -> List[Problem]:
         else:
             out.append(Problem(key, f"unknown constraint; a {action_type} grant takes {', '.join(allowed)}"))
     return sorted(out)
+
+
+# ── the same schemas as models (configuration files) ─────────────────────
+#
+# The configuration kinds publish a grant's constraints as these models and
+# validate a file's with them; `tests/test_config_remaining_blocks_closed.py`
+# holds them to `validate` on every shared case.
+
+
+class _Closed(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+def _distinct(values: List[Any]) -> List[Any]:
+    if len(set(values)) != len(values):
+        raise ValueError("must hold each value once")
+    return values
+
+
+class GrantRate(_Closed):
+    """At most `max` actions a `window` (an hour by default)."""
+
+    max: Annotated[StrictInt, Field(ge=1, le=RATE_MAX)] = Field(..., description="Actions allowed a window")
+    window: Literal[RATE_WINDOWS] = Field(None, description="hour (the default), day or month")
+
+
+class GrantTimeWindow(_Closed):
+    """When the grant applies: days of the week and a time of day (UTC)."""
+
+    days: Annotated[List[Annotated[StrictInt, Field(ge=0, le=6)]],
+                    Field(min_length=1, json_schema_extra={"uniqueItems": True}),
+                    AfterValidator(_distinct)] = Field(
+        None, description="Days of the week, 0 (Sunday) to 6 (Saturday), each once")
+    start: Annotated[StrictStr, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")] = Field(
+        None, description="From this time (HH:MM)")
+    end: Annotated[StrictStr, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")] = Field(
+        None, description="Until this time (HH:MM)")
+
+
+class GrantConstraints(_Closed):
+    """The constraints every grant takes."""
+
+    max_delegation_depth: Annotated[StrictInt, Field(ge=0, le=MAX_DELEGATION_DEPTH)] = Field(
+        None, description=f"Delegation hops allowed, 0 to {MAX_DELEGATION_DEPTH}")
+    rate: GrantRate = None
+    time_window: GrantTimeWindow = None
+
+
+class RiskGrantConstraints(GrantConstraints):
+    """The constraints of a grant whose targets have risk classes."""
+
+    deny_tool_risk: Annotated[List[Literal[RISK_CLASSES]], 
+                              Field(min_length=1, json_schema_extra={"uniqueItems": True}),
+                              AfterValidator(_distinct)] = Field(
+        None, description="Risk classes a target must not have: " + ", ".join(RISK_CLASSES))
+
+
+#: Each action type's constraints model (`KEYS`).
+MODELS: Dict[str, type] = {action: RiskGrantConstraints if action in RISK_ACTION_TYPES else GrantConstraints
+                           for action in KEYS}
 
 
 def refusal(problems: List[Problem]) -> Refusal:

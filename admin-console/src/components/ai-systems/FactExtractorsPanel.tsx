@@ -15,6 +15,9 @@ import { Plus, Trash2 } from 'lucide-react';
 
 import ReadFailureNotice from '../common/ReadFailureNotice';
 import { useAuth } from '../../hooks/useAuth';
+import { useConfigOwnership } from '../../hooks/useConfigOwnership';
+import { ManagedAsCodeBadge } from '../common/ManagedAsCode';
+import { useManagedEditGuard } from '../../hooks/useManagedEditGuard';
 import { useReadFailures } from '../../hooks/useRead';
 import { errorMessage, parseJson } from '../../lib/narrow';
 import { getCapabilityDisplay } from '../../lib/types';
@@ -129,6 +132,8 @@ function TestPanel({ aiSystemId, extractor }: { aiSystemId: string; extractor: F
 
 export default function FactExtractorsPanel({ aiSystemId }: { aiSystemId: string }) {
     const { gatewayClient, hasPermission } = useAuth();
+    const ownership = useConfigOwnership('FactExtractor', gatewayClient);
+    const managed = useManagedEditGuard();
     const canManage = hasPermission(RUN_POLICY_MANAGE);
     const canRead = hasPermission(RUN_POLICY_READ) || canManage;
     const [extractors, setExtractors] = useState<FactExtractor[]>([]);
@@ -208,6 +213,7 @@ export default function FactExtractorsPanel({ aiSystemId }: { aiSystemId: string
 
     return (
         <div className="space-y-3" data-testid="fact-extractors-panel">
+            {managed.dialog}
             <div className="flex items-start justify-between gap-3">
                 <div>
                     <h3 className="text-sm font-semibold text-default">Fact extractors</h3>
@@ -227,13 +233,13 @@ export default function FactExtractorsPanel({ aiSystemId }: { aiSystemId: string
             {extractors.map((e) => (
                 <div key={e.id} data-testid={`fe-row-${e.id}`} className="rounded-lg border border-default p-3">
                     <div className="flex items-center justify-between">
-                        <p className="text-sm"><span className="font-mono">{e.action}</span> <span className="text-xs text-muted">{e.phase} · v{e.version}</span></p>
+                        <p className="text-sm"><span className="font-mono">{e.action}</span> <span className="text-xs text-muted">{e.phase} · v{e.version}</span> <ManagedAsCodeBadge owner={ownership.ownerOf(e.id)} /></p>
                         <div className="flex gap-2 text-xs">
                             <button type="button" data-testid={`fe-test-${e.id}`} onClick={() => setTesting(testing === e.id ? null : e.id)} className="underline">Test</button>
                             {canManage && (
                                 <>
-                                    <button type="button" data-testid={`fe-edit-${e.id}`} onClick={() => setDraft({ id: e.id, action: e.action, phase: e.phase, facts: e.facts })} className="underline">Edit</button>
-                                    <button type="button" data-testid={`fe-delete-${e.id}`} onClick={() => void remove(e.id)} className="underline text-red-700">Delete</button>
+                                    <button type="button" data-testid={`fe-edit-${e.id}`} onClick={() => managed.guard(ownership.ownerOf(e.id), 'edit', () => setDraft({ id: e.id, action: e.action, phase: e.phase, facts: e.facts }))} className="underline">Edit</button>
+                                    <button type="button" data-testid={`fe-delete-${e.id}`} onClick={() => managed.guard(ownership.ownerOf(e.id), 'delete', () => void remove(e.id))} className="underline text-red-700">Delete</button>
                                 </>
                             )}
                         </div>

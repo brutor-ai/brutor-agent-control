@@ -578,13 +578,15 @@ class TestSeveritiesBySurface:
             with pytest.raises(ValidationError, match="not an argument policy surface"):
                 policy_schema.ArgumentPolicyListResponse(policies=[], total=0, severities_by_surface={"bogus": ["deny"]})
 
-    def test_the_list_route_answers_every_surface_and_imports_community_ones_only(self, composition):
+    def test_the_list_route_answers_every_surface_and_applies_community_ones_only(self, composition):
         from app.api.v1.endpoints.admin.argument_policies import create_argument_policies_router
+        from app.api.v1.endpoints.admin.config import create_config_router
         from app.core.logging_system import BrutorLogger
         from app.database.models.argument_policy import ArgumentPolicy
         from tests.admin_endpoint_harness import build_admin_harness
 
-        h = build_admin_harness([create_argument_policies_router(BrutorLogger("test-shared-vocabulary"))],
+        h = build_admin_harness([create_argument_policies_router(BrutorLogger("test-shared-vocabulary")),
+                                 create_config_router(BrutorLogger("test-shared-vocabulary"))],
                                 logger_name="shared-vocabulary")
         try:
             listed = h.client.get("/v1/admin/argument-policies", headers=h.headers())
@@ -593,12 +595,11 @@ class TestSeveritiesBySurface:
             if composition == "the feature registered":
                 expected += list(HOST_VALUES[ARGUMENT_POLICY_SURFACES])
             assert list(listed.json()["severities_by_surface"]) == expected
-            document = (
-                "policies:\n  - name: hosted\n    surface: host_tool_input\n    target: t\n"
-                "    argument_key: '*'\n    analyzer: json\n"
-            )
-            imported = h.client.post("/v1/admin/argument-policies/import.yaml", content=document, headers=h.headers())
-            assert imported.status_code < 500, imported.text
+            document = {"apiVersion": "ai.brutor/config/v1", "kind": "ArgumentPolicy", "metadata": {"name": "hosted"},
+                        "spec": {"surface": "host_tool_input", "target": "t", "argumentKey": "*", "analyzer": "json"}}
+            applied = h.client.post("/v1/admin/config/apply", json={"documents": [document], "stack": "hosted"},
+                                    headers=h.headers())
+            assert applied.status_code == 422, applied.text
             with h.Factory() as s:
                 assert s.query(ArgumentPolicy).count() == 0
         finally:

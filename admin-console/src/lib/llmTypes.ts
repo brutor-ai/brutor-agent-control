@@ -123,6 +123,8 @@ export interface LLModelConfig {
     gcp_project_id?: ControlPlaneSchemas['LLModelResponse']['gcp_project_id'];
     /** The Google Cloud location stored in the credential of a Vertex AI model; null when none is. No secret. */
     gcp_location?: ControlPlaneSchemas['LLModelResponse']['gcp_location'];
+    /** The Cloud Storage bucket a Google Speech-to-Text model stages long audio in (its provider_config); null when none is. */
+    gcs_staging_bucket?: ControlPlaneSchemas['LLModelResponse']['gcs_staging_bucket'];
     /**
      * Per secret key of the credential (`aws_access_key_id`,
      * `aws_secret_access_key`, `aws_session_token`,
@@ -168,15 +170,16 @@ export interface LLModelConfig {
     logit_bias?: Record<string, number>;  // Token probability modification
 
     // Response Format & Output
-    response_format?: Record<string, any>;  // Force JSON mode: {type: "json_object"}
+    /** The default response format, closed (text, json_object, json_schema); sent in the provider's names. */
+    response_format?: ControlPlaneSchemas['LLModelResponse']['response_format'];
     logprobs?: boolean;  // Return log probabilities
     top_logprobs?: number;  // Number of top tokens with probabilities (0-5)
 
     // Streaming
-    stream_options?: Record<string, any>;  // {include_usage: true}
+    stream_options?: ControlPlaneSchemas['LLModelResponse']['stream_options'];
 
     // Tools/Functions
-    tools?: any[];  // Predefined tools/functions
+    tools?: ControlPlaneSchemas['LLModelResponse']['tools'];
     tool_choice?: string;  // 'none', 'auto', 'required', or specific function
     parallel_tool_calls?: boolean;  // Enable parallel function calling
 
@@ -351,11 +354,11 @@ export interface LLModelCreateRequest {
     presence_penalty?: number;
     frequency_penalty?: number;
     logit_bias?: Record<string, number>;
-    response_format?: Record<string, any>;
+    response_format?: ControlPlaneSchemas['LLModelCreate']['response_format'];
     logprobs?: boolean;
     top_logprobs?: number;
-    stream_options?: Record<string, any>;
-    tools?: any[];
+    stream_options?: ControlPlaneSchemas['LLModelCreate']['stream_options'];
+    tools?: ControlPlaneSchemas['LLModelCreate']['tools'];
     tool_choice?: string;
     parallel_tool_calls?: boolean;
     user_identifier?: string;
@@ -1651,6 +1654,9 @@ export interface LLMDAcceleratorListResponse {
 // Cache.
 
 export interface RouterCacheConfig {
+    /** The tenant whose settings these are: the resource id of its
+     *  `RoutingGroupCache` configuration document. */
+    tenant_id: string;
     /** When false, the proxy skips this cache entirely for the
      *  tenant — every routing-group dispatch hits upstream. */
     enabled: boolean;

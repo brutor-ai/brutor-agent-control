@@ -32,6 +32,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Generic, Iterable, List, Optional, Sequence, Tuple, TypeVar
 
+from app.composition.capabilities import FeatureLicence
+from app.composition.config_kinds import CONFIG_KINDS, ConfigKindRegistry, ConfigKindSpec
+from app.composition.config_stacks import CONFIG_STACK_MANAGERS, ConfigStackManagerRegistry, ConfigStackManagerSpec
 from app.composition.hooks import HOOKS, HookRegistry, HookSpec
 from app.composition.inbox import INBOX_CATEGORY_REGISTRY, InboxCategoryRegistry, InboxCategorySpec
 from app.composition.identity import (
@@ -81,6 +84,19 @@ class Extension:
     # (`app/env_registry.py`). They join the registry the process reads its
     # environment through.
     env_vars: Sequence[EnvVar] = ()
+    # The configuration kinds the extension's features own
+    # (`composition/config_kinds.py`): the Declarative Configuration API
+    # plans and applies them beside the Community kinds.
+    config_kinds: Sequence[ConfigKindSpec] = ()
+    # The features that keep configuration stacks themselves
+    # (`composition/config_stacks.py`): the configuration API refuses to
+    # write a stack one of them keeps, except on its behalf.
+    config_stack_managers: Sequence[ConfigStackManagerSpec] = ()
+    # Whether the licence in force grants an Enterprise feature, by its id
+    # (`composition/capabilities.py`): what `GET /version` reports as
+    # `licensed`. At most one extension of a composition answers it; with
+    # none, the composition has no licence and reports none.
+    feature_licence: Optional[FeatureLicence] = None
 
 
 T = TypeVar("T")
@@ -142,6 +158,9 @@ class Composition:
     startup: Tuple[LifecycleStep, ...]
     shutdown: Tuple[LifecycleStep, ...]
     extensions: Tuple[str, ...] = field(default=())
+    # The licence's answer for a feature (`Extension.feature_licence`), or
+    # None: no extension of the composition has a licence.
+    feature_licence: Optional[FeatureLicence] = None
 
 
 def _check_names(kind: str, items: Sequence, taken: Iterable[str]) -> None:
@@ -217,7 +236,8 @@ def compose(extensions: Optional[Sequence[Extension]] = None) -> Composition:
     order given; shutdown steps come before the built-in ones, in reverse,
     so an extension stops before what it depends on. Permissions join
     `PERMISSIONS`, principals join `PRINCIPALS`, behaviour hooks join `HOOKS`,
-    identity protocols join `IDENTITY_PROTOCOLS`, environment variables
+    identity protocols join `IDENTITY_PROTOCOLS`, configuration kinds join
+    `CONFIG_KINDS`, configuration stack managers join `CONFIG_STACK_MANAGERS`, environment variables
     join the registry the process reads its environment through.
 
     Everything is checked first; the first problem raises and nothing is
@@ -237,6 +257,12 @@ def compose(extensions: Optional[Sequence[Extension]] = None) -> Composition:
                 f"interface; this control plane has version {EXTENSION_INTERFACE_VERSION}. Use the extension "
                 "package that was built for this Community package."
             )
+
+    licensors = [ext.name for ext in extensions if ext.feature_licence is not None]
+    if len(licensors) > 1:
+        raise ValueError(
+            f"extensions: more than one answers for the licence ({', '.join(licensors)}); a composition has one licence"
+        )
 
     routers = list(ROUTERS)
     startup = list(STARTUP)
@@ -270,6 +296,10 @@ def compose(extensions: Optional[Sequence[Extension]] = None) -> Composition:
     HookRegistry(HOOKS.specs()).register(hooks)
     IdentityProtocolRegistry(IDENTITY_PROTOCOLS.specs()).register(identity_protocols)
     InboxCategoryRegistry(INBOX_CATEGORY_REGISTRY.specs()).register(inbox_categories)
+    config_kinds = [spec for ext in extensions for spec in ext.config_kinds]
+    ConfigKindRegistry(CONFIG_KINDS.specs()).register(config_kinds)
+    stack_managers = [spec for ext in extensions for spec in ext.config_stack_managers]
+    ConfigStackManagerRegistry(CONFIG_STACK_MANAGERS.specs()).register(stack_managers)
 
     # The last check: a variable under a name another definition holds.
     ENV_REGISTRY.register([var for ext in extensions for var in ext.env_vars])
@@ -281,10 +311,13 @@ def compose(extensions: Optional[Sequence[Extension]] = None) -> Composition:
     HOOKS.register(hooks)
     IDENTITY_PROTOCOLS.register(identity_protocols)
     INBOX_CATEGORY_REGISTRY.register(inbox_categories)
+    CONFIG_KINDS.register(config_kinds)
+    CONFIG_STACK_MANAGERS.register(stack_managers)
 
     return Composition(
         routers=tuple(routers),
         startup=tuple(startup),
         shutdown=tuple(shutdown) + tuple(SHUTDOWN),
         extensions=tuple(names),
+        feature_licence=next((ext.feature_licence for ext in extensions if ext.feature_licence is not None), None),
     )

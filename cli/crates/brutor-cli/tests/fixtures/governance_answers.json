@@ -1,0 +1,2809 @@
+{
+  "recorded_by": "control-plane/tests/test_cli_governance_answers.py",
+  "exchanges": [
+    {
+      "name": "systems_list",
+      "method": "GET",
+      "path": "/v1/admin/ai-systems",
+      "query": {
+        "include_health": "true",
+        "include_inactive": "false",
+        "undocumented_only": "false",
+        "limit": "500",
+        "offset": "0"
+      },
+      "request": null,
+      "status": 200,
+      "response": {
+        "systems": [
+          {
+            "id": "sys-gov",
+            "name": "Support assistant",
+            "display_name": null,
+            "description": "governed",
+            "system_kind": "agent",
+            "owner": "ops@example",
+            "intended_use": "Answer support questions",
+            "intended_client_labels": null,
+            "intended_client_systems": null,
+            "lifecycle_stage": "approved",
+            "eu_ai_act_risk_tier": "limited",
+            "eu_ai_act_role": null,
+            "compliance_frameworks": {},
+            "parent_group_id": null,
+            "hierarchy_level": 0,
+            "hierarchy_path": null,
+            "is_active": true,
+            "composition": {
+              "members": {
+                "agents": 0,
+                "models": 0,
+                "mcp_servers": 0,
+                "skills": 0
+              },
+              "depends_on": 0,
+              "worst_dependency_health": null,
+              "used_by_declared": 0,
+              "used_by_observed": 0,
+              "idle": false,
+              "child_groups": 0
+            },
+            "role": "root",
+            "has_external_dependencies": false,
+            "risk_tier_effective": "limited",
+            "effective_tier_sources": [],
+            "separability_declared": false,
+            "separability_sealed": false,
+            "enforce_accepted_callers": false,
+            "composition_finding_count": 0,
+            "liveness": {
+              "state": "unstarted",
+              "reason": "Has never run."
+            },
+            "governance_gaps": [],
+            "health_state": null,
+            "health_score": null,
+            "open_drift_events": null,
+            "health_computed_at": null,
+            "verdict_status": null,
+            "retirable": null,
+            "retirable_at": null,
+            "card": null,
+            "created_at": "2026-11-26T10:00:00Z",
+            "updated_at": "2026-11-26T10:00:00Z"
+          },
+          {
+            "id": "sys-gov-bare",
+            "name": "Support assistant undocumented",
+            "display_name": null,
+            "description": "governed",
+            "system_kind": "agent",
+            "owner": null,
+            "intended_use": null,
+            "intended_client_labels": null,
+            "intended_client_systems": null,
+            "lifecycle_stage": "proposed",
+            "eu_ai_act_risk_tier": "limited",
+            "eu_ai_act_role": null,
+            "compliance_frameworks": {},
+            "parent_group_id": null,
+            "hierarchy_level": 0,
+            "hierarchy_path": null,
+            "is_active": true,
+            "composition": {
+              "members": {
+                "agents": 0,
+                "models": 0,
+                "mcp_servers": 0,
+                "skills": 0
+              },
+              "depends_on": 0,
+              "worst_dependency_health": null,
+              "used_by_declared": 0,
+              "used_by_observed": 0,
+              "idle": false,
+              "child_groups": 0
+            },
+            "role": "root",
+            "has_external_dependencies": false,
+            "risk_tier_effective": "limited",
+            "effective_tier_sources": [],
+            "separability_declared": false,
+            "separability_sealed": false,
+            "enforce_accepted_callers": false,
+            "composition_finding_count": 0,
+            "liveness": {
+              "state": "unstarted",
+              "reason": "Has never run."
+            },
+            "governance_gaps": [
+              "owner",
+              "intended_use"
+            ],
+            "health_state": null,
+            "health_score": null,
+            "open_drift_events": null,
+            "health_computed_at": null,
+            "verdict_status": null,
+            "retirable": null,
+            "retirable_at": null,
+            "card": null,
+            "created_at": "2026-11-26T10:00:00Z",
+            "updated_at": "2026-11-26T10:00:00Z"
+          }
+        ],
+        "stats": {
+          "total": 2,
+          "by_kind": {
+            "agent": 2
+          },
+          "by_lifecycle_stage": {
+            "approved": 1,
+            "proposed": 1
+          },
+          "by_risk_tier": {
+            "limited": 2
+          },
+          "without_owner": 1,
+          "without_intended_use": 1,
+          "fully_documented": 1
+        },
+        "total": 2,
+        "limit": 500,
+        "offset": 0
+      }
+    },
+    {
+      "name": "system_show",
+      "method": "GET",
+      "path": "/v1/admin/resource-groups/sys-gov",
+      "query": {},
+      "request": null,
+      "status": 200,
+      "response": {
+        "id": "sys-gov",
+        "name": "Support assistant",
+        "display_name": null,
+        "description": "governed",
+        "group_type": "ai_system",
+        "system_kind": "agent",
+        "run_idle_timeout_seconds": null,
+        "a2a_pending_timeout_seconds": null,
+        "approval_window_seconds": null,
+        "approval_reminder_percent": null,
+        "approval_escalation_percent": null,
+        "parent_group_id": null,
+        "hierarchy_level": 0,
+        "hierarchy_path": null,
+        "inherit_resources": true,
+        "icon": null,
+        "color": null,
+        "owner": "ops@example",
+        "intended_use": "Answer support questions",
+        "intended_client_labels": null,
+        "intended_client_systems": null,
+        "enforce_accepted_callers": false,
+        "delegate_basis_health": false,
+        "enforce_declared_skills": false,
+        "lifecycle_stage": "approved",
+        "autonomy_level": null,
+        "replay_suite_id": null,
+        "rollup_exclusion": null,
+        "declared_outcomes": null,
+        "is_active": true,
+        "is_system": false,
+        "version": "1.0",
+        "created_by": null,
+        "created_at": "2026-11-26T10:00:00Z",
+        "updated_at": "2026-11-26T10:00:00Z",
+        "updated_by": null,
+        "stats": null,
+        "server_configs": null,
+        "llm_models": null,
+        "parent_group_name": null,
+        "parent_group_type": null,
+        "children_count": null,
+        "children": null,
+        "ancestors": null,
+        "llm_global_limits": null,
+        "mcp_global_limits": null,
+        "skill_global_limits": null,
+        "a2a_global_limits": null,
+        "media_global_limits": null,
+        "llm_global_governance": null,
+        "mcp_global_governance": null,
+        "skill_global_governance": null,
+        "skill_discovery_enabled": true,
+        "skill_execution_mode": "unrestricted",
+        "a2a_global_governance": null,
+        "media_global_governance": null,
+        "eu_ai_act_risk_tier": "limited",
+        "eu_ai_act_role": null,
+        "phi_resource": false,
+        "sensitive_data": false,
+        "source": "manual",
+        "source_external_id": null,
+        "identity_floor_change": null
+      }
+    },
+    {
+      "name": "system_show_default_group",
+      "method": "GET",
+      "path": "/v1/admin/resource-groups/group-default-t1",
+      "query": {},
+      "request": null,
+      "status": 200,
+      "response": {
+        "id": "group-default-t1",
+        "name": "Default",
+        "display_name": null,
+        "description": "Default group",
+        "group_type": "custom",
+        "system_kind": null,
+        "run_idle_timeout_seconds": null,
+        "a2a_pending_timeout_seconds": null,
+        "approval_window_seconds": null,
+        "approval_reminder_percent": null,
+        "approval_escalation_percent": null,
+        "parent_group_id": null,
+        "hierarchy_level": 0,
+        "hierarchy_path": null,
+        "inherit_resources": true,
+        "icon": null,
+        "color": null,
+        "owner": null,
+        "intended_use": null,
+        "intended_client_labels": null,
+        "intended_client_systems": null,
+        "enforce_accepted_callers": false,
+        "delegate_basis_health": false,
+        "enforce_declared_skills": false,
+        "lifecycle_stage": null,
+        "autonomy_level": null,
+        "replay_suite_id": null,
+        "rollup_exclusion": null,
+        "declared_outcomes": null,
+        "is_active": true,
+        "is_system": true,
+        "version": "1.0",
+        "created_by": null,
+        "created_at": "2026-11-26T10:00:00Z",
+        "updated_at": "2026-11-26T10:00:00Z",
+        "updated_by": null,
+        "stats": null,
+        "server_configs": null,
+        "llm_models": null,
+        "parent_group_name": null,
+        "parent_group_type": null,
+        "children_count": null,
+        "children": null,
+        "ancestors": null,
+        "llm_global_limits": null,
+        "mcp_global_limits": null,
+        "skill_global_limits": null,
+        "a2a_global_limits": null,
+        "media_global_limits": null,
+        "llm_global_governance": null,
+        "mcp_global_governance": null,
+        "skill_global_governance": null,
+        "skill_discovery_enabled": true,
+        "skill_execution_mode": "unrestricted",
+        "a2a_global_governance": null,
+        "media_global_governance": null,
+        "eu_ai_act_risk_tier": null,
+        "eu_ai_act_role": null,
+        "phi_resource": false,
+        "sensitive_data": false,
+        "source": "manual",
+        "source_external_id": null,
+        "identity_floor_change": null
+      }
+    },
+    {
+      "name": "system_health",
+      "method": "GET",
+      "path": "/v1/admin/ai-systems/sys-gov/health",
+      "query": {
+        "refresh": "false"
+      },
+      "request": null,
+      "status": 200,
+      "response": {
+        "ai_system_id": "sys-gov",
+        "health_state": "unknown",
+        "computed_at": "2026-11-26T10:00:00Z",
+        "health_score": null,
+        "liveness_score": null,
+        "behaviour_score": null,
+        "reliability_score": null,
+        "cost_score": null,
+        "conformance_score": null,
+        "oversight_score": null,
+        "review_score": null,
+        "delegate_basis_score": null,
+        "delegate_basis": {
+          "enabled": false,
+          "measured_segments": null,
+          "deviations": null,
+          "deviation_share": null,
+          "score": null,
+          "min_segments": 20,
+          "warn_share": 0.01,
+          "fail_share": 0.05
+        },
+        "system_kind": "agent",
+        "signal_levels": {
+          "liveness": {
+            "score": null,
+            "level": "enforced"
+          },
+          "behaviour": {
+            "score": null,
+            "level": "enforced"
+          },
+          "reliability": {
+            "score": null,
+            "level": "enforced"
+          },
+          "cost": {
+            "score": null,
+            "level": "enforced"
+          },
+          "conformance": {
+            "score": null,
+            "level": "enforced"
+          },
+          "oversight": {
+            "score": null,
+            "level": "enforced"
+          },
+          "review": {
+            "score": null,
+            "level": "enforced"
+          },
+          "delegate_basis": {
+            "score": null,
+            "level": "not_applicable"
+          }
+        },
+        "profile_relaxations": [],
+        "chain_integrity_pct": null,
+        "baseline_state": "learning",
+        "runs_24h": 0,
+        "open_drift_events": 4,
+        "reasons": [
+          "No signals have enough data yet."
+        ],
+        "is_trustworthy": false,
+        "signal_basis": "runs",
+        "dependency_health": [],
+        "dependency_cap": null,
+        "recent_runs": {
+          "verdict": null,
+          "considered": 0,
+          "failed": 0,
+          "rule_runs": 3,
+          "latest": [],
+          "window_success_rate": null,
+          "window_hours": 720
+        },
+        "windows": {
+          "health_period_hours": 720,
+          "recent_runs": 3,
+          "freshness_seconds": 300
+        }
+      }
+    },
+    {
+      "name": "lifecycle_options",
+      "method": "GET",
+      "path": "/v1/admin/ai-systems/sys-gov-bare/lifecycle",
+      "query": {},
+      "request": null,
+      "status": 200,
+      "response": {
+        "ai_system_id": "sys-gov-bare",
+        "current_stage": "proposed",
+        "eu_ai_act_risk_tier": "limited",
+        "compliance_frameworks": {},
+        "autonomy_level": "autonomous",
+        "transitions": [
+          {
+            "to_stage": "approved",
+            "allowed": false,
+            "requirements": [
+              {
+                "key": "contract_minted",
+                "label": "A contract has been minted for the current configuration",
+                "satisfied": false,
+                "detail": "No contract has been minted for this system",
+                "offending_credentials": null,
+                "offending_total": null,
+                "offending_policies": null,
+                "evidence": null,
+                "unmet_reasons": null,
+                "presentability": null,
+                "offending_actions": null
+              },
+              {
+                "key": "owner_set",
+                "label": "An accountable owner is named",
+                "satisfied": false,
+                "detail": "No owner set on this AI System",
+                "offending_credentials": null,
+                "offending_total": null,
+                "offending_policies": null,
+                "evidence": null,
+                "unmet_reasons": null,
+                "presentability": null,
+                "offending_actions": null
+              },
+              {
+                "key": "intended_use_set",
+                "label": "Intended use is described",
+                "satisfied": false,
+                "detail": "Intended use is empty",
+                "offending_credentials": null,
+                "offending_total": null,
+                "offending_policies": null,
+                "evidence": null,
+                "unmet_reasons": null,
+                "presentability": null,
+                "offending_actions": null
+              }
+            ],
+            "unmet": [
+              {
+                "key": "contract_minted",
+                "label": "A contract has been minted for the current configuration",
+                "satisfied": false,
+                "detail": "No contract has been minted for this system",
+                "offending_credentials": null,
+                "offending_total": null,
+                "offending_policies": null,
+                "evidence": null,
+                "unmet_reasons": null,
+                "presentability": null,
+                "offending_actions": null
+              },
+              {
+                "key": "owner_set",
+                "label": "An accountable owner is named",
+                "satisfied": false,
+                "detail": "No owner set on this AI System",
+                "offending_credentials": null,
+                "offending_total": null,
+                "offending_policies": null,
+                "evidence": null,
+                "unmet_reasons": null,
+                "presentability": null,
+                "offending_actions": null
+              },
+              {
+                "key": "intended_use_set",
+                "label": "Intended use is described",
+                "satisfied": false,
+                "detail": "Intended use is empty",
+                "offending_credentials": null,
+                "offending_total": null,
+                "offending_policies": null,
+                "evidence": null,
+                "unmet_reasons": null,
+                "presentability": null,
+                "offending_actions": null
+              }
+            ]
+          }
+        ],
+        "succession": {
+          "successor_system_id": null,
+          "successor_name": null,
+          "no_successor_declared": null
+        },
+        "candidate_successors": [
+          {
+            "id": "sys-gov",
+            "name": "Support assistant",
+            "lifecycle_stage": "approved"
+          }
+        ],
+        "retirement": null,
+        "history": [],
+        "events": []
+      }
+    },
+    {
+      "name": "lifecycle_check_refused",
+      "method": "POST",
+      "path": "/v1/admin/ai-systems/sys-gov-bare/lifecycle",
+      "query": {
+        "dry_run": "true"
+      },
+      "request": {
+        "to_stage": "approved",
+        "no_successor": false
+      },
+      "status": 200,
+      "response": {
+        "ai_system_id": "sys-gov-bare",
+        "from_stage": "proposed",
+        "to_stage": "approved",
+        "approved_by": "admin_t1",
+        "recorded_by": "admin_t1",
+        "decision": {
+          "from_stage": "proposed",
+          "to_stage": "approved",
+          "allowed": false,
+          "requirements": [
+            {
+              "key": "contract_minted",
+              "label": "A contract has been minted for the current configuration",
+              "satisfied": false,
+              "detail": "No contract has been minted for this system",
+              "offending_credentials": null,
+              "offending_total": null,
+              "offending_policies": null,
+              "evidence": null,
+              "unmet_reasons": null,
+              "presentability": null,
+              "offending_actions": null
+            },
+            {
+              "key": "owner_set",
+              "label": "An accountable owner is named",
+              "satisfied": false,
+              "detail": "No owner set on this AI System",
+              "offending_credentials": null,
+              "offending_total": null,
+              "offending_policies": null,
+              "evidence": null,
+              "unmet_reasons": null,
+              "presentability": null,
+              "offending_actions": null
+            },
+            {
+              "key": "intended_use_set",
+              "label": "Intended use is described",
+              "satisfied": false,
+              "detail": "Intended use is empty",
+              "offending_credentials": null,
+              "offending_total": null,
+              "offending_policies": null,
+              "evidence": null,
+              "unmet_reasons": null,
+              "presentability": null,
+              "offending_actions": null
+            }
+          ],
+          "unmet": [
+            {
+              "key": "contract_minted",
+              "label": "A contract has been minted for the current configuration",
+              "satisfied": false,
+              "detail": "No contract has been minted for this system",
+              "offending_credentials": null,
+              "offending_total": null,
+              "offending_policies": null,
+              "evidence": null,
+              "unmet_reasons": null,
+              "presentability": null,
+              "offending_actions": null
+            },
+            {
+              "key": "owner_set",
+              "label": "An accountable owner is named",
+              "satisfied": false,
+              "detail": "No owner set on this AI System",
+              "offending_credentials": null,
+              "offending_total": null,
+              "offending_policies": null,
+              "evidence": null,
+              "unmet_reasons": null,
+              "presentability": null,
+              "offending_actions": null
+            },
+            {
+              "key": "intended_use_set",
+              "label": "Intended use is described",
+              "satisfied": false,
+              "detail": "Intended use is empty",
+              "offending_credentials": null,
+              "offending_total": null,
+              "offending_policies": null,
+              "evidence": null,
+              "unmet_reasons": null,
+              "presentability": null,
+              "offending_actions": null
+            }
+          ]
+        },
+        "dry_run": true
+      }
+    },
+    {
+      "name": "lifecycle_move_refused",
+      "method": "POST",
+      "path": "/v1/admin/ai-systems/sys-gov-bare/lifecycle",
+      "query": {
+        "dry_run": "false"
+      },
+      "request": {
+        "to_stage": "approved",
+        "no_successor": false
+      },
+      "status": 409,
+      "response": {
+        "detail": {
+          "code": "lifecycle_gate_refused",
+          "message": "Cannot move from proposed to approved: A contract has been minted for the current configuration; An accountable owner is named; Intended use is described",
+          "decision": {
+            "from_stage": "proposed",
+            "to_stage": "approved",
+            "allowed": false,
+            "requirements": [
+              {
+                "key": "contract_minted",
+                "label": "A contract has been minted for the current configuration",
+                "satisfied": false,
+                "detail": "No contract has been minted for this system",
+                "offending_credentials": null,
+                "offending_total": null,
+                "evidence": null,
+                "unmet_reasons": null,
+                "presentability": null,
+                "offending_actions": null,
+                "offending_policies": null
+              },
+              {
+                "key": "owner_set",
+                "label": "An accountable owner is named",
+                "satisfied": false,
+                "detail": "No owner set on this AI System",
+                "offending_credentials": null,
+                "offending_total": null,
+                "evidence": null,
+                "unmet_reasons": null,
+                "presentability": null,
+                "offending_actions": null,
+                "offending_policies": null
+              },
+              {
+                "key": "intended_use_set",
+                "label": "Intended use is described",
+                "satisfied": false,
+                "detail": "Intended use is empty",
+                "offending_credentials": null,
+                "offending_total": null,
+                "evidence": null,
+                "unmet_reasons": null,
+                "presentability": null,
+                "offending_actions": null,
+                "offending_policies": null
+              }
+            ],
+            "unmet": [
+              {
+                "key": "contract_minted",
+                "label": "A contract has been minted for the current configuration",
+                "satisfied": false,
+                "detail": "No contract has been minted for this system",
+                "offending_credentials": null,
+                "offending_total": null,
+                "evidence": null,
+                "unmet_reasons": null,
+                "presentability": null,
+                "offending_actions": null,
+                "offending_policies": null
+              },
+              {
+                "key": "owner_set",
+                "label": "An accountable owner is named",
+                "satisfied": false,
+                "detail": "No owner set on this AI System",
+                "offending_credentials": null,
+                "offending_total": null,
+                "evidence": null,
+                "unmet_reasons": null,
+                "presentability": null,
+                "offending_actions": null,
+                "offending_policies": null
+              },
+              {
+                "key": "intended_use_set",
+                "label": "Intended use is described",
+                "satisfied": false,
+                "detail": "Intended use is empty",
+                "offending_credentials": null,
+                "offending_total": null,
+                "evidence": null,
+                "unmet_reasons": null,
+                "presentability": null,
+                "offending_actions": null,
+                "offending_policies": null
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "lifecycle_check_allowed",
+      "method": "POST",
+      "path": "/v1/admin/ai-systems/sys-gov/lifecycle",
+      "query": {
+        "dry_run": "true"
+      },
+      "request": {
+        "to_stage": "proposed",
+        "approved_by": "Risk Owner",
+        "no_successor": false
+      },
+      "status": 200,
+      "response": {
+        "ai_system_id": "sys-gov",
+        "from_stage": "approved",
+        "to_stage": "proposed",
+        "approved_by": "Risk Owner",
+        "recorded_by": "admin_t1",
+        "decision": {
+          "from_stage": "approved",
+          "to_stage": "proposed",
+          "allowed": true,
+          "requirements": [],
+          "unmet": []
+        },
+        "dry_run": true
+      }
+    },
+    {
+      "name": "lifecycle_moved",
+      "method": "POST",
+      "path": "/v1/admin/ai-systems/sys-gov/lifecycle",
+      "query": {
+        "dry_run": "false"
+      },
+      "request": {
+        "to_stage": "proposed",
+        "approved_by": "Risk Owner",
+        "no_successor": false
+      },
+      "status": 200,
+      "response": {
+        "ai_system_id": "sys-gov",
+        "from_stage": "approved",
+        "to_stage": "proposed",
+        "approved_by": "Risk Owner",
+        "recorded_by": "admin_t1",
+        "decision": {
+          "from_stage": "approved",
+          "to_stage": "proposed",
+          "allowed": true,
+          "requirements": [],
+          "unmet": []
+        },
+        "dry_run": false
+      }
+    },
+    {
+      "name": "gate_exception_grant",
+      "method": "POST",
+      "path": "/v1/admin/ai-systems/sys-gov/gate-exceptions",
+      "query": {},
+      "request": {
+        "requirement": "workload_identity_enforced",
+        "granted_level": "bound_key",
+        "justification": "Workload identity rollout finishes in Q1",
+        "expires_at": "2026-11-26T10:00:00Z"
+      },
+      "status": 201,
+      "response": {
+        "id": "gex-uuid-1",
+        "ai_system_id": "sys-gov",
+        "requirement": "workload_identity_enforced",
+        "granted_level": "bound_key",
+        "justification": "Workload identity rollout finishes in Q1",
+        "granted_by": "admin_t1",
+        "granted_at": "2026-11-26T10:00:00Z",
+        "expires_at": "2026-11-26T10:00:00Z",
+        "active": true,
+        "revoked_at": null,
+        "revoked_by": null
+      }
+    },
+    {
+      "name": "gate_exceptions_list",
+      "method": "GET",
+      "path": "/v1/admin/ai-systems/sys-gov/gate-exceptions",
+      "query": {
+        "limit": "500",
+        "offset": "0"
+      },
+      "request": null,
+      "status": 200,
+      "response": {
+        "total": 1,
+        "limit": 500,
+        "offset": 0,
+        "items": [
+          {
+            "id": "gex-uuid-1",
+            "ai_system_id": "sys-gov",
+            "requirement": "workload_identity_enforced",
+            "granted_level": "bound_key",
+            "justification": "Workload identity rollout finishes in Q1",
+            "granted_by": "admin_t1",
+            "granted_at": "2026-11-26T10:00:00Z",
+            "expires_at": "2026-11-26T10:00:00Z",
+            "active": true,
+            "revoked_at": null,
+            "revoked_by": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "gate_exception_revoke",
+      "method": "DELETE",
+      "path": "/v1/admin/ai-systems/sys-gov/gate-exceptions/gex-uuid-1",
+      "query": {},
+      "request": null,
+      "status": 204,
+      "response": null
+    },
+    {
+      "name": "contract_mint",
+      "method": "POST",
+      "path": "/v1/admin/ai-systems/sys-gov/contracts",
+      "query": {
+        "force": "false"
+      },
+      "request": null,
+      "status": 200,
+      "response": {
+        "contract": {
+          "id": "ctr-uuid-2",
+          "ai_system_id": "sys-gov",
+          "version": 1,
+          "contract_hash": "sha256:9f2c4e1ab7d03c55e8a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4c0ffee",
+          "short_hash": "9f2c4e1ab7d0",
+          "status": "draft",
+          "diff_from_version": null,
+          "diff_summary": null,
+          "lifecycle_stage_at_promotion": null,
+          "dry_run_summary": null,
+          "created_by": "admin_t1",
+          "created_by_principal": "tenant",
+          "created_at": "2026-11-26T10:00:00Z",
+          "approved_by": null,
+          "approved_by_principal": null,
+          "approved_at": null,
+          "self_approved": false,
+          "promoted_at": null,
+          "rejection_reason": null,
+          "is_active": false,
+          "is_approved": false,
+          "resolved_closure": {
+            "limits": {
+              "llm": {},
+              "mcp": {},
+              "media": {},
+              "skill": {}
+            },
+            "ai_system": {
+              "id": "sys-gov",
+              "name": "Support assistant",
+              "owner": "ops@example",
+              "system_kind": "agent",
+              "intended_use": "Answer support questions",
+              "phi_resource": false,
+              "baseline_opt_out": false,
+              "eu_ai_act_risk_tier": "limited",
+              "intended_client_labels": null,
+              "intended_client_systems": null,
+              "run_idle_timeout_seconds": null
+            },
+            "governance": {
+              "llm": {},
+              "mcp": {},
+              "media": {},
+              "skill": {}
+            },
+            "composition": {
+              "skills": [],
+              "guardrails": [],
+              "llm_models": [],
+              "mcp_servers": [],
+              "cache_configs": [],
+              "agent_identities": [],
+              "argument_policies": []
+            },
+            "autonomy_level": "autonomous",
+            "schema_version": 5,
+            "identity_policy": null,
+            "inheritance_chain": [
+              "sys-gov"
+            ],
+            "response_policies": [],
+            "inherits_from_parent": true
+          }
+        },
+        "created": true
+      }
+    },
+    {
+      "name": "contracts_list",
+      "method": "GET",
+      "path": "/v1/admin/ai-systems/sys-gov/contracts",
+      "query": {
+        "limit": "500",
+        "offset": "0"
+      },
+      "request": null,
+      "status": 200,
+      "response": {
+        "total": 1,
+        "limit": 500,
+        "offset": 0,
+        "contracts": [
+          {
+            "id": "ctr-uuid-2",
+            "ai_system_id": "sys-gov",
+            "version": 1,
+            "contract_hash": "sha256:9f2c4e1ab7d03c55e8a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4c0ffee",
+            "short_hash": "9f2c4e1ab7d0",
+            "status": "draft",
+            "diff_from_version": null,
+            "diff_summary": null,
+            "lifecycle_stage_at_promotion": null,
+            "dry_run_summary": null,
+            "created_by": "admin_t1",
+            "created_by_principal": "tenant",
+            "created_at": "2026-11-26T10:00:00Z",
+            "approved_by": null,
+            "approved_by_principal": null,
+            "approved_at": null,
+            "self_approved": false,
+            "promoted_at": null,
+            "rejection_reason": null,
+            "is_active": false,
+            "is_approved": false,
+            "resolved_closure": null
+          }
+        ],
+        "active_version": null,
+        "config_drifted": false,
+        "self_approval_allowed": false
+      }
+    },
+    {
+      "name": "contract_version",
+      "method": "GET",
+      "path": "/v1/admin/ai-systems/sys-gov/contracts/1",
+      "query": {},
+      "request": null,
+      "status": 200,
+      "response": {
+        "id": "ctr-uuid-2",
+        "ai_system_id": "sys-gov",
+        "version": 1,
+        "contract_hash": "sha256:9f2c4e1ab7d03c55e8a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4c0ffee",
+        "short_hash": "9f2c4e1ab7d0",
+        "status": "draft",
+        "diff_from_version": null,
+        "diff_summary": null,
+        "lifecycle_stage_at_promotion": null,
+        "dry_run_summary": null,
+        "created_by": "admin_t1",
+        "created_by_principal": "tenant",
+        "created_at": "2026-11-26T10:00:00Z",
+        "approved_by": null,
+        "approved_by_principal": null,
+        "approved_at": null,
+        "self_approved": false,
+        "promoted_at": null,
+        "rejection_reason": null,
+        "is_active": false,
+        "is_approved": false,
+        "resolved_closure": {
+          "limits": {
+            "llm": {},
+            "mcp": {},
+            "media": {},
+            "skill": {}
+          },
+          "ai_system": {
+            "id": "sys-gov",
+            "name": "Support assistant",
+            "owner": "ops@example",
+            "system_kind": "agent",
+            "intended_use": "Answer support questions",
+            "phi_resource": false,
+            "baseline_opt_out": false,
+            "eu_ai_act_risk_tier": "limited",
+            "intended_client_labels": null,
+            "intended_client_systems": null,
+            "run_idle_timeout_seconds": null
+          },
+          "governance": {
+            "llm": {},
+            "mcp": {},
+            "media": {},
+            "skill": {}
+          },
+          "composition": {
+            "skills": [],
+            "guardrails": [],
+            "llm_models": [],
+            "mcp_servers": [],
+            "cache_configs": [],
+            "agent_identities": [],
+            "argument_policies": []
+          },
+          "autonomy_level": "autonomous",
+          "schema_version": 5,
+          "identity_policy": null,
+          "inheritance_chain": [
+            "sys-gov"
+          ],
+          "response_policies": [],
+          "inherits_from_parent": true
+        }
+      }
+    },
+    {
+      "name": "contract_diff",
+      "method": "GET",
+      "path": "/v1/admin/ai-systems/sys-gov/contracts/1/diff",
+      "query": {},
+      "request": null,
+      "status": 200,
+      "response": {
+        "ai_system_id": "sys-gov",
+        "version": 1,
+        "diff_from_version": null,
+        "summary": {
+          "widened": [],
+          "narrowed": [],
+          "changed": [],
+          "widened_count": 0,
+          "narrowed_count": 0,
+          "changed_count": 0,
+          "has_widened_permissions": false
+        }
+      }
+    },
+    {
+      "name": "contract_approve_self",
+      "method": "POST",
+      "path": "/v1/admin/contracts/ctr-uuid-2/approve",
+      "query": {},
+      "request": {
+        "note": "reviewed"
+      },
+      "status": 403,
+      "response": {
+        "detail": {
+          "code": "self_approval_refused",
+          "message": "You minted contract v1: another person holding ai_system_contract:approve must approve it"
+        }
+      }
+    },
+    {
+      "name": "contract_approve",
+      "method": "POST",
+      "path": "/v1/admin/contracts/ctr-uuid-2/approve",
+      "query": {},
+      "request": {
+        "note": "reviewed"
+      },
+      "status": 200,
+      "response": {
+        "id": "ctr-uuid-2",
+        "ai_system_id": "sys-gov",
+        "version": 1,
+        "contract_hash": "sha256:9f2c4e1ab7d03c55e8a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4c0ffee",
+        "short_hash": "9f2c4e1ab7d0",
+        "status": "draft",
+        "diff_from_version": null,
+        "diff_summary": null,
+        "lifecycle_stage_at_promotion": null,
+        "dry_run_summary": null,
+        "created_by": "admin_t1",
+        "created_by_principal": "tenant",
+        "created_at": "2026-11-26T10:00:00Z",
+        "approved_by": "second_t1",
+        "approved_by_principal": "tenant",
+        "approved_at": "2026-11-26T10:00:00Z",
+        "self_approved": false,
+        "promoted_at": null,
+        "rejection_reason": null,
+        "is_active": false,
+        "is_approved": true,
+        "resolved_closure": null
+      }
+    },
+    {
+      "name": "contract_export",
+      "method": "GET",
+      "path": "/v1/admin/ai-systems/sys-gov/contracts/1/export",
+      "query": {},
+      "request": null,
+      "status": 200,
+      "response": {
+        "spec": "ai.brutor/ai-system-contract",
+        "spec_version": "1.2",
+        "generated_at": "2026-11-26T10:00:00Z",
+        "tenant_id": "t1",
+        "system": {
+          "id": "sys-gov",
+          "name": "Support assistant",
+          "system_kind": "agent"
+        },
+        "contract": {
+          "version": 1,
+          "hash": "sha256:9f2c4e1ab7d03c55e8a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4c0ffee",
+          "hash_algorithm": "sha256(canonical_json(closure))",
+          "status": "draft",
+          "created_at": "2026-11-26T10:00:00Z",
+          "created_by": "admin_t1",
+          "approved_by": "second_t1",
+          "self_approved": false,
+          "approved_at": "2026-11-26T10:00:00Z",
+          "promoted_at": null,
+          "diff_from_version": null,
+          "diff_summary": null
+        },
+        "closure": {
+          "limits": {
+            "llm": {},
+            "mcp": {},
+            "media": {},
+            "skill": {}
+          },
+          "ai_system": {
+            "id": "sys-gov",
+            "name": "Support assistant",
+            "owner": "ops@example",
+            "system_kind": "agent",
+            "intended_use": "Answer support questions",
+            "phi_resource": false,
+            "baseline_opt_out": false,
+            "eu_ai_act_risk_tier": "limited",
+            "intended_client_labels": null,
+            "intended_client_systems": null,
+            "run_idle_timeout_seconds": null
+          },
+          "governance": {
+            "llm": {},
+            "mcp": {},
+            "media": {},
+            "skill": {}
+          },
+          "composition": {
+            "skills": [],
+            "guardrails": [],
+            "llm_models": [],
+            "mcp_servers": [],
+            "cache_configs": [],
+            "agent_identities": [],
+            "argument_policies": []
+          },
+          "autonomy_level": "autonomous",
+          "schema_version": 5,
+          "identity_policy": null,
+          "inheritance_chain": [
+            "sys-gov"
+          ],
+          "response_policies": [],
+          "inherits_from_parent": true
+        }
+      }
+    },
+    {
+      "name": "contract_promote",
+      "method": "POST",
+      "path": "/v1/admin/contracts/ctr-uuid-2/promote",
+      "query": {},
+      "request": null,
+      "status": 200,
+      "response": {
+        "id": "ctr-uuid-2",
+        "ai_system_id": "sys-gov",
+        "version": 1,
+        "contract_hash": "sha256:9f2c4e1ab7d03c55e8a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4c0ffee",
+        "short_hash": "9f2c4e1ab7d0",
+        "status": "active",
+        "diff_from_version": null,
+        "diff_summary": null,
+        "lifecycle_stage_at_promotion": "proposed",
+        "dry_run_summary": null,
+        "created_by": "admin_t1",
+        "created_by_principal": "tenant",
+        "created_at": "2026-11-26T10:00:00Z",
+        "approved_by": "second_t1",
+        "approved_by_principal": "tenant",
+        "approved_at": "2026-11-26T10:00:00Z",
+        "self_approved": false,
+        "promoted_at": "2026-11-26T10:00:00Z",
+        "rejection_reason": null,
+        "is_active": true,
+        "is_approved": true,
+        "resolved_closure": null
+      }
+    },
+    {
+      "name": "contract_current",
+      "method": "GET",
+      "path": "/v1/admin/ai-systems/sys-gov/contracts/current",
+      "query": {},
+      "request": null,
+      "status": 200,
+      "response": {
+        "id": "ctr-uuid-2",
+        "ai_system_id": "sys-gov",
+        "version": 1,
+        "contract_hash": "sha256:9f2c4e1ab7d03c55e8a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4c0ffee",
+        "short_hash": "9f2c4e1ab7d0",
+        "status": "active",
+        "diff_from_version": null,
+        "diff_summary": null,
+        "lifecycle_stage_at_promotion": "proposed",
+        "dry_run_summary": null,
+        "created_by": "admin_t1",
+        "created_by_principal": "tenant",
+        "created_at": "2026-11-26T10:00:00Z",
+        "approved_by": "second_t1",
+        "approved_by_principal": "tenant",
+        "approved_at": "2026-11-26T10:00:00Z",
+        "self_approved": false,
+        "promoted_at": "2026-11-26T10:00:00Z",
+        "rejection_reason": null,
+        "is_active": true,
+        "is_approved": true,
+        "resolved_closure": {
+          "limits": {
+            "llm": {},
+            "mcp": {},
+            "media": {},
+            "skill": {}
+          },
+          "ai_system": {
+            "id": "sys-gov",
+            "name": "Support assistant",
+            "owner": "ops@example",
+            "system_kind": "agent",
+            "intended_use": "Answer support questions",
+            "phi_resource": false,
+            "baseline_opt_out": false,
+            "eu_ai_act_risk_tier": "limited",
+            "intended_client_labels": null,
+            "intended_client_systems": null,
+            "run_idle_timeout_seconds": null
+          },
+          "governance": {
+            "llm": {},
+            "mcp": {},
+            "media": {},
+            "skill": {}
+          },
+          "composition": {
+            "skills": [],
+            "guardrails": [],
+            "llm_models": [],
+            "mcp_servers": [],
+            "cache_configs": [],
+            "agent_identities": [],
+            "argument_policies": []
+          },
+          "autonomy_level": "autonomous",
+          "schema_version": 5,
+          "identity_policy": null,
+          "inheritance_chain": [
+            "sys-gov"
+          ],
+          "response_policies": [],
+          "inherits_from_parent": true
+        }
+      }
+    },
+    {
+      "name": "contract_mint_forced",
+      "method": "POST",
+      "path": "/v1/admin/ai-systems/sys-gov/contracts",
+      "query": {
+        "force": "true"
+      },
+      "request": null,
+      "status": 200,
+      "response": {
+        "contract": {
+          "id": "ctr-uuid-3",
+          "ai_system_id": "sys-gov",
+          "version": 2,
+          "contract_hash": "sha256:9f2c4e1ab7d03c55e8a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4c0ffee",
+          "short_hash": "9f2c4e1ab7d0",
+          "status": "draft",
+          "diff_from_version": 1,
+          "diff_summary": {
+            "changed": [],
+            "widened": [],
+            "narrowed": [],
+            "changed_count": 0,
+            "widened_count": 0,
+            "narrowed_count": 0,
+            "has_widened_permissions": false
+          },
+          "lifecycle_stage_at_promotion": null,
+          "dry_run_summary": null,
+          "created_by": "admin_t1",
+          "created_by_principal": "tenant",
+          "created_at": "2026-11-26T10:00:00Z",
+          "approved_by": null,
+          "approved_by_principal": null,
+          "approved_at": null,
+          "self_approved": false,
+          "promoted_at": null,
+          "rejection_reason": null,
+          "is_active": false,
+          "is_approved": false,
+          "resolved_closure": {
+            "limits": {
+              "llm": {},
+              "mcp": {},
+              "media": {},
+              "skill": {}
+            },
+            "ai_system": {
+              "id": "sys-gov",
+              "name": "Support assistant",
+              "owner": "ops@example",
+              "system_kind": "agent",
+              "intended_use": "Answer support questions",
+              "phi_resource": false,
+              "baseline_opt_out": false,
+              "eu_ai_act_risk_tier": "limited",
+              "intended_client_labels": null,
+              "intended_client_systems": null,
+              "run_idle_timeout_seconds": null
+            },
+            "governance": {
+              "llm": {},
+              "mcp": {},
+              "media": {},
+              "skill": {}
+            },
+            "composition": {
+              "skills": [],
+              "guardrails": [],
+              "llm_models": [],
+              "mcp_servers": [],
+              "cache_configs": [],
+              "agent_identities": [],
+              "argument_policies": []
+            },
+            "autonomy_level": "autonomous",
+            "schema_version": 5,
+            "identity_policy": null,
+            "inheritance_chain": [
+              "sys-gov"
+            ],
+            "response_policies": [],
+            "inherits_from_parent": true
+          }
+        },
+        "created": true
+      }
+    },
+    {
+      "name": "contract_reject",
+      "method": "POST",
+      "path": "/v1/admin/contracts/ctr-uuid-3/reject",
+      "query": {},
+      "request": {
+        "reason": "Widens the tool set"
+      },
+      "status": 200,
+      "response": {
+        "id": "ctr-uuid-3",
+        "ai_system_id": "sys-gov",
+        "version": 2,
+        "contract_hash": "sha256:9f2c4e1ab7d03c55e8a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4c0ffee",
+        "short_hash": "9f2c4e1ab7d0",
+        "status": "rejected",
+        "diff_from_version": 1,
+        "diff_summary": {
+          "changed": [],
+          "widened": [],
+          "narrowed": [],
+          "changed_count": 0,
+          "widened_count": 0,
+          "narrowed_count": 0,
+          "has_widened_permissions": false
+        },
+        "lifecycle_stage_at_promotion": null,
+        "dry_run_summary": null,
+        "created_by": "admin_t1",
+        "created_by_principal": "tenant",
+        "created_at": "2026-11-26T10:00:00Z",
+        "approved_by": null,
+        "approved_by_principal": null,
+        "approved_at": null,
+        "self_approved": false,
+        "promoted_at": null,
+        "rejection_reason": "Widens the tool set",
+        "is_active": false,
+        "is_approved": false,
+        "resolved_closure": null
+      }
+    },
+    {
+      "name": "contract_promote_rejected",
+      "method": "POST",
+      "path": "/v1/admin/contracts/ctr-uuid-3/promote",
+      "query": {},
+      "request": null,
+      "status": 409,
+      "response": {
+        "detail": "only a draft contract can be promoted; v2 is rejected"
+      }
+    },
+    {
+      "name": "contract_mint_for_step_up",
+      "method": "POST",
+      "path": "/v1/admin/ai-systems/sys-gov/contracts",
+      "query": {
+        "force": "true"
+      },
+      "request": null,
+      "status": 200,
+      "response": {
+        "contract": {
+          "id": "ctr-uuid-4",
+          "ai_system_id": "sys-gov",
+          "version": 3,
+          "contract_hash": "sha256:9f2c4e1ab7d03c55e8a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4c0ffee",
+          "short_hash": "9f2c4e1ab7d0",
+          "status": "draft",
+          "diff_from_version": 2,
+          "diff_summary": {
+            "changed": [],
+            "widened": [],
+            "narrowed": [],
+            "changed_count": 0,
+            "widened_count": 0,
+            "narrowed_count": 0,
+            "has_widened_permissions": false
+          },
+          "lifecycle_stage_at_promotion": null,
+          "dry_run_summary": null,
+          "created_by": "admin_t1",
+          "created_by_principal": "tenant",
+          "created_at": "2026-11-26T10:00:00Z",
+          "approved_by": null,
+          "approved_by_principal": null,
+          "approved_at": null,
+          "self_approved": false,
+          "promoted_at": null,
+          "rejection_reason": null,
+          "is_active": false,
+          "is_approved": false,
+          "resolved_closure": {
+            "limits": {
+              "llm": {},
+              "mcp": {},
+              "media": {},
+              "skill": {}
+            },
+            "ai_system": {
+              "id": "sys-gov",
+              "name": "Support assistant",
+              "owner": "ops@example",
+              "system_kind": "agent",
+              "intended_use": "Answer support questions",
+              "phi_resource": false,
+              "baseline_opt_out": false,
+              "eu_ai_act_risk_tier": "limited",
+              "intended_client_labels": null,
+              "intended_client_systems": null,
+              "run_idle_timeout_seconds": null
+            },
+            "governance": {
+              "llm": {},
+              "mcp": {},
+              "media": {},
+              "skill": {}
+            },
+            "composition": {
+              "skills": [],
+              "guardrails": [],
+              "llm_models": [],
+              "mcp_servers": [],
+              "cache_configs": [],
+              "agent_identities": [],
+              "argument_policies": []
+            },
+            "autonomy_level": "autonomous",
+            "schema_version": 5,
+            "identity_policy": null,
+            "inheritance_chain": [
+              "sys-gov"
+            ],
+            "response_policies": [],
+            "inherits_from_parent": true
+          }
+        },
+        "created": true
+      }
+    },
+    {
+      "name": "contract_approve_step_up_required",
+      "method": "POST",
+      "path": "/v1/admin/contracts/ctr-uuid-4/approve",
+      "query": {},
+      "request": {
+        "note": "reviewed"
+      },
+      "status": 428,
+      "response": {
+        "detail": {
+          "code": "step_up_required",
+          "message": "A decision made from the CLI needs a fresh code from your authenticator: send X-Brutor-Step-Up: totp=<code>.",
+          "header": "X-Brutor-Step-Up",
+          "methods": [
+            "totp"
+          ]
+        }
+      }
+    },
+    {
+      "name": "contract_approve_step_up_failed",
+      "method": "POST",
+      "path": "/v1/admin/contracts/ctr-uuid-4/approve",
+      "query": {},
+      "request": {
+        "note": "reviewed"
+      },
+      "status": 401,
+      "response": {
+        "detail": {
+          "code": "step_up_failed",
+          "message": "The code is wrong or was used already: wait for the next code of your authenticator."
+        }
+      }
+    },
+    {
+      "name": "contract_approve_with_step_up",
+      "method": "POST",
+      "path": "/v1/admin/contracts/ctr-uuid-4/approve",
+      "query": {},
+      "request": {
+        "note": "reviewed"
+      },
+      "status": 200,
+      "response": {
+        "id": "ctr-uuid-4",
+        "ai_system_id": "sys-gov",
+        "version": 3,
+        "contract_hash": "sha256:9f2c4e1ab7d03c55e8a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4c0ffee",
+        "short_hash": "9f2c4e1ab7d0",
+        "status": "draft",
+        "diff_from_version": 2,
+        "diff_summary": {
+          "changed": [],
+          "widened": [],
+          "narrowed": [],
+          "changed_count": 0,
+          "widened_count": 0,
+          "narrowed_count": 0,
+          "has_widened_permissions": false
+        },
+        "lifecycle_stage_at_promotion": null,
+        "dry_run_summary": null,
+        "created_by": "admin_t1",
+        "created_by_principal": "tenant",
+        "created_at": "2026-11-26T10:00:00Z",
+        "approved_by": "second_t1",
+        "approved_by_principal": "tenant",
+        "approved_at": "2026-11-26T10:00:00Z",
+        "self_approved": false,
+        "promoted_at": null,
+        "rejection_reason": null,
+        "is_active": false,
+        "is_approved": true,
+        "resolved_closure": null
+      }
+    },
+    {
+      "name": "documentation",
+      "method": "GET",
+      "path": "/v1/admin/ai-systems/sys-gov/documentation",
+      "query": {
+        "format": "json",
+        "framework": "eu-ai-act"
+      },
+      "request": null,
+      "status": 200,
+      "response": {
+        "id": "doc-uuid-5",
+        "tenant_id": "t1",
+        "ai_system_id": "sys-gov",
+        "framework_id": "eu-ai-act",
+        "template": "eu-annex-iv",
+        "contract_version": 1,
+        "digest": "0000000000000000000000000000000000000000000000000000000000000001",
+        "record_id": "0000000000000000000000000000000000000000000000000000000000000002",
+        "created_by": "admin_t1",
+        "created_at": "2026-11-26T10:00:00Z",
+        "content": {
+          "kind": "ai.brutor/documentation-skeleton",
+          "notice": "This document is a skeleton generated from the platform's configuration and records. It is not a statement that any requirement is met, and it is not legal advice. Sections marked 'to complete' need the operator's own content before the document can be used.",
+          "profile": null,
+          "sections": [
+            {
+              "id": "1",
+              "title": "General description of the AI system",
+              "filled": {
+                "name": "Support assistant",
+                "contract": {
+                  "hash": "sha256:9f2c4e1ab7d03c55e8a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4c0ffee",
+                  "version": 1,
+                  "approved_by": "second_t1",
+                  "promoted_at": "2026-11-26T10:00:00Z"
+                },
+                "risk_tier": "limited",
+                "provider_role": null,
+                "interacts_with": {
+                  "skills": [],
+                  "llm_models": [],
+                  "mcp_servers": []
+                },
+                "intended_purpose": "Answer support questions",
+                "accountable_owner": "ops@example"
+              },
+              "sources": [
+                "AI System register",
+                "contract",
+                "bindings"
+              ],
+              "reference": "Annex IV(1)",
+              "to_complete": [
+                "Provider name and version history",
+                "Forms in which the system is placed on the market",
+                "Hardware the system runs on",
+                "Instructions for use (Art 13)"
+              ]
+            },
+            {
+              "id": "2",
+              "title": "Elements of the AI system and its development process",
+              "filled": {
+                "composition": {
+                  "skills": [],
+                  "guardrails": [],
+                  "llm_models": [],
+                  "mcp_servers": [],
+                  "agent_identities": [],
+                  "argument_policies": []
+                },
+                "composition_source": "active contract v1",
+                "operating_envelope": null,
+                "components_and_dependencies": {
+                  "dependencies": [],
+                  "member_components": []
+                }
+              },
+              "sources": [
+                "contract closure",
+                "dependency register"
+              ],
+              "reference": "Annex IV(2)",
+              "to_complete": [
+                "Design specifications and key design choices",
+                "Data requirements and datasheets (Art 10)",
+                "Validation and testing procedures and results",
+                "How each external (assumed) dependency's supplier meets Art 25(4)"
+              ]
+            },
+            {
+              "id": "3",
+              "title": "Monitoring, functioning and control",
+              "filled": {
+                "limits": {
+                  "llm": {},
+                  "mcp": {},
+                  "media": {},
+                  "skill": {}
+                },
+                "autonomy_level": "autonomous",
+                "human_oversight": "Approval gates, run abort and suspension are recorded as sealed records."
+              },
+              "sources": [
+                "contract closure",
+                "evidence log"
+              ],
+              "reference": "Annex IV(3); Art 14",
+              "to_complete": [
+                "Expected level of accuracy for the intended persons or groups",
+                "Foreseeable unintended outcomes and sources of risk"
+              ]
+            },
+            {
+              "id": "4",
+              "title": "Appropriateness of the performance metrics",
+              "filled": {
+                "evidence_pointers": []
+              },
+              "sources": [
+                "evidence pointers"
+              ],
+              "reference": "Annex IV(4)",
+              "to_complete": [
+                "Description and justification of the performance metrics"
+              ]
+            },
+            {
+              "id": "5",
+              "title": "Risk management system",
+              "filled": {
+                "evidence_pointers": []
+              },
+              "sources": [
+                "evidence pointers"
+              ],
+              "reference": "Annex IV(5); Art 9",
+              "to_complete": [
+                "Description of the risk management system"
+              ]
+            },
+            {
+              "id": "6",
+              "title": "Changes through the lifecycle",
+              "filled": {
+                "contract": {
+                  "hash": "sha256:9f2c4e1ab7d03c55e8a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4c0ffee",
+                  "version": 1,
+                  "approved_by": "second_t1",
+                  "promoted_at": "2026-11-26T10:00:00Z"
+                }
+              },
+              "sources": [
+                "contract history"
+              ],
+              "reference": "Annex IV(6)",
+              "to_complete": [
+                "Description of relevant changes made by the provider"
+              ]
+            },
+            {
+              "id": "7",
+              "title": "Harmonised standards and specifications applied",
+              "filled": {},
+              "sources": [],
+              "reference": "Annex IV(7)",
+              "to_complete": [
+                "List of harmonised standards or other specifications applied"
+              ]
+            },
+            {
+              "id": "8",
+              "title": "EU declaration of conformity",
+              "filled": {},
+              "sources": [],
+              "reference": "Annex IV(8); Art 47",
+              "to_complete": [
+                "Copy of the EU declaration of conformity"
+              ]
+            },
+            {
+              "id": "9",
+              "title": "Post-market monitoring plan",
+              "filled": {
+                "monitoring": "Daily health, drift and liveness are evaluated and cited by the Evidence Report.",
+                "latest_evidence_report": null,
+                "latest_assurance_report": null
+              },
+              "sources": [
+                "assurance report",
+                "evidence report"
+              ],
+              "reference": "Annex IV(9); Art 72",
+              "to_complete": [
+                "The post-market monitoring plan (Art 72(3))"
+              ]
+            }
+          ],
+          "skeleton": true,
+          "template": "eu-annex-iv",
+          "framework": {
+            "id": "eu-ai-act",
+            "title": "EU AI Act",
+            "reference": "Regulation (EU) 2024/1689, as amended by Regulation (EU) 2026/1744",
+            "catalog_version": "2026-09",
+            "verified_against_instrument": true
+          },
+          "ai_system_id": "sys-gov",
+          "contract_version": 1,
+          "template_version": "1.0"
+        },
+        "skeleton": true,
+        "reused": false,
+        "seal": {
+          "sealed": true,
+          "record_id": "0000000000000000000000000000000000000000000000000000000000000002",
+          "seal_error": null,
+          "seal_detail": null
+        }
+      }
+    },
+    {
+      "name": "drift_feed",
+      "method": "GET",
+      "path": "/v1/admin/drift",
+      "query": {
+        "limit": "500",
+        "offset": "0",
+        "period_hours": "720"
+      },
+      "request": null,
+      "status": 200,
+      "response": {
+        "total": 4,
+        "limit": 500,
+        "offset": 0,
+        "events": [
+          {
+            "id": "drift-1",
+            "ai_system_id": "sys-gov",
+            "actor_id": null,
+            "basis": "runs",
+            "caller_system_id": null,
+            "drift_class": "behavioural",
+            "metric_key": "step_count",
+            "detected_at": "2026-11-26T10:00:00Z",
+            "change_point_at": "2026-11-26T10:00:00Z",
+            "baseline_value": 5.0,
+            "observed_value": 14.0,
+            "effect_size": 8.4,
+            "direction": "up",
+            "severity": "high",
+            "attributed_cause": "model_change",
+            "cause_confidence": 0.85,
+            "cause_evidence": {},
+            "correlated_metrics": [],
+            "response_taken": {},
+            "system_alert_id": null,
+            "status": "active",
+            "resolution_note": null,
+            "resolved_by": null,
+            "resolved_at": null,
+            "resolution_kind": null,
+            "is_open": true,
+            "is_explained": true
+          },
+          {
+            "id": "drift-2",
+            "ai_system_id": "sys-gov",
+            "actor_id": null,
+            "basis": "runs",
+            "caller_system_id": null,
+            "drift_class": "behavioural",
+            "metric_key": "step_count",
+            "detected_at": "2026-11-26T10:00:00Z",
+            "change_point_at": "2026-11-26T10:00:00Z",
+            "baseline_value": 5.0,
+            "observed_value": 14.0,
+            "effect_size": 8.4,
+            "direction": "up",
+            "severity": "high",
+            "attributed_cause": "model_change",
+            "cause_confidence": 0.85,
+            "cause_evidence": {},
+            "correlated_metrics": [],
+            "response_taken": {},
+            "system_alert_id": null,
+            "status": "active",
+            "resolution_note": null,
+            "resolved_by": null,
+            "resolved_at": null,
+            "resolution_kind": null,
+            "is_open": true,
+            "is_explained": true
+          },
+          {
+            "id": "drift-3",
+            "ai_system_id": "sys-gov",
+            "actor_id": null,
+            "basis": "runs",
+            "caller_system_id": null,
+            "drift_class": "behavioural",
+            "metric_key": "step_count",
+            "detected_at": "2026-11-26T10:00:00Z",
+            "change_point_at": "2026-11-26T10:00:00Z",
+            "baseline_value": 5.0,
+            "observed_value": 14.0,
+            "effect_size": 8.4,
+            "direction": "up",
+            "severity": "high",
+            "attributed_cause": "model_change",
+            "cause_confidence": 0.85,
+            "cause_evidence": {},
+            "correlated_metrics": [],
+            "response_taken": {},
+            "system_alert_id": null,
+            "status": "active",
+            "resolution_note": null,
+            "resolved_by": null,
+            "resolved_at": null,
+            "resolution_kind": null,
+            "is_open": true,
+            "is_explained": true
+          },
+          {
+            "id": "drift-4",
+            "ai_system_id": "sys-gov",
+            "actor_id": null,
+            "basis": "runs",
+            "caller_system_id": null,
+            "drift_class": "behavioural",
+            "metric_key": "step_count",
+            "detected_at": "2026-11-26T10:00:00Z",
+            "change_point_at": "2026-11-26T10:00:00Z",
+            "baseline_value": 5.0,
+            "observed_value": 14.0,
+            "effect_size": 8.4,
+            "direction": "up",
+            "severity": "high",
+            "attributed_cause": "model_change",
+            "cause_confidence": 0.85,
+            "cause_evidence": {},
+            "correlated_metrics": [],
+            "response_taken": {},
+            "system_alert_id": null,
+            "status": "active",
+            "resolution_note": null,
+            "resolved_by": null,
+            "resolved_at": null,
+            "resolution_kind": null,
+            "is_open": true,
+            "is_explained": true
+          }
+        ],
+        "open_count": 4,
+        "unexplained_count": 0
+      }
+    },
+    {
+      "name": "drift_system",
+      "method": "GET",
+      "path": "/v1/admin/ai-systems/sys-gov/drift",
+      "query": {
+        "limit": "500",
+        "offset": "0",
+        "period_hours": "720",
+        "status": "active"
+      },
+      "request": null,
+      "status": 200,
+      "response": {
+        "total": 4,
+        "limit": 500,
+        "offset": 0,
+        "events": [
+          {
+            "id": "drift-1",
+            "ai_system_id": "sys-gov",
+            "actor_id": null,
+            "basis": "runs",
+            "caller_system_id": null,
+            "drift_class": "behavioural",
+            "metric_key": "step_count",
+            "detected_at": "2026-11-26T10:00:00Z",
+            "change_point_at": "2026-11-26T10:00:00Z",
+            "baseline_value": 5.0,
+            "observed_value": 14.0,
+            "effect_size": 8.4,
+            "direction": "up",
+            "severity": "high",
+            "attributed_cause": "model_change",
+            "cause_confidence": 0.85,
+            "cause_evidence": {},
+            "correlated_metrics": [],
+            "response_taken": {},
+            "system_alert_id": null,
+            "status": "active",
+            "resolution_note": null,
+            "resolved_by": null,
+            "resolved_at": null,
+            "resolution_kind": null,
+            "is_open": true,
+            "is_explained": true
+          },
+          {
+            "id": "drift-2",
+            "ai_system_id": "sys-gov",
+            "actor_id": null,
+            "basis": "runs",
+            "caller_system_id": null,
+            "drift_class": "behavioural",
+            "metric_key": "step_count",
+            "detected_at": "2026-11-26T10:00:00Z",
+            "change_point_at": "2026-11-26T10:00:00Z",
+            "baseline_value": 5.0,
+            "observed_value": 14.0,
+            "effect_size": 8.4,
+            "direction": "up",
+            "severity": "high",
+            "attributed_cause": "model_change",
+            "cause_confidence": 0.85,
+            "cause_evidence": {},
+            "correlated_metrics": [],
+            "response_taken": {},
+            "system_alert_id": null,
+            "status": "active",
+            "resolution_note": null,
+            "resolved_by": null,
+            "resolved_at": null,
+            "resolution_kind": null,
+            "is_open": true,
+            "is_explained": true
+          },
+          {
+            "id": "drift-3",
+            "ai_system_id": "sys-gov",
+            "actor_id": null,
+            "basis": "runs",
+            "caller_system_id": null,
+            "drift_class": "behavioural",
+            "metric_key": "step_count",
+            "detected_at": "2026-11-26T10:00:00Z",
+            "change_point_at": "2026-11-26T10:00:00Z",
+            "baseline_value": 5.0,
+            "observed_value": 14.0,
+            "effect_size": 8.4,
+            "direction": "up",
+            "severity": "high",
+            "attributed_cause": "model_change",
+            "cause_confidence": 0.85,
+            "cause_evidence": {},
+            "correlated_metrics": [],
+            "response_taken": {},
+            "system_alert_id": null,
+            "status": "active",
+            "resolution_note": null,
+            "resolved_by": null,
+            "resolved_at": null,
+            "resolution_kind": null,
+            "is_open": true,
+            "is_explained": true
+          },
+          {
+            "id": "drift-4",
+            "ai_system_id": "sys-gov",
+            "actor_id": null,
+            "basis": "runs",
+            "caller_system_id": null,
+            "drift_class": "behavioural",
+            "metric_key": "step_count",
+            "detected_at": "2026-11-26T10:00:00Z",
+            "change_point_at": "2026-11-26T10:00:00Z",
+            "baseline_value": 5.0,
+            "observed_value": 14.0,
+            "effect_size": 8.4,
+            "direction": "up",
+            "severity": "high",
+            "attributed_cause": "model_change",
+            "cause_confidence": 0.85,
+            "cause_evidence": {},
+            "correlated_metrics": [],
+            "response_taken": {},
+            "system_alert_id": null,
+            "status": "active",
+            "resolution_note": null,
+            "resolved_by": null,
+            "resolved_at": null,
+            "resolution_kind": null,
+            "is_open": true,
+            "is_explained": true
+          }
+        ],
+        "open_count": 4,
+        "unexplained_count": 0
+      }
+    },
+    {
+      "name": "drift_show",
+      "method": "GET",
+      "path": "/v1/admin/drift/drift-1",
+      "query": {},
+      "request": null,
+      "status": 200,
+      "response": {
+        "id": "drift-1",
+        "ai_system_id": "sys-gov",
+        "actor_id": null,
+        "basis": "runs",
+        "caller_system_id": null,
+        "drift_class": "behavioural",
+        "metric_key": "step_count",
+        "detected_at": "2026-11-26T10:00:00Z",
+        "change_point_at": "2026-11-26T10:00:00Z",
+        "baseline_value": 5.0,
+        "observed_value": 14.0,
+        "effect_size": 8.4,
+        "direction": "up",
+        "severity": "high",
+        "attributed_cause": "model_change",
+        "cause_confidence": 0.85,
+        "cause_evidence": {},
+        "correlated_metrics": [],
+        "response_taken": {},
+        "system_alert_id": null,
+        "status": "active",
+        "resolution_note": null,
+        "resolved_by": null,
+        "resolved_at": null,
+        "resolution_kind": null,
+        "is_open": true,
+        "is_explained": true
+      }
+    },
+    {
+      "name": "drift_show_unknown",
+      "method": "GET",
+      "path": "/v1/admin/drift/drift-none",
+      "query": {},
+      "request": null,
+      "status": 404,
+      "response": {
+        "detail": "Drift event 'drift-none' not found"
+      }
+    },
+    {
+      "name": "drift_ack",
+      "method": "POST",
+      "path": "/v1/admin/drift/drift-1/ack",
+      "query": {},
+      "request": {
+        "note": "looking"
+      },
+      "status": 200,
+      "response": {
+        "id": "drift-1",
+        "ai_system_id": "sys-gov",
+        "actor_id": null,
+        "basis": "runs",
+        "caller_system_id": null,
+        "drift_class": "behavioural",
+        "metric_key": "step_count",
+        "detected_at": "2026-11-26T10:00:00Z",
+        "change_point_at": "2026-11-26T10:00:00Z",
+        "baseline_value": 5.0,
+        "observed_value": 14.0,
+        "effect_size": 8.4,
+        "direction": "up",
+        "severity": "high",
+        "attributed_cause": "model_change",
+        "cause_confidence": 0.85,
+        "cause_evidence": {},
+        "correlated_metrics": [],
+        "response_taken": {},
+        "system_alert_id": null,
+        "status": "acknowledged",
+        "resolution_note": "looking",
+        "resolved_by": null,
+        "resolved_at": null,
+        "resolution_kind": null,
+        "is_open": true,
+        "is_explained": true
+      }
+    },
+    {
+      "name": "drift_resolve_accepted",
+      "method": "POST",
+      "path": "/v1/admin/drift/drift-1/resolve",
+      "query": {},
+      "request": {
+        "kind": "accepted_change",
+        "note": "The new model is the new normal"
+      },
+      "status": 200,
+      "response": {
+        "id": "drift-1",
+        "ai_system_id": "sys-gov",
+        "actor_id": null,
+        "basis": "runs",
+        "caller_system_id": null,
+        "drift_class": "behavioural",
+        "metric_key": "step_count",
+        "detected_at": "2026-11-26T10:00:00Z",
+        "change_point_at": "2026-11-26T10:00:00Z",
+        "baseline_value": 5.0,
+        "observed_value": 14.0,
+        "effect_size": 8.4,
+        "direction": "up",
+        "severity": "high",
+        "attributed_cause": "model_change",
+        "cause_confidence": 0.85,
+        "cause_evidence": {},
+        "correlated_metrics": [],
+        "response_taken": {},
+        "system_alert_id": null,
+        "status": "resolved",
+        "resolution_note": "The new model is the new normal",
+        "resolved_by": "admin_t1",
+        "resolved_at": "2026-11-26T10:00:00Z",
+        "resolution_kind": "accepted_change",
+        "is_open": false,
+        "is_explained": true,
+        "baseline_epoch": {
+          "id": "epoch-uuid-6",
+          "ai_system_id": "sys-gov",
+          "metric_key": "step_count",
+          "basis": "runs",
+          "caller_system_id": "all",
+          "bucket": "all",
+          "starts_at": "2026-11-26T10:00:00Z",
+          "kind": "accepted_change",
+          "drift_event_id": "drift-1",
+          "measurement_change_id": null,
+          "reason": "The new model is the new normal",
+          "declared_by": "admin_t1",
+          "declared_at": "2026-11-26T10:00:00Z",
+          "record_id": "0000000000000000000000000000000000000000000000000000000000000003",
+          "sealed_at": "2026-11-26T10:00:00Z"
+        },
+        "incident_window": null,
+        "seal": {
+          "sealed": true,
+          "record_id": "0000000000000000000000000000000000000000000000000000000000000003",
+          "seal_error": null,
+          "seal_detail": null
+        }
+      }
+    },
+    {
+      "name": "drift_resolve_cause_fixed",
+      "method": "POST",
+      "path": "/v1/admin/drift/drift-2/resolve",
+      "query": {},
+      "request": {
+        "kind": "cause_fixed",
+        "note": "Provider outage",
+        "cause_category": "provider_outage",
+        "tenant_wide": false
+      },
+      "status": 200,
+      "response": {
+        "id": "drift-2",
+        "ai_system_id": "sys-gov",
+        "actor_id": null,
+        "basis": "runs",
+        "caller_system_id": null,
+        "drift_class": "behavioural",
+        "metric_key": "step_count",
+        "detected_at": "2026-11-26T10:00:00Z",
+        "change_point_at": "2026-11-26T10:00:00Z",
+        "baseline_value": 5.0,
+        "observed_value": 14.0,
+        "effect_size": 8.4,
+        "direction": "up",
+        "severity": "high",
+        "attributed_cause": "model_change",
+        "cause_confidence": 0.85,
+        "cause_evidence": {},
+        "correlated_metrics": [],
+        "response_taken": {},
+        "system_alert_id": null,
+        "status": "resolved",
+        "resolution_note": "Provider outage",
+        "resolved_by": "admin_t1",
+        "resolved_at": "2026-11-26T10:00:00Z",
+        "resolution_kind": "cause_fixed",
+        "is_open": false,
+        "is_explained": true,
+        "baseline_epoch": null,
+        "incident_window": {
+          "id": "iw-uuid-7",
+          "ai_system_id": "sys-gov",
+          "ai_system_name": null,
+          "tenant_wide": false,
+          "resource_type": null,
+          "resource_id": null,
+          "starts_at": "2026-11-26T10:00:00Z",
+          "ends_at": "2026-11-26T10:00:00Z",
+          "cause_category": "provider_outage",
+          "reason": "Provider outage",
+          "drift_event_id": "drift-2",
+          "declared_by": "admin_t1",
+          "declared_at": "2026-11-26T10:00:00Z",
+          "updated_by": null,
+          "updated_at": null,
+          "record_id": "0000000000000000000000000000000000000000000000000000000000000004",
+          "sealed_at": "2026-11-26T10:00:00Z",
+          "drift_event_ids": [
+            "drift-2"
+          ],
+          "runs_excluded": 0
+        },
+        "seal": {
+          "sealed": true,
+          "record_id": "0000000000000000000000000000000000000000000000000000000000000004",
+          "seal_error": null,
+          "seal_detail": null
+        }
+      }
+    },
+    {
+      "name": "drift_false_positive",
+      "method": "POST",
+      "path": "/v1/admin/drift/drift-3/false-positive",
+      "query": {},
+      "request": {
+        "kind": "false_positive",
+        "note": "Seasonal traffic"
+      },
+      "status": 200,
+      "response": {
+        "id": "drift-3",
+        "ai_system_id": "sys-gov",
+        "actor_id": null,
+        "basis": "runs",
+        "caller_system_id": null,
+        "drift_class": "behavioural",
+        "metric_key": "step_count",
+        "detected_at": "2026-11-26T10:00:00Z",
+        "change_point_at": "2026-11-26T10:00:00Z",
+        "baseline_value": 5.0,
+        "observed_value": 14.0,
+        "effect_size": 8.4,
+        "direction": "up",
+        "severity": "high",
+        "attributed_cause": "model_change",
+        "cause_confidence": 0.85,
+        "cause_evidence": {},
+        "correlated_metrics": [],
+        "response_taken": {},
+        "system_alert_id": null,
+        "status": "false_positive",
+        "resolution_note": "Seasonal traffic",
+        "resolved_by": "admin_t1",
+        "resolved_at": "2026-11-26T10:00:00Z",
+        "resolution_kind": "false_positive",
+        "is_open": false,
+        "is_explained": true,
+        "baseline_epoch": {
+          "id": "epoch-uuid-8",
+          "ai_system_id": "sys-gov",
+          "metric_key": "step_count",
+          "basis": "runs",
+          "caller_system_id": "all",
+          "bucket": "all",
+          "starts_at": "2026-11-26T10:00:00Z",
+          "kind": "false_positive",
+          "drift_event_id": "drift-3",
+          "measurement_change_id": null,
+          "reason": "Seasonal traffic",
+          "declared_by": "admin_t1",
+          "declared_at": "2026-11-26T10:00:00Z",
+          "record_id": "0000000000000000000000000000000000000000000000000000000000000005",
+          "sealed_at": "2026-11-26T10:00:00Z"
+        },
+        "incident_window": null,
+        "seal": {
+          "sealed": true,
+          "record_id": "0000000000000000000000000000000000000000000000000000000000000005",
+          "seal_error": null,
+          "seal_detail": null
+        }
+      }
+    },
+    {
+      "name": "drift_resolve_closed",
+      "method": "POST",
+      "path": "/v1/admin/drift/drift-1/resolve",
+      "query": {},
+      "request": {
+        "kind": "accepted_change",
+        "note": "again"
+      },
+      "status": 409,
+      "response": {
+        "detail": "drift finding 'drift-1' is already closed (accepted_change)"
+      }
+    },
+    {
+      "name": "runs_list",
+      "method": "GET",
+      "path": "/v1/admin/ai-systems/sys-gov/runs",
+      "query": {
+        "limit": "500",
+        "offset": "0",
+        "period_hours": "168"
+      },
+      "request": null,
+      "status": 200,
+      "response": {
+        "total": 1,
+        "limit": 500,
+        "offset": 0,
+        "runs": [
+          {
+            "id": "run-gov",
+            "root_task_id": "root-gov",
+            "ai_system_id": "sys-gov",
+            "ai_system_name": "Support assistant",
+            "resource_group_id": null,
+            "via_system_ids": [],
+            "system_kind": null,
+            "actor_type": "agent_identity",
+            "actor_id": "agent-1",
+            "subject_id": null,
+            "subject_kind": null,
+            "prompt_fingerprint": null,
+            "rag_collection_ids": null,
+            "outcome_id": null,
+            "outcome_conformance": null,
+            "outcome_counts_toward_baseline": null,
+            "outcome_contract_version": null,
+            "run_class": "deviation",
+            "error_cause": null,
+            "delegate_basis_deviation_count": 0,
+            "client_label": "python-httpx",
+            "agent_impl_name": "support-agent",
+            "agent_impl_version": "1.0.0",
+            "agent_impl_build": null,
+            "agent_impl_trust": null,
+            "implementation_fingerprints": null,
+            "started_at": "2026-11-26T10:00:00Z",
+            "ended_at": "2026-11-26T10:00:00Z",
+            "duration_ms": 0,
+            "active_duration_ms": 0,
+            "awaiting_human_ms": 0,
+            "terminal_state": "completed",
+            "finalized_by": "explicit",
+            "action_count": 3,
+            "step_count": 1,
+            "turn_count": 1,
+            "turn_attribution": "inferred",
+            "llm_call_count": 1,
+            "tool_call_count": 2,
+            "max_delegation_depth": 0,
+            "distinct_tools": 0,
+            "tools_used": null,
+            "scope_declared": null,
+            "records_touched": null,
+            "scope_violation_count": null,
+            "scope_unbound_count": null,
+            "total_tokens": 4200,
+            "total_cost_usd": 0.021,
+            "tool_cost_usd": 0.0,
+            "unpriced_tool_call_count": 0,
+            "unpriced_by_kind": {},
+            "error_count": 0,
+            "tool_error_count": 0,
+            "guardrail_block_count": 0,
+            "policy_denial_count": 0,
+            "run_policy_denial_count": 0,
+            "run_policy_hold_count": 0,
+            "run_policy_audit_hit_count": 0,
+            "run_history_events": 0,
+            "run_history_level": 0,
+            "run_history_incomplete": false,
+            "chain_integrity": "intact",
+            "source": "gateway",
+            "reopened_count": 0,
+            "credential_assurance_min": null,
+            "credential_mixed": null,
+            "credential_refs": null,
+            "model_cost_usd": 0.021,
+            "credential_attribution": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "run_show",
+      "method": "GET",
+      "path": "/v1/admin/runs/root-gov",
+      "query": {},
+      "request": null,
+      "status": 200,
+      "response": {
+        "id": "run-gov",
+        "root_task_id": "root-gov",
+        "ai_system_id": "sys-gov",
+        "ai_system_name": "Support assistant",
+        "resource_group_id": null,
+        "via_system_ids": [],
+        "system_kind": null,
+        "actor_type": "agent_identity",
+        "actor_id": "agent-1",
+        "subject_id": null,
+        "subject_kind": null,
+        "prompt_fingerprint": null,
+        "rag_collection_ids": null,
+        "outcome_id": null,
+        "outcome_conformance": null,
+        "outcome_counts_toward_baseline": null,
+        "outcome_contract_version": null,
+        "run_class": "deviation",
+        "error_cause": null,
+        "delegate_basis_deviation_count": 0,
+        "client_label": "python-httpx",
+        "agent_impl_name": "support-agent",
+        "agent_impl_version": "1.0.0",
+        "agent_impl_build": null,
+        "agent_impl_trust": null,
+        "implementation_fingerprints": null,
+        "started_at": "2026-11-26T10:00:00Z",
+        "ended_at": "2026-11-26T10:00:00Z",
+        "duration_ms": 0,
+        "active_duration_ms": 0,
+        "awaiting_human_ms": 0,
+        "terminal_state": "completed",
+        "finalized_by": "explicit",
+        "action_count": 3,
+        "step_count": 1,
+        "turn_count": 1,
+        "turn_attribution": "inferred",
+        "llm_call_count": 1,
+        "tool_call_count": 2,
+        "max_delegation_depth": 0,
+        "distinct_tools": 0,
+        "tools_used": null,
+        "scope_declared": null,
+        "records_touched": null,
+        "scope_violation_count": null,
+        "scope_unbound_count": null,
+        "total_tokens": 4200,
+        "total_cost_usd": 0.021,
+        "tool_cost_usd": 0.0,
+        "unpriced_tool_call_count": 0,
+        "unpriced_by_kind": {},
+        "error_count": 0,
+        "tool_error_count": 0,
+        "guardrail_block_count": 0,
+        "policy_denial_count": 0,
+        "run_policy_denial_count": 0,
+        "run_policy_hold_count": 0,
+        "run_policy_audit_hit_count": 0,
+        "run_history_events": 0,
+        "run_history_level": 0,
+        "run_history_incomplete": false,
+        "chain_integrity": "intact",
+        "source": "gateway",
+        "reopened_count": 0,
+        "credential_assurance_min": null,
+        "credential_mixed": null,
+        "credential_refs": null,
+        "continuity": null,
+        "actions": [],
+        "actions_total": 0,
+        "agent_id": null,
+        "contract_id": null,
+        "contract_hash": null,
+        "trace_root_kind": null,
+        "skill_call_count": 0,
+        "a2a_call_count": 0,
+        "tool_signature": null,
+        "tool_set_signature": null,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "models_used": [],
+        "cache_hit_count": 0,
+        "tokens_saved": 0,
+        "retry_count": 0,
+        "fallback_count": 0,
+        "tool_error_types": {},
+        "guardrail_trip_count": 0,
+        "approval_request_count": 0,
+        "input_bytes": 0,
+        "output_bytes": 0,
+        "first_prompt_tokens": null,
+        "peak_context_tokens": null,
+        "peak_context_utilization": null,
+        "context_growth": null,
+        "rag_used": false,
+        "rag_chunks": 0,
+        "feedback_score": null,
+        "created_at": "2026-11-26T10:00:00Z",
+        "is_successful": false,
+        "is_baseline_eligible": true,
+        "is_fragmented": false,
+        "model_cost_usd": 0.021,
+        "credential_attribution": null
+      }
+    },
+    {
+      "name": "run_events_first",
+      "method": "GET",
+      "path": "/v1/admin/runs/root-gov/events",
+      "query": {
+        "after_seq": "0",
+        "limit": "2"
+      },
+      "request": null,
+      "status": 200,
+      "response": {
+        "run_id": "run-gov",
+        "root_task_id": "root-gov",
+        "events": [
+          {
+            "seq": 1,
+            "action": "mcp:crm/lookup",
+            "ai_system_id": "sys-gov",
+            "decision": "allowed",
+            "phase": "response",
+            "provenance": "gateway_observed",
+            "decided_at": "2026-11-26T10:00:00Z",
+            "occurred_at": "2026-11-26T10:00:00Z",
+            "durability": "async",
+            "proxy_log_id": "root-gov-l1",
+            "inputs": null,
+            "facts": {
+              "found": true
+            },
+            "facts_state": "extracted",
+            "source_trusted": true,
+            "final_reason": null,
+            "pending": false,
+            "status_code": 200,
+            "success": true,
+            "duration_ms": 0,
+            "error_type": null,
+            "server_id": null,
+            "skill_id": null
+          },
+          {
+            "seq": 2,
+            "action": "mcp:crm/lookup",
+            "ai_system_id": "sys-gov",
+            "decision": "allowed",
+            "phase": "response",
+            "provenance": "gateway_observed",
+            "decided_at": "2026-11-26T10:00:00Z",
+            "occurred_at": "2026-11-26T10:00:00Z",
+            "durability": "async",
+            "proxy_log_id": "root-gov-l2",
+            "inputs": null,
+            "facts": {
+              "found": true
+            },
+            "facts_state": "extracted",
+            "source_trusted": true,
+            "final_reason": null,
+            "pending": false,
+            "status_code": null,
+            "success": null,
+            "duration_ms": null,
+            "error_type": null,
+            "server_id": null,
+            "skill_id": null
+          }
+        ],
+        "next_after_seq": 2,
+        "history": {
+          "events": 3,
+          "total_bytes": 588,
+          "level": 0,
+          "incomplete": false,
+          "max_events": 100000
+        }
+      }
+    },
+    {
+      "name": "run_events_rest",
+      "method": "GET",
+      "path": "/v1/admin/runs/root-gov/events",
+      "query": {
+        "after_seq": "2",
+        "limit": "2"
+      },
+      "request": null,
+      "status": 200,
+      "response": {
+        "run_id": "run-gov",
+        "root_task_id": "root-gov",
+        "events": [
+          {
+            "seq": 3,
+            "action": "mcp:crm/lookup",
+            "ai_system_id": "sys-gov",
+            "decision": "allowed",
+            "phase": "response",
+            "provenance": "gateway_observed",
+            "decided_at": "2026-11-26T10:00:00Z",
+            "occurred_at": "2026-11-26T10:00:00Z",
+            "durability": "async",
+            "proxy_log_id": "root-gov-l3",
+            "inputs": null,
+            "facts": {
+              "found": true
+            },
+            "facts_state": "extracted",
+            "source_trusted": true,
+            "final_reason": null,
+            "pending": false,
+            "status_code": null,
+            "success": null,
+            "duration_ms": null,
+            "error_type": null,
+            "server_id": null,
+            "skill_id": null
+          }
+        ],
+        "next_after_seq": null,
+        "history": {
+          "events": 3,
+          "total_bytes": null,
+          "level": 0,
+          "incomplete": false,
+          "max_events": 100000
+        }
+      }
+    },
+    {
+      "name": "run_policy_decisions",
+      "method": "GET",
+      "path": "/v1/admin/runs/root-gov/policy-decisions",
+      "query": {
+        "limit": "1000",
+        "offset": "0"
+      },
+      "request": null,
+      "status": 200,
+      "response": {
+        "total": 0,
+        "limit": 1000,
+        "offset": 0,
+        "run_id": "run-gov",
+        "root_task_id": "root-gov",
+        "decisions": []
+      }
+    },
+    {
+      "name": "run_trajectory",
+      "method": "GET",
+      "path": "/v1/admin/runs/root-gov/trajectory",
+      "query": {
+        "limit": "500",
+        "offset": "0"
+      },
+      "request": null,
+      "status": 200,
+      "response": {
+        "total": 0,
+        "limit": 500,
+        "offset": 0,
+        "run_id": "run-gov",
+        "root_task_id": "root-gov",
+        "action_count": 3,
+        "turn_count": 1,
+        "turn_attribution": "inferred",
+        "step_count": 1,
+        "unphased": false,
+        "steps": [],
+        "turns": []
+      }
+    },
+    {
+      "name": "run_consequences",
+      "method": "GET",
+      "path": "/v1/admin/runs/root-gov/consequences",
+      "query": {
+        "limit": "500",
+        "offset": "0"
+      },
+      "request": null,
+      "status": 200,
+      "response": {
+        "total": 0,
+        "limit": 500,
+        "offset": 0,
+        "run_id": "run-gov",
+        "within": 10,
+        "pairs": []
+      }
+    }
+  ]
+}

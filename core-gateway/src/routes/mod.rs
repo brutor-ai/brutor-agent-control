@@ -23,9 +23,11 @@ pub mod integrations;
 pub mod llm;
 pub mod llm_helpers;
 pub mod mcp;
+pub mod mcp_catalog;
 pub mod media;
 pub mod metrics;
 pub mod oauth;
+pub mod offset_page;
 // The window a list route serves, refused when out of range.
 pub mod page_window;
 // Portal self-service for kb_connector_identity_mappings.

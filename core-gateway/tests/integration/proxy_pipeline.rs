@@ -509,10 +509,10 @@ async fn s3_llm_rate_limit_429_with_retry_after(pool: PgPool) {
     common::bind_llm_model_to_rg(&pool, "m-s3", "rg-s3").await;
 
     // Per-minute requests cap = 1 via the resource_groups.llm_global_limits
-    // JSONB column. The structure is `frequency.max_calls_per_minute`,
+    // JSONB column. The structure is `throughput.max_requests_per_minute`,
     // matching the shape `usage::enforce_llm_rate_limits` reads.
     sqlx::query("UPDATE resource_groups SET llm_global_limits = $1::jsonb WHERE id = $2")
-        .bind(json!({"frequency": {"max_calls_per_minute": 1}}).to_string())
+        .bind(json!({"throughput": {"max_requests_per_minute": 1}}).to_string())
         .bind("rg-s3")
         .execute(&pool)
         .await

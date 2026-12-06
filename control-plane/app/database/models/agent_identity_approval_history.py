@@ -52,6 +52,13 @@ class AgentIdentityApprovalHistory(Base):
         nullable=False,
         comment="Sorted approved version patterns in effect; [] = observe only",
     )
+    approved_builds = Column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+        comment="Sorted approved builds in effect; [] = builds not pinned",
+    )
     valid_from = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     valid_to = Column(DateTime(timezone=True), nullable=True, comment="NULL = the current declaration")
     changed_by = Column(String(255), nullable=True)
@@ -82,6 +89,7 @@ class AgentIdentityApprovalHistory(Base):
             "id": self.id,
             "agent_id": self.agent_id,
             "approved_versions": list(self.approved_versions or []),
+            "approved_builds": list(self.approved_builds or []),
             "valid_from": self.valid_from.isoformat() if self.valid_from else None,
             "valid_to": self.valid_to.isoformat() if self.valid_to else None,
             "changed_by": self.changed_by,

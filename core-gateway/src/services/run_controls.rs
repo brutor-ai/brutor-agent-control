@@ -1127,6 +1127,16 @@ pub async fn admit_step(
         _ => std::sync::Arc::new(crate::services::run_budget::BookedCallCaps::default()),
     };
     let calls = calls.as_ref();
+    // A per-action term that names nothing in the tenant cannot say which
+    // steps it caps: every step of its surface is refused (fail closed),
+    // never left uncapped.
+    if step.kind == StepKind::Action
+        && let Some(surface) = step.surface
+        && let Some(block) = calls.unresolved_for(surface)
+    {
+        tracing::warn!(tenant_id = step.tenant_id, group_id = ?step.group_id, reason = %block.message, "step refused: an envelope term names nothing");
+        return Err(RunRefusal::cap_reached(block));
+    }
     let mut dims = match step.kind {
         StepKind::Action => step_dims(&caps, step, calls),
         StepKind::PartOfAction if step.price.held_micros() > 0 => step_dims(&caps, step, calls),
@@ -1349,8 +1359,11 @@ pub fn step_dims(
         dims.push(run_budget::action_dim_for(caps, tenant_id, run_id));
         match (step.surface, step.action) {
             (Some(surface), Some(action)) => {
+                // A skill's step is counted by the skill's name: every
+                // version of it is one action to a per-action cap.
+                let counted = run_budget::counted_action(surface, action, step.named_action);
                 dims.extend(run_budget::booking_dims_with(
-                    tenant_id, run_id, surface, action, calls,
+                    tenant_id, run_id, surface, counted, calls,
                 ));
             }
             _ => {
@@ -1558,7 +1571,10 @@ fn call_cap_refusal(
     let DimRefusal::Run { term, .. } = &refused.refusal else {
         return None;
     };
-    let r = calls.refusal(term, step.action?, step.surface?)?;
+    let surface = step.surface?;
+    let counted =
+        crate::services::run_budget::counted_action(surface, step.action?, step.named_action);
+    let r = calls.refusal(term, counted, surface)?;
     Some(RunRefusal::cap_reached(r.block(refused.current)))
 }
 

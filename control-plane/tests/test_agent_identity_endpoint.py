@@ -29,6 +29,7 @@ from app.database.models.agent_identity import (
 from app.database.models.agent_certificate_denial import AgentCertificateDenial
 from app.database.models.agent_identity_approval_history import AgentIdentityApprovalHistory
 from app.database.models.mcp_server import MCPServer
+from app.database.models.resource_group import ResourceGroup
 from app.database.models.tenant import Tenant
 
 TENANT = "t-agent"
@@ -37,8 +38,9 @@ TENANT = "t-agent"
 # tenant row before counting.
 # a193_approval_window_epochs — identity create/PATCH writes its approved_versions period (the one writer).
 # agent_certificate_denials — every answer counts the identity's live certificate denials.
+# resource_groups — a membership is of a group of the identity's own tenant.
 REQUIRED = [Tenant.__table__, AgentIdentity.__table__, AgentGrant.__table__, ResourceGroupAgentMember.__table__,
-            AgentIdentityApprovalHistory.__table__, AgentCertificateDenial.__table__,
+            AgentIdentityApprovalHistory.__table__, AgentCertificateDenial.__table__, ResourceGroup.__table__,
             # mcp_servers — the grant list answers the servers and tools an mcp_tool grant can name.
             MCPServer.__table__]
 
@@ -65,6 +67,13 @@ def client():
         primary_contact_email=f"{TENANT}@example.com",
         features={}, settings={},
     ))
+    session.flush()
+    for tenant, group in ((TENANT, "group-sales"), ("t-other", "group-other")):
+        if tenant != TENANT:
+            session.add(Tenant(id=tenant, name=tenant, display_name=tenant,
+                               primary_contact_email=f"{tenant}@example.com", features={}, settings={}))
+            session.flush()
+        session.add(ResourceGroup(id=group, tenant_id=tenant, name=group))
     session.flush()
 
     app = FastAPI()
@@ -144,6 +153,14 @@ def test_memberships_crud(client):
     assert r2.json()["id"] == mid
     assert client.get(f"/v1/admin/agent-identities/{aid}/memberships").json()["total"] == 1
     assert client.delete(f"/v1/admin/agent-identities/{aid}/memberships/{mid}").status_code == 204
+    assert client.get(f"/v1/admin/agent-identities/{aid}/memberships").json()["total"] == 0
+
+
+def test_a_membership_never_crosses_a_tenant(client):
+    aid = client.post("/v1/admin/agent-identities", json={"name": "bot-x"}).json()["id"]
+    for group in ("group-other", "group-nowhere"):
+        r = client.post(f"/v1/admin/agent-identities/{aid}/memberships", json={"group_id": group})
+        assert r.status_code == 404, r.text
     assert client.get(f"/v1/admin/agent-identities/{aid}/memberships").json()["total"] == 0
 
 

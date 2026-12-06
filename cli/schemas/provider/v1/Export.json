@@ -1,0 +1,53 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "api_version": {
+      "const": "ai.brutor/config-export/v1",
+      "default": "ai.brutor/config-export/v1",
+      "title": "Api Version",
+      "type": "string"
+    },
+    "kind": {
+      "const": "Export",
+      "default": "Export",
+      "title": "Kind",
+      "type": "string"
+    },
+    "tenant_id": {
+      "title": "Tenant Id",
+      "type": "string"
+    },
+    "documents": {
+      "description": "`ai.brutor/config/v1` documents, camelCase",
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Documents",
+      "type": "array"
+    },
+    "skipped_kinds": {
+      "description": "Kinds left out: the caller may not read them",
+      "items": {
+        "type": "string"
+      },
+      "title": "Skipped Kinds",
+      "type": "array"
+    },
+    "warnings": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Warnings",
+      "type": "array"
+    }
+  },
+  "required": [
+    "tenant_id",
+    "documents"
+  ],
+  "title": "ConfigExport",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docs.brutor.ai/schemas/provider/v1/Export.json"
+}

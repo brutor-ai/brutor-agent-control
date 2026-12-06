@@ -710,7 +710,7 @@ describe('errorUtils', () => {
     });
 
     it.each([
-        [{ code: 'NETWORK_ERROR' }, /internet connection/i],
+        [{ code: 'NETWORK_ERROR' }, /Control Plane/],
         [{ status: 401 }, /log in again/i],
         [{ status: 500 }, /server error/i],
         [{ status: 429 }, /too many requests/i],
@@ -727,7 +727,7 @@ describe('errorUtils', () => {
     });
 
     it.each([
-        [{ code: 'NETWORK_ERROR' }, /internet connection/i],
+        [{ code: 'NETWORK_ERROR' }, /Control Plane/],
         [{ status: 403 }, /log in again/i],
         [{ status: 503 }, /few minutes/i],
         [{ status: 429 }, /wait a moment/i],

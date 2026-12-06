@@ -165,7 +165,9 @@ class World:
         """`(grant action type, the target a grant must match)` for an exact
         action: a tool or model by name, a skill or an agent card by its id
         (what an `a2a_call` / `skill_exec` grant names, and the gateway
-        matches). None when the skill or card is not in the closure."""
+        matches; a `skill_exec` grant may name the skill by its name too,
+        [`granted`] reads that). None when the skill or card is not in the
+        closure."""
         gtype, target = grant_target(action)
         if gtype in ("a2a_call", "skill_exec"):
             entry = self._named("agent_cards" if gtype == "a2a_call" else "skills", target)
@@ -268,6 +270,15 @@ class World:
         if subject is None:
             return None
         gtype, target = subject
+        # A skill_exec grant naming the skill by its exact name covers every
+        # version of it (`agent_authz::with_skill_versions`; a pattern is
+        # matched against the version's id only).
+        name = grant_target(action)[1] if gtype == "skill_exec" else None
+        # An llm_call grant covers a model by its name or the provider's
+        # model name it calls (`agent_authz::with_model_names`): either
+        # names the model the action reaches.
+        aliases = ({n for pair in self.closure.get("llm_model_pairs", ()) if target in pair for n in pair}
+                   if gtype == "llm_call" else set())
         out = set()
         for agent in self.closure.get("agents", ()):
             decision = None
@@ -275,7 +286,8 @@ class World:
                 if not self._live(g) or g.get("action_type") != gtype:
                     continue
                 covers, effect = _grant_reading(gtype, g.get("target") or "", g.get("effect"))
-                if not covers(target):
+                if not (covers(target) or (name is not None and g.get("target") == name)
+                        or any(covers(a) for a in aliases)):
                     continue
                 # Strictest matching grant wins, as the gateway decides.
                 if decision is None or _EFFECT_RANK.get(effect, 3) > _EFFECT_RANK.get(decision, 3):
@@ -1036,11 +1048,13 @@ def session_path_answers(db: Any, system: Any) -> List[Dict[str, Any]]:
     return out
 
 
-def load_world(db: Any, system: Any, *, stages: Sequence[str], now: Optional[datetime] = None) -> World:
+def load_world(db: Any, system: Any, *, stages: Sequence[str], now: Optional[datetime] = None,
+               extractors: Optional[Sequence[Mapping[str, Any]]] = None) -> World:
     """The `World` of `system` read from the database: its resolved closure,
     its agents and their grants, the identity policy at each of `stages`,
     the session-path providers' answers, its extractors and the registered
-    provenances."""
+    provenances. `extractors` (stored form, `to_dict()`) stands in for the
+    stored ones: a plan checks a rule against the extractors it applies."""
     from app.composition.hooks import RUN_POLICY_PROVENANCES, run_policy_action_prefixes, vocabulary
     from app.database.models.agent_card import AgentCard
     from app.database.models.agent_identity import AGENT_STATUS_DELETED, AgentIdentity
@@ -1090,12 +1104,14 @@ def load_world(db: Any, system: Any, *, stages: Sequence[str], now: Optional[dat
         "dependencies": [{"id": e["id"], "type": e["type"], "card": e["card"]}
                          for e in dependency_edges(db, system.tenant_id, system.id)],
         "llm_models": models,
+        "llm_model_pairs": sorted([m.get("name"), m.get("model_name")] for m in composition.get("llm_models") or ()
+                                  if m.get("name") and m.get("model_name")),
         "envelope": {"max_calls_per_action_per_run": dict(envelope.get("max_calls_per_action_per_run") or {})},
         "agents": agents,
         "effective_identity_policy": policies,
         "session_path_providers": session_path_answers(db, system),
     }
-    extractors = [
+    extractors = [dict(e) for e in extractors] if extractors is not None else [
         e.to_dict() for e in db.query(RunFactExtractor)
         .filter(RunFactExtractor.tenant_id == system.tenant_id, RunFactExtractor.group_id == system.id)
     ]

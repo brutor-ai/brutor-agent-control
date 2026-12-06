@@ -1,0 +1,3890 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docs.brutor.ai/schemas/config/v1/RunPolicy.json",
+  "title": "RunPolicy",
+  "description": "A run policy of an AI System: a rule over what happened earlier in the same run (/v1/admin/ai-systems/{id}/run-policies)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "spec"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "ai.brutor/config/v1"
+    },
+    "kind": {
+      "const": "RunPolicy"
+    },
+    "metadata": {
+      "additionalProperties": false,
+      "description": "A configuration document's `metadata`.",
+      "properties": {
+        "name": {
+          "description": "The natural key: unique per tenant and kind",
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]{0,253}[^\\s\\x00-\\x1f\\x7f])?$",
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "labels": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Labels, kept with the resource's ownership and written back by an export. The `ai.brutor/` prefix is reserved: only `ai.brutor/generated-by` (`<tool>[/<version>]`, or `<Kind>/<name>` of the provider document a document was expanded from) may be set.",
+          "title": "Labels"
+        },
+        "stack": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The stack the document belongs to",
+          "title": "Stack"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "ConfigMetadata",
+      "type": "object"
+    },
+    "spec": {
+      "additionalProperties": false,
+      "description": "A run policy of an AI System; `metadata.name` is its id in the system.",
+      "properties": {
+        "systemRef": {
+          "$ref": "#/$defs/NameRef",
+          "description": "The AI System, by name"
+        },
+        "enabled": {
+          "default": true,
+          "description": "A disabled policy is kept but never judged",
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "rule": {
+          "description": "The rule in the run-policy grammar, its members in camelCase (`appliesTo`, `freshUntil`, `actionArg`), without `id`: `kind` (requires, forbids_after, at_most, sum_at_most, exclusive, once_per, consumes, confines) and its members, `effect`, `mode` (audit by default), `message`, `condition`, `during`",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "The action needs an earlier event.",
+              "properties": {
+                "effect": {
+                  "enum": [
+                    "deny",
+                    "approval_required",
+                    "warn"
+                  ],
+                  "title": "Effect",
+                  "type": "string"
+                },
+                "mode": {
+                  "default": null,
+                  "enum": [
+                    "audit",
+                    "enforce"
+                  ],
+                  "title": "Mode",
+                  "type": "string"
+                },
+                "message": {
+                  "default": null,
+                  "maxLength": 500,
+                  "minLength": 1,
+                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]*$",
+                  "title": "Message",
+                  "type": "string"
+                },
+                "condition": {
+                  "default": null,
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "pattern": "\\S",
+                  "title": "Condition",
+                  "type": "string"
+                },
+                "during": {
+                  "additionalProperties": false,
+                  "default": null,
+                  "description": "Only while the run is inside a skill (a name or a glob of one), of one version.",
+                  "properties": {
+                    "skill": {
+                      "pattern": "^[a-z0-9*?-]{1,128}$",
+                      "title": "Skill",
+                      "type": "string"
+                    },
+                    "contentHash": {
+                      "default": null,
+                      "pattern": "^[0-9a-f]{64}$",
+                      "title": "Content Hash",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "skill"
+                  ],
+                  "title": "During",
+                  "type": "object"
+                },
+                "kind": {
+                  "const": "requires",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "appliesTo": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "action": {
+                      "maxLength": 512,
+                      "minLength": 1,
+                      "title": "Action",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "action"
+                  ],
+                  "title": "AppliesTo",
+                  "type": "object"
+                },
+                "event": {
+                  "additionalProperties": false,
+                  "description": "An event: an action at a phase, what it came from, conditions on its facts.",
+                  "properties": {
+                    "action": {
+                      "maxLength": 512,
+                      "minLength": 1,
+                      "title": "Action",
+                      "type": "string"
+                    },
+                    "phase": {
+                      "enum": [
+                        "request",
+                        "response",
+                        "error"
+                      ],
+                      "title": "Phase",
+                      "type": "string"
+                    },
+                    "provenance": {
+                      "default": null,
+                      "items": {
+                        "type": "string"
+                      },
+                      "minItems": 1,
+                      "title": "Provenance",
+                      "type": "array",
+                      "uniqueItems": true
+                    },
+                    "where": {
+                      "anyOf": [
+                        {
+                          "additionalProperties": false,
+                          "description": "A condition on a fact: `fact` and exactly one operator.",
+                          "oneOf": [
+                            {
+                              "required": [
+                                "eq"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "ne"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "in"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "glob"
+                              ]
+                            }
+                          ],
+                          "properties": {
+                            "fact": {
+                              "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                              "title": "Fact",
+                              "type": "string"
+                            },
+                            "eq": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "boolean"
+                                },
+                                {
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "number"
+                                }
+                              ],
+                              "default": null,
+                              "title": "Eq"
+                            },
+                            "ne": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "boolean"
+                                },
+                                {
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "number"
+                                }
+                              ],
+                              "default": null,
+                              "title": "Ne"
+                            },
+                            "in": {
+                              "default": null,
+                              "items": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ]
+                              },
+                              "maxItems": 32,
+                              "minItems": 1,
+                              "title": "In",
+                              "type": "array"
+                            },
+                            "glob": {
+                              "default": null,
+                              "maxLength": 256,
+                              "title": "Glob",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "fact"
+                          ],
+                          "title": "FactCondition",
+                          "type": "object"
+                        },
+                        {
+                          "items": {
+                            "additionalProperties": false,
+                            "description": "A condition on a fact: `fact` and exactly one operator.",
+                            "oneOf": [
+                              {
+                                "required": [
+                                  "eq"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "ne"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "in"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "glob"
+                                ]
+                              }
+                            ],
+                            "properties": {
+                              "fact": {
+                                "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                                "title": "Fact",
+                                "type": "string"
+                              },
+                              "eq": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Eq"
+                              },
+                              "ne": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Ne"
+                              },
+                              "in": {
+                                "default": null,
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "boolean"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "number"
+                                    }
+                                  ]
+                                },
+                                "maxItems": 32,
+                                "minItems": 1,
+                                "title": "In",
+                                "type": "array"
+                              },
+                              "glob": {
+                                "default": null,
+                                "maxLength": 256,
+                                "title": "Glob",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "fact"
+                            ],
+                            "title": "FactCondition",
+                            "type": "object"
+                          },
+                          "maxItems": 8,
+                          "minItems": 1,
+                          "type": "array"
+                        }
+                      ],
+                      "default": null,
+                      "title": "Where"
+                    },
+                    "condition": {
+                      "default": null,
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "pattern": "\\S",
+                      "title": "Condition",
+                      "type": "string"
+                    },
+                    "freshUntil": {
+                      "additionalProperties": false,
+                      "default": null,
+                      "description": "The event holds until the timestamp fact `fact`.",
+                      "properties": {
+                        "fact": {
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                          "title": "Fact",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "fact"
+                      ],
+                      "title": "FreshUntil",
+                      "type": "object"
+                    },
+                    "maxAge": {
+                      "additionalProperties": false,
+                      "default": null,
+                      "description": "The event holds `seconds` after the timestamp fact `fromFact`.",
+                      "properties": {
+                        "fromFact": {
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                          "title": "From Fact",
+                          "type": "string"
+                        },
+                        "seconds": {
+                          "maximum": 86400,
+                          "minimum": 1,
+                          "title": "Seconds",
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "fromFact",
+                        "seconds"
+                      ],
+                      "title": "MaxAge",
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "action",
+                    "phase"
+                  ],
+                  "title": "Matcher",
+                  "type": "object"
+                },
+                "correlate": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "description": "A correlation: a fact or an input of the event, and an argument of the action.",
+                      "oneOf": [
+                        {
+                          "required": [
+                            "eventFact"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "eventInput"
+                          ]
+                        }
+                      ],
+                      "properties": {
+                        "eventFact": {
+                          "default": null,
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                          "title": "Event Fact",
+                          "type": "string"
+                        },
+                        "eventInput": {
+                          "default": null,
+                          "maxLength": 256,
+                          "pattern": "^/",
+                          "title": "Event Input",
+                          "type": "string"
+                        },
+                        "actionArg": {
+                          "maxLength": 256,
+                          "pattern": "^/",
+                          "title": "Action Arg",
+                          "type": "string"
+                        },
+                        "sensitive": {
+                          "default": null,
+                          "title": "Sensitive",
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "actionArg"
+                      ],
+                      "title": "Pair",
+                      "type": "object"
+                    },
+                    {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "A correlation: a fact or an input of the event, and an argument of the action.",
+                        "oneOf": [
+                          {
+                            "required": [
+                              "eventFact"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "eventInput"
+                            ]
+                          }
+                        ],
+                        "properties": {
+                          "eventFact": {
+                            "default": null,
+                            "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                            "title": "Event Fact",
+                            "type": "string"
+                          },
+                          "eventInput": {
+                            "default": null,
+                            "maxLength": 256,
+                            "pattern": "^/",
+                            "title": "Event Input",
+                            "type": "string"
+                          },
+                          "actionArg": {
+                            "maxLength": 256,
+                            "pattern": "^/",
+                            "title": "Action Arg",
+                            "type": "string"
+                          },
+                          "sensitive": {
+                            "default": null,
+                            "title": "Sensitive",
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "actionArg"
+                        ],
+                        "title": "Pair",
+                        "type": "object"
+                      },
+                      "maxItems": 3,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Correlate"
+                },
+                "within": {
+                  "default": null,
+                  "pattern": "^PT([0-9]+H([0-9]+M)?([0-9]+S)?|[0-9]+M([0-9]+S)?|[0-9]+S)$",
+                  "title": "Within",
+                  "type": "string"
+                },
+                "invalidatedBy": {
+                  "additionalProperties": false,
+                  "default": null,
+                  "description": "An event that undoes the prerequisite, correlated on the rule's own arguments.",
+                  "properties": {
+                    "action": {
+                      "maxLength": 512,
+                      "minLength": 1,
+                      "title": "Action",
+                      "type": "string"
+                    },
+                    "phase": {
+                      "enum": [
+                        "request",
+                        "response",
+                        "error"
+                      ],
+                      "title": "Phase",
+                      "type": "string"
+                    },
+                    "provenance": {
+                      "default": null,
+                      "items": {
+                        "type": "string"
+                      },
+                      "minItems": 1,
+                      "title": "Provenance",
+                      "type": "array",
+                      "uniqueItems": true
+                    },
+                    "where": {
+                      "anyOf": [
+                        {
+                          "additionalProperties": false,
+                          "description": "A condition on a fact: `fact` and exactly one operator.",
+                          "oneOf": [
+                            {
+                              "required": [
+                                "eq"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "ne"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "in"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "glob"
+                              ]
+                            }
+                          ],
+                          "properties": {
+                            "fact": {
+                              "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                              "title": "Fact",
+                              "type": "string"
+                            },
+                            "eq": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "boolean"
+                                },
+                                {
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "number"
+                                }
+                              ],
+                              "default": null,
+                              "title": "Eq"
+                            },
+                            "ne": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "boolean"
+                                },
+                                {
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "number"
+                                }
+                              ],
+                              "default": null,
+                              "title": "Ne"
+                            },
+                            "in": {
+                              "default": null,
+                              "items": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ]
+                              },
+                              "maxItems": 32,
+                              "minItems": 1,
+                              "title": "In",
+                              "type": "array"
+                            },
+                            "glob": {
+                              "default": null,
+                              "maxLength": 256,
+                              "title": "Glob",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "fact"
+                          ],
+                          "title": "FactCondition",
+                          "type": "object"
+                        },
+                        {
+                          "items": {
+                            "additionalProperties": false,
+                            "description": "A condition on a fact: `fact` and exactly one operator.",
+                            "oneOf": [
+                              {
+                                "required": [
+                                  "eq"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "ne"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "in"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "glob"
+                                ]
+                              }
+                            ],
+                            "properties": {
+                              "fact": {
+                                "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                                "title": "Fact",
+                                "type": "string"
+                              },
+                              "eq": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Eq"
+                              },
+                              "ne": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Ne"
+                              },
+                              "in": {
+                                "default": null,
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "boolean"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "number"
+                                    }
+                                  ]
+                                },
+                                "maxItems": 32,
+                                "minItems": 1,
+                                "title": "In",
+                                "type": "array"
+                              },
+                              "glob": {
+                                "default": null,
+                                "maxLength": 256,
+                                "title": "Glob",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "fact"
+                            ],
+                            "title": "FactCondition",
+                            "type": "object"
+                          },
+                          "maxItems": 8,
+                          "minItems": 1,
+                          "type": "array"
+                        }
+                      ],
+                      "default": null,
+                      "title": "Where"
+                    },
+                    "condition": {
+                      "default": null,
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "pattern": "\\S",
+                      "title": "Condition",
+                      "type": "string"
+                    },
+                    "freshUntil": {
+                      "additionalProperties": false,
+                      "default": null,
+                      "description": "The event holds until the timestamp fact `fact`.",
+                      "properties": {
+                        "fact": {
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                          "title": "Fact",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "fact"
+                      ],
+                      "title": "FreshUntil",
+                      "type": "object"
+                    },
+                    "maxAge": {
+                      "additionalProperties": false,
+                      "default": null,
+                      "description": "The event holds `seconds` after the timestamp fact `fromFact`.",
+                      "properties": {
+                        "fromFact": {
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                          "title": "From Fact",
+                          "type": "string"
+                        },
+                        "seconds": {
+                          "maximum": 86400,
+                          "minimum": 1,
+                          "title": "Seconds",
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "fromFact",
+                        "seconds"
+                      ],
+                      "title": "MaxAge",
+                      "type": "object"
+                    },
+                    "correlate": {
+                      "anyOf": [
+                        {
+                          "additionalProperties": false,
+                          "description": "A correlation: a fact or an input of the event, and an argument of the action.",
+                          "oneOf": [
+                            {
+                              "required": [
+                                "eventFact"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "eventInput"
+                              ]
+                            }
+                          ],
+                          "properties": {
+                            "eventFact": {
+                              "default": null,
+                              "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                              "title": "Event Fact",
+                              "type": "string"
+                            },
+                            "eventInput": {
+                              "default": null,
+                              "maxLength": 256,
+                              "pattern": "^/",
+                              "title": "Event Input",
+                              "type": "string"
+                            },
+                            "actionArg": {
+                              "maxLength": 256,
+                              "pattern": "^/",
+                              "title": "Action Arg",
+                              "type": "string"
+                            },
+                            "sensitive": {
+                              "default": null,
+                              "title": "Sensitive",
+                              "type": "boolean"
+                            }
+                          },
+                          "required": [
+                            "actionArg"
+                          ],
+                          "title": "Pair",
+                          "type": "object"
+                        },
+                        {
+                          "items": {
+                            "additionalProperties": false,
+                            "description": "A correlation: a fact or an input of the event, and an argument of the action.",
+                            "oneOf": [
+                              {
+                                "required": [
+                                  "eventFact"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "eventInput"
+                                ]
+                              }
+                            ],
+                            "properties": {
+                              "eventFact": {
+                                "default": null,
+                                "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                                "title": "Event Fact",
+                                "type": "string"
+                              },
+                              "eventInput": {
+                                "default": null,
+                                "maxLength": 256,
+                                "pattern": "^/",
+                                "title": "Event Input",
+                                "type": "string"
+                              },
+                              "actionArg": {
+                                "maxLength": 256,
+                                "pattern": "^/",
+                                "title": "Action Arg",
+                                "type": "string"
+                              },
+                              "sensitive": {
+                                "default": null,
+                                "title": "Sensitive",
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "actionArg"
+                            ],
+                            "title": "Pair",
+                            "type": "object"
+                          },
+                          "maxItems": 3,
+                          "minItems": 1,
+                          "type": "array"
+                        }
+                      ],
+                      "default": null,
+                      "title": "Correlate"
+                    }
+                  },
+                  "required": [
+                    "action",
+                    "phase"
+                  ],
+                  "title": "Invalidation",
+                  "type": "object"
+                }
+              },
+              "required": [
+                "effect",
+                "kind",
+                "appliesTo",
+                "event"
+              ],
+              "title": "RequiresRule",
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The action is refused after an event.",
+              "properties": {
+                "effect": {
+                  "enum": [
+                    "deny",
+                    "approval_required",
+                    "warn"
+                  ],
+                  "title": "Effect",
+                  "type": "string"
+                },
+                "mode": {
+                  "default": null,
+                  "enum": [
+                    "audit",
+                    "enforce"
+                  ],
+                  "title": "Mode",
+                  "type": "string"
+                },
+                "message": {
+                  "default": null,
+                  "maxLength": 500,
+                  "minLength": 1,
+                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]*$",
+                  "title": "Message",
+                  "type": "string"
+                },
+                "condition": {
+                  "default": null,
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "pattern": "\\S",
+                  "title": "Condition",
+                  "type": "string"
+                },
+                "during": {
+                  "additionalProperties": false,
+                  "default": null,
+                  "description": "Only while the run is inside a skill (a name or a glob of one), of one version.",
+                  "properties": {
+                    "skill": {
+                      "pattern": "^[a-z0-9*?-]{1,128}$",
+                      "title": "Skill",
+                      "type": "string"
+                    },
+                    "contentHash": {
+                      "default": null,
+                      "pattern": "^[0-9a-f]{64}$",
+                      "title": "Content Hash",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "skill"
+                  ],
+                  "title": "During",
+                  "type": "object"
+                },
+                "kind": {
+                  "const": "forbids_after",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "appliesTo": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "action": {
+                      "maxLength": 512,
+                      "minLength": 1,
+                      "title": "Action",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "action"
+                  ],
+                  "title": "AppliesTo",
+                  "type": "object"
+                },
+                "event": {
+                  "additionalProperties": false,
+                  "description": "An event: an action at a phase, what it came from, conditions on its facts.",
+                  "properties": {
+                    "action": {
+                      "maxLength": 512,
+                      "minLength": 1,
+                      "title": "Action",
+                      "type": "string"
+                    },
+                    "phase": {
+                      "enum": [
+                        "request",
+                        "response",
+                        "error"
+                      ],
+                      "title": "Phase",
+                      "type": "string"
+                    },
+                    "provenance": {
+                      "default": null,
+                      "items": {
+                        "type": "string"
+                      },
+                      "minItems": 1,
+                      "title": "Provenance",
+                      "type": "array",
+                      "uniqueItems": true
+                    },
+                    "where": {
+                      "anyOf": [
+                        {
+                          "additionalProperties": false,
+                          "description": "A condition on a fact: `fact` and exactly one operator.",
+                          "oneOf": [
+                            {
+                              "required": [
+                                "eq"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "ne"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "in"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "glob"
+                              ]
+                            }
+                          ],
+                          "properties": {
+                            "fact": {
+                              "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                              "title": "Fact",
+                              "type": "string"
+                            },
+                            "eq": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "boolean"
+                                },
+                                {
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "number"
+                                }
+                              ],
+                              "default": null,
+                              "title": "Eq"
+                            },
+                            "ne": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "boolean"
+                                },
+                                {
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "number"
+                                }
+                              ],
+                              "default": null,
+                              "title": "Ne"
+                            },
+                            "in": {
+                              "default": null,
+                              "items": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ]
+                              },
+                              "maxItems": 32,
+                              "minItems": 1,
+                              "title": "In",
+                              "type": "array"
+                            },
+                            "glob": {
+                              "default": null,
+                              "maxLength": 256,
+                              "title": "Glob",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "fact"
+                          ],
+                          "title": "FactCondition",
+                          "type": "object"
+                        },
+                        {
+                          "items": {
+                            "additionalProperties": false,
+                            "description": "A condition on a fact: `fact` and exactly one operator.",
+                            "oneOf": [
+                              {
+                                "required": [
+                                  "eq"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "ne"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "in"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "glob"
+                                ]
+                              }
+                            ],
+                            "properties": {
+                              "fact": {
+                                "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                                "title": "Fact",
+                                "type": "string"
+                              },
+                              "eq": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Eq"
+                              },
+                              "ne": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Ne"
+                              },
+                              "in": {
+                                "default": null,
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "boolean"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "number"
+                                    }
+                                  ]
+                                },
+                                "maxItems": 32,
+                                "minItems": 1,
+                                "title": "In",
+                                "type": "array"
+                              },
+                              "glob": {
+                                "default": null,
+                                "maxLength": 256,
+                                "title": "Glob",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "fact"
+                            ],
+                            "title": "FactCondition",
+                            "type": "object"
+                          },
+                          "maxItems": 8,
+                          "minItems": 1,
+                          "type": "array"
+                        }
+                      ],
+                      "default": null,
+                      "title": "Where"
+                    },
+                    "condition": {
+                      "default": null,
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "pattern": "\\S",
+                      "title": "Condition",
+                      "type": "string"
+                    },
+                    "freshUntil": {
+                      "additionalProperties": false,
+                      "default": null,
+                      "description": "The event holds until the timestamp fact `fact`.",
+                      "properties": {
+                        "fact": {
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                          "title": "Fact",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "fact"
+                      ],
+                      "title": "FreshUntil",
+                      "type": "object"
+                    },
+                    "maxAge": {
+                      "additionalProperties": false,
+                      "default": null,
+                      "description": "The event holds `seconds` after the timestamp fact `fromFact`.",
+                      "properties": {
+                        "fromFact": {
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                          "title": "From Fact",
+                          "type": "string"
+                        },
+                        "seconds": {
+                          "maximum": 86400,
+                          "minimum": 1,
+                          "title": "Seconds",
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "fromFact",
+                        "seconds"
+                      ],
+                      "title": "MaxAge",
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "action",
+                    "phase"
+                  ],
+                  "title": "Matcher",
+                  "type": "object"
+                },
+                "correlate": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "description": "A correlation: a fact or an input of the event, and an argument of the action.",
+                      "oneOf": [
+                        {
+                          "required": [
+                            "eventFact"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "eventInput"
+                          ]
+                        }
+                      ],
+                      "properties": {
+                        "eventFact": {
+                          "default": null,
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                          "title": "Event Fact",
+                          "type": "string"
+                        },
+                        "eventInput": {
+                          "default": null,
+                          "maxLength": 256,
+                          "pattern": "^/",
+                          "title": "Event Input",
+                          "type": "string"
+                        },
+                        "actionArg": {
+                          "maxLength": 256,
+                          "pattern": "^/",
+                          "title": "Action Arg",
+                          "type": "string"
+                        },
+                        "sensitive": {
+                          "default": null,
+                          "title": "Sensitive",
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "actionArg"
+                      ],
+                      "title": "Pair",
+                      "type": "object"
+                    },
+                    {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "A correlation: a fact or an input of the event, and an argument of the action.",
+                        "oneOf": [
+                          {
+                            "required": [
+                              "eventFact"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "eventInput"
+                            ]
+                          }
+                        ],
+                        "properties": {
+                          "eventFact": {
+                            "default": null,
+                            "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                            "title": "Event Fact",
+                            "type": "string"
+                          },
+                          "eventInput": {
+                            "default": null,
+                            "maxLength": 256,
+                            "pattern": "^/",
+                            "title": "Event Input",
+                            "type": "string"
+                          },
+                          "actionArg": {
+                            "maxLength": 256,
+                            "pattern": "^/",
+                            "title": "Action Arg",
+                            "type": "string"
+                          },
+                          "sensitive": {
+                            "default": null,
+                            "title": "Sensitive",
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "actionArg"
+                        ],
+                        "title": "Pair",
+                        "type": "object"
+                      },
+                      "maxItems": 3,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Correlate"
+                },
+                "within": {
+                  "default": null,
+                  "pattern": "^PT([0-9]+H([0-9]+M)?([0-9]+S)?|[0-9]+M([0-9]+S)?|[0-9]+S)$",
+                  "title": "Within",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "effect",
+                "kind",
+                "appliesTo",
+                "event"
+              ],
+              "title": "ForbidsAfterRule",
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The action at most `n` times an event happened.",
+              "properties": {
+                "effect": {
+                  "enum": [
+                    "deny",
+                    "approval_required",
+                    "warn"
+                  ],
+                  "title": "Effect",
+                  "type": "string"
+                },
+                "mode": {
+                  "default": null,
+                  "enum": [
+                    "audit",
+                    "enforce"
+                  ],
+                  "title": "Mode",
+                  "type": "string"
+                },
+                "message": {
+                  "default": null,
+                  "maxLength": 500,
+                  "minLength": 1,
+                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]*$",
+                  "title": "Message",
+                  "type": "string"
+                },
+                "condition": {
+                  "default": null,
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "pattern": "\\S",
+                  "title": "Condition",
+                  "type": "string"
+                },
+                "during": {
+                  "additionalProperties": false,
+                  "default": null,
+                  "description": "Only while the run is inside a skill (a name or a glob of one), of one version.",
+                  "properties": {
+                    "skill": {
+                      "pattern": "^[a-z0-9*?-]{1,128}$",
+                      "title": "Skill",
+                      "type": "string"
+                    },
+                    "contentHash": {
+                      "default": null,
+                      "pattern": "^[0-9a-f]{64}$",
+                      "title": "Content Hash",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "skill"
+                  ],
+                  "title": "During",
+                  "type": "object"
+                },
+                "kind": {
+                  "const": "at_most",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "appliesTo": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "action": {
+                      "maxLength": 512,
+                      "minLength": 1,
+                      "title": "Action",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "action"
+                  ],
+                  "title": "AppliesTo",
+                  "type": "object"
+                },
+                "event": {
+                  "additionalProperties": false,
+                  "description": "An event: an action at a phase, what it came from, conditions on its facts.",
+                  "properties": {
+                    "action": {
+                      "maxLength": 512,
+                      "minLength": 1,
+                      "title": "Action",
+                      "type": "string"
+                    },
+                    "phase": {
+                      "enum": [
+                        "request",
+                        "response",
+                        "error"
+                      ],
+                      "title": "Phase",
+                      "type": "string"
+                    },
+                    "provenance": {
+                      "default": null,
+                      "items": {
+                        "type": "string"
+                      },
+                      "minItems": 1,
+                      "title": "Provenance",
+                      "type": "array",
+                      "uniqueItems": true
+                    },
+                    "where": {
+                      "anyOf": [
+                        {
+                          "additionalProperties": false,
+                          "description": "A condition on a fact: `fact` and exactly one operator.",
+                          "oneOf": [
+                            {
+                              "required": [
+                                "eq"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "ne"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "in"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "glob"
+                              ]
+                            }
+                          ],
+                          "properties": {
+                            "fact": {
+                              "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                              "title": "Fact",
+                              "type": "string"
+                            },
+                            "eq": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "boolean"
+                                },
+                                {
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "number"
+                                }
+                              ],
+                              "default": null,
+                              "title": "Eq"
+                            },
+                            "ne": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "boolean"
+                                },
+                                {
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "number"
+                                }
+                              ],
+                              "default": null,
+                              "title": "Ne"
+                            },
+                            "in": {
+                              "default": null,
+                              "items": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ]
+                              },
+                              "maxItems": 32,
+                              "minItems": 1,
+                              "title": "In",
+                              "type": "array"
+                            },
+                            "glob": {
+                              "default": null,
+                              "maxLength": 256,
+                              "title": "Glob",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "fact"
+                          ],
+                          "title": "FactCondition",
+                          "type": "object"
+                        },
+                        {
+                          "items": {
+                            "additionalProperties": false,
+                            "description": "A condition on a fact: `fact` and exactly one operator.",
+                            "oneOf": [
+                              {
+                                "required": [
+                                  "eq"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "ne"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "in"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "glob"
+                                ]
+                              }
+                            ],
+                            "properties": {
+                              "fact": {
+                                "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                                "title": "Fact",
+                                "type": "string"
+                              },
+                              "eq": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Eq"
+                              },
+                              "ne": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Ne"
+                              },
+                              "in": {
+                                "default": null,
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "boolean"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "number"
+                                    }
+                                  ]
+                                },
+                                "maxItems": 32,
+                                "minItems": 1,
+                                "title": "In",
+                                "type": "array"
+                              },
+                              "glob": {
+                                "default": null,
+                                "maxLength": 256,
+                                "title": "Glob",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "fact"
+                            ],
+                            "title": "FactCondition",
+                            "type": "object"
+                          },
+                          "maxItems": 8,
+                          "minItems": 1,
+                          "type": "array"
+                        }
+                      ],
+                      "default": null,
+                      "title": "Where"
+                    },
+                    "condition": {
+                      "default": null,
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "pattern": "\\S",
+                      "title": "Condition",
+                      "type": "string"
+                    },
+                    "freshUntil": {
+                      "additionalProperties": false,
+                      "default": null,
+                      "description": "The event holds until the timestamp fact `fact`.",
+                      "properties": {
+                        "fact": {
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                          "title": "Fact",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "fact"
+                      ],
+                      "title": "FreshUntil",
+                      "type": "object"
+                    },
+                    "maxAge": {
+                      "additionalProperties": false,
+                      "default": null,
+                      "description": "The event holds `seconds` after the timestamp fact `fromFact`.",
+                      "properties": {
+                        "fromFact": {
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                          "title": "From Fact",
+                          "type": "string"
+                        },
+                        "seconds": {
+                          "maximum": 86400,
+                          "minimum": 1,
+                          "title": "Seconds",
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "fromFact",
+                        "seconds"
+                      ],
+                      "title": "MaxAge",
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "action",
+                    "phase"
+                  ],
+                  "title": "Matcher",
+                  "type": "object"
+                },
+                "n": {
+                  "maximum": 10000,
+                  "minimum": 1,
+                  "title": "N",
+                  "type": "integer"
+                },
+                "correlate": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "description": "A correlation: a fact or an input of the event, and an argument of the action.",
+                      "oneOf": [
+                        {
+                          "required": [
+                            "eventFact"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "eventInput"
+                          ]
+                        }
+                      ],
+                      "properties": {
+                        "eventFact": {
+                          "default": null,
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                          "title": "Event Fact",
+                          "type": "string"
+                        },
+                        "eventInput": {
+                          "default": null,
+                          "maxLength": 256,
+                          "pattern": "^/",
+                          "title": "Event Input",
+                          "type": "string"
+                        },
+                        "actionArg": {
+                          "maxLength": 256,
+                          "pattern": "^/",
+                          "title": "Action Arg",
+                          "type": "string"
+                        },
+                        "sensitive": {
+                          "default": null,
+                          "title": "Sensitive",
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "actionArg"
+                      ],
+                      "title": "Pair",
+                      "type": "object"
+                    },
+                    {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "A correlation: a fact or an input of the event, and an argument of the action.",
+                        "oneOf": [
+                          {
+                            "required": [
+                              "eventFact"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "eventInput"
+                            ]
+                          }
+                        ],
+                        "properties": {
+                          "eventFact": {
+                            "default": null,
+                            "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                            "title": "Event Fact",
+                            "type": "string"
+                          },
+                          "eventInput": {
+                            "default": null,
+                            "maxLength": 256,
+                            "pattern": "^/",
+                            "title": "Event Input",
+                            "type": "string"
+                          },
+                          "actionArg": {
+                            "maxLength": 256,
+                            "pattern": "^/",
+                            "title": "Action Arg",
+                            "type": "string"
+                          },
+                          "sensitive": {
+                            "default": null,
+                            "title": "Sensitive",
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "actionArg"
+                        ],
+                        "title": "Pair",
+                        "type": "object"
+                      },
+                      "maxItems": 3,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Correlate"
+                },
+                "within": {
+                  "default": null,
+                  "pattern": "^PT([0-9]+H([0-9]+M)?([0-9]+S)?|[0-9]+M([0-9]+S)?|[0-9]+S)$",
+                  "title": "Within",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "effect",
+                "kind",
+                "appliesTo",
+                "event",
+                "n"
+              ],
+              "title": "AtMostRule",
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The sum of an argument across the run's calls stays at most `max`.",
+              "properties": {
+                "effect": {
+                  "enum": [
+                    "deny",
+                    "approval_required",
+                    "warn"
+                  ],
+                  "title": "Effect",
+                  "type": "string"
+                },
+                "mode": {
+                  "default": null,
+                  "enum": [
+                    "audit",
+                    "enforce"
+                  ],
+                  "title": "Mode",
+                  "type": "string"
+                },
+                "message": {
+                  "default": null,
+                  "maxLength": 500,
+                  "minLength": 1,
+                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]*$",
+                  "title": "Message",
+                  "type": "string"
+                },
+                "condition": {
+                  "default": null,
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "pattern": "\\S",
+                  "title": "Condition",
+                  "type": "string"
+                },
+                "during": {
+                  "additionalProperties": false,
+                  "default": null,
+                  "description": "Only while the run is inside a skill (a name or a glob of one), of one version.",
+                  "properties": {
+                    "skill": {
+                      "pattern": "^[a-z0-9*?-]{1,128}$",
+                      "title": "Skill",
+                      "type": "string"
+                    },
+                    "contentHash": {
+                      "default": null,
+                      "pattern": "^[0-9a-f]{64}$",
+                      "title": "Content Hash",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "skill"
+                  ],
+                  "title": "During",
+                  "type": "object"
+                },
+                "kind": {
+                  "const": "sum_at_most",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "appliesTo": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "action": {
+                      "maxLength": 512,
+                      "minLength": 1,
+                      "title": "Action",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "action"
+                  ],
+                  "title": "AppliesTo",
+                  "type": "object"
+                },
+                "event": {
+                  "additionalProperties": false,
+                  "description": "An event: an action at a phase, what it came from, conditions on its facts.",
+                  "properties": {
+                    "action": {
+                      "maxLength": 512,
+                      "minLength": 1,
+                      "title": "Action",
+                      "type": "string"
+                    },
+                    "phase": {
+                      "enum": [
+                        "request",
+                        "response",
+                        "error"
+                      ],
+                      "title": "Phase",
+                      "type": "string"
+                    },
+                    "provenance": {
+                      "default": null,
+                      "items": {
+                        "type": "string"
+                      },
+                      "minItems": 1,
+                      "title": "Provenance",
+                      "type": "array",
+                      "uniqueItems": true
+                    },
+                    "where": {
+                      "anyOf": [
+                        {
+                          "additionalProperties": false,
+                          "description": "A condition on a fact: `fact` and exactly one operator.",
+                          "oneOf": [
+                            {
+                              "required": [
+                                "eq"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "ne"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "in"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "glob"
+                              ]
+                            }
+                          ],
+                          "properties": {
+                            "fact": {
+                              "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                              "title": "Fact",
+                              "type": "string"
+                            },
+                            "eq": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "boolean"
+                                },
+                                {
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "number"
+                                }
+                              ],
+                              "default": null,
+                              "title": "Eq"
+                            },
+                            "ne": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "boolean"
+                                },
+                                {
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "number"
+                                }
+                              ],
+                              "default": null,
+                              "title": "Ne"
+                            },
+                            "in": {
+                              "default": null,
+                              "items": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ]
+                              },
+                              "maxItems": 32,
+                              "minItems": 1,
+                              "title": "In",
+                              "type": "array"
+                            },
+                            "glob": {
+                              "default": null,
+                              "maxLength": 256,
+                              "title": "Glob",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "fact"
+                          ],
+                          "title": "FactCondition",
+                          "type": "object"
+                        },
+                        {
+                          "items": {
+                            "additionalProperties": false,
+                            "description": "A condition on a fact: `fact` and exactly one operator.",
+                            "oneOf": [
+                              {
+                                "required": [
+                                  "eq"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "ne"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "in"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "glob"
+                                ]
+                              }
+                            ],
+                            "properties": {
+                              "fact": {
+                                "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                                "title": "Fact",
+                                "type": "string"
+                              },
+                              "eq": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Eq"
+                              },
+                              "ne": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Ne"
+                              },
+                              "in": {
+                                "default": null,
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "boolean"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "number"
+                                    }
+                                  ]
+                                },
+                                "maxItems": 32,
+                                "minItems": 1,
+                                "title": "In",
+                                "type": "array"
+                              },
+                              "glob": {
+                                "default": null,
+                                "maxLength": 256,
+                                "title": "Glob",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "fact"
+                            ],
+                            "title": "FactCondition",
+                            "type": "object"
+                          },
+                          "maxItems": 8,
+                          "minItems": 1,
+                          "type": "array"
+                        }
+                      ],
+                      "default": null,
+                      "title": "Where"
+                    },
+                    "condition": {
+                      "default": null,
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "pattern": "\\S",
+                      "title": "Condition",
+                      "type": "string"
+                    },
+                    "freshUntil": {
+                      "additionalProperties": false,
+                      "default": null,
+                      "description": "The event holds until the timestamp fact `fact`.",
+                      "properties": {
+                        "fact": {
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                          "title": "Fact",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "fact"
+                      ],
+                      "title": "FreshUntil",
+                      "type": "object"
+                    },
+                    "maxAge": {
+                      "additionalProperties": false,
+                      "default": null,
+                      "description": "The event holds `seconds` after the timestamp fact `fromFact`.",
+                      "properties": {
+                        "fromFact": {
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                          "title": "From Fact",
+                          "type": "string"
+                        },
+                        "seconds": {
+                          "maximum": 86400,
+                          "minimum": 1,
+                          "title": "Seconds",
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "fromFact",
+                        "seconds"
+                      ],
+                      "title": "MaxAge",
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "action",
+                    "phase"
+                  ],
+                  "title": "Matcher",
+                  "type": "object"
+                },
+                "sum": {
+                  "maxLength": 256,
+                  "pattern": "^/",
+                  "title": "Sum",
+                  "type": "string"
+                },
+                "max": {
+                  "anyOf": [
+                    {
+                      "pattern": "^-?[0-9]{1,13}(\\.[0-9]{1,18})?$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "number"
+                    }
+                  ],
+                  "title": "Max"
+                },
+                "correlate": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "description": "A correlation: a fact or an input of the event, and an argument of the action.",
+                      "oneOf": [
+                        {
+                          "required": [
+                            "eventFact"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "eventInput"
+                          ]
+                        }
+                      ],
+                      "properties": {
+                        "eventFact": {
+                          "default": null,
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                          "title": "Event Fact",
+                          "type": "string"
+                        },
+                        "eventInput": {
+                          "default": null,
+                          "maxLength": 256,
+                          "pattern": "^/",
+                          "title": "Event Input",
+                          "type": "string"
+                        },
+                        "actionArg": {
+                          "maxLength": 256,
+                          "pattern": "^/",
+                          "title": "Action Arg",
+                          "type": "string"
+                        },
+                        "sensitive": {
+                          "default": null,
+                          "title": "Sensitive",
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "actionArg"
+                      ],
+                      "title": "Pair",
+                      "type": "object"
+                    },
+                    {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "A correlation: a fact or an input of the event, and an argument of the action.",
+                        "oneOf": [
+                          {
+                            "required": [
+                              "eventFact"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "eventInput"
+                            ]
+                          }
+                        ],
+                        "properties": {
+                          "eventFact": {
+                            "default": null,
+                            "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                            "title": "Event Fact",
+                            "type": "string"
+                          },
+                          "eventInput": {
+                            "default": null,
+                            "maxLength": 256,
+                            "pattern": "^/",
+                            "title": "Event Input",
+                            "type": "string"
+                          },
+                          "actionArg": {
+                            "maxLength": 256,
+                            "pattern": "^/",
+                            "title": "Action Arg",
+                            "type": "string"
+                          },
+                          "sensitive": {
+                            "default": null,
+                            "title": "Sensitive",
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "actionArg"
+                        ],
+                        "title": "Pair",
+                        "type": "object"
+                      },
+                      "maxItems": 3,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Correlate"
+                },
+                "within": {
+                  "default": null,
+                  "pattern": "^PT([0-9]+H([0-9]+M)?([0-9]+S)?|[0-9]+M([0-9]+S)?|[0-9]+S)$",
+                  "title": "Within",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "effect",
+                "kind",
+                "appliesTo",
+                "event",
+                "sum",
+                "max"
+              ],
+              "title": "SumAtMostRule",
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Two actions never in the same run (or for the same correlated value).",
+              "properties": {
+                "effect": {
+                  "enum": [
+                    "deny",
+                    "approval_required",
+                    "warn"
+                  ],
+                  "title": "Effect",
+                  "type": "string"
+                },
+                "mode": {
+                  "default": null,
+                  "enum": [
+                    "audit",
+                    "enforce"
+                  ],
+                  "title": "Mode",
+                  "type": "string"
+                },
+                "message": {
+                  "default": null,
+                  "maxLength": 500,
+                  "minLength": 1,
+                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]*$",
+                  "title": "Message",
+                  "type": "string"
+                },
+                "condition": {
+                  "default": null,
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "pattern": "\\S",
+                  "title": "Condition",
+                  "type": "string"
+                },
+                "during": {
+                  "additionalProperties": false,
+                  "default": null,
+                  "description": "Only while the run is inside a skill (a name or a glob of one), of one version.",
+                  "properties": {
+                    "skill": {
+                      "pattern": "^[a-z0-9*?-]{1,128}$",
+                      "title": "Skill",
+                      "type": "string"
+                    },
+                    "contentHash": {
+                      "default": null,
+                      "pattern": "^[0-9a-f]{64}$",
+                      "title": "Content Hash",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "skill"
+                  ],
+                  "title": "During",
+                  "type": "object"
+                },
+                "kind": {
+                  "const": "exclusive",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "sides": {
+                  "items": {
+                    "additionalProperties": false,
+                    "description": "An event: an action at a phase, what it came from, conditions on its facts.",
+                    "properties": {
+                      "action": {
+                        "maxLength": 512,
+                        "minLength": 1,
+                        "title": "Action",
+                        "type": "string"
+                      },
+                      "phase": {
+                        "enum": [
+                          "request",
+                          "response",
+                          "error"
+                        ],
+                        "title": "Phase",
+                        "type": "string"
+                      },
+                      "provenance": {
+                        "default": null,
+                        "items": {
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "title": "Provenance",
+                        "type": "array",
+                        "uniqueItems": true
+                      },
+                      "where": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "description": "A condition on a fact: `fact` and exactly one operator.",
+                            "oneOf": [
+                              {
+                                "required": [
+                                  "eq"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "ne"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "in"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "glob"
+                                ]
+                              }
+                            ],
+                            "properties": {
+                              "fact": {
+                                "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                                "title": "Fact",
+                                "type": "string"
+                              },
+                              "eq": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Eq"
+                              },
+                              "ne": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Ne"
+                              },
+                              "in": {
+                                "default": null,
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "boolean"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "number"
+                                    }
+                                  ]
+                                },
+                                "maxItems": 32,
+                                "minItems": 1,
+                                "title": "In",
+                                "type": "array"
+                              },
+                              "glob": {
+                                "default": null,
+                                "maxLength": 256,
+                                "title": "Glob",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "fact"
+                            ],
+                            "title": "FactCondition",
+                            "type": "object"
+                          },
+                          {
+                            "items": {
+                              "additionalProperties": false,
+                              "description": "A condition on a fact: `fact` and exactly one operator.",
+                              "oneOf": [
+                                {
+                                  "required": [
+                                    "eq"
+                                  ]
+                                },
+                                {
+                                  "required": [
+                                    "ne"
+                                  ]
+                                },
+                                {
+                                  "required": [
+                                    "in"
+                                  ]
+                                },
+                                {
+                                  "required": [
+                                    "glob"
+                                  ]
+                                }
+                              ],
+                              "properties": {
+                                "fact": {
+                                  "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                                  "title": "Fact",
+                                  "type": "string"
+                                },
+                                "eq": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "boolean"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "number"
+                                    }
+                                  ],
+                                  "default": null,
+                                  "title": "Eq"
+                                },
+                                "ne": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "boolean"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "number"
+                                    }
+                                  ],
+                                  "default": null,
+                                  "title": "Ne"
+                                },
+                                "in": {
+                                  "default": null,
+                                  "items": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "boolean"
+                                      },
+                                      {
+                                        "type": "integer"
+                                      },
+                                      {
+                                        "type": "number"
+                                      }
+                                    ]
+                                  },
+                                  "maxItems": 32,
+                                  "minItems": 1,
+                                  "title": "In",
+                                  "type": "array"
+                                },
+                                "glob": {
+                                  "default": null,
+                                  "maxLength": 256,
+                                  "title": "Glob",
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "fact"
+                              ],
+                              "title": "FactCondition",
+                              "type": "object"
+                            },
+                            "maxItems": 8,
+                            "minItems": 1,
+                            "type": "array"
+                          }
+                        ],
+                        "default": null,
+                        "title": "Where"
+                      },
+                      "condition": {
+                        "default": null,
+                        "maxLength": 4096,
+                        "minLength": 1,
+                        "pattern": "\\S",
+                        "title": "Condition",
+                        "type": "string"
+                      },
+                      "freshUntil": {
+                        "additionalProperties": false,
+                        "default": null,
+                        "description": "The event holds until the timestamp fact `fact`.",
+                        "properties": {
+                          "fact": {
+                            "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                            "title": "Fact",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "fact"
+                        ],
+                        "title": "FreshUntil",
+                        "type": "object"
+                      },
+                      "maxAge": {
+                        "additionalProperties": false,
+                        "default": null,
+                        "description": "The event holds `seconds` after the timestamp fact `fromFact`.",
+                        "properties": {
+                          "fromFact": {
+                            "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                            "title": "From Fact",
+                            "type": "string"
+                          },
+                          "seconds": {
+                            "maximum": 86400,
+                            "minimum": 1,
+                            "title": "Seconds",
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "fromFact",
+                          "seconds"
+                        ],
+                        "title": "MaxAge",
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "action",
+                      "phase"
+                    ],
+                    "title": "Matcher",
+                    "type": "object"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "title": "Sides",
+                  "type": "array"
+                },
+                "correlate": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "description": "A correlation: a fact or an input of the event, and an argument of the action.",
+                      "oneOf": [
+                        {
+                          "required": [
+                            "eventFact"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "eventInput"
+                          ]
+                        }
+                      ],
+                      "properties": {
+                        "eventFact": {
+                          "default": null,
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                          "title": "Event Fact",
+                          "type": "string"
+                        },
+                        "eventInput": {
+                          "default": null,
+                          "maxLength": 256,
+                          "pattern": "^/",
+                          "title": "Event Input",
+                          "type": "string"
+                        },
+                        "actionArg": {
+                          "maxLength": 256,
+                          "pattern": "^/",
+                          "title": "Action Arg",
+                          "type": "string"
+                        },
+                        "sensitive": {
+                          "default": null,
+                          "title": "Sensitive",
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "actionArg"
+                      ],
+                      "title": "Pair",
+                      "type": "object"
+                    },
+                    {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "A correlation: a fact or an input of the event, and an argument of the action.",
+                        "oneOf": [
+                          {
+                            "required": [
+                              "eventFact"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "eventInput"
+                            ]
+                          }
+                        ],
+                        "properties": {
+                          "eventFact": {
+                            "default": null,
+                            "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                            "title": "Event Fact",
+                            "type": "string"
+                          },
+                          "eventInput": {
+                            "default": null,
+                            "maxLength": 256,
+                            "pattern": "^/",
+                            "title": "Event Input",
+                            "type": "string"
+                          },
+                          "actionArg": {
+                            "maxLength": 256,
+                            "pattern": "^/",
+                            "title": "Action Arg",
+                            "type": "string"
+                          },
+                          "sensitive": {
+                            "default": null,
+                            "title": "Sensitive",
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "actionArg"
+                        ],
+                        "title": "Pair",
+                        "type": "object"
+                      },
+                      "maxItems": 3,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Correlate"
+                }
+              },
+              "required": [
+                "effect",
+                "kind",
+                "sides"
+              ],
+              "title": "ExclusiveRule",
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The action once per event.",
+              "properties": {
+                "effect": {
+                  "enum": [
+                    "deny",
+                    "approval_required",
+                    "warn"
+                  ],
+                  "title": "Effect",
+                  "type": "string"
+                },
+                "mode": {
+                  "default": null,
+                  "enum": [
+                    "audit",
+                    "enforce"
+                  ],
+                  "title": "Mode",
+                  "type": "string"
+                },
+                "message": {
+                  "default": null,
+                  "maxLength": 500,
+                  "minLength": 1,
+                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]*$",
+                  "title": "Message",
+                  "type": "string"
+                },
+                "condition": {
+                  "default": null,
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "pattern": "\\S",
+                  "title": "Condition",
+                  "type": "string"
+                },
+                "during": {
+                  "additionalProperties": false,
+                  "default": null,
+                  "description": "Only while the run is inside a skill (a name or a glob of one), of one version.",
+                  "properties": {
+                    "skill": {
+                      "pattern": "^[a-z0-9*?-]{1,128}$",
+                      "title": "Skill",
+                      "type": "string"
+                    },
+                    "contentHash": {
+                      "default": null,
+                      "pattern": "^[0-9a-f]{64}$",
+                      "title": "Content Hash",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "skill"
+                  ],
+                  "title": "During",
+                  "type": "object"
+                },
+                "kind": {
+                  "const": "once_per",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "appliesTo": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "action": {
+                      "maxLength": 512,
+                      "minLength": 1,
+                      "title": "Action",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "action"
+                  ],
+                  "title": "AppliesTo",
+                  "type": "object"
+                },
+                "per": {
+                  "additionalProperties": false,
+                  "description": "An event: an action at a phase, what it came from, conditions on its facts.",
+                  "properties": {
+                    "action": {
+                      "maxLength": 512,
+                      "minLength": 1,
+                      "title": "Action",
+                      "type": "string"
+                    },
+                    "phase": {
+                      "enum": [
+                        "request",
+                        "response",
+                        "error"
+                      ],
+                      "title": "Phase",
+                      "type": "string"
+                    },
+                    "provenance": {
+                      "default": null,
+                      "items": {
+                        "type": "string"
+                      },
+                      "minItems": 1,
+                      "title": "Provenance",
+                      "type": "array",
+                      "uniqueItems": true
+                    },
+                    "where": {
+                      "anyOf": [
+                        {
+                          "additionalProperties": false,
+                          "description": "A condition on a fact: `fact` and exactly one operator.",
+                          "oneOf": [
+                            {
+                              "required": [
+                                "eq"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "ne"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "in"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "glob"
+                              ]
+                            }
+                          ],
+                          "properties": {
+                            "fact": {
+                              "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                              "title": "Fact",
+                              "type": "string"
+                            },
+                            "eq": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "boolean"
+                                },
+                                {
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "number"
+                                }
+                              ],
+                              "default": null,
+                              "title": "Eq"
+                            },
+                            "ne": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "boolean"
+                                },
+                                {
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "number"
+                                }
+                              ],
+                              "default": null,
+                              "title": "Ne"
+                            },
+                            "in": {
+                              "default": null,
+                              "items": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ]
+                              },
+                              "maxItems": 32,
+                              "minItems": 1,
+                              "title": "In",
+                              "type": "array"
+                            },
+                            "glob": {
+                              "default": null,
+                              "maxLength": 256,
+                              "title": "Glob",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "fact"
+                          ],
+                          "title": "FactCondition",
+                          "type": "object"
+                        },
+                        {
+                          "items": {
+                            "additionalProperties": false,
+                            "description": "A condition on a fact: `fact` and exactly one operator.",
+                            "oneOf": [
+                              {
+                                "required": [
+                                  "eq"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "ne"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "in"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "glob"
+                                ]
+                              }
+                            ],
+                            "properties": {
+                              "fact": {
+                                "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                                "title": "Fact",
+                                "type": "string"
+                              },
+                              "eq": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Eq"
+                              },
+                              "ne": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  },
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "number"
+                                  }
+                                ],
+                                "default": null,
+                                "title": "Ne"
+                              },
+                              "in": {
+                                "default": null,
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "boolean"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "number"
+                                    }
+                                  ]
+                                },
+                                "maxItems": 32,
+                                "minItems": 1,
+                                "title": "In",
+                                "type": "array"
+                              },
+                              "glob": {
+                                "default": null,
+                                "maxLength": 256,
+                                "title": "Glob",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "fact"
+                            ],
+                            "title": "FactCondition",
+                            "type": "object"
+                          },
+                          "maxItems": 8,
+                          "minItems": 1,
+                          "type": "array"
+                        }
+                      ],
+                      "default": null,
+                      "title": "Where"
+                    },
+                    "condition": {
+                      "default": null,
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "pattern": "\\S",
+                      "title": "Condition",
+                      "type": "string"
+                    },
+                    "freshUntil": {
+                      "additionalProperties": false,
+                      "default": null,
+                      "description": "The event holds until the timestamp fact `fact`.",
+                      "properties": {
+                        "fact": {
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                          "title": "Fact",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "fact"
+                      ],
+                      "title": "FreshUntil",
+                      "type": "object"
+                    },
+                    "maxAge": {
+                      "additionalProperties": false,
+                      "default": null,
+                      "description": "The event holds `seconds` after the timestamp fact `fromFact`.",
+                      "properties": {
+                        "fromFact": {
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                          "title": "From Fact",
+                          "type": "string"
+                        },
+                        "seconds": {
+                          "maximum": 86400,
+                          "minimum": 1,
+                          "title": "Seconds",
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "fromFact",
+                        "seconds"
+                      ],
+                      "title": "MaxAge",
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "action",
+                    "phase"
+                  ],
+                  "title": "Matcher",
+                  "type": "object"
+                },
+                "correlate": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "description": "A correlation: a fact or an input of the event, and an argument of the action.",
+                      "oneOf": [
+                        {
+                          "required": [
+                            "eventFact"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "eventInput"
+                          ]
+                        }
+                      ],
+                      "properties": {
+                        "eventFact": {
+                          "default": null,
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                          "title": "Event Fact",
+                          "type": "string"
+                        },
+                        "eventInput": {
+                          "default": null,
+                          "maxLength": 256,
+                          "pattern": "^/",
+                          "title": "Event Input",
+                          "type": "string"
+                        },
+                        "actionArg": {
+                          "maxLength": 256,
+                          "pattern": "^/",
+                          "title": "Action Arg",
+                          "type": "string"
+                        },
+                        "sensitive": {
+                          "default": null,
+                          "title": "Sensitive",
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "actionArg"
+                      ],
+                      "title": "Pair",
+                      "type": "object"
+                    },
+                    {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "A correlation: a fact or an input of the event, and an argument of the action.",
+                        "oneOf": [
+                          {
+                            "required": [
+                              "eventFact"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "eventInput"
+                            ]
+                          }
+                        ],
+                        "properties": {
+                          "eventFact": {
+                            "default": null,
+                            "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                            "title": "Event Fact",
+                            "type": "string"
+                          },
+                          "eventInput": {
+                            "default": null,
+                            "maxLength": 256,
+                            "pattern": "^/",
+                            "title": "Event Input",
+                            "type": "string"
+                          },
+                          "actionArg": {
+                            "maxLength": 256,
+                            "pattern": "^/",
+                            "title": "Action Arg",
+                            "type": "string"
+                          },
+                          "sensitive": {
+                            "default": null,
+                            "title": "Sensitive",
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "actionArg"
+                        ],
+                        "title": "Pair",
+                        "type": "object"
+                      },
+                      "maxItems": 3,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Correlate"
+                },
+                "within": {
+                  "default": null,
+                  "pattern": "^PT([0-9]+H([0-9]+M)?([0-9]+S)?|[0-9]+M([0-9]+S)?|[0-9]+S)$",
+                  "title": "Within",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "effect",
+                "kind",
+                "appliesTo",
+                "per"
+              ],
+              "title": "OncePerRule",
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The action relies on a shared service's outcome, matched to its record.",
+              "properties": {
+                "effect": {
+                  "enum": [
+                    "deny",
+                    "approval_required"
+                  ],
+                  "title": "Effect",
+                  "type": "string"
+                },
+                "mode": {
+                  "default": null,
+                  "enum": [
+                    "audit",
+                    "enforce"
+                  ],
+                  "title": "Mode",
+                  "type": "string"
+                },
+                "message": {
+                  "default": null,
+                  "maxLength": 500,
+                  "minLength": 1,
+                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]*$",
+                  "title": "Message",
+                  "type": "string"
+                },
+                "condition": {
+                  "default": null,
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "pattern": "\\S",
+                  "title": "Condition",
+                  "type": "string"
+                },
+                "during": {
+                  "additionalProperties": false,
+                  "default": null,
+                  "description": "Only while the run is inside a skill (a name or a glob of one), of one version.",
+                  "properties": {
+                    "skill": {
+                      "pattern": "^[a-z0-9*?-]{1,128}$",
+                      "title": "Skill",
+                      "type": "string"
+                    },
+                    "contentHash": {
+                      "default": null,
+                      "pattern": "^[0-9a-f]{64}$",
+                      "title": "Content Hash",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "skill"
+                  ],
+                  "title": "During",
+                  "type": "object"
+                },
+                "kind": {
+                  "const": "consumes",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "appliesTo": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "action": {
+                      "maxLength": 512,
+                      "minLength": 1,
+                      "title": "Action",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "action"
+                  ],
+                  "title": "AppliesTo",
+                  "type": "object"
+                },
+                "outcome": {
+                  "additionalProperties": false,
+                  "description": "A dependency's outcome the action relies on.",
+                  "properties": {
+                    "dependency": {
+                      "minLength": 1,
+                      "title": "Dependency",
+                      "type": "string"
+                    },
+                    "id": {
+                      "minLength": 1,
+                      "title": "Id",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "dependency",
+                    "id"
+                  ],
+                  "title": "ConsumedOutcome",
+                  "type": "object"
+                },
+                "match": {
+                  "additionalProperties": false,
+                  "description": "How the action's arguments match the outcome's basis.",
+                  "properties": {
+                    "record": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
+                          "pattern": "^[A-Za-z0-9._-]{1,64}$",
+                          "title": "Kind",
+                          "type": "string"
+                        },
+                        "actionArg": {
+                          "maxLength": 256,
+                          "pattern": "^/",
+                          "title": "Action Arg",
+                          "type": "string"
+                        },
+                        "versionArg": {
+                          "default": null,
+                          "maxLength": 256,
+                          "pattern": "^/",
+                          "title": "Version Arg",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "actionArg"
+                      ],
+                      "title": "RecordMatch",
+                      "type": "object"
+                    },
+                    "ruleset": {
+                      "default": null,
+                      "items": {
+                        "maxLength": 256,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "maxItems": 16,
+                      "minItems": 1,
+                      "title": "Ruleset",
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "record"
+                  ],
+                  "title": "ConsumesMatch",
+                  "type": "object"
+                },
+                "maxAgeSeconds": {
+                  "default": null,
+                  "maximum": 86400,
+                  "minimum": 1,
+                  "title": "Max Age Seconds",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "effect",
+                "kind",
+                "appliesTo",
+                "outcome",
+                "match"
+              ],
+              "title": "ConsumesRule",
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "While inside a skill, only the listed actions (judged on the step alone: no condition).",
+              "properties": {
+                "kind": {
+                  "const": "confines",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "effect": {
+                  "enum": [
+                    "deny",
+                    "approval_required",
+                    "warn"
+                  ],
+                  "title": "Effect",
+                  "type": "string"
+                },
+                "mode": {
+                  "default": null,
+                  "enum": [
+                    "audit",
+                    "enforce"
+                  ],
+                  "title": "Mode",
+                  "type": "string"
+                },
+                "message": {
+                  "default": null,
+                  "maxLength": 500,
+                  "minLength": 1,
+                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]*$",
+                  "title": "Message",
+                  "type": "string"
+                },
+                "appliesTo": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "action": {
+                      "maxLength": 512,
+                      "minLength": 1,
+                      "title": "Action",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "action"
+                  ],
+                  "title": "AppliesTo",
+                  "type": "object"
+                },
+                "during": {
+                  "additionalProperties": false,
+                  "description": "Only while the run is inside a skill (a name or a glob of one), of one version.",
+                  "properties": {
+                    "skill": {
+                      "pattern": "^[a-z0-9*?-]{1,128}$",
+                      "title": "Skill",
+                      "type": "string"
+                    },
+                    "contentHash": {
+                      "default": null,
+                      "pattern": "^[0-9a-f]{64}$",
+                      "title": "Content Hash",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "skill"
+                  ],
+                  "title": "During",
+                  "type": "object"
+                },
+                "allow": {
+                  "items": {
+                    "maxLength": 512,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "title": "Allow",
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "kind",
+                "effect",
+                "appliesTo",
+                "during",
+                "allow"
+              ],
+              "title": "ConfinesRule",
+              "type": "object"
+            }
+          ],
+          "title": "Rule"
+        }
+      },
+      "required": [
+        "systemRef",
+        "rule"
+      ],
+      "title": "RunPolicySpec",
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "NameRef": {
+      "additionalProperties": false,
+      "description": "A reference to another resource, by its name.",
+      "properties": {
+        "name": {
+          "maxLength": 255,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "NameRef",
+      "type": "object"
+    }
+  },
+  "examples": [
+    {
+      "apiVersion": "ai.brutor/config/v1",
+      "kind": "RunPolicy",
+      "metadata": {
+        "name": "refund-after-kyc"
+      },
+      "spec": {
+        "systemRef": {
+          "name": "refund-agent"
+        },
+        "rule": {
+          "kind": "requires",
+          "appliesTo": {
+            "action": "mcp:crm/issue_refund"
+          },
+          "event": {
+            "action": "mcp:crm/verify_identity",
+            "phase": "response",
+            "where": {
+              "fact": "verified",
+              "eq": true
+            }
+          },
+          "correlate": {
+            "eventFact": "customer_id",
+            "actionArg": "/customer_id"
+          },
+          "within": "PT30M",
+          "effect": "deny"
+        }
+      }
+    }
+  ]
+}

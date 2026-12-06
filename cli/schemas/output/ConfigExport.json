@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ConfigExport",
+  "description": "`ConfigExport`.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "ConfigExport"
+    },
+    "tenant_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The tenant."
+    },
+    "documents": {
+      "type": "array",
+      "items": true,
+      "description": "The documents (with `-o DIR`: not repeated here, see `files`)."
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "With `-o DIR`: the files written, relative to DIR."
+    },
+    "directory": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "With `-o DIR`: the directory."
+    },
+    "skipped_kinds": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Kinds left out because the caller may not read them."
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Warnings."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "documents",
+    "files",
+    "skipped_kinds",
+    "warnings"
+  ]
+}

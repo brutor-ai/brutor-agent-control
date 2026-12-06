@@ -78,7 +78,7 @@ const fakeCore = () => ({
 describe('the record of the one hook', () => {
     it('reads as expected: every key once, 23 domain hooks, six of them Enterprise', () => {
         expect(new Set(record.all).size).toBe(record.all.length);
-        expect(record.all).toHaveLength(347);
+        expect(record.all).toHaveLength(345);
         expect(Object.keys(record.modules)).toHaveLength(23);
         expect(
             Object.entries(record.modules)
@@ -99,7 +99,7 @@ describe('useGateway, the Community hook', () => {
 
     it('returns the recorded keys less the ones of the Enterprise domain hooks, and nothing else', () => {
         expect(now).toEqual(record.all.filter((key) => !enterpriseKeys.has(key)));
-        expect(now).toHaveLength(273);
+        expect(now).toHaveLength(271);
     });
 
     it('returns no key of an Enterprise domain hook', () => {
@@ -123,6 +123,6 @@ describe('useGateway, the Community hook', () => {
         expect(PASS_THROUGH).toEqual(mine(surface.PASS_THROUGH));
         expect(REPORTING).toEqual(mine(surface.REPORTING));
         expect([...RESOLVES_EMPTY]).toEqual(surface.RESOLVES_EMPTY.filter((method) => !enterpriseKeys.has(method)));
-        expect(PASS_THROUGH.length + REPORTING.length).toBe(249);
+        expect(PASS_THROUGH.length + REPORTING.length).toBe(247);
     });
 });

@@ -3132,9 +3132,7 @@ async fn resolve_gemini_endpoint(
         }
         "vertex_ai" | "vertex" => {
             // Vertex requires `{region}` + `{project}` to build the
-            // URL. Pull from `provider_config` first (the UI-driven
-            // path), then fall back to `model_metadata` for callers
-            // that set them in the catalog row directly.
+            // URL: the row's `provider_config` names them.
             // The host is built by the one builder of a Vertex host, from
             // the row's checked location and project. A row that has
             // neither is refused at dispatch; this is the backstop.
@@ -3175,8 +3173,8 @@ async fn resolve_gemini_endpoint(
     }
 }
 
-/// `(region, project)` of a Vertex-Gemini model. Order: provider_config
-/// (UI), then model_metadata.region/project. Neither has a default.
+/// `(region, project)` of a Vertex-Gemini model, as its provider_config
+/// names them. Neither has a default.
 #[cfg(test)]
 fn vertex_endpoint_parts(model: &crate::models::db::LlmModel) -> (Option<String>, Option<String>) {
     crate::services::anthropic_adapter::backend::vertex::VertexBackend::location_and_project(model)
@@ -3506,19 +3504,6 @@ mod tests {
         let (region, project) = vertex_endpoint_parts(&model);
         assert_eq!(region.as_deref(), Some("asia-southeast1"));
         assert_eq!(project.as_deref(), Some("ops-prod"));
-    }
-
-    #[test]
-    fn vertex_endpoint_parts_fall_back_to_model_metadata() {
-        let mut model =
-            crate::services::llm_adapter::make_test_model("vertex_ai", "gemini-2.5-pro");
-        model.model_metadata = Some(serde_json::json!({
-            "region": "us-east4",
-            "project": "alt-project"
-        }));
-        let (region, project) = vertex_endpoint_parts(&model);
-        assert_eq!(region.as_deref(), Some("us-east4"));
-        assert_eq!(project.as_deref(), Some("alt-project"));
     }
 
     #[test]

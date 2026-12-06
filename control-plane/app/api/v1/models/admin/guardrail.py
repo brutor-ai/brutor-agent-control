@@ -6,8 +6,8 @@ Guardrail Pydantic Models for API Requests/Responses
 With tenant isolation and comprehensive content policy configuration
 """
 
-from typing import Optional, List, Dict, Any, Literal
-from pydantic import Field, field_validator, model_validator, ConfigDict
+from typing import Annotated, Optional, List, Dict, Any, Literal
+from pydantic import Field, WithJsonSchema, field_validator, model_validator, ConfigDict
 from app.core.model_base import BrutorModel
 from pydantic_core import PydanticCustomError
 
@@ -15,6 +15,26 @@ from fastapi import HTTPException
 
 from app.composition.hooks import GUARDRAIL_SURFACES, community_values, vocabulary
 from app.constants.guardrail_surfaces import GUARDRAIL_CHECK_SURFACES, unknown_surfaces_message
+from app.api.v1.models.admin.guardrail_provider_settings import (
+    CONFIG_SCHEMA as _PROVIDER_CONFIG_SCHEMA,
+    SETTINGS_SCHEMA as _PROVIDER_SETTINGS_SCHEMA,
+)
+
+_CONFIG_DESC = (
+    "Brutor's settings for the provider, closed per provider (the members the gateway reads): lakera and "
+    "openai_moderation take timeout_ms; presidio language, score_threshold, entities and timeout_ms; bedrock "
+    "guardrail_id, guardrail_version, region, aws_access_key_id, timeout_ms and its secrets "
+    "aws_secret_access_key and aws_session_token; custom auth_header and timeout_ms. A member the provider "
+    "does not read, or a value of another type, is refused (422 guardrail_provider_config_invalid, one issue "
+    "per member, never the value). The API key is the entry's api_key, never a member of config."
+)
+#: A saved entry's `config`: validated per provider by the entry.
+ProviderConfigIn = Annotated[Optional[Dict[str, Any]], WithJsonSchema(
+    {**_PROVIDER_CONFIG_SCHEMA, "description": _CONFIG_DESC})]
+#: An answered entry's `config`: its settings without its secrets.
+ProviderSettingsOut = Annotated[Optional[Dict[str, Any]], WithJsonSchema(
+    {**_PROVIDER_SETTINGS_SCHEMA, "description": "The provider's settings, without its secrets (see "
+                                                 "`config_secrets_stored`)."})]
 
 
 # =============================================================================
@@ -176,6 +196,55 @@ _PER_SURFACE_PROVIDERS = {
     "jailbreak": ALLOWED_JAILBREAK_PROVIDERS,
     "toxic_content": ALLOWED_TOXIC_CONTENT_PROVIDERS,
 }
+
+
+# The same overrides as models, for the configuration files' schemas: one
+# per check, holding the members `_PER_SURFACE_ALLOWED_KEYS` names, typed as
+# `_validate_per_surface_override` reads them (which still runs on save).
+
+
+class _BannedWordEntry(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
+    word: str
+    action: Optional[Literal[tuple(ALLOWED_BANNED_ENTRY_ACTIONS)]] = None  # type: ignore[valid-type]
+
+
+class _BannedPatternEntry(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pattern: str
+    action: Optional[Literal[tuple(ALLOWED_BANNED_ENTRY_ACTIONS)]] = None  # type: ignore[valid-type]
+
+
+class _SurfaceOverride(BrutorModel):
+    """The base of a check's override of one surface: closed, and a
+    threshold is a finite number however it is written."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+def _override_model(check: str) -> type:
+    from pydantic import StrictBool, StrictFloat, StrictInt, create_model
+    from typing import Union
+
+    types: Dict[str, Any] = {
+        "enabled": (Optional[StrictBool], Field(None, description="The check on this surface")),
+        "action": (Optional[Literal[tuple(ALLOWED_ACTIONS)]], Field(None, description="Its action here")),  # type: ignore[valid-type]
+        "threshold": (Optional[Union[StrictInt, StrictFloat]], Field(None, description="Its threshold here")),
+        "words": (Optional[List[Union[str, _BannedWordEntry]]], Field(None, description="Its words here")),
+        "patterns": (Optional[List[Union[str, _BannedPatternEntry]]], Field(None, description="Its patterns here")),
+    }
+    if check in _PER_SURFACE_PROVIDERS:
+        types["provider"] = (Optional[Literal[tuple(_PER_SURFACE_PROVIDERS[check])]],  # type: ignore[valid-type]
+                             Field(None, description="Its provider here"))
+    title = "".join(p.title() for p in check.split("_")) + "SurfaceOverride"
+    return create_model(title, __base__=_SurfaceOverride,
+                        **{k: v for k, v in types.items() if k in _PER_SURFACE_ALLOWED_KEYS[check]})
+
+
+#: Each check's override of one surface, by the check.
+PER_SURFACE_OVERRIDES: Dict[str, type] = {check: _override_model(check) for check in _PER_SURFACE_ALLOWED_KEYS}
 
 
 def _banned_pattern_problem(pattern: Any) -> Optional[str]:
@@ -808,10 +877,7 @@ class GuardrailProviderConfig(BrutorModel):
     enabled: bool = Field(True, description="Whether this provider is active")
     api_key: Optional[str] = Field(None, description="Provider API key (encrypted at rest)")
     endpoint: Optional[str] = Field(None, description="Provider endpoint URL")
-    config: Optional[Dict[str, Any]] = Field(
-        None,
-        description="Provider-specific configuration (e.g. language, score_threshold)"
-    )
+    config: ProviderConfigIn = Field(None)
 
     @field_validator('provider')
     @classmethod
@@ -1199,9 +1265,7 @@ class GuardrailProviderResponse(BrutorModel):
     provider: str = Field(..., description="Provider identifier: lakera, openai_moderation, presidio, bedrock, custom")
     enabled: bool
     endpoint: Optional[str] = None
-    config: Optional[Dict[str, Any]] = Field(
-        None, description="The provider's settings, without its secrets (see `config_secrets_stored`)."
-    )
+    config: ProviderSettingsOut = Field(None)
     config_secrets_stored: Dict[str, bool] = Field(
         default_factory=dict,
         description=(
@@ -1369,7 +1433,7 @@ class GuardrailProviderTestRequest(BrutorModel):
     provider: str = Field(..., description="presidio, bedrock, custom, openai_moderation, lakera")
     endpoint: Optional[str] = Field(None, description="Provider endpoint URL (as entered in the form)")
     api_key: Optional[str] = Field(None, description="Provider API key; if omitted, the saved key for config_id+provider is used")
-    config: Optional[Dict[str, Any]] = Field(None, description="Provider-specific config (region, guardrail_id, auth_header, timeout_ms, …)")
+    config: ProviderConfigIn = Field(None)
     config_id: Optional[str] = Field(None, description="Saved guardrail config id — used to recover the api_key/endpoint when the form omits them")
 
     @field_validator('provider')

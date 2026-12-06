@@ -80,10 +80,10 @@ const RequiredClaimsEditor: React.FC<RequiredClaimsEditorProps> = ({ rows, onCha
                         <input
                             aria-label="Claim value"
                             value={row.value}
-                            inputMode={row.type === 'number' ? 'decimal' : undefined}
+                            inputMode={row.type === 'integer' ? 'numeric' : undefined}
                             onChange={(e) => update(index, { value: e.target.value })}
                             className={`${inputCls} font-mono flex-1`}
-                            placeholder={row.type === 'number' ? '123' : 'acme/billing'}
+                            placeholder={row.type === 'integer' ? '123' : 'acme/billing'}
                         />
                     )}
                     <button
