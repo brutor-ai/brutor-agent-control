@@ -4,10 +4,12 @@
 //! The credential channel on Windows: a named pipe the parent serves to the
 //! processes of one job object (see the parent module for the design).
 
+use std::convert::Infallible;
 use std::io::{Read, Write};
 use std::process::{Child, Command};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -77,7 +79,14 @@ pub struct Channel {
     endpoint: Endpoint,
     job: Arc<Job>,
     stop: Arc<AtomicBool>,
-    server: Option<JoinHandle<()>>,
+    server: Option<Server>,
+}
+
+/// The thread that serves the pipe, and word of its end: nothing is ever
+/// sent on `ended`; it disconnects when the thread ends, however it ends.
+struct Server {
+    thread: JoinHandle<()>,
+    ended: Receiver<Infallible>,
 }
 
 impl std::fmt::Debug for Channel {
@@ -113,14 +122,18 @@ impl Channel {
         let job = Arc::new(Job::create().map_err(other)?);
         let stop = Arc::new(AtomicBool::new(false));
         let (j, flag, served) = (Arc::clone(&job), Arc::clone(&stop), Arc::new(served));
-        let server = std::thread::Builder::new()
+        let (alive, ended) = std::sync::mpsc::channel::<Infallible>();
+        let thread = std::thread::Builder::new()
             .name("brutor-credential-channel".into())
-            .spawn(move || accept(&listener, &served, &j, &flag))?;
+            .spawn(move || {
+                let _alive = alive;
+                accept(&listener, &served, &j, &flag);
+            })?;
         Ok(Self {
             endpoint,
             job,
             stop,
-            server: Some(server),
+            server: Some(Server { thread, ended }),
         })
     }
 
@@ -155,31 +168,52 @@ impl Channel {
 
     /// The child ended: stop serving and close the pipe.
     pub fn close(mut self) {
-        self.shut();
+        let _ = self.shut();
     }
 
-    fn shut(&mut self) {
+    /// Close, and say whether the server ended (a test checks a close).
+    #[cfg(test)]
+    fn close_and_end(mut self) -> bool {
+        self.shut()
+    }
+
+    /// Stop serving; whether the server has ended.
+    fn shut(&mut self) -> bool {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(server) = self.server.take() {
-            // The server waits in ConnectNamedPipe: a connection of ours
-            // wakes it, it sees the flag and ends, closing the listener.
-            let woke = Stream::connect_by_path_with_wait_mode(
-                self.endpoint.path.as_str(),
-                ConnectWaitMode::Timeout(WAKE_WITHIN),
-            )
-            .is_ok();
-            if woke || server.is_finished() {
-                let _ = server.join();
-            }
-            // Otherwise it is left to end with this process; it answers no
-            // one now that the flag is set.
+        let Some(server) = self.server.take() else {
+            return true;
+        };
+        // The server waits in ConnectNamedPipe: a connection of ours wakes
+        // it, it sees the flag and ends, closing the listener. The
+        // connection is held open until then. One closed at once can be
+        // gone before the server looks at its instance (the server is
+        // still starting, or between two connections), and the listener
+        // discards such a connection unseen and waits for the next one
+        // (interprocess's `accept`, on ERROR_NO_DATA): the server would
+        // never wake, and a join would never return.
+        let wake = Stream::connect_by_path_with_wait_mode(
+            self.endpoint.path.as_str(),
+            ConnectWaitMode::Timeout(WAKE_WITHIN),
+        );
+        if wake.is_ok() {
+            // Bounded: `Disconnected` when the thread has ended.
+            let _ = server.ended.recv_timeout(WAKE_WITHIN);
         }
+        // Joined only once it has ended, so this never blocks. Otherwise it
+        // is left to end with this process; it answers no one now that the
+        // flag is set.
+        let ended = matches!(server.ended.try_recv(), Err(TryRecvError::Disconnected));
+        if ended {
+            let _ = server.thread.join();
+        }
+        drop(wake);
+        ended
     }
 }
 
 impl Drop for Channel {
     fn drop(&mut self) {
-        self.shut();
+        let _ = self.shut();
     }
 }
 
@@ -392,6 +426,41 @@ mod tests {
         ));
     }
 
+    /// `channel` closed on a thread of its own: a close that does not end
+    /// fails the test instead of hanging it. Whether the server ended.
+    fn close_within(channel: Channel, round: usize) -> bool {
+        let within = WAKE_WITHIN * 4;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(channel.close_and_end());
+        });
+        rx.recv_timeout(within).unwrap_or_else(|_| {
+            panic!("round {round}: closing the channel did not end within {within:?}")
+        })
+    }
+
+    #[test]
+    fn a_close_ends_the_server_even_at_once_or_after_a_connection_that_came_and_went() {
+        for round in 0..40 {
+            let channel = Channel::open(served()).unwrap();
+            if round % 2 == 1 {
+                // A process that connects and leaves at once: a listener
+                // that has not looked yet discards its connection unseen.
+                let gone = Stream::connect_by_path_with_wait_mode(
+                    channel.endpoint().path.as_str(),
+                    ConnectWaitMode::Timeout(ANSWER_WITHIN),
+                );
+                drop(gone.unwrap());
+            }
+            // Closed at once: the server may not have looked at its
+            // instance yet, as when the child exits straight away.
+            assert!(
+                close_within(channel, round),
+                "round {round}: the server did not end"
+            );
+        }
+    }
+
     #[test]
     fn the_name_cannot_be_taken_twice_and_a_pipe_another_process_serves_gets_no_request() {
         let channel = Channel::open(served()).unwrap();
@@ -400,23 +469,40 @@ mod tests {
             .mode(PipeMode::Bytes)
             .create_duplex::<pipe_mode::Bytes>();
         assert!(taken.is_err(), "a second first instance of the name");
-        // A pipe of the grammar that names another server process.
-        let path = format!(r"{PREFIX}4-{}", "5c".repeat(16));
+        // A pipe of the grammar that names another server process (this
+        // process serves it, not process 4). Its nonce is random, as a
+        // channel's is: never a name another test run holds.
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).unwrap();
+        let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let path = format!(r"{PREFIX}4-{hex}");
         let decoy: Listener = PipeListenerOptions::new()
             .path(path.as_str())
             .mode(PipeMode::Bytes)
             .create_duplex::<pipe_mode::Bytes>()
             .unwrap();
-        let got = std::thread::spawn(move || {
-            let mut conn = decoy.accept().unwrap();
-            let mut seen = Vec::new();
-            let _ = conn.read_to_end(&mut seen);
-            seen
-        });
         assert!(matches!(
             ask(endpoint(&path).unwrap(), CredentialKind::Admin, "ci"),
             Err(ChannelError::NotAChannel(_))
         ));
-        assert!(got.join().unwrap().is_empty(), "the decoy got the request");
+        // The helper has connected to the decoy's instance and left. What
+        // it left there is read on that instance itself, not through
+        // `accept`: a connection gone before `accept` looks at it is
+        // discarded unseen, and `accept` waits for another that never
+        // comes. The read is bounded all the same.
+        let instance: std::os::windows::io::OwnedHandle = decoy.into();
+        let mut conn = Stream::try_from(instance).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let read = conn.read_to_end(&mut seen).map_err(|e| e.to_string());
+            let _ = tx.send((read, seen));
+        });
+        let (read, seen) = rx
+            .recv_timeout(ANSWER_WITHIN)
+            .expect("reading what the helper left on the decoy did not end");
+        // NotAChannel above is only said after a connection, so the
+        // helper did reach the decoy; it left nothing there.
+        assert!(seen.is_empty(), "the decoy got the request ({read:?})");
     }
 }

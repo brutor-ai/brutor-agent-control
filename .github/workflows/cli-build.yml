@@ -151,12 +151,17 @@ jobs:
           pattern: bin-darwin-*
           path: ${{ runner.temp }}/in
 
+      # A workflow artifact keeps no Unix mode: the slices arrive 0644, and
+      # lipo writes the universal binary with their mode. It is made
+      # executable here, before anything signs or runs it.
       - name: lipo the two slices into one binary
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/out"
           lipo -create -output "$RUNNER_TEMP/out/brutor" "$RUNNER_TEMP/in/bin-darwin-arm64/brutor" "$RUNNER_TEMP/in/bin-darwin-x64/brutor"
           lipo "$RUNNER_TEMP/out/brutor" -verify_arch arm64 x86_64
+          chmod 0755 "$RUNNER_TEMP/out/brutor"
+          test -x "$RUNNER_TEMP/out/brutor"
 
       # The one decision: every Apple credential (signed and notarised), none
       # (not platform-signed, said loudly), or some (refused).

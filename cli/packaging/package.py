@@ -179,12 +179,13 @@ def _decompress(data):
 
 
 def _tar_files(data):
-    """{path: bytes} of the regular files of a tar stream (apk: several, concatenated)."""
+    """{path: (bytes, permission bits)} of the regular files of a tar stream (apk: several,
+    concatenated)."""
     out = {}
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:", ignore_zeros=True) as tar:
         for m in tar.getmembers():
             if m.isfile():
-                out[m.name] = tar.extractfile(m).read()
+                out[m.name] = (tar.extractfile(m).read(), m.mode & 0o7777)
     return out
 
 
@@ -202,7 +203,7 @@ def _deb_files(data):
 
 
 def _rpm_files(data):
-    """{path: bytes} of an rpm's payload: the lead, the signature header (padded to 8 bytes),
+    """{path: (bytes, permission bits)} of an rpm's payload: the lead, the signature header (padded to 8 bytes),
     the header, then the compressed cpio (newc) archive."""
     if data[:4] != b"\xed\xab\xee\xdb":
         raise Refused("not an rpm")
@@ -224,7 +225,7 @@ def _rpm_files(data):
         if name == "TRAILER!!!":
             break
         if mode & 0o170000 == 0o100000:
-            out[name] = cpio[data_at:data_at + filesize]
+            out[name] = (cpio[data_at:data_at + filesize], mode & 0o7777)
         pos = data_at + filesize + (-filesize % 4)
     return out
 
@@ -232,11 +233,19 @@ def _rpm_files(data):
 def shipped_files(path):
     """{path: bytes} of the files a release archive or package installs, paths without a
     leading `./` or `/`."""
+    return {n: data for n, (data, _mode) in shipped(path).items()}
+
+
+def shipped(path):
+    """{path: (bytes, permission bits)} of the files a release archive or package installs, paths
+    without a leading `./` or `/`: the mode each one is installed with (a zip's from its Unix
+    external attributes, None when it was not written on Unix)."""
     with open(path, "rb") as fh:
         data = fh.read()
     if path.endswith(".zip"):
         with zipfile.ZipFile(io.BytesIO(data)) as z:
-            files = {n: z.read(n) for n in z.namelist() if not n.endswith("/")}
+            files = {i.filename: (z.read(i), (i.external_attr >> 16) & 0o7777 if i.create_system == 3 else None)
+                     for i in z.infolist() if not i.filename.endswith("/")}
     elif path.endswith(".tar.gz") or path.endswith(".apk"):
         files = _tar_files(gzip.decompress(data))
     elif path.endswith(".deb"):
@@ -257,25 +266,45 @@ def licence_paths(prefix, name):
     return {"LICENSE": doc + "copyright", "NOTICE": doc + "NOTICE", NOTICES: doc + NOTICES}
 
 
-def licence_faults(prefix, dirname, names):
-    """Each archive and package of `names` carries the licence, the notice and the third-party
-    licences file, and every one of them the same third-party licences file."""
+def binary_path(prefix, name):
+    """Where the archive or package `name` carries the brutor binary."""
+    if name.endswith(".tar.gz"):
+        return "%s/brutor" % name[:-len(".tar.gz")]
+    if name.endswith(".zip"):
+        return "%s/brutor.exe" % name[:-len(".zip")]
+    return "usr/bin/brutor"
+
+
+def shipped_faults(prefix, dirname, names):
+    """Each archive and package of `names` carries the binary, executable (0755: a mode lost on the
+    way, through a workflow artifact, gives a file nobody can run), the licence, the notice and the
+    third-party licences file (0644), and every one of them the same third-party licences file."""
     faults, seen = [], {}
     for name in names:
         if not name.endswith((".tar.gz", ".zip", ".deb", ".rpm", ".apk")):
             continue
         try:
-            files = shipped_files(os.path.join(dirname, name))
+            files = shipped(os.path.join(dirname, name))
         except Exception as e:  # a file that cannot be read carries nothing
             faults.append("%s cannot be read (%s)" % (name, e))
             continue
+        modes = [("the binary", binary_path(prefix, name), 0o755)] + [
+            (n, inside, 0o644) for n, inside in licence_paths(prefix, name).items()]
+        for what, inside, want in modes:
+            if inside in files and files[inside][1] != want:
+                got = files[inside][1]
+                faults.append("%s: %s (%s) has mode %s, not %04o" % (
+                    name, what, inside, "none" if got is None else "%04o" % got, want))
+        if not files.get(binary_path(prefix, name), (b"",))[0]:
+            faults.append("%s carries no binary (%s)" % (name, binary_path(prefix, name)))
         for n, inside in licence_paths(prefix, name).items():
-            if not files.get(inside):
+            data = files.get(inside, (b"",))[0]
+            if not data:
                 faults.append("%s carries no %s (%s)" % (name, n, inside))
             elif n == NOTICES:
-                text = files[inside].decode("utf-8", "replace")
+                text = data.decode("utf-8", "replace")
                 faults += ["%s: %s: %s" % (name, inside, f) for f in notices_faults(text)]
-                seen.setdefault(files[inside], []).append(name)
+                seen.setdefault(data, []).append(name)
     if len(seen) > 1:
         faults.append("the release carries %d different %s files: %s" % (
             len(seen), NOTICES, "; ".join(", ".join(v) for v in seen.values())))
@@ -506,7 +535,7 @@ def check(a):
         for n in signed:
             if n + PROVENANCE_BUNDLE not in present:
                 problems.append("%s has no provenance bundle (%s)" % (n, n + PROVENANCE_BUNDLE))
-    problems += licence_faults(prefix, a.dir, [n for n in want if n in present])
+    problems += shipped_faults(prefix, a.dir, [n for n in want if n in present])
     if problems:
         raise Refused("; ".join(problems))
     print("%d files%s: the %s release %s" % (len(present), " (signed)" if a.signed else "", a.edition, a.version))
