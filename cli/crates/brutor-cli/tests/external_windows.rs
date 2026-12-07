@@ -24,9 +24,10 @@ fn main() {}
 mod windows {
     use std::ffi::OsString;
     use std::fs::File;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
-    use std::process::{Command, ExitCode, Stdio};
+    use std::process::{Child, Command, ExitCode, ExitStatus, Output, Stdio};
+    use std::sync::mpsc::Receiver;
     use std::time::{Duration, Instant};
 
     const TOKEN: &str = "opaque-Session-Secret-7f3a9c2e1b";
@@ -200,8 +201,64 @@ mod windows {
     }
 
     fn code(c: &mut Command) -> Result<i32, String> {
-        let o = c.output().ctx("run brutor")?;
+        let o = output(c, "run brutor")?;
         Ok(o.status.code().unwrap_or(-1))
+    }
+
+    /// How long a run of brutor may take: its child's longest step (the
+    /// probe's `wait`, 120 s) and a margin.
+    const WITHIN: Duration = Duration::from_secs(180);
+
+    /// `child` waited for within [`WITHIN`]: one that does not end is
+    /// killed, and the test fails saying so instead of hanging.
+    fn finish(mut child: Child, what: &str) -> Result<ExitStatus, String> {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().ctx(what)? {
+                return Ok(status);
+            }
+            if start.elapsed() >= WITHIN {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{what}: it did not end within {WITHIN:?}"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Everything `pipe` gives until its end, read on a thread of its own.
+    fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(mut pipe) = pipe {
+            std::thread::spawn(move || {
+                let mut all = Vec::new();
+                let _ = pipe.read_to_end(&mut all);
+                let _ = tx.send(all);
+            });
+        }
+        rx
+    }
+
+    /// `c` run to its end, its output captured, all within [`WITHIN`].
+    fn output(c: &mut Command, what: &str) -> Result<Output, String> {
+        let mut child = c
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ctx(what)?;
+        let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
+        let status = finish(child, what)?;
+        // A pipe ends with the last process that holds it, one the child
+        // left behind among them: bounded too.
+        let all = |rx: Receiver<Vec<u8>>| {
+            rx.recv_timeout(WITHIN)
+                .map_err(|_| format!("{what}: its output did not end within {WITHIN:?}"))
+        };
+        Ok(Output {
+            status,
+            stdout: all(stdout)?,
+            stderr: all(stderr)?,
+        })
     }
 
     fn read(dir: &Path, name: &str) -> String {
@@ -341,7 +398,7 @@ mod windows {
             .args(["--profile", "local", "probe"])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut parent = c.spawn().ctx("start brutor")?;
+        let parent = c.spawn().ctx("start brutor")?;
         let o = out.path();
         let published = wait_for(&o.join("pipe.txt"), Duration::from_secs(30));
         let result = (|| -> Outcome {
@@ -376,7 +433,7 @@ mod windows {
                     .args(["auth", "admin-token"])
                     .stdout(File::create(o.join(format!("{case}.txt"))).ctx("out")?)
                     .stderr(File::create(o.join(format!("{case}.err"))).ctx("err")?);
-                let status = h.status().ctx("run the helper")?;
+                let status = finish(h.spawn().ctx("run the helper")?, "run the helper")?;
                 let err = read(o, &format!("{case}.err"));
                 assert!(!status.success(), "{case}: {err}");
                 assert!(read(o, &format!("{case}.txt")).is_empty(), "{case}");
@@ -391,7 +448,7 @@ mod windows {
             Ok(())
         })();
         let _ = std::fs::write(o.join("go"), "");
-        let status = parent.wait().ctx("wait for brutor")?;
+        let status = finish(parent, "wait for brutor")?;
         result?;
         assert!(status.success());
         Ok(())
@@ -495,10 +552,10 @@ mod windows {
             assert_eq!(code(&mut c)?, 2, "{name}");
         }
         assert!(!marker.exists());
-        let o = brutor(bin.path().as_os_str(), cfg.path())
-            .args(["--json", "logni"])
-            .output()
-            .ctx("run brutor")?;
+        let o = output(
+            brutor(bin.path().as_os_str(), cfg.path()).args(["--json", "logni"]),
+            "run brutor",
+        )?;
         assert_eq!(o.status.code(), Some(2));
         let doc: serde_json::Value = serde_json::from_slice(&o.stderr).ctx("the error document")?;
         assert_eq!(doc["error"]["hint"], "did you mean `brutor login`?");
@@ -508,10 +565,10 @@ mod windows {
     fn commands_lists_the_external_subcommands() -> Outcome {
         let (bin, cfg) = (tmp()?, tmp()?);
         probes(bin.path(), &["agent", "login"])?;
-        let o = brutor(bin.path().as_os_str(), cfg.path())
-            .args(["commands", "--json"])
-            .output()
-            .ctx("run brutor")?;
+        let o = output(
+            brutor(bin.path().as_os_str(), cfg.path()).args(["commands", "--json"]),
+            "run brutor",
+        )?;
         assert!(o.status.success());
         let doc: serde_json::Value = serde_json::from_slice(&o.stdout).ctx("the document")?;
         let ext: Vec<&serde_json::Value> = doc["commands"]

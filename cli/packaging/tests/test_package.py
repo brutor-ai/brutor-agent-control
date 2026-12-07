@@ -204,6 +204,73 @@ def _without(path, name):
             tar.addfile(m, io.BytesIO(data) if data is not None else None)
 
 
+def _with_mode(path, name, mode):
+    """Rewrite the archive at `path` with its member `name` at `mode` (a binary whose executable
+    bit was lost on the way, through a workflow artifact, before it was archived)."""
+    if str(path).endswith(".zip"):
+        with zipfile.ZipFile(path) as z:
+            kept = [(i, z.read(i)) for i in z.infolist()]
+        with zipfile.ZipFile(path, "w") as z:
+            for i, data in kept:
+                if i.filename.endswith("/" + name):
+                    i.external_attr = (0o100000 | mode) << 16
+                z.writestr(i, data)
+        return
+    with tarfile.open(path) as tar:
+        kept = [(m, tar.extractfile(m).read() if m.isfile() else None) for m in tar.getmembers()]
+    with tarfile.open(path, "w:gz") as tar:
+        for m, data in kept:
+            if m.name.endswith("/" + name):
+                m.mode = mode
+            tar.addfile(m, io.BytesIO(data) if data is not None else None)
+
+
+def test_the_archives_carry_an_executable_binary_whatever_mode_it_arrived_with(tmp_path, bins):
+    """The binaries reach the packaging job through workflow artifacts, which keep no Unix mode:
+    they arrive 0644 (the fixture's too), and every archive still carries the binary 0755 and the
+    licence files 0644."""
+    assert all(not b.stat().st_mode & 0o111 for b in bins.values())
+    assert partial(tmp_path, bins).returncode == 0
+    d = tmp_path / "dist"
+    archives = [pkg.archive_name("brutor", VERSION, t) for t in pkg.TARGETS]
+    assert pkg.shipped_faults("brutor", str(d), archives) == []
+    for name in archives:
+        files = pkg.shipped(str(d / name))
+        assert files[pkg.binary_path("brutor", name)][1] == 0o755, name
+        assert all(files[p][1] == 0o644 for p in pkg.licence_paths("brutor", name).values()), name
+
+
+@pytest.mark.parametrize("target", ["linux-x64", "windows-arm64", "darwin-universal"])
+@pytest.mark.parametrize("member, mode, want", [("brutor", 0o644, "0755"), ("LICENSE", 0o755, "0644")])
+def test_the_check_refuses_an_archive_whose_files_have_another_mode(tmp_path, bins, target, member, mode, want):
+    assert partial(tmp_path, bins).returncode == 0
+    d = tmp_path / "dist"
+    name = pkg.archive_name("brutor", VERSION, target)
+    if member == "brutor" and target.startswith("windows"):
+        member = "brutor.exe"
+    _with_mode(d / name, member, mode)
+    faults = pkg.shipped_faults("brutor", str(d), [name])
+    assert len(faults) == 1 and "has mode %04o, not %s" % (mode, want) in faults[0], faults
+
+
+def test_the_check_refuses_an_archive_without_the_binary(tmp_path, bins):
+    assert partial(tmp_path, bins).returncode == 0
+    d = tmp_path / "dist"
+    name = pkg.archive_name("brutor", VERSION, "linux-arm64")
+    _without(d / name, "brutor")
+    assert pkg.shipped_faults("brutor", str(d), [name]) == ["%s carries no binary (%s)" % (
+        name, pkg.binary_path("brutor", name))]
+
+
+def test_check_refuses_a_release_whose_binary_is_not_executable(tmp_path, bins):
+    d = _complete(tmp_path, bins)
+    name = pkg.archive_name("brutor", VERSION, "darwin-universal")
+    _with_mode(d / name, "brutor", 0o644)
+    _resum(d)
+    done = run("check", "--version", VERSION, "--dir", str(d), "--signed")
+    assert done.returncode == 1 and "%s: the binary" % name in done.stderr and "not 0755" in done.stderr, done.stderr
+
+
 @pytest.mark.parametrize("target", ["linux-x64", "windows-arm64", "darwin-universal"])
 @pytest.mark.parametrize("member", ["THIRD_PARTY_LICENSES", "LICENSE", "NOTICE"])
 def test_check_refuses_an_archive_without_a_licence_file(tmp_path, bins, target, member):
@@ -250,6 +317,10 @@ def test_check_reads_the_licence_files_of_every_package(tmp_path, bins):
             assert files["usr/share/doc/brutor/THIRD_PARTY_LICENSES"] == notices, name
             assert files["usr/share/doc/brutor/copyright"] == (CLI_DIR / "LICENSE").read_bytes(), name
             assert files["usr/bin/brutor"] == bins["linux-x64" if "amd64" in name or "x86_64" in name else "linux-arm64"].read_bytes(), name
+            # The binary arrived 0644 (as a workflow artifact does): each package installs it 0755.
+            modes = pkg.shipped(str(d / name))
+            assert modes["usr/bin/brutor"][1] == 0o755, name
+            assert modes["usr/share/doc/brutor/THIRD_PARTY_LICENSES"][1] == 0o644, name
 
 
 def test_check_refuses_a_release_whose_files_carry_different_notices(tmp_path, bins):
