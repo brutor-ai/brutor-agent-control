@@ -374,7 +374,7 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "brutor-api"
-version = "0.11.34"
+version = "0.11.35"
 dependencies = [
  "serde",
  "serde_json",
@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "brutor-cli"
-version = "0.11.34"
+version = "0.11.35"
 dependencies = [
  "assert_cmd",
  "base64 0.22.1",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "brutor-example-provider"
-version = "0.11.34"
+version = "0.11.35"
 dependencies = [
  "brutor-cli",
  "jsonschema 0.33.0",
@@ -3174,9 +3174,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash",
  "indexmap",
@@ -4396,7 +4396,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.11.34"
+version = "0.11.35"
 dependencies = [
  "brutor-cli",
  "brutor-evidence",

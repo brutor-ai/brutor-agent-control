@@ -48,6 +48,7 @@
 
 use crate::services::err_response::ErrResponse;
 use crate::services::mcp_limits::McpInFlight;
+use crate::services::retry::AttemptError;
 use std::time::Instant;
 
 use axum::Router;
@@ -2922,25 +2923,11 @@ async fn proxy_request(
                     let outcome = tokio::time::timeout(attempt_timeout, fut).await;
                     timed_out.store(outcome.is_err(), std::sync::atomic::Ordering::Relaxed);
                     match outcome {
-                        Ok(result) => result,
-                        Err(_) => {
-                            // Our tokio timeout fired — materialise it as a
-                            // reqwest *timeout* error so the retry layer
-                            // classifies it as `is_timeout()` (and crucially
-                            // NOT `is_connect()`): the non-idempotent
-                            // `tools/call` path must treat a timeout as
-                            // non-retryable. A zero-duration timeout against a
-                            // non-routable raw IP (TEST-NET-1, RFC 5737) fires
-                            // instantly with no DNS, so the only possible error
-                            // kind is the timeout — no connect/DNS race. Reuses
-                            // the shared client (no per-timeout Client alloc).
-                            Err(http_client
-                                .get("http://192.0.2.0/")
-                                .timeout(std::time::Duration::ZERO)
-                                .send()
-                                .await
-                                .unwrap_err())
-                        }
+                        Ok(result) => result.map_err(AttemptError::from),
+                        // Our deadline cut the attempt: the request may have
+                        // reached the upstream, so a `tools/call` is not
+                        // sent again (`AttemptError::NoAnswer`).
+                        Err(_) => Err(AttemptError::NoAnswer(attempt_timeout)),
                     }
                 }
             },

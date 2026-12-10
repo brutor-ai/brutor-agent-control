@@ -113,7 +113,7 @@ curl -s -H "Authorization: Bearer $BRUTOR_API_KEY" localhost:8100/v1/version
 ```
 
 ```json
-{"edition":"community","service":"brutor-gateway-core","version":"0.11.34", ...}
+{"edition":"community","service":"brutor-gateway-core","version":"0.11.35", ...}
 ```
 
 The gateway refuses to send a request to a private address (loopback, the RFC 1918 ranges, link-local)

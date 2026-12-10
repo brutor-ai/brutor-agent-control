@@ -2,7 +2,7 @@
 name = "brutor-cli"
 description = "Brutor CLI: one command line for people and agents (the `brutor` binary)"
 # The platform's version, a place of release/version/set_version.py (the workspace's says the same).
-version = "0.11.34"
+version = "0.11.35"
 edition.workspace = true
 rust-version.workspace = true
 license = "Apache-2.0"

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use brutor_gateway_core::services::circuit_breaker::CircuitBreakerRegistry;
 use brutor_gateway_core::services::evidence::request::{ambiguous_upstream, scope};
-use brutor_gateway_core::services::retry::{RetryConfig, execute_with_retry};
+use brutor_gateway_core::services::retry::{AttemptError, RetryConfig, execute_with_retry};
 use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -36,7 +36,10 @@ async fn call(
             &config(idempotent),
             &CircuitBreakerRegistry::new(),
             "k",
-            || client.post(url.as_str()).timeout(timeout).send(),
+            || {
+                let sent = client.post(url.as_str()).timeout(timeout).send();
+                async move { sent.await.map_err(AttemptError::from) }
+            },
         )
         .await;
         ambiguous_upstream()
