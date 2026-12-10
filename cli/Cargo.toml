@@ -14,7 +14,7 @@ resolver = "3"
 [workspace.package]
 # The platform's version: the repository's root VERSION
 # (deploy/tests/test_platform_version.py and the crate's own test hold them equal).
-version = "0.11.34"
+version = "0.11.35"
 edition = "2024"
 rust-version = "1.100"
 authors = ["Brutor AI Ltd"]

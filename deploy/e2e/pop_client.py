@@ -25,7 +25,8 @@ command prints one JSON object per request on stdout (`status`, `code`,
     mint-foreign DIR               a throwaway CA and two leaves under it, into
                                    DIR: one in the unknown trust domain
                                    unknown.e2e, one naming the sample agent
-                                   (spiffe://brutor.local/sample-agent)
+                                   (spiffe://brutor.local/sample-agent);
+                                   DIR exists (the host makes it, to remove it)
     hold URL DIR                   one connection: a request; the leaf it
                                    presented written to DIR/leaf.pem; waits
                                    for DIR/go; a request on the same
@@ -298,7 +299,12 @@ def cmd_mint_foreign(args: list[str]) -> int:
     from cryptography.x509.oid import NameOID
 
     out = Path(args[0])
-    out.mkdir(parents=True, exist_ok=True)
+    if not out.is_dir():
+        # The host makes DIR (spire-pop.sh): a directory this uid made under
+        # the host's /work would keep its files from the host's cleanup.
+        print(f"mint-foreign: {out} is not a directory; the host makes it, so that it can remove "
+              "what is written in it", file=sys.stderr)
+        return 2
     now = dt.datetime.now(dt.timezone.utc)
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "e2e throwaway CA")])
     ca_key_path = out / "ca.key"

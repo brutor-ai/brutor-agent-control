@@ -49,6 +49,9 @@ struct UpstreamState {
     gate: tokio::sync::watch::Receiver<bool>,
     /// tools/call requests that reached the upstream.
     calls: Arc<AtomicUsize>,
+    /// Requests of the other methods that reached the upstream (each
+    /// attempt of a retried protocol request is one).
+    protocol_calls: Arc<AtomicUsize>,
     /// Response bodies the upstream is still writing (a stream the gateway
     /// stopped reading is dropped and counted out).
     open_streams: Arc<AtomicI64>,
@@ -58,6 +61,7 @@ struct Upstream {
     uri: String,
     gate: tokio::sync::watch::Sender<bool>,
     calls: Arc<AtomicUsize>,
+    protocol_calls: Arc<AtomicUsize>,
     open_streams: Arc<AtomicI64>,
 }
 
@@ -158,6 +162,7 @@ async fn upstream_post(State(s): State<UpstreamState>, body: Bytes) -> Response 
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     if method != "tools/call" {
+        s.protocol_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(ms) = req.pointer("/params/delay_ms").and_then(Value::as_u64) {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
@@ -295,10 +300,12 @@ async fn upstream_get(State(s): State<UpstreamState>, _h: HeaderMap) -> Response
 async fn start_upstream() -> Upstream {
     let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
     let calls = Arc::new(AtomicUsize::new(0));
+    let protocol_calls = Arc::new(AtomicUsize::new(0));
     let open_streams = Arc::new(AtomicI64::new(0));
     let state = UpstreamState {
         gate: gate_rx,
         calls: calls.clone(),
+        protocol_calls: protocol_calls.clone(),
         open_streams: open_streams.clone(),
     };
     let app = Router::new()
@@ -315,6 +322,7 @@ async fn start_upstream() -> Upstream {
         uri: format!("http://{addr}"),
         gate: gate_tx,
         calls,
+        protocol_calls,
         open_streams,
     }
 }
@@ -1096,6 +1104,47 @@ async fn the_call_timeout_is_a_total(pool: PgPool) {
         t.elapsed() < Duration::from_millis(2_000),
         "{:?}",
         t.elapsed()
+    );
+}
+
+/// A `tools/call` cut by the gateway's own timeout reaches the upstream
+/// once, whatever retries the server allows: it was sent, and its tool may
+/// have run. A protocol request cut the same way is retried.
+///
+/// Counted where the call lands, at the upstream. Before the fix the cut was
+/// reported as the error of a stand-in request to `192.0.2.0`, whose kind
+/// the network decides: wherever that address is refused or unroutable (a
+/// loaded test machine, an isolated network) it is a connection error, and
+/// the call was sent again.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_tools_call_cut_by_its_timeout_reaches_the_upstream_once(pool: PgPool) {
+    let f = fixture(pool).await;
+    f.set_server("timeout", 1).await;
+    f.set_server("retry_attempts", 3).await;
+    f.set_server("retry_after_ms", 1).await;
+
+    let before = f.upstream.calls.load(Ordering::SeqCst);
+    let r = f.call(&f.key_a, json!({"delay_ms": 3000})).await;
+    assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        f.upstream.calls.load(Ordering::SeqCst) - before,
+        1,
+        "a tools/call cut by its timeout is sent once"
+    );
+
+    // The control: an idempotent request cut the same way is sent again.
+    let before = f.upstream.protocol_calls.load(Ordering::SeqCst);
+    let r = f
+        .send(f.post(
+            &f.key_a,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "resources/list",
+                    "params": {"delay_ms": 3000}}),
+        ))
+        .await;
+    assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(
+        f.upstream.protocol_calls.load(Ordering::SeqCst) - before >= 2,
+        "a protocol request cut by its timeout is retried"
     );
 }
 

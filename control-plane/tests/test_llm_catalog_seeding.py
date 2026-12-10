@@ -11,7 +11,7 @@
 """
 
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
@@ -374,7 +374,36 @@ class TestDeprecatedMeansAnnouncedOrNear:
     def test_a_past_date_is_deprecated(self):
         assert self._dep(retire_date=date(2026, 1, 14)) is True
 
-    def test_the_seeded_rows(self, db, logger):
+    def test_the_horizon_edges(self):
+        """Inside the horizon by a day: deprecated. Outside by a day: not.
+        A datetime counts by its day."""
+        from app.database.init_llms import DEPRECATION_HORIZON_DAYS
+
+        edge = self.TODAY + timedelta(days=DEPRECATION_HORIZON_DAYS)
+        assert self._dep(retire_date=edge - timedelta(days=1)) is True
+        assert self._dep(retire_date=datetime.combine(edge, time(23, 59))) is True
+        assert self._dep(retire_date=edge + timedelta(days=2)) is False
+
+    def test_an_announced_retirement_without_a_date_is_deprecated(self):
+        assert self._dep(retirement_announced_at=date(2026, 10, 1)) is True
+
+    def test_without_a_day_it_counts_from_the_utc_day(self, monkeypatch):
+        """The day not given is `availability._today()`, the seam a test pins
+        (the seed recorder pins it for the whole seed)."""
+        from app.database.init_llms import DEPRECATION_HORIZON_DAYS, catalog_deprecated
+        from app.services.llm import availability
+
+        monkeypatch.setattr(availability, "_today", lambda: self.TODAY)
+        edge = self.TODAY + timedelta(days=DEPRECATION_HORIZON_DAYS)
+        assert catalog_deprecated({"retire_date": edge}) is True
+        assert catalog_deprecated({"retire_date": edge + timedelta(days=1)}) is False
+
+    def test_the_seeded_rows(self, db, logger, monkeypatch):
+        from app.services.llm import availability
+
+        # The seed reads the UTC day: pinned, or a published date walks
+        # into the horizon as the calendar does.
+        monkeypatch.setattr(availability, "_today", lambda: self.TODAY)
         seed_llm_catalog(db, logger=logger)
         rows = {
             (r.provider_key, r.model_name): r

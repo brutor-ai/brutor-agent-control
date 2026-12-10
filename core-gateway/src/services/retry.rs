@@ -177,6 +177,74 @@ pub enum RetryError {
     NonRetryable(Box<reqwest::Response>),
 }
 
+/// Why one attempt failed, as the caller saw it.
+///
+/// A caller that bounds an attempt with its own deadline reports the cut as
+/// [`AttemptError::NoAnswer`]: the request was (or may have been) sent and
+/// nothing came back in time, so its outcome is unknown. It is never
+/// dressed up as a `reqwest::Error` obtained by sending a stand-in request:
+/// what such a request yields depends on the network it meets (a refused or
+/// unroutable connection beats a zero timeout), and a connection error would
+/// let a non-idempotent call that already reached its upstream be sent again.
+#[derive(Debug)]
+pub enum AttemptError {
+    /// The transport failed: connection, TLS, timeout of the client's own,
+    /// body.
+    Transport(reqwest::Error),
+    /// The caller's deadline for the attempt elapsed before an answer.
+    NoAnswer(Duration),
+}
+
+impl AttemptError {
+    /// Whether the attempt may be made again, by the request's idempotency.
+    /// Only a request that provably never reached the upstream (a connection
+    /// error) is sent again when it is not idempotent.
+    pub fn retryable_for(&self, idempotent: bool) -> bool {
+        match self {
+            AttemptError::Transport(err) => error_retryable_for(err, idempotent),
+            AttemptError::NoAnswer(_) => idempotent,
+        }
+    }
+
+    /// Whether the request may have reached the upstream: anything but a
+    /// connection error.
+    pub fn may_have_reached_upstream(&self) -> bool {
+        match self {
+            AttemptError::Transport(err) => !err.is_connect(),
+            AttemptError::NoAnswer(_) => true,
+        }
+    }
+
+    /// Whether no answer came in time.
+    pub fn is_timeout(&self) -> bool {
+        match self {
+            AttemptError::Transport(err) => err.is_timeout(),
+            AttemptError::NoAnswer(_) => true,
+        }
+    }
+}
+
+impl From<reqwest::Error> for AttemptError {
+    fn from(err: reqwest::Error) -> Self {
+        AttemptError::Transport(err)
+    }
+}
+
+impl std::fmt::Display for AttemptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AttemptError::Transport(err) => err.fmt(f),
+            AttemptError::NoAnswer(waited) => {
+                write!(
+                    f,
+                    "no answer from the upstream within {} ms",
+                    waited.as_millis()
+                )
+            }
+        }
+    }
+}
+
 /// Check if an HTTP status code is retryable.
 ///
 /// Retryable statuses: 429 (rate limited), 502 (bad gateway),
@@ -251,7 +319,8 @@ pub fn extract_retry_after(headers: &HeaderMap) -> Option<Duration> {
 /// 2. Attempt up to `max_retries + 1` total requests.
 /// 3. On success (non-retryable status): record success with circuit breaker, return response.
 /// 4. On retryable status: record failure, compute backoff (respecting `Retry-After`), sleep, retry.
-/// 5. On reqwest transport error: record failure, retry if retryable.
+/// 5. On a failed attempt ([`AttemptError`]): record failure, retry if
+///    retryable for the request's idempotency.
 /// 6. After all retries exhausted: return `AllRetriesExhausted`.
 pub async fn execute_with_retry<F, Fut>(
     config: &RetryConfig,
@@ -261,7 +330,7 @@ pub async fn execute_with_retry<F, Fut>(
 ) -> Result<reqwest::Response, RetryError>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    Fut: std::future::Future<Output = Result<reqwest::Response, AttemptError>>,
 {
     // Back-compat shim for callers that don't yet pass a retry budget.
     // Forwards to the budget-aware impl with `None` so no budget check
@@ -284,7 +353,7 @@ pub async fn execute_with_retry_and_budget<F, Fut>(
 ) -> Result<reqwest::Response, RetryError>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    Fut: std::future::Future<Output = Result<reqwest::Response, AttemptError>>,
 {
     // 1. Check circuit breaker before any attempt.
     if let Err(err) = circuit.check_allowed(circuit_key) {
@@ -409,7 +478,7 @@ where
                 // a connection error (provably never reached the upstream).
                 // A timeout is ambiguous — the tool may have already run — so
                 // it is not retried for `tools/call` and surfaces instead.
-                let retryable = error_retryable_for(&err, config.idempotent);
+                let retryable = err.retryable_for(config.idempotent);
                 let just_opened = circuit.record_failure(circuit_key);
                 if just_opened {
                     tracing::warn!(
@@ -442,7 +511,7 @@ where
                     // A non-idempotent request that may have reached
                     // the upstream (anything but a refused connection):
                     // its outcome is unknown.
-                    if !config.idempotent && !err.is_connect() {
+                    if !config.idempotent && err.may_have_reached_upstream() {
                         crate::services::evidence::request::record_ambiguous_upstream(
                             if err.is_timeout() {
                                 "timeout after the request was sent"
@@ -687,6 +756,7 @@ mod budget_and_jitter_tests {
                         .timeout(Duration::from_millis(50))
                         .send()
                         .await
+                        .map_err(AttemptError::from)
                 }
             },
         )
@@ -730,25 +800,87 @@ mod budget_and_jitter_tests {
         }
     }
 
-    #[tokio::test]
-    async fn timeout_error_retry_depends_on_idempotency() {
-        // A zero-duration timeout against a non-routable IP yields a reqwest
-        // *timeout* error with no DNS/connect race — the same construction the
-        // MCP route uses to surface its tokio timeout.
-        let timeout_err = reqwest::Client::new()
-            .get("http://192.0.2.0/")
-            .timeout(Duration::ZERO)
+    /// A client whose name lookups never finish, so a request through it can
+    /// only end by its own timeout, before any socket is opened: nothing the
+    /// network or a loaded machine does can turn it into a connection error
+    /// (a stand-in request to an unroutable address can: a refused or
+    /// unroutable connection beats a zero timeout).
+    fn unresolving_client() -> reqwest::Client {
+        struct Never;
+        impl reqwest::dns::Resolve for Never {
+            fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                Box::pin(std::future::pending())
+            }
+        }
+        reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(Never))
+            .build()
+            .expect("client")
+    }
+
+    /// The client's own timeout, as reqwest reports it.
+    async fn client_timeout(client: &reqwest::Client) -> reqwest::Error {
+        client
+            .get("http://upstream.invalid/")
+            .timeout(Duration::from_millis(5))
             .send()
             .await
-            .expect_err("zero timeout must error");
-        assert!(
-            timeout_err.is_timeout(),
-            "sentinel must classify as timeout"
-        );
-        assert!(
-            !timeout_err.is_connect(),
-            "sentinel must NOT be a connect error"
-        );
+            .expect_err("a lookup that never finishes ends by the timeout")
+    }
+
+    /// How an attempt times out: by the client's own timeout, or by the
+    /// caller's deadline (the MCP route's first-byte bound), after the
+    /// request was sent.
+    #[derive(Clone, Copy, Debug)]
+    enum Cut {
+        Client,
+        Caller,
+    }
+
+    /// Runs one request through the retry layer, every attempt timing out
+    /// as `cut` says, inside a request scope. Returns the result, how many
+    /// times the request was sent, and the ambiguous outcomes recorded.
+    async fn timing_out(
+        idempotent: bool,
+        max_retries: u32,
+        cut: Cut,
+    ) -> (Result<reqwest::Response, RetryError>, u32, Vec<String>) {
+        use crate::services::circuit_breaker::CircuitBreakerRegistry;
+        use crate::services::evidence::request::{ambiguous_upstream, scope};
+        let registry = CircuitBreakerRegistry::new();
+        let client = unresolving_client();
+        let sent = CountingMockClient::new();
+        let config = RetryConfig {
+            max_retries,
+            base_delay: Duration::from_millis(1),
+            backoff_factor: 2,
+            idempotent,
+            deadline: None,
+        };
+        let (result, recorded) = scope(None, async {
+            let result = execute_with_retry_and_budget(&config, &registry, "srv", None, 0, || {
+                sent.call_count.fetch_add(1, Ordering::Relaxed);
+                let client = &client;
+                async move {
+                    match cut {
+                        Cut::Client => Err(AttemptError::from(client_timeout(client).await)),
+                        Cut::Caller => Err(AttemptError::NoAnswer(Duration::from_secs(1))),
+                    }
+                }
+            })
+            .await;
+            (result, ambiguous_upstream())
+        })
+        .await;
+        (result, sent.call_count.load(Ordering::Relaxed), recorded)
+    }
+
+    #[tokio::test]
+    async fn timeout_error_retry_depends_on_idempotency() {
+        let timeout_err = client_timeout(&unresolving_client()).await;
+        assert!(timeout_err.is_timeout(), "{timeout_err:?}");
+        assert!(!timeout_err.is_connect(), "{timeout_err:?}");
         assert!(
             error_retryable_for(&timeout_err, true),
             "idempotent requests retry timeouts"
@@ -757,69 +889,60 @@ mod budget_and_jitter_tests {
             !error_retryable_for(&timeout_err, false),
             "non-idempotent requests must NOT retry timeouts"
         );
+
+        let client = AttemptError::from(timeout_err);
+        let caller = AttemptError::NoAnswer(Duration::from_secs(1));
+        for err in [&client, &caller] {
+            assert!(err.is_timeout(), "{err}");
+            assert!(err.may_have_reached_upstream(), "{err}");
+            assert!(err.retryable_for(true), "idempotent: {err}");
+            assert!(!err.retryable_for(false), "non-idempotent: {err}");
+        }
+        assert_eq!(
+            caller.to_string(),
+            "no answer from the upstream within 1000 ms"
+        );
     }
 
     #[tokio::test]
     async fn non_idempotent_request_runs_exactly_once_on_timeout() {
-        use crate::services::circuit_breaker::CircuitBreakerRegistry;
-        let registry = CircuitBreakerRegistry::new();
-        let client = CountingMockClient::new();
-        let config = RetryConfig {
-            max_retries: 3,
-            base_delay: Duration::from_millis(1),
-            backoff_factor: 2,
-            idempotent: false,
-            deadline: None,
-        };
-        let result = execute_with_retry_and_budget(&config, &registry, "srv1", None, 0, || {
-            client.call_count.fetch_add(1, Ordering::Relaxed);
-            async {
-                reqwest::Client::new()
-                    .get("http://192.0.2.0/")
-                    .timeout(Duration::ZERO)
-                    .send()
-                    .await
-            }
-        })
-        .await;
-        assert!(matches!(
-            result,
-            Err(RetryError::AllRetriesExhausted { .. })
-        ));
-        assert_eq!(
-            client.call_count.load(Ordering::Relaxed),
-            1,
-            "a non-idempotent tools/call must execute exactly once on timeout",
-        );
+        for cut in [Cut::Client, Cut::Caller] {
+            let (result, sent, recorded) = timing_out(false, 3, cut).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(RetryError::AllRetriesExhausted { attempts: 1, .. })
+                ),
+                "{cut:?}: {result:?}"
+            );
+            assert_eq!(
+                sent, 1,
+                "{cut:?}: a non-idempotent tools/call must execute exactly once on timeout",
+            );
+            assert_eq!(
+                recorded,
+                ["timeout after the request was sent"],
+                "{cut:?}: its outcome is unknown"
+            );
+        }
     }
 
     #[tokio::test]
     async fn idempotent_request_retries_on_timeout() {
-        use crate::services::circuit_breaker::CircuitBreakerRegistry;
-        let registry = CircuitBreakerRegistry::new();
-        let client = CountingMockClient::new();
-        let config = RetryConfig {
-            max_retries: 2,
-            base_delay: Duration::from_millis(1),
-            backoff_factor: 2,
-            idempotent: true,
-            deadline: None,
-        };
-        let _ = execute_with_retry_and_budget(&config, &registry, "srv2", None, 0, || {
-            client.call_count.fetch_add(1, Ordering::Relaxed);
-            async {
-                reqwest::Client::new()
-                    .get("http://192.0.2.0/")
-                    .timeout(Duration::ZERO)
-                    .send()
-                    .await
-            }
-        })
-        .await;
-        assert_eq!(
-            client.call_count.load(Ordering::Relaxed),
-            3,
-            "idempotent request should attempt 1 + 2 retries on timeout",
-        );
+        for cut in [Cut::Client, Cut::Caller] {
+            let (result, sent, recorded) = timing_out(true, 2, cut).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(RetryError::AllRetriesExhausted { attempts: 3, .. })
+                ),
+                "{cut:?}: {result:?}"
+            );
+            assert_eq!(
+                sent, 3,
+                "{cut:?}: idempotent request should attempt 1 + 2 retries on timeout",
+            );
+            assert!(recorded.is_empty(), "{cut:?}: {recorded:?}");
+        }
     }
 }

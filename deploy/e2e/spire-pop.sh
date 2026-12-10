@@ -73,6 +73,13 @@ BASE_FILES="${COMPOSE_FILE:-docker-compose.yml}:docker-compose.mtls.yml:spire/do
 export COMPOSE_FILE="$BASE_FILES"
 WORK=$(mktemp -d)
 chmod 0777 "$WORK"
+# Every directory the agent side writes into is made here, by this uid: the
+# sample agent's container runs as uid 10201 (its SVIDs are issued to that
+# uid), and a directory that uid made under /work keeps its files from this
+# uid, so the cleanup's rm -rf "$WORK" could not empty it. Files in a
+# directory this uid owns, it can remove whoever wrote them.
+mkdir "$WORK/foreign"
+chmod 0777 "$WORK/foreign"
 
 step() { printf '\n== %s\n' "$*"; }
 pass() { printf '   ok: %s\n' "$*"; }

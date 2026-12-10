@@ -739,17 +739,28 @@ async fn a_script_past_its_memory_limit_is_stopped_and_one_within_it_runs() {
         let why = r["error"].as_str().unwrap_or_default();
         assert!(why.contains("memory limit of 256 MiB"), "{r}");
     };
-    // One process, touching every page.
+    // One process, touching every page, then holding them for 2 s (100
+    // readings). What it may reach is what the mechanism in force
+    // guarantees (`a_burst_past_the_memory_limit_is_stopped_however_short`):
+    // under `cgroup` the kernel stops the allocation itself, so not even
+    // the line straight after it runs; under `rlimit` and `poll` the
+    // runner's readings stop it, and a script may pass its limit between
+    // two of them (memwatch.rs), so the line straight after may run, but
+    // memory held past a reading never is kept.
     let r = one(
         &state,
         "hog.py",
         "PYTHON",
         "SANDBOX",
-        "hog = b'x' * (400 * 1024 * 1024)\nprint('memory ALLOWED')",
+        "import time\nhog = b'x' * (400 * 1024 * 1024)\nprint('memory ALLOWED', flush=True)\ntime.sleep(2)\nprint('memory KEPT', len(hog), flush=True)",
     )
     .await;
     stopped(&r);
-    assert!(!r["stdout"].as_str().unwrap().contains("ALLOWED"), "{r}");
+    let out = r["stdout"].as_str().unwrap();
+    assert!(!out.contains("KEPT"), "{r}");
+    if state.sandbox.memory_limit().mechanism == Mechanism::Cgroup {
+        assert!(!out.contains("ALLOWED"), "{r}");
+    }
     // Four processes of 100 MiB: each within the limit, together past it.
     let spread = r#"
 import os, time

@@ -1,6 +1,6 @@
 [project]
 name = "brutor-agent-control-plane"
-version = "0.11.34"
+version = "0.11.35"
 description = "Brutor Agent Control: the control plane (Community Edition)"
 license = "Apache-2.0"
 readme = "README.md"

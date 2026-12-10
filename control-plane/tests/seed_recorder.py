@@ -69,6 +69,16 @@ _SEED_ENV = {
     "BRUTOR_TRIAL_USER_PASSWORD": "Trial123!",
 }
 
+# The UTC day the seed runs on. Pinned, so that the calendar does not change
+# the recording: the seed reads the day (`availability._today()`) for a
+# catalog row's `deprecated` (its retire date inside the deprecation horizon,
+# `init_llms.catalog_deprecated`) and for switching off a model already
+# retired (`init_llms.build_model_config`). On the wall clock, a catalog row
+# turns deprecated the day its retire date comes within the horizon, and the
+# recording stops matching with no change to the seed. A day the recordings
+# were made on; moving it is re-recording.
+SEED_DAY = _dt.date(2026, 12, 1)
+
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _BCRYPT = re.compile(r"\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}")
 # A keyring envelope: fresh random parts each time it is sealed.
@@ -219,8 +229,14 @@ def _private_database() -> Iterator[Any]:
     )
     Base.metadata.create_all(bind=engine)
     factory = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    from app.services.llm import availability
+
     env = {**_SEED_ENV}
-    with mock.patch.object(database, "SessionLocal", factory), mock.patch.dict(os.environ, env):
+    with (
+        mock.patch.object(database, "SessionLocal", factory),
+        mock.patch.dict(os.environ, env),
+        mock.patch.object(availability, "_today", lambda: SEED_DAY),
+    ):
         try:
             yield engine, factory
         finally:
