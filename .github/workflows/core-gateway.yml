@@ -138,7 +138,7 @@ jobs:
           tests/schema/prepare-test-template.sh
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-nextest@0.9.145
 
@@ -355,7 +355,7 @@ jobs:
       - name: Install Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustc -V
       - name: Install cargo-deny
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-deny@0.20.2
       - name: cargo deny check
@@ -443,7 +443,7 @@ jobs:
           workspaces: core-gateway
 
       - name: Install cargo-nextest and cargo-deny
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-nextest@0.9.145,cargo-deny@0.20.2
 

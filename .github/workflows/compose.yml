@@ -97,7 +97,7 @@ jobs:
       # (deploy/tests/test_browser_sign_in.py): the session cookie a browser keeps, which no
       # HTTP-level test sees. The package is this job's, so its inputs are all here; the Package
       # tests job (deploy.yml) starts no package and leaves this one file to this step.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26.13.1
           cache: npm
