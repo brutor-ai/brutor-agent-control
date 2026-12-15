@@ -251,7 +251,7 @@ describe('CreateGroupKeyModal', () => {
         expect(box).toHaveTextContent(/production requires workload identity/i);
         expect(screen.getByRole('link', { name: /choosing how agents authenticate/i })).toHaveAttribute(
             'href',
-            'https://docs.brutor.ai/build-an-agent/identity/choosing/',
+            'https://docs.brutor.ai/build-demo-system-agent/identity/choosing/',
         );
     });
 

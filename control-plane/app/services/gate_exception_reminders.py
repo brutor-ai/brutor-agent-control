@@ -46,7 +46,7 @@ MAX_PER_SWEEP = 500
 #: The lease the sweep runs under.
 LEASE_NAME = "gate_exception_reminders"
 
-DOCS_WORKLOAD_IDENTITY = "https://docs.brutor.ai/build-an-agent/identity/production/"
+DOCS_WORKLOAD_IDENTITY = "https://docs.brutor.ai/build-demo-system-agent/identity/production/"
 
 
 def expiring_fingerprint(exception: Any) -> str:

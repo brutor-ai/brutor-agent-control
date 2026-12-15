@@ -25,8 +25,10 @@ Caches the listener also keeps fresh but that live elsewhere:
 `GuardrailsCache` (`services/guardrails/mod.rs`), `ArgumentPolicyCache`
 (`services/argument_policy/cache.rs`), `SemanticPolicyCache`
 (`services/semantic_policy.rs`), `MaintenanceCache`
-(`middleware/maintenance.rs`) and the run-ceiling cache
-(`services/run_budget.rs`).
+(`middleware/maintenance.rs`), the run-ceiling cache
+(`services/run_budget.rs`) and the administrators' session answers
+(`AdminSessionAnswers` in `services/credential_verifier.rs`, one per state, 30 s;
+dropped per administrator by the `administrator` message).
 
 All of them are fields of `AppState` (`src/services/mod.rs`), built in
 `AppState::new`.

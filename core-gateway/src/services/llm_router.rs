@@ -22,7 +22,7 @@
 
 use std::time::Duration;
 
-use reqwest::Client;
+use crate::services::upstream_send::{self, ProviderAuth, ProviderClient, UpstreamRequest};
 use serde_json::Value;
 use sqlx::PgPool;
 
@@ -30,6 +30,7 @@ use crate::models::db::{LlmModel, LlmRoutingGroup};
 use crate::models::proxy::{ChatCompletionRequest, UsageInfo};
 use crate::services::db_errors::DbResultExt;
 use crate::services::encryption::EncryptionService;
+use crate::services::llm_adapter::error_class::{self, UpstreamClass};
 use crate::services::prompt_caching::PromptCacheSession;
 use crate::services::providers;
 use crate::services::router_state::RouterState;
@@ -309,7 +310,14 @@ async fn redirect_if_routing(
         ))
     })?;
 
-    let mut selected = select_from_routing_group(db, &group, tenant_id, router_state).await?;
+    let mut selected = select_from_routing_group(
+        db,
+        &group,
+        tenant_id,
+        router_state,
+        &std::collections::HashSet::new(),
+    )
+    .await?;
     if let Some(pc) = provider_cache {
         pc.stamp_one(&mut selected).await;
     }
@@ -489,8 +497,14 @@ async fn resolve_model_unchecked(
                     cached = true,
                     "Resolved as routing group (cached), selecting model"
                 );
-                let mut model =
-                    select_from_routing_group(db, &group, tenant_id, router_state).await?;
+                let mut model = select_from_routing_group(
+                    db,
+                    &group,
+                    tenant_id,
+                    router_state,
+                    &Default::default(),
+                )
+                .await?;
                 if let Some(enc) = encryption {
                     open_model_credentials(&mut model, enc);
                 }
@@ -546,7 +560,9 @@ async fn resolve_model_unchecked(
                 strategy = ?group.routing_strategy,
                 "Resolved as routing group, selecting model"
             );
-            let mut model = select_from_routing_group(db, &group, tenant_id, router_state).await?;
+            let mut model =
+                select_from_routing_group(db, &group, tenant_id, router_state, &Default::default())
+                    .await?;
             if let Some(enc) = encryption {
                 open_model_credentials(&mut model, enc);
             }
@@ -617,6 +633,9 @@ async fn select_from_routing_group(
     group: &LlmRoutingGroup,
     tenant_id: &str,
     router_state: &RouterState,
+    // Members this request has already asked (its fallback walk's visited
+    // set): never chosen again.
+    exclude: &std::collections::HashSet<String>,
 ) -> Result<LlmModel, LlmRouterError> {
     // Spend caps used to be enforced here against the routing
     // group's own `budget_limit_usd` / `current_month_cost_usd`
@@ -640,11 +659,33 @@ async fn select_from_routing_group(
         .map_err(|e| LlmRouterError::DbError(e.to_string()))?;
 
     // Filter out virtual routing models (mode = "routing")
-    models.retain(|m| m.mode.as_deref() != Some("routing"));
+    models.retain(|m| m.mode.as_deref() != Some("routing") && !exclude.contains(&m.id));
 
     if models.is_empty() {
         return Err(LlmRouterError::ModelNotFound(format!(
             "No enabled models in routing group '{}'",
+            group.name
+        )));
+    }
+
+    // Members that lack a capability the group requires are never picked
+    // (`required_capabilities`). Not a transient state: no retry hint.
+    models.retain(|m| {
+        let missing = crate::services::routing_capabilities::missing_capabilities(group, m);
+        if missing.is_empty() {
+            return true;
+        }
+        tracing::debug!(
+            group = %group.name,
+            model = %m.model_name,
+            missing = %missing.join(", "),
+            "Model excluded: lacks a required capability"
+        );
+        false
+    });
+    if models.is_empty() {
+        return Err(LlmRouterError::ModelNotFound(format!(
+            "No model in routing group '{}' declares the capabilities it requires",
             group.name
         )));
     }
@@ -1365,7 +1406,7 @@ pub async fn get_group_models(
 // the routing group's (`fallback_models`, `default_fallbacks` and the two
 // conditional lists on `llm_routing_groups`) for a call routed through a
 // group, and the model's own `llm_model.fallback_models` chain
-// (`resolve_fallback_chain`), which a direct call walks too. A candidate is
+// (`FallbackWalk`), which a direct call walks too. A candidate is
 // served only if it is available (enabled, not retired, provider enabled).
 
 // =========================================================================
@@ -1379,11 +1420,6 @@ pub async fn get_group_models(
 /// responses; pass `true` for SSE.
 pub fn build_provider_url(model: &LlmModel, endpoint: &str, stream: bool) -> String {
     providers::build_url(model, endpoint, stream)
-}
-
-/// Build authorization headers for the upstream provider (delegates to providers module).
-pub fn build_provider_headers(model: &LlmModel) -> Vec<(String, String)> {
-    providers::build_headers(model)
 }
 
 // =========================================================================
@@ -1407,7 +1443,7 @@ pub fn build_provider_headers(model: &LlmModel) -> Vec<(String, String)> {
 ///   - Active request tracking
 ///   - Response caching
 pub async fn forward_chat_completion(
-    client: &Client,
+    client: &ProviderClient,
     model: &LlmModel,
     request: &ChatCompletionRequest,
     stream: bool,
@@ -1422,7 +1458,7 @@ pub async fn forward_chat_completion(
 /// how is the session's business. Used by the chat/completions entry
 /// point, which opens the session per request before dispatching.
 pub async fn forward_chat_completion_with_prompt_cache(
-    client: &Client,
+    client: &ProviderClient,
     model: &LlmModel,
     request: &ChatCompletionRequest,
     stream: bool,
@@ -1433,7 +1469,7 @@ pub async fn forward_chat_completion_with_prompt_cache(
 }
 
 async fn forward_chat_completion_impl(
-    client: &Client,
+    client: &ProviderClient,
     model: &LlmModel,
     request: &ChatCompletionRequest,
     stream: bool,
@@ -1477,11 +1513,6 @@ async fn forward_chat_completion_impl(
     // forwarder cannot authenticate was refused above.
     let converse = crate::services::bedrock_runtime::serves_chat(model);
     let mut url = providers::build_url(model, "/chat/completions", stream && !converse);
-    let mut auth_headers = if converse {
-        Vec::new()
-    } else {
-        providers::build_headers(model)
-    };
 
     let mut body = serde_json::to_value(request)
         .map_err(|e| LlmRouterError::SerializationError(e.to_string()))?;
@@ -1547,15 +1578,15 @@ async fn forward_chat_completion_impl(
     // bytes that are sent. A request the model cannot serve (a feature it
     // does not have) is not sent; as a fallback or a member the caller
     // moves on to the next candidate.
-    let signed_body: Option<Vec<u8>> = if converse {
+    // The SigV4 headers and the exact bytes they cover.
+    let signed: Option<(Vec<(String, String)>, Vec<u8>)> = if converse {
         let wire = crate::services::bedrock_runtime::converse::to_converse(&body, model, false)
             .map_err(LlmRouterError::from_converse)?;
         let call = crate::services::bedrock_runtime::signed_call(model, "converse", &wire)
             .map_err(LlmRouterError::UpstreamError)?;
         url = call.url;
-        auth_headers = call.headers;
         body = wire;
-        Some(call.body)
+        Some((call.headers, call.body))
     } else {
         None
     };
@@ -1611,37 +1642,29 @@ async fn forward_chat_completion_impl(
         // in `main.rs`) — `connect_timeout` is a client-level setting and
         // cannot be overridden per-request, so an unreachable host fails
         // in ~10s instead of hanging to the full `timeout_secs` deadline.
-        let mut req = client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .timeout(Duration::from_secs(timeout_secs));
-        for (k, v) in &auth_headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        // Emit the verified call-chain
-        // headers on every outbound LLM upstream call. Read from the
-        // task-local set by the route handler at request entry. The
-        // upstream provider doesn't care about these (OpenAI, Anthropic,
-        // etc. ignore unknown headers) — they're for downstream Brutor
-        // peers if/when the response is itself an agent-to-agent step.
-        if let Some(pairs) = crate::services::call_chain::current_outbound_headers() {
-            for (k, v) in pairs {
-                req = req.header(k, v);
-            }
-        }
-        let req = match &signed_body {
+        // The final send attaches the authentication, the model's extra
+        // headers and the call-chain headers, and reports the response.
+        let req = match &signed {
             // The bytes the signature covers.
-            Some(bytes) => req.body(bytes.clone()),
-            None => req.json(&body),
-        };
-        let send_result = req.send().await;
+            Some((headers, bytes)) => {
+                UpstreamRequest::post(&url, model, ProviderAuth::Signed(headers))
+                    .header("content-type", "application/json")
+                    .body(bytes.clone())
+            }
+            None => UpstreamRequest::post(
+                &url,
+                model,
+                ProviderAuth::Adapter {
+                    model,
+                    endpoint: "/chat/completions",
+                },
+            )
+            .json(&body),
+        }
+        .timeout(Duration::from_secs(timeout_secs));
+        let send_result = upstream_send::send(client, req).await;
         match send_result {
             Ok(resp) => {
-                // The vendor's own request id, before the body is consumed.
-                crate::middleware::run_end::record_upstream_response(
-                    resp.status().as_u16(),
-                    resp.headers(),
-                );
                 if converse {
                     bedrock_error_type = resp
                         .headers()
@@ -1664,8 +1687,8 @@ async fn forward_chat_completion_impl(
                 }
             }
             Err(e) => {
-                sent_and_lost = !e.is_connect();
-                if !e.is_connect() {
+                sent_and_lost = e.possibly_processed();
+                if e.possibly_processed() {
                     crate::services::evidence::request::record_ambiguous_upstream(
                         if e.is_timeout() {
                             "llm: timeout after the request was sent"
@@ -1842,408 +1865,822 @@ async fn residency_blocks_candidate(
     }
 }
 
-/// Try to resolve a fallback from a JSON array of model/group names.
-async fn try_fallback_list(
-    client: &Client,
-    db: &PgPool,
-    tenant_id: &str,
-    fallback_list: &serde_json::Value,
-    request: &ChatCompletionRequest,
-    stream: bool,
-    max_attempts: usize,
-    router_state: &RouterState,
-    provider_cache: Option<&std::sync::Arc<crate::services::cache::ProviderCache>>,
-    // Encryption service to decrypt each fallback candidate's at-rest
-    // api_key / provider_config. Without it, a candidate loaded raw here keeps
-    // its Fernet ciphertext and the upstream 401s. `None` only on legacy/test
-    // paths (candidate then used as-is, matching prior behaviour).
-    encryption: Option<&EncryptionService>,
-    // Tenant residency profile. When set,
-    // each candidate fallback model's provider region is checked
-    // against the profile BEFORE forward_chat_completion is
-    // invoked. Blocked candidates are skipped (tracing::debug)
-    // without consuming an attempt — a tenant under strict
-    // residency would otherwise exhaust max_fallbacks on bad
-    // candidates and produce a misleading "no fallback succeeded"
-    // outcome when the right answer is "no fallback was allowed".
-    residency_profile: Option<&crate::services::residency::ResidencyProfile>,
-) -> Option<(Value, u16, LlmModel)> {
-    let arr = fallback_list.as_array()?;
-    let mut attempts = 0;
-    tracing::debug!(
-        fallback_count = arr.len(),
-        max_attempts,
-        residency_enabled = residency_profile.is_some(),
-        "Trying fallback list"
-    );
+/// Why the router moved off the model it tried first: the
+/// class of the outcome that made it fall over, recorded on the audit row.
+pub fn fallback_reason(class: Option<UpstreamClass>, served_by: &LlmModel) -> String {
+    match class {
+        Some(c) => format!("{} -> {}", c.code(), served_by.model_name),
+        None => format!("upstream_transport -> {}", served_by.model_name),
+    }
+}
 
-    for item in arr {
-        if attempts >= max_attempts {
-            break;
-        }
+/// A fallback candidate that answered.
+pub struct CandidateAnswer {
+    pub body: Value,
+    pub status: u16,
+    pub model: LlmModel,
+    /// The candidate's own admission, when the call holds one and the
+    /// candidate has limits of its own ([`crate::services::usage::admit_fallback_candidate`]).
+    pub hold: Option<crate::services::usage::FallbackHold>,
+    /// The candidate's dispatch guard (breaker and concurrency slots), held
+    /// until the call ends.
+    pub guard: Option<crate::services::llm_resilience::DispatchGuard>,
+}
 
-        // Item can be a string (model/group name) or an object {group_name: [fallback_names]}
-        let names: Vec<&str> = if let Some(s) = item.as_str() {
-            vec![s]
-        } else if let Some(obj) = item.as_object() {
-            obj.values()
-                .filter_map(|v| v.as_array())
-                .flat_map(|arr| arr.iter().filter_map(|v| v.as_str()))
-                .collect()
-        } else {
-            continue;
-        };
+/// What one walk of fallback lists ended with.
+pub enum WalkEnd {
+    /// A candidate answered 2xx.
+    Served(CandidateAnswer),
+    /// A candidate refused (a refusal or a billing stop): the walk ends and
+    /// its answer goes to the caller (a refusal never falls
+    /// over, from a fallback either).
+    Refused(CandidateAnswer),
+    /// No candidate served.
+    Exhausted,
+}
 
-        for name in names {
-            if attempts >= max_attempts {
-                break;
-            }
-            attempts += 1;
+/// One request's walk over its fallback lists.
+///
+/// * **One visited set** across the model's, the group's, the default and
+///   the context-window lists: no candidate is asked twice, and the model
+///   the request was first sent to is never asked again as its own
+///   fallback.
+/// * **One attempt budget** for the request (`max_fallbacks`, default 5),
+///   spent by every list.
+/// * **The primary's checks** on every candidate before it is sent, none of
+///   which spends an attempt: the dispatch check, the outbound policy, the
+///   tenant's residency profile, the requested routing group's
+///   `required_capabilities`, the cooldown, and, with the gateway's state,
+///   the health gate, the circuit breaker, the concurrency slots and the
+///   candidate's own admission.
+///
+/// The chat lists are walked by [`FallbackWalk::walk`]; a non-chat model's
+/// `fallback_models` by [`send_with_model_fallbacks`], with
+/// [`FallbackWalk::api`] set to the API the candidates are sent on.
+pub struct FallbackWalk<'a> {
+    pub client: &'a ProviderClient,
+    pub db: &'a PgPool,
+    pub tenant_id: &'a str,
+    pub router_state: &'a RouterState,
+    pub state: Option<&'a crate::services::SharedState>,
+    /// The API the candidates are sent on: the dispatch check of each is
+    /// made for it. [`providers::ProviderApi::ChatForward`] unless set.
+    pub api: providers::ProviderApi,
+    pub residency: Option<&'a crate::services::residency::ResidencyProfile>,
+    /// The routing group the request was routed through, whose
+    /// `disable_cooldowns` and `required_capabilities` bind its fallbacks.
+    pub routing_group: Option<&'a LlmRoutingGroup>,
+    /// The entitlement group the call was admitted under.
+    pub target_group: Option<&'a crate::models::db::ResourceGroup>,
+    /// The call's admission hold and the model it was admitted for.
+    pub admission: Option<(&'a str, &'a LlmModel)>,
+    visited: std::collections::HashSet<String>,
+    remaining: usize,
+}
 
-            // Try as routing group first
-            let group: Option<LlmRoutingGroup> = sqlx::query_as(
-                "SELECT * FROM llm_routing_group WHERE (id = $1 OR name = $1) AND tenant_id = $2 AND enabled = true",
-            )
-            .bind(name)
-            .bind(tenant_id)
-            .fetch_optional(db)
-            .await
-            // Degrade (logged and counted): an unreadable fallback is skipped; the
-            // request still fails or succeeds on its other candidates.
-            .or_logged(None);
-
-            if let Some(grp) = group {
-                if let Ok(mut fb_model) =
-                    select_from_routing_group(db, &grp, tenant_id, router_state).await
-                {
-                    if let Some(pc) = provider_cache {
-                        pc.stamp_one(&mut fb_model).await;
-                    }
-                    // The member came back raw; decrypt its key.
-                    if let Some(enc) = encryption {
-                        open_model_credentials(&mut fb_model, enc);
-                    }
-                    // Residency check before
-                    // forwarding. Look up the candidate's provider
-                    // region via the cache and intersect with the
-                    // tenant's profile. Blocked → skip to next
-                    // candidate without consuming an attempt slot.
-                    if residency_blocks_candidate(
-                        residency_profile,
-                        provider_cache,
-                        tenant_id,
-                        &fb_model,
-                    )
-                    .await
-                    {
-                        attempts = attempts.saturating_sub(1);
-                        continue;
-                    }
-                    // A candidate whose endpoint the outbound
-                    // policy denies is skipped, never dispatched.
-                    if guard_model_url(&fb_model).is_err() {
-                        attempts = attempts.saturating_sub(1);
-                        continue;
-                    }
-                    if let Ok((fb_body, fb_status)) =
-                        forward_chat_completion(client, &fb_model, request, stream, router_state)
-                            .await
-                    {
-                        if (200..300).contains(&fb_status) {
-                            router_state.record_success(&fb_model.id);
-                            return Some((fb_body, fb_status, fb_model));
-                        } else {
-                            // Record failure for cooldown
-                            let cooldown_secs = grp.cooldown_time.unwrap_or(60);
-                            router_state.record_failure(
-                                &fb_model.id,
-                                fb_status,
-                                cooldown_secs,
-                                "Fallback attempt failed",
-                            );
-                        }
-                    }
-                }
-                continue;
-            }
-
-            // Try as direct model
-            let fb_model: Option<LlmModel> = sqlx::query_as(concat!(
-                "SELECT * FROM llm_model \
-                     WHERE (model_name = $1 OR id = $1) AND tenant_id = $2 AND ",
-                crate::model_available_sql!("")
-            ))
-            .bind(name)
-            .bind(tenant_id)
-            .fetch_optional(db)
-            .await
-            // Degrade (logged and counted): an unreadable fallback is skipped; the
-            // request still fails or succeeds on its other candidates.
-            .or_logged(None);
-
-            if let Some(mut fb) = fb_model {
-                if let Some(pc) = provider_cache {
-                    pc.stamp_one(&mut fb).await;
-                }
-                // Decrypt the candidate's at-rest api_key /
-                // provider_config, mirroring the primary model's path
-                // (`resolve_model`/`ModelCache`). Without this the adapter sends
-                // the Fernet ciphertext as the key and the upstream returns 401.
-                if let Some(enc) = encryption {
-                    open_model_credentials(&mut fb, enc);
-                }
-                // Residency check before
-                // forwarding. Same semantics as the routing-group
-                // branch above.
-                if residency_blocks_candidate(residency_profile, provider_cache, tenant_id, &fb)
-                    .await
-                {
-                    attempts = attempts.saturating_sub(1);
-                    continue;
-                }
-                // Same for a direct fallback model.
-                if guard_model_url(&fb).is_err() {
-                    attempts = attempts.saturating_sub(1);
-                    continue;
-                }
-                if let Ok((fb_body, fb_status)) =
-                    forward_chat_completion(client, &fb, request, stream, router_state).await
-                {
-                    if (200..300).contains(&fb_status) {
-                        router_state.record_success(&fb.id);
-                        return Some((fb_body, fb_status, fb));
-                    } else {
-                        router_state.record_failure(
-                            &fb.id,
-                            fb_status,
-                            60,
-                            "Fallback attempt failed",
-                        );
-                    }
-                }
-            }
+impl<'a> FallbackWalk<'a> {
+    /// A walk with an empty budget: [`FallbackWalk::with_budget`] sets it.
+    pub fn new(
+        client: &'a ProviderClient,
+        db: &'a PgPool,
+        tenant_id: &'a str,
+        router_state: &'a RouterState,
+        state: Option<&'a crate::services::SharedState>,
+    ) -> Self {
+        Self {
+            client,
+            db,
+            tenant_id,
+            router_state,
+            state,
+            api: providers::ProviderApi::ChatForward,
+            residency: None,
+            routing_group: None,
+            target_group: None,
+            admission: None,
+            visited: std::collections::HashSet::new(),
+            remaining: 0,
         }
     }
-    None
+
+    /// The request's one attempt budget for its fallbacks.
+    pub fn with_budget(mut self, budget: usize) -> Self {
+        self.remaining = budget;
+        self
+    }
+
+    /// Mark a model as asked (the primary, before any list is walked).
+    pub fn visit(&mut self, model_id: &str) {
+        self.visited.insert(model_id.to_string());
+    }
+
+    /// Attempts left in the request's budget.
+    pub fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    fn cooldowns_disabled(&self) -> bool {
+        self.routing_group
+            .and_then(|g| g.disable_cooldowns)
+            .unwrap_or(false)
+    }
+
+    /// How long a model that failed for its health cools down: the routing
+    /// group's `cooldown_time`, else a minute.
+    fn cooldown_secs(&self) -> i32 {
+        self.routing_group
+            .and_then(|g| g.cooldown_time)
+            .unwrap_or(60)
+    }
+
+    /// The candidates `name` stands for: a routing group's members not yet
+    /// asked (one chosen by the group's strategy), or a model.
+    async fn resolve(&self, name: &str) -> Option<(LlmModel, Option<i32>)> {
+        let group: Option<LlmRoutingGroup> = sqlx::query_as(
+            "SELECT * FROM llm_routing_group WHERE (id = $1 OR name = $1) AND tenant_id = $2 AND enabled = true",
+        )
+        .bind(name)
+        .bind(self.tenant_id)
+        .fetch_optional(self.db)
+        .await
+        // Degrade (logged and counted): an unreadable fallback is skipped; the
+        // request still fails or succeeds on its other candidates.
+        .or_logged(None);
+        if let Some(grp) = group {
+            return select_from_routing_group(
+                self.db,
+                &grp,
+                self.tenant_id,
+                self.router_state,
+                &self.visited,
+            )
+            .await
+            .ok()
+            .map(|m| (m, grp.cooldown_time));
+        }
+        let model: Option<LlmModel> = sqlx::query_as(concat!(
+            "SELECT * FROM llm_model \
+                 WHERE (model_name = $1 OR id = $1) AND tenant_id = $2 AND ",
+            crate::model_available_sql!("")
+        ))
+        .bind(name)
+        .bind(self.tenant_id)
+        .fetch_optional(self.db)
+        .await
+        .or_logged(None);
+        model.map(|m| (m, None))
+    }
+
+    /// Every check the primary passed, on a candidate about to be sent. `Ok`
+    /// carries what the attempt holds; `Err(reason)` skips the candidate
+    /// without spending an attempt.
+    async fn admit(
+        &self,
+        model: &LlmModel,
+    ) -> Result<
+        (
+            Option<crate::services::llm_resilience::DispatchGuard>,
+            Option<crate::services::usage::FallbackHold>,
+        ),
+        String,
+    > {
+        if let Some(refusal) = providers::dispatch_refusal(model, self.api) {
+            return Err(format!("not dispatchable: {}", refusal.error_type));
+        }
+        if guard_model_url(model).is_err() {
+            return Err("endpoint refused by the outbound policy".into());
+        }
+        // A credential that cannot be made ready (a Microsoft Entra ID row
+        // whose sign-in fails): nothing could be sent.
+        if let Err(refusal) = providers::authorize(self.client, model).await {
+            return Err(format!("sign-in failed: {}", refusal.error_type));
+        }
+        let provider_cache = self.state.map(|s| &s.provider_cache);
+        if residency_blocks_candidate(self.residency, provider_cache, self.tenant_id, model).await {
+            return Err("region blocked by the tenant's residency profile".into());
+        }
+        if let Some(group) = self.routing_group {
+            let missing = crate::services::routing_capabilities::missing_capabilities(group, model);
+            if !missing.is_empty() {
+                return Err(format!(
+                    "lacks the routing group's required capabilities: {}",
+                    missing.join(", ")
+                ));
+            }
+        }
+        if !self.cooldowns_disabled() && self.router_state.cooldown_remaining(&model.id).is_some() {
+            return Err("cooling down".into());
+        }
+        let Some(state) = self.state else {
+            return Ok((None, None));
+        };
+        let guard = crate::services::llm_resilience::gate_dispatch(
+            state,
+            model,
+            self.tenant_id,
+            self.target_group,
+        )
+        .await
+        .map_err(|rej| format!("gated: {rej}"))?;
+        let hold = match (self.admission, self.target_group) {
+            (Some((hold_id, admitted)), Some(group)) => {
+                match crate::services::usage::admit_fallback_candidate(
+                    &state.usage_state,
+                    &state.db,
+                    group,
+                    hold_id,
+                    admitted,
+                    model,
+                )
+                .await
+                {
+                    crate::services::usage::CandidateAdmission::Admitted(hold) => hold,
+                    crate::services::usage::CandidateAdmission::Refused(why) => {
+                        guard.abandon();
+                        return Err(format!("admission refused: {why}"));
+                    }
+                }
+            }
+            _ => None,
+        };
+        Ok((Some(guard), hold))
+    }
+
+    /// The names one list holds (a JSON array of model or group names, or
+    /// objects of such arrays), in order.
+    pub fn names(list: &Value) -> Vec<String> {
+        let Some(arr) = list.as_array() else {
+            return Vec::new();
+        };
+        arr.iter()
+            .flat_map(|item| -> Vec<String> {
+                if let Some(s) = item.as_str() {
+                    vec![s.to_string()]
+                } else if let Some(obj) = item.as_object() {
+                    obj.values()
+                        .filter_map(|v| v.as_array())
+                        .flat_map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect()
+    }
+
+    /// The next candidate of `names` that passes every check, with what its
+    /// attempt holds; its attempt is spent. `None` when the list or the
+    /// budget is used up.
+    pub async fn next_candidate(
+        &mut self,
+        names: &mut std::collections::VecDeque<String>,
+    ) -> Option<Attempt> {
+        while let Some(name) = names.pop_front() {
+            if self.remaining == 0 {
+                tracing::debug!(tenant_id = self.tenant_id, "fallback attempt budget spent");
+                return None;
+            }
+            let Some((mut model, group_cooldown)) = self.resolve(&name).await else {
+                continue;
+            };
+            if self.visited.contains(&model.id) {
+                tracing::debug!(candidate = %model.id, "fallback candidate already asked — skipped");
+                continue;
+            }
+            if let Some(state) = self.state {
+                state.provider_cache.stamp_one(&mut model).await;
+                open_model_credentials(&mut model, &state.encryption);
+            }
+            match self.admit(&model).await {
+                Ok((guard, hold)) => {
+                    self.visited.insert(model.id.clone());
+                    self.remaining -= 1;
+                    return Some(Attempt {
+                        model,
+                        cooldown_secs: group_cooldown.unwrap_or(60),
+                        hold,
+                        guard,
+                    });
+                }
+                Err(reason) => tracing::debug!(
+                    tenant_id = self.tenant_id,
+                    candidate = %model.id,
+                    %reason,
+                    "fallback candidate skipped"
+                ),
+            }
+        }
+        None
+    }
+
+    /// A candidate that did not serve: its health is recorded for a health
+    /// failure only, its admission settled, its guard finalised. `status`
+    /// is the provider's answer (0 for none), `class` its class (`None` for
+    /// a transport failure, `Some(Refusal(BadRequest))`-like classes for the
+    /// caller's parameter), `ambiguous` whether the request may have been
+    /// processed.
+    pub fn not_served(
+        &self,
+        attempt: Attempt,
+        status: u16,
+        class: Option<UpstreamClass>,
+        ambiguous: bool,
+        detail: String,
+    ) {
+        let health = class.is_none_or(UpstreamClass::is_health_signal);
+        if health {
+            self.router_state.record_failure(
+                &attempt.model.id,
+                status,
+                attempt.cooldown_secs,
+                "Fallback attempt failed",
+            );
+        }
+        if let Some(g) = attempt.guard {
+            if health {
+                g.record_failure(detail);
+            } else {
+                g.abandon();
+            }
+        }
+        if let (Some(h), Some(state)) = (attempt.hold, self.state) {
+            h.not_served(&state.usage_state, ambiguous);
+        }
+    }
+
+    /// A candidate that passed every check and was then not sent (it cannot
+    /// take the request as it stands): its attempt is given back, its guard
+    /// abandoned and its admission settled to nothing used.
+    pub fn not_sent(&mut self, attempt: Attempt) {
+        self.remaining += 1;
+        if let Some(g) = attempt.guard {
+            g.abandon();
+        }
+        if let (Some(h), Some(state)) = (attempt.hold, self.state) {
+            h.not_served(&state.usage_state, false);
+        }
+    }
+
+    /// Walk one list, non-streamed: each candidate is sent until one serves,
+    /// or one refuses (the walk ends with its answer).
+    pub async fn walk(
+        &mut self,
+        list: &Value,
+        request: &ChatCompletionRequest,
+        stream: bool,
+    ) -> WalkEnd {
+        let mut names: std::collections::VecDeque<String> = Self::names(list).into();
+        while let Some(attempt) = self.next_candidate(&mut names).await {
+            let result = forward_chat_completion(
+                self.client,
+                &attempt.model,
+                request,
+                stream,
+                self.router_state,
+            )
+            .await;
+            match result {
+                Ok((body, status)) if (200..300).contains(&status) => {
+                    self.router_state.record_success(&attempt.model.id);
+                    return WalkEnd::Served(attempt.answered(body, status));
+                }
+                Ok((body, status)) => {
+                    let class = error_class::classify_error(status, &body);
+                    let model = attempt.model.clone();
+                    self.not_served(
+                        attempt,
+                        status,
+                        Some(class),
+                        is_ambiguous_status(status),
+                        format!("HTTP {status}"),
+                    );
+                    if !class.may_fall_over() && class != UpstreamClass::ContextWindow {
+                        return WalkEnd::Refused(CandidateAnswer {
+                            body,
+                            status,
+                            model,
+                            hold: None,
+                            guard: None,
+                        });
+                    }
+                }
+                // The caller's parameter, not this candidate's health: the
+                // next candidate may take it.
+                Err(LlmRouterError::UnsupportedParameter(_)) => self.not_served(
+                    attempt,
+                    0,
+                    Some(UpstreamClass::Refusal(error_class::RefusalKind::BadRequest)),
+                    false,
+                    String::new(),
+                ),
+                Err(e) => {
+                    let ambiguous = matches!(e, LlmRouterError::UpstreamAmbiguous(_));
+                    self.not_served(attempt, 0, None, ambiguous, e.to_string());
+                }
+            }
+        }
+        WalkEnd::Exhausted
+    }
+}
+
+/// One fallback attempt: a candidate that passed every check, and what it
+/// holds until it is finalised.
+pub struct Attempt {
+    pub model: LlmModel,
+    cooldown_secs: i32,
+    hold: Option<crate::services::usage::FallbackHold>,
+    guard: Option<crate::services::llm_resilience::DispatchGuard>,
+}
+
+impl Attempt {
+    /// The candidate answered 2xx.
+    pub fn answered(self, body: Value, status: u16) -> CandidateAnswer {
+        CandidateAnswer {
+            body,
+            status,
+            model: self.model,
+            hold: self.hold,
+            guard: self.guard,
+        }
+    }
 }
 
 // =========================================================================
 // Model-level fallback for NON-chat modes (embeddings / images / audio)
 // =========================================================================
 //
-// These modes don't go through routing groups (those are chat-only), so a
-// model's own ordered `fallback_models` chain is their only failover. The two
-// helpers below are mode-agnostic: `resolve_fallback_chain` turns the stored
-// id list into ready-to-call (decrypted) models, and `send_first_success`
-// walks [primary, ...fallbacks] with a caller-supplied request builder,
-// returning the first 2xx.
+// These modes don't go through routing groups, so a model's own ordered
+// `fallback_models` chain is their failover. `send_with_model_fallbacks`
+// asks the requested model, then walks its chain with one `FallbackWalk`:
+// one visited set, one attempt budget, the requested model's checks on
+// every candidate, and the class of each failure deciding what follows.
 
-/// Outcome of `send_first_success`: either an HTTP response (the winning 2xx,
-/// or the last non-2xx if every candidate failed) or a transport error from
-/// the last candidate. `used_fallback` is true when the winning/last model was
-/// not the primary. The RAW `reqwest::Response` is handed back so each mode can
-/// consume it its own way (JSON for chat/embeddings, bytes for audio/images).
-pub enum FallbackSend {
-    Response {
-        model: LlmModel,
-        response: reqwest::Response,
-        used_fallback: bool,
-    },
-    Transport {
-        model: LlmModel,
-        error: reqwest::Error,
-        used_fallback: bool,
-    },
+/// How a candidate that did not serve failed, as the walk reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateFailure {
+    /// Nothing was sent: the candidate cannot take the request as it stands
+    /// (a parameter it has no field for, a provider that does not serve the
+    /// route). No attempt is spent, nothing is recorded against it, and the
+    /// walk goes on.
+    NotSent,
+    /// The provider answered `status`, of `class`.
+    Answered { status: u16, class: UpstreamClass },
+    /// No answer came back, or one that cannot be read. `ambiguous`: the
+    /// provider may have processed (and billed) the request.
+    NoAnswer { ambiguous: bool },
 }
 
-/// Whether a non-2xx status warrants trying the next fallback model. We fail
-/// over on anything that means "this model/endpoint is unavailable or broken"
-/// (auth, rate-limit, server, timeout, conflict) but NOT on a malformed
-/// request (400/422) — those are the caller's fault and every model rejects
-/// them, so retrying just burns quota.
-fn is_fallback_worthy(status: u16) -> bool {
-    !matches!(status, 400 | 422)
-}
-
-/// Resolve + decrypt a model's `fallback_models` id chain into ready-to-call
-/// models, preserving order. Silently skips ids that don't resolve. Empty when
-/// the model has no chain.
-pub async fn resolve_fallback_chain(
-    db: &PgPool,
-    tenant_id: &str,
-    primary: &LlmModel,
-    router_state: &RouterState,
-    encryption: Option<&EncryptionService>,
-    model_cache: Option<&crate::services::cache::ModelCache>,
-    provider_cache: Option<&std::sync::Arc<crate::services::cache::ProviderCache>>,
-    // The provider API the chain is walked on.
-    api: providers::ProviderApi,
-) -> Vec<LlmModel> {
-    let mut out = Vec::new();
-    let Some(arr) = primary.fallback_models.as_ref().and_then(|v| v.as_array()) else {
-        return out;
-    };
-    for item in arr {
-        let Some(id) = item.as_str() else { continue };
-        // Candidates are stored as model ids; resolve_model decrypts the key +
-        // redirects a routing-group id to a live member. Fall back to a
-        // model_name lookup if the id form misses (robustness / hand-edited config).
-        let resolved = resolve_model(
-            db,
-            tenant_id,
-            None,
-            Some(id),
-            router_state,
-            encryption,
-            model_cache,
-            provider_cache,
-        )
-        .await
-        .or(resolve_model(
-            db,
-            tenant_id,
-            Some(id),
-            None,
-            router_state,
-            encryption,
-            model_cache,
-            provider_cache,
-        )
-        .await);
-        match resolved {
-            // The dispatch check of the requested model, on each candidate:
-            // one the gateway cannot send is not a candidate.
-            Ok(m) => match providers::dispatch_refusal(&m, api) {
-                None => out.push(m),
-                Some(refusal) => tracing::warn!(
-                    fallback_id = id,
-                    provider = %m.provider,
-                    error_type = refusal.error_type,
-                    "model fallback candidate cannot be dispatched to — skipping"
-                ),
-            },
-            Err(_) => tracing::warn!(
-                fallback_id = id,
-                "model fallback candidate did not resolve — skipping"
-            ),
+impl CandidateFailure {
+    /// A provider's non-2xx answer, classified from its status and body
+    /// (`llm_adapter::error_class`; a body that is not JSON is classified by
+    /// its status alone).
+    pub fn answered(status: u16, body: &Value) -> Self {
+        Self::Answered {
+            status,
+            class: error_class::classify_error(status, body),
         }
     }
-    out
+
+    /// [`Self::answered`] from the body's text.
+    pub fn answered_text(status: u16, raw: &str) -> Self {
+        Self::answered(status, &serde_json::from_str(raw).unwrap_or(Value::Null))
+    }
+
+    /// The provider's status (0 for none).
+    pub fn status(self) -> u16 {
+        match self {
+            Self::Answered { status, .. } => status,
+            _ => 0,
+        }
+    }
+
+    /// The class of the provider's answer; `None` without one.
+    pub fn class(self) -> Option<UpstreamClass> {
+        match self {
+            Self::Answered { class, .. } => Some(class),
+            _ => None,
+        }
+    }
+
+    /// Whether another candidate may be tried after it: a throttle, an
+    /// availability failure, no answer, nothing sent. A refusal and a
+    /// billing stop never fall over.
+    pub fn may_fall_over(self) -> bool {
+        match self {
+            Self::Answered { class, .. } => class.may_fall_over(),
+            Self::NoAnswer { .. } | Self::NotSent => true,
+        }
+    }
+
+    /// Whether it says something about the model's health (cooldown,
+    /// breaker): a throttle, an availability failure, no answer.
+    pub fn is_health_signal(self) -> bool {
+        match self {
+            Self::Answered { class, .. } => class.is_health_signal(),
+            Self::NoAnswer { .. } => true,
+            Self::NotSent => false,
+        }
+    }
+
+    /// Whether the request may have been processed without an answer.
+    pub fn ambiguous(self) -> bool {
+        match self {
+            Self::Answered { status, .. } => is_ambiguous_status(status),
+            Self::NoAnswer { ambiguous } => ambiguous,
+            Self::NotSent => false,
+        }
+    }
 }
 
-/// Try `build(model).send()` against each candidate in order, returning the
-/// first 2xx. On a fallback-worthy failure it records the failure (cooldown)
-/// and tries the next; on 400/422 it stops (all models would reject it).
-/// `candidates` must be non-empty (index 0 = primary).
-pub async fn send_first_success<F>(
-    candidates: &[LlmModel],
-    router_state: &RouterState,
-    build: F,
-) -> FallbackSend
+/// A non-chat candidate's error: how it failed, for the walk.
+pub trait CandidateError: std::fmt::Display {
+    fn failure(&self) -> CandidateFailure;
+}
+
+/// What [`send_with_model_fallbacks`] ended with.
+pub struct NonChatSend<T, E> {
+    /// The serving model's answer, or the failure the caller is answered
+    /// with: a refusal that ended the walk, else the last failure of a
+    /// candidate that was sent.
+    pub result: Result<T, E>,
+    /// The model `result` is from.
+    pub model: LlmModel,
+    pub used_fallback: bool,
+    /// How the requested model failed, and its error as text, when it did
+    /// not serve: its own dispatch guard is the route's to finalise from it.
+    pub primary_failure: Option<(CandidateFailure, String)>,
+    /// The serving fallback's own admission and dispatch guard, held until
+    /// the call ends.
+    pub fallback_hold: Option<crate::services::usage::FallbackHold>,
+    pub fallback_guard: Option<crate::services::llm_resilience::DispatchGuard>,
+}
+
+/// Ask `primary` (`send(model)`), then, if its failure may fall over, the
+/// candidates of its `fallback_models`, until one serves.
+///
+/// * The requested model's failure is classified: a refusal or a billing
+///   stop ends the call with its answer; only a throttle, an availability
+///   failure or no answer falls over, and only those cool it down.
+/// * One [`FallbackWalk`] walks the chain, on `api`: one visited set (the
+///   requested model is never asked again as its own fallback, no candidate
+///   twice), one attempt budget (the routing group's `max_fallbacks`, else
+///   5), and the requested model's checks on every candidate before it is
+///   sent (the dispatch check, the outbound policy, the sign-in, residency,
+///   cooldown, health gate, breaker and concurrency slots, and, when the
+///   call holds an admission, the candidate's own admission), none of which
+///   spends an attempt.
+/// * A candidate that fails is finalised (`FallbackWalk::not_served`); its
+///   refusal ends the walk too. A candidate that serves hands back its
+///   admission and dispatch guard for the call to settle and close.
+pub async fn send_with_model_fallbacks<T, E, F, Fut>(
+    state: &crate::services::SharedState,
+    primary: &LlmModel,
+    api: providers::ProviderApi,
+    target_group: Option<&crate::models::db::ResourceGroup>,
+    admission_hold: Option<&str>,
+    mut send: F,
+) -> NonChatSend<T, E>
 where
-    F: Fn(&LlmModel) -> reqwest::RequestBuilder,
+    F: FnMut(LlmModel) -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+    E: CandidateError,
 {
-    send_first_success_with(candidates, router_state, |model| {
-        CandidateSend::Request(Box::new(build(model)))
-    })
-    .await
+    let error = match send(primary.clone()).await {
+        Ok(value) => {
+            return NonChatSend {
+                result: Ok(value),
+                model: primary.clone(),
+                used_fallback: false,
+                primary_failure: None,
+                fallback_hold: None,
+                fallback_guard: None,
+            };
+        }
+        Err(e) => e,
+    };
+    let primary_failure = error.failure();
+    let primary_detail = error.to_string();
+    let mut last = NonChatSend {
+        result: Err(error),
+        model: primary.clone(),
+        used_fallback: false,
+        primary_failure: Some((primary_failure, primary_detail.clone())),
+        fallback_hold: None,
+        fallback_guard: None,
+    };
+    let routing_group = match primary.routing_group_id.as_deref() {
+        Some(gid) => get_routing_group(&state.db, gid, &primary.tenant_id)
+            .await
+            .unwrap_or(None),
+        None => None,
+    };
+    let residency = match primary.fallback_models.as_ref() {
+        Some(_) if primary_failure.may_fall_over() => {
+            crate::services::residency::load_tenant_profile(&state.db, &primary.tenant_id).await
+        }
+        _ => None,
+    };
+    let mut walk = FallbackWalk::new(
+        &state.provider_client,
+        &state.db,
+        &primary.tenant_id,
+        &state.router_state,
+        Some(state),
+    )
+    .with_budget(
+        routing_group
+            .as_ref()
+            .and_then(|g| g.max_fallbacks)
+            .unwrap_or(5)
+            .max(0) as usize,
+    );
+    walk.api = api;
+    walk.residency = residency.as_ref();
+    walk.routing_group = routing_group.as_ref();
+    walk.target_group = target_group;
+    walk.admission = admission_hold.map(|h| (h, primary));
+    walk.visit(&primary.id);
+
+    if primary_failure.is_health_signal() {
+        state.router_state.record_failure(
+            &primary.id,
+            primary_failure.status(),
+            walk.cooldown_secs(),
+            "model-level fallback",
+        );
+    }
+    if !primary_failure.may_fall_over() {
+        return last;
+    }
+    let Some(chain) = primary.fallback_models.as_ref() else {
+        return last;
+    };
+    let mut names: std::collections::VecDeque<String> = FallbackWalk::names(chain).into();
+    while let Some(attempt) = walk.next_candidate(&mut names).await {
+        match send(attempt.model.clone()).await {
+            Ok(value) => {
+                state.router_state.record_success(&attempt.model.id);
+                tracing::info!(model = %attempt.model.model_name, ?api, "served via model-level fallback");
+                return NonChatSend {
+                    result: Ok(value),
+                    model: attempt.model,
+                    used_fallback: true,
+                    primary_failure: Some((primary_failure, primary_detail.clone())),
+                    fallback_hold: attempt.hold,
+                    fallback_guard: attempt.guard,
+                };
+            }
+            Err(e) => {
+                let failure = e.failure();
+                let model = attempt.model.clone();
+                if failure == CandidateFailure::NotSent {
+                    tracing::debug!(candidate = %model.id, reason = %e, "fallback candidate not sent");
+                    walk.not_sent(attempt);
+                    continue;
+                }
+                walk.not_served(
+                    attempt,
+                    failure.status(),
+                    failure.class(),
+                    failure.ambiguous(),
+                    e.to_string(),
+                );
+                let stop = !failure.may_fall_over();
+                last.result = Err(e);
+                last.model = model;
+                last.used_fallback = true;
+                // A fallback's refusal ends the walk too.
+                if stop {
+                    break;
+                }
+            }
+        }
+    }
+    last
 }
 
-/// How one candidate of [`send_first_success_with`] is asked.
+/// A non-2xx answer and its class (`llm_adapter::error_class`). The body is
+/// read to classify it and put back, so the caller reads the answer as the
+/// provider sent it. A body that cannot be read is classified by its status
+/// alone.
+async fn classified(resp: reqwest::Response) -> (reqwest::Response, UpstreamClass) {
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.bytes().await.unwrap_or_default();
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let class = error_class::classify_error(status.as_u16(), &body);
+    let mut rebuilt = axum::http::Response::new(reqwest::Body::from(bytes));
+    *rebuilt.status_mut() = status;
+    *rebuilt.headers_mut() = headers;
+    (reqwest::Response::from(rebuilt), class)
+}
+
+/// How one candidate of [`send_candidate`] is asked.
 pub enum CandidateSend {
-    /// One request.
-    Request(Box<reqwest::RequestBuilder>),
+    /// One request, sent by the final send (`upstream_send::send`).
+    Request(Box<UpstreamRequest>),
     /// A candidate that is not one request: the future answers its response
-    /// however it obtains it (a Bedrock embedding row is one InvokeModel
-    /// call per text, `bedrock_runtime::embeddings`).
+    /// however it obtains it, each of its requests through the final send
+    /// (a Bedrock embedding row is one InvokeModel call per text,
+    /// `bedrock_runtime::embeddings`).
     Deferred(
         std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<reqwest::Response, reqwest::Error>> + Send>,
+            Box<
+                dyn std::future::Future<
+                        Output = Result<reqwest::Response, upstream_send::UpstreamSendError>,
+                    > + Send,
+            >,
         >,
     ),
 }
 
-/// [`send_first_success`] where a candidate may be more than one request.
-pub async fn send_first_success_with<F>(
-    candidates: &[LlmModel],
-    router_state: &RouterState,
-    send: F,
-) -> FallbackSend
-where
-    F: Fn(&LlmModel) -> CandidateSend,
-{
-    let mut last_transport: Option<FallbackSend> = None;
-    let n = candidates.len();
-    for (idx, model) in candidates.iter().enumerate() {
-        let used_fallback = idx > 0;
-        let is_last = idx + 1 == n;
-        let sent = match send(model) {
-            CandidateSend::Request(request) => request.send().await,
-            CandidateSend::Deferred(answer) => answer.await,
-        };
-        match sent {
-            Ok(resp) => {
-                // Recorded per attempt, so the id belongs to the model
-                // that actually answered rather than the first one tried.
-                crate::middleware::run_end::record_upstream_response(
-                    resp.status().as_u16(),
-                    resp.headers(),
-                );
-                let status = resp.status().as_u16();
-                if (200..300).contains(&status) {
-                    if used_fallback {
-                        router_state.record_success(&model.id);
-                    }
-                    return FallbackSend::Response {
-                        model: model.clone(),
-                        response: resp,
-                        used_fallback,
-                    };
-                }
-                router_state.record_failure(&model.id, status, 60, "model-level fallback");
-                // Return this failing response to the caller when it's the last
-                // candidate or the status isn't worth failing over (400/422);
-                // otherwise drop it (body unread) and try the next model.
-                if is_last || !is_fallback_worthy(status) {
-                    return FallbackSend::Response {
-                        model: model.clone(),
-                        response: resp,
-                        used_fallback,
-                    };
-                }
+/// A candidate of [`send_candidate`] that did not answer 2xx.
+pub enum UpstreamFailure {
+    /// The provider's non-2xx answer, as it sent it, and its class.
+    Answered {
+        response: Box<reqwest::Response>,
+        class: UpstreamClass,
+    },
+    /// The send failed.
+    Transport(upstream_send::UpstreamSendError),
+}
+
+impl std::fmt::Display for UpstreamFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Answered { response, class } => {
+                write!(f, "HTTP {} ({})", response.status().as_u16(), class.code())
             }
-            Err(e) => {
-                router_state.record_failure(&model.id, 0, 60, "model-level fallback (transport)");
-                last_transport = Some(FallbackSend::Transport {
-                    model: model.clone(),
-                    error: e,
-                    used_fallback,
-                });
-            }
+            Self::Transport(e) => write!(f, "{e}"),
         }
     }
-    // Reached only when every candidate transport-errored (a non-2xx on the
-    // last candidate returns in-loop). `candidates` is non-empty, so this holds
-    // the last transport error.
-    last_transport.expect("send_first_success requires a non-empty candidate list")
+}
+
+impl CandidateError for UpstreamFailure {
+    fn failure(&self) -> CandidateFailure {
+        match self {
+            Self::Answered { response, class } => CandidateFailure::Answered {
+                status: response.status().as_u16(),
+                class: *class,
+            },
+            // A request that never left is not ambiguous; one that was
+            // lost after leaving may have been processed.
+            Self::Transport(upstream_send::UpstreamSendError::NotSent(_)) => {
+                CandidateFailure::NoAnswer { ambiguous: false }
+            }
+            Self::Transport(e) => CandidateFailure::NoAnswer {
+                ambiguous: !e.is_connect(),
+            },
+        }
+    }
+}
+
+/// Ask one candidate: its 2xx response, or its failure. Every request goes
+/// through the final send on `client`, which reports each response to the
+/// run, so the provider's request id is the one of the model that answered.
+pub async fn send_candidate(
+    client: &ProviderClient,
+    send: CandidateSend,
+) -> Result<reqwest::Response, UpstreamFailure> {
+    let resp = match send {
+        CandidateSend::Request(request) => upstream_send::send(client, *request).await,
+        CandidateSend::Deferred(answer) => answer.await,
+    }
+    .map_err(UpstreamFailure::Transport)?;
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    // The class of the answer decides, from the provider's error codes: its
+    // body is read, and handed back unchanged when the answer goes to the
+    // caller.
+    let (response, class) = classified(resp).await;
+    Err(UpstreamFailure::Answered {
+        response: Box::new(response),
+        class,
+    })
 }
 
 // =========================================================================
 // Forward with fallbacks (non-streaming)
 // =========================================================================
 
-/// Forward a chat completion request with fallback chain.
-/// Tries the primary model first, then falls back using:
-///   1. Model-level context_window_fallback (on context window errors)
-///   2. Routing group context_window_fallbacks
-///   3. Routing group content_policy_fallbacks (on content policy errors)
-///   4. Model-level fallback_models
-///   5. Routing group fallback_models
-///   6. Routing group default_fallbacks
+/// Forward a chat completion request with its fallbacks.
 ///
-/// Integrates RouterState for cooldown tracking on failures/successes.
+/// The primary is tried first (with the group's `num_retries` for a
+/// throttle or an availability failure). Its outcome is classified by
+/// `llm_adapter::error_class`, and the class decides what may follow:
+///   * a refusal (content policy, permission, authentication, bad request)
+///     or a billing stop: nothing; the provider's answer goes to the caller;
+///   * a prompt too long for the model: the routing group's
+///     `context_window_fallbacks` only;
+///   * a throttle or an availability failure: the model's own
+///     `fallback_models`, then the group's `fallback_models`, then its
+///     `default_fallbacks`.
+///
+/// One [`FallbackWalk`] covers every list: one visited set, one attempt
+/// budget, and the primary's checks on every candidate.
 pub async fn forward_with_fallbacks(
-    client: &Client,
+    client: &ProviderClient,
     db: &PgPool,
     primary_model: &LlmModel,
     request: &ChatCompletionRequest,
@@ -2257,12 +2694,18 @@ pub async fn forward_with_fallbacks(
     // RG concurrency cap (`llm_global_limits.concurrency`) that the gate
     // enforces at group + model scope. `None` on legacy/test paths.
     target_group: Option<&crate::models::db::ResourceGroup>,
-) -> Result<(Value, u16, LlmModel, bool), LlmRouterError> {
+    // The call's admission hold (`AuthContext::admission_hold`): a fallback
+    // candidate is admitted against its own limits beside it.
+    admission_hold: Option<&str>,
+) -> Result<Forwarded, LlmRouterError> {
     let tenant_id = &primary_model.tenant_id;
+    // The model the call was admitted for (a sticky pin may swap the one it
+    // is sent to).
+    let admitted_model = primary_model;
 
     // Load the tenant's residency profile
     // once per fallback walk. The profile is shared across all
-    // candidate evaluations (`try_fallback_list` consumes it by
+    // candidate evaluations (`FallbackWalk` holds it by
     // reference) so the runtime cost is one PK lookup per chain
     // run regardless of how many fallback candidates are tried.
     let residency_profile = crate::services::residency::load_tenant_profile(db, tenant_id).await;
@@ -2292,7 +2735,7 @@ pub async fn forward_with_fallbacks(
     //
     // The session returns the sibling as it is stored, untouched, but `api_key` and `provider_config` are
     // Fernet-encrypted at rest. Every other load path decrypts — `resolve_model`
-    // does, and `try_fallback_list` does so explicitly for this exact reason:
+    // does, and `FallbackWalk` does so explicitly for this exact reason:
     // otherwise the adapter sends the ciphertext as the bearer token, the
     // provider 401s, and the breaker then opens on a model that was perfectly
     // healthy. The sticky path was the one that never got the treatment.
@@ -2358,10 +2801,12 @@ pub async fn forward_with_fallbacks(
         );
     }
 
+    // One attempt budget for the request's fallbacks, across every list.
     let max_fallbacks = routing_group
         .as_ref()
         .and_then(|g| g.max_fallbacks)
-        .unwrap_or(5) as usize;
+        .unwrap_or(5)
+        .max(0) as usize;
 
     let cooldown_time = routing_group
         .as_ref()
@@ -2383,22 +2828,6 @@ pub async fn forward_with_fallbacks(
         stream,
         "Starting forward_with_fallbacks"
     );
-
-    // Provider slug resolution for fallback models loaded inside
-    // `try_fallback_list`. We pull the cache off `resilience` (i.e.
-    // `AppState`) so the fallback path matches the primary path's
-    // adapter dispatch without an extra DB JOIN. `None` here is the
-    // legacy path (rare — only test harnesses pass `resilience=None`)
-    // and just leaves `model.provider` empty; the dispatcher's
-    // unknown-slug branch is already defensive.
-    let provider_cache_for_fallbacks = resilience.map(|s| &s.provider_cache);
-
-    // Encryption service for decrypting a fallback candidate's at-rest api_key /
-    // provider_config. The primary model is decrypted upstream by
-    // `resolve_model`/`ModelCache`, but fallback candidates are loaded raw inside
-    // `try_fallback_list`, so they MUST be decrypted there — otherwise the
-    // adapter sends the Fernet ciphertext as the key and the upstream 401s.
-    let encryption_for_fallbacks = resilience.map(|s| &s.encryption);
 
     // Gate the primary via the resilience layer (health check + circuit
     // breaker + concurrency limiter). On rejection we skip the primary
@@ -2433,11 +2862,10 @@ pub async fn forward_with_fallbacks(
     };
 
     // Try primary model (with retries) unless the gate refused us.
-    let primary_attempt_allowed = !matches!(primary_gate, Some(Err(_)));
-    let mut last_result: Option<Result<(Value, u16), LlmRouterError>> = None;
     let primary_was_gate_rejected = matches!(primary_gate, Some(Err(_)));
+    let mut last_result: Option<Result<(Value, u16), LlmRouterError>> = None;
 
-    if primary_attempt_allowed {
+    if !primary_was_gate_rejected {
         for attempt in 0..=num_retries {
             if attempt > 0 {
                 // Retry delay from group config
@@ -2467,7 +2895,8 @@ pub async fn forward_with_fallbacks(
                     if let Some(Ok(guard)) = primary_gate {
                         guard.record_success();
                     }
-                    return Ok((body, status, primary_model.clone(), false));
+                    let class = error_class::classify_success(&body);
+                    return Ok(Forwarded::primary(body, status, primary_model, class));
                 }
                 // The caller's parameter, not the model's health: no retry,
                 // no fallback (the request is the same everywhere it goes),
@@ -2482,6 +2911,14 @@ pub async fn forward_with_fallbacks(
                     // After an outcome that may have been billed, do
                     // not buy it again from the same model.
                     let ambiguous = outcome_is_ambiguous(&result);
+                    // A refusal, a billing stop or an oversized prompt
+                    // is answered the same every time: never asked again.
+                    let retryable = match &result {
+                        Ok((body, status)) => {
+                            error_class::classify_error(*status, body).may_retry()
+                        }
+                        Err(_) => true,
+                    };
                     last_result = Some(result);
                     if ambiguous {
                         tracing::warn!(
@@ -2491,40 +2928,36 @@ pub async fn forward_with_fallbacks(
                         );
                         break;
                     }
+                    if !retryable {
+                        break;
+                    }
                 }
-            }
-        }
-        // All primary retries exhausted — feed failure to the breaker
-        // once so it can trip / stay tripped for the next call.
-        //
-        // A malformed request (400/422) is the caller's fault, not a sign
-        // the upstream is unhealthy — the rule the router's own cooldown
-        // already applies in `should_cooldown`. Counting it here let a
-        // handful of bad requests open the breaker and gate the model for
-        // every other caller (seen live: Anthropic answering 400 for a
-        // retired `temperature`, then "primary gated by resilience layer"
-        // for everyone). Those outcomes are abandoned, not recorded.
-        if let Some(Ok(guard)) = primary_gate {
-            match &last_result {
-                Some(Ok((_, status @ (400 | 422)))) => {
-                    tracing::debug!(
-                        model = %primary_model.model_name,
-                        status,
-                        "Malformed-request status from upstream; not counted by the breaker"
-                    );
-                    guard.abandon();
-                }
-                Some(Ok((_, status))) => guard.record_failure(format!("HTTP {status}")),
-                Some(Err(e)) => guard.record_failure(format!("{e}")),
-                None => guard.record_failure("no attempts made"),
             }
         }
     }
 
-    // When the primary was gate-rejected we never had a `last_result` —
-    // inject a synthetic 503 so the downstream error-classification
-    // logic (context-window / content-policy detection) has a shape
-    // to match on but treats this as a generic failover path.
+    // The class of the primary's outcome, from the
+    // provider's own error codes (`llm_adapter::error_class`). A gate
+    // rejection is the primary being unavailable; a transport failure too.
+    let class = match &last_result {
+        Some(Ok((body, status))) => error_class::classify_error(*status, body),
+        _ => UpstreamClass::Availability,
+    };
+
+    // Feed the breaker once. A refusal, a billing stop and an oversized
+    // prompt say nothing about the model's health: counted, they would gate
+    // the model and so send later calls round the refusal.
+    if let Some(Ok(guard)) = primary_gate {
+        match &last_result {
+            _ if !class.is_health_signal() => guard.abandon(),
+            Some(Ok((_, status))) => guard.record_failure(format!("HTTP {status}")),
+            Some(Err(e)) => guard.record_failure(format!("{e}")),
+            None => guard.record_failure("no attempts made"),
+        }
+    }
+
+    // When the primary was gate-rejected there is no upstream answer: the
+    // caller is answered 503 if no fallback serves.
     if primary_was_gate_rejected && last_result.is_none() {
         last_result = Some(Ok((
             serde_json::json!({
@@ -2537,8 +2970,10 @@ pub async fn forward_with_fallbacks(
         )));
     }
 
-    // Primary failed — record failure for cooldown
-    if let Some(Ok((_, status))) = &last_result {
+    // Cool the primary down for a health failure only.
+    if class.is_health_signal()
+        && let Some(Ok((_, status))) = &last_result
+    {
         router_state.record_failure(
             &primary_model.id,
             *status,
@@ -2555,220 +2990,123 @@ pub async fn forward_with_fallbacks(
         session.clear_pin(request, primary_model).await;
     }
 
-    // Primary failed — classify the error and try appropriate fallbacks
+    let mut walk = FallbackWalk::new(client, db, tenant_id, router_state, resilience)
+        .with_budget(max_fallbacks);
+    walk.residency = residency_profile_ref;
+    walk.routing_group = routing_group.as_ref();
+    walk.target_group = target_group;
+    walk.admission = admission_hold.map(|h| (h, admitted_model));
+    // Neither the model the request was sent to nor the one it named is
+    // ever its own fallback.
+    walk.visit(&primary_model.id);
+    walk.visit(&admitted_model.id);
+
+    // The lists this outcome may reach, in order: a prompt too long for the
+    // model reaches only the context-window list; a refusal or a billing
+    // stop reaches none; anything else reaches the model's own chain, then
+    // the group's, then the defaults.
+    let lists: Vec<&Value> = match class {
+        UpstreamClass::ContextWindow => routing_group
+            .as_ref()
+            .and_then(|g| g.context_window_fallbacks.as_ref())
+            .into_iter()
+            .collect(),
+        c if c.may_fall_over() => [
+            primary_model.fallback_models.as_ref(),
+            routing_group
+                .as_ref()
+                .and_then(|g| g.fallback_models.as_ref()),
+            routing_group
+                .as_ref()
+                .and_then(|g| g.default_fallbacks.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        _ => Vec::new(),
+    };
+    if !lists.is_empty() {
+        tracing::warn!(
+            model = %primary_model.model_name,
+            class = class.code(),
+            "Primary model failed, trying fallbacks"
+        );
+    }
+    for list in lists {
+        match walk.walk(list, request, stream).await {
+            WalkEnd::Served(answer) => {
+                let success_class = error_class::classify_success(&answer.body);
+                return Ok(Forwarded::fallback(answer, class, success_class));
+            }
+            WalkEnd::Refused(answer) => {
+                let refusal = error_class::classify_error(answer.status, &answer.body);
+                return Ok(Forwarded::fallback(answer, class, Some(refusal)));
+            }
+            WalkEnd::Exhausted => {}
+        }
+    }
+
+    // No fallback served: the primary's own outcome goes to the caller.
     match last_result {
         Some(Ok((body, status))) => {
-            let body_str = body.to_string().to_lowercase();
-
-            tracing::warn!(
-                model = %primary_model.model_name,
-                status,
-                "Primary model returned error, trying fallbacks"
-            );
-
-            let is_context_error = status == 400
-                && (body_str.contains("context")
-                    || body_str.contains("token") && body_str.contains("limit"));
-            let is_content_policy_error = status == 400
-                && (body_str.contains("content_policy")
-                    || body_str.contains("content policy")
-                    || body_str.contains("safety")
-                    || body_str.contains("moderation"));
-
-            tracing::debug!(
-                is_context_error,
-                is_content_policy_error,
-                "Classifying error for fallback selection"
-            );
-
-            // 1. Context window fallbacks (routing group-level)
-            //
-            // Model-level fallback is gone
-            // (the `context_window_fallback` /
-            // `fallback_models` columns are no longer in `llm_model`).
-            // A direct/non-routed call to an unreachable model now relies
-            // on the per-model circuit breaker + the HTTP `connect_timeout`
-            // to fail fast — only routing groups carry fallback config.
-            if is_context_error
-                && let Some(ref group) = routing_group
-                && let Some(ref cwf) = group.context_window_fallbacks
-                && let Some(result) = try_fallback_list(
-                    client,
-                    db,
-                    tenant_id,
-                    cwf,
-                    request,
-                    stream,
-                    max_fallbacks,
-                    router_state,
-                    provider_cache_for_fallbacks,
-                    encryption_for_fallbacks,
-                    residency_profile_ref,
-                )
-                .await
-            {
-                return Ok((result.0, result.1, result.2, true));
-            }
-
-            // 2. Content policy fallbacks (routing group-level)
-            if is_content_policy_error
-                && let Some(ref group) = routing_group
-                && let Some(ref cpf) = group.content_policy_fallbacks
-                && let Some(result) = try_fallback_list(
-                    client,
-                    db,
-                    tenant_id,
-                    cpf,
-                    request,
-                    stream,
-                    max_fallbacks,
-                    router_state,
-                    provider_cache_for_fallbacks,
-                    encryption_for_fallbacks,
-                    residency_profile_ref,
-                )
-                .await
-            {
-                return Ok((result.0, result.1, result.2, true));
-            }
-
-            // 3a. Model-level fallback chain — the primary model's OWN
-            // ordered `fallback_models` (industry-standard model→model
-            // failover). Tried before the routing-group lists so a per-model
-            // chain takes precedence over the coarser group→group fallback.
-            // Only fire on an availability error: a 400/422 is a malformed
-            // request every model rejects, so don't burn the chain (matches the
-            // non-chat `send_first_success` path).
-            if is_fallback_worthy(status)
-                && let Some(ref mfb) = primary_model.fallback_models
-                && let Some(result) = try_fallback_list(
-                    client,
-                    db,
-                    tenant_id,
-                    mfb,
-                    request,
-                    stream,
-                    max_fallbacks,
-                    router_state,
-                    provider_cache_for_fallbacks,
-                    encryption_for_fallbacks,
-                    residency_profile_ref,
-                )
-                .await
-            {
-                return Ok((result.0, result.1, result.2, true));
-            }
-
-            // 3. Routing group fallback_models (group-level fallback groups)
-            if let Some(ref group) = routing_group
-                && let Some(ref gfb) = group.fallback_models
-                && let Some(result) = try_fallback_list(
-                    client,
-                    db,
-                    tenant_id,
-                    gfb,
-                    request,
-                    stream,
-                    max_fallbacks,
-                    router_state,
-                    provider_cache_for_fallbacks,
-                    encryption_for_fallbacks,
-                    residency_profile_ref,
-                )
-                .await
-            {
-                return Ok((result.0, result.1, result.2, true));
-            }
-
-            // 4. Default fallbacks (routing group-level)
-            if let Some(ref group) = routing_group
-                && let Some(ref dfb) = group.default_fallbacks
-                && let Some(result) = try_fallback_list(
-                    client,
-                    db,
-                    tenant_id,
-                    dfb,
-                    request,
-                    stream,
-                    max_fallbacks,
-                    router_state,
-                    provider_cache_for_fallbacks,
-                    encryption_for_fallbacks,
-                    residency_profile_ref,
-                )
-                .await
-            {
-                return Ok((result.0, result.1, result.2, true));
-            }
-
-            // All fallbacks exhausted — return primary error
-            Ok((body, status, primary_model.clone(), false))
+            Ok(Forwarded::primary(body, status, primary_model, Some(class)))
         }
-        Some(Err(e)) => {
-            // Transport error (connection refused / DNS / timeout). Try the
-            // model's OWN fallback chain first, then routing-group lists.
-            if let Some(ref mfb) = primary_model.fallback_models
-                && let Some(result) = try_fallback_list(
-                    client,
-                    db,
-                    tenant_id,
-                    mfb,
-                    request,
-                    stream,
-                    max_fallbacks,
-                    router_state,
-                    provider_cache_for_fallbacks,
-                    encryption_for_fallbacks,
-                    residency_profile_ref,
-                )
-                .await
-            {
-                return Ok((result.0, result.1, result.2, true));
-            }
-            if let Some(ref group) = routing_group {
-                if let Some(ref gfb) = group.fallback_models
-                    && let Some(result) = try_fallback_list(
-                        client,
-                        db,
-                        tenant_id,
-                        gfb,
-                        request,
-                        stream,
-                        max_fallbacks,
-                        router_state,
-                        provider_cache_for_fallbacks,
-                        encryption_for_fallbacks,
-                        residency_profile_ref,
-                    )
-                    .await
-                {
-                    return Ok((result.0, result.1, result.2, true));
-                }
-                if let Some(ref dfb) = group.default_fallbacks
-                    && let Some(result) = try_fallback_list(
-                        client,
-                        db,
-                        tenant_id,
-                        dfb,
-                        request,
-                        stream,
-                        max_fallbacks,
-                        router_state,
-                        provider_cache_for_fallbacks,
-                        encryption_for_fallbacks,
-                        residency_profile_ref,
-                    )
-                    .await
-                {
-                    return Ok((result.0, result.1, result.2, true));
-                }
-            }
-
-            Err(e)
-        }
+        Some(Err(e)) => Err(e),
         None => Err(LlmRouterError::UpstreamError(
             "No response from primary model".into(),
         )),
+    }
+}
+
+/// What [`forward_with_fallbacks`] answered.
+pub struct Forwarded {
+    pub body: Value,
+    pub status: u16,
+    /// The model that produced `body`: the primary, or the fallback that
+    /// served (or refused).
+    pub model: LlmModel,
+    pub used_fallback: bool,
+    /// Why the router fell over, for the audit row (`None` when it did not).
+    pub fallback_reason: Option<String>,
+    /// The class of the answer (`None` for an ordinary 2xx): a 2xx that
+    /// stopped for content policy is a refusal too.
+    pub class: Option<UpstreamClass>,
+    /// The serving fallback's own admission and dispatch guard, held until
+    /// the call ends.
+    pub fallback_hold: Option<crate::services::usage::FallbackHold>,
+    pub fallback_guard: Option<crate::services::llm_resilience::DispatchGuard>,
+}
+
+impl Forwarded {
+    fn primary(body: Value, status: u16, model: &LlmModel, class: Option<UpstreamClass>) -> Self {
+        Self {
+            body,
+            status,
+            model: model.clone(),
+            used_fallback: false,
+            fallback_reason: None,
+            class,
+            fallback_hold: None,
+            fallback_guard: None,
+        }
+    }
+
+    fn fallback(
+        answer: CandidateAnswer,
+        cause: UpstreamClass,
+        class: Option<UpstreamClass>,
+    ) -> Self {
+        let reason = fallback_reason(Some(cause), &answer.model);
+        Self {
+            body: answer.body,
+            status: answer.status,
+            model: answer.model,
+            used_fallback: true,
+            fallback_reason: Some(reason),
+            class,
+            fallback_hold: answer.hold,
+            fallback_guard: answer.guard,
+        }
     }
 }
 
@@ -2776,97 +3114,157 @@ pub async fn forward_with_fallbacks(
 // Streaming
 // =========================================================================
 
-/// Forward a request and stream SSE chunks back.
-/// Integrates system prompt injection and active request tracking.
-/// Streaming counterpart of the model-level failover: try the primary, and if
-/// the upstream errors BEFORE the stream starts (transport error or a
-/// fallback-worthy non-2xx), walk the model's `fallback_models` chain. Once
-/// bytes are flowing we can't retry, so failover only covers the initial
-/// connect/handshake — which is where provider outages surface. Returns the
-/// first successful streaming `Response`.
+/// A stream that started, and which model is producing it.
+pub struct StreamServed {
+    pub response: reqwest::Response,
+    /// The model producing the stream: the primary, or the fallback that
+    /// opened it. The route logs, prices and settles the call as this model.
+    pub model: LlmModel,
+    pub used_fallback: bool,
+    pub fallback_reason: Option<String>,
+    /// The serving fallback's own admission and dispatch guard, held until
+    /// the stream ends.
+    pub fallback_hold: Option<crate::services::usage::FallbackHold>,
+    pub fallback_guard: Option<crate::services::llm_resilience::DispatchGuard>,
+}
+
+/// Streaming counterpart of [`forward_with_fallbacks`]: try the primary, and
+/// if the upstream fails BEFORE the stream starts (a transport error or a
+/// non-2xx), fall over as the non-streamed call would. Once bytes are
+/// flowing nothing is retried. The candidates are the model's own
+/// `fallback_models`, walked by one [`FallbackWalk`]: one visited set, one
+/// attempt budget (the routing group's `max_fallbacks`, default 5), and the
+/// primary's checks (residency included) on every candidate. A refusal or a
+/// billing stop never falls over.
 pub async fn forward_streaming_with_model_fallback(
     state: &crate::services::SharedState,
     primary: &LlmModel,
     request: &ChatCompletionRequest,
-) -> Result<reqwest::Response, LlmRouterError> {
+    target_group: Option<&crate::models::db::ResourceGroup>,
+    admission_hold: Option<&str>,
+) -> Result<StreamServed, LlmRouterError> {
     let primary_err = match forward_chat_completion_streaming(
-        &state.http_client,
+        &state.provider_client,
         primary,
         request,
         &state.router_state,
     )
     .await
     {
-        Ok(resp) => return Ok(resp),
-        Err(e) => {
-            let status = match &e {
-                LlmRouterError::UpstreamHttpError { status, .. } => *status,
-                _ => 0,
-            };
-            // A malformed-request status (400/422), or a parameter the
-            // caller chose that this model cannot take, won't be helped by
-            // another model — surface it immediately, unrecorded.
-            if (status != 0 && !is_fallback_worthy(status))
-                || matches!(e, LlmRouterError::UnsupportedParameter(_))
-            {
-                return Err(e);
-            }
-            state.router_state.record_failure(
-                &primary.id,
-                status,
-                60,
-                "streaming model-level fallback",
-            );
-            e
+        Ok(response) => {
+            return Ok(StreamServed {
+                response,
+                model: primary.clone(),
+                used_fallback: false,
+                fallback_reason: None,
+                fallback_hold: None,
+                fallback_guard: None,
+            });
         }
+        Err(e) => e,
     };
-
-    let chain = resolve_fallback_chain(
-        &state.db,
-        &primary.tenant_id,
-        primary,
-        &state.router_state,
-        Some(&state.encryption),
-        Some(&state.model_cache),
-        Some(&state.provider_cache),
-        providers::ProviderApi::ChatForward,
-    )
-    .await;
-    if chain.is_empty() {
+    let class = match &primary_err {
+        LlmRouterError::UpstreamHttpError { status, body } => {
+            error_class::classify_error(*status, body)
+        }
+        // A parameter the caller chose that this model cannot take: the
+        // request is the same everywhere it goes.
+        LlmRouterError::UnsupportedParameter(_) => return Err(primary_err),
+        _ => UpstreamClass::Availability,
+    };
+    if !class.may_fall_over() {
         return Err(primary_err);
     }
+    let status = match &primary_err {
+        LlmRouterError::UpstreamHttpError { status, .. } => *status,
+        _ => 0,
+    };
+    let routing_group = match primary.routing_group_id.as_deref() {
+        Some(gid) => get_routing_group(&state.db, gid, &primary.tenant_id)
+            .await
+            .unwrap_or(None),
+        None => None,
+    };
+    state.router_state.record_failure(
+        &primary.id,
+        status,
+        routing_group
+            .as_ref()
+            .and_then(|g| g.cooldown_time)
+            .unwrap_or(60),
+        "streaming model-level fallback",
+    );
+    let Some(chain) = primary.fallback_models.as_ref() else {
+        return Err(primary_err);
+    };
 
+    let residency =
+        crate::services::residency::load_tenant_profile(&state.db, &primary.tenant_id).await;
+    let mut walk = FallbackWalk::new(
+        &state.provider_client,
+        &state.db,
+        &primary.tenant_id,
+        &state.router_state,
+        Some(state),
+    )
+    .with_budget(
+        routing_group
+            .as_ref()
+            .and_then(|g| g.max_fallbacks)
+            .unwrap_or(5)
+            .max(0) as usize,
+    );
+    walk.residency = residency.as_ref();
+    walk.routing_group = routing_group.as_ref();
+    walk.target_group = target_group;
+    walk.admission = admission_hold.map(|h| (h, primary));
+    walk.visit(&primary.id);
+
+    let mut names: std::collections::VecDeque<String> = FallbackWalk::names(chain).into();
     let mut last_err = primary_err;
-    for cand in &chain {
+    while let Some(attempt) = walk.next_candidate(&mut names).await {
         match forward_chat_completion_streaming(
-            &state.http_client,
-            cand,
+            &state.provider_client,
+            &attempt.model,
             request,
             &state.router_state,
         )
         .await
         {
-            Ok(resp) => {
-                state.router_state.record_success(&cand.id);
-                tracing::info!(model = %cand.model_name, "streaming: served via model-level fallback");
-                return Ok(resp);
+            Ok(response) => {
+                state.router_state.record_success(&attempt.model.id);
+                tracing::info!(model = %attempt.model.model_name, "streaming: served via model-level fallback");
+                let reason = fallback_reason(Some(class), &attempt.model);
+                return Ok(StreamServed {
+                    response,
+                    model: attempt.model,
+                    used_fallback: true,
+                    fallback_reason: Some(reason),
+                    fallback_hold: attempt.hold,
+                    fallback_guard: attempt.guard,
+                });
             }
             Err(e) => {
-                let status = match &e {
-                    LlmRouterError::UpstreamHttpError { status, .. } => *status,
-                    _ => 0,
+                let (status, cand_class) = match &e {
+                    LlmRouterError::UpstreamHttpError { status, body } => {
+                        (*status, Some(error_class::classify_error(*status, body)))
+                    }
+                    LlmRouterError::UnsupportedParameter(_) => (
+                        0,
+                        Some(UpstreamClass::Refusal(error_class::RefusalKind::BadRequest)),
+                    ),
+                    _ => (0, None),
                 };
-                // A fallback that cannot take the caller's parameters is not
-                // unhealthy.
-                if !matches!(e, LlmRouterError::UnsupportedParameter(_)) {
-                    state.router_state.record_failure(
-                        &cand.id,
-                        status,
-                        60,
-                        "streaming model-level fallback",
-                    );
-                }
+                let ambiguous = is_ambiguous_status(status);
+                walk.not_served(attempt, status, cand_class, ambiguous, e.to_string());
+                let stop = cand_class.is_some_and(|c| {
+                    !c.may_fall_over() && !matches!(e, LlmRouterError::UnsupportedParameter(_))
+                });
                 last_err = e;
+                // A fallback's refusal ends the walk too.
+                if stop {
+                    break;
+                }
             }
         }
     }
@@ -2874,7 +3272,7 @@ pub async fn forward_streaming_with_model_fallback(
 }
 
 pub async fn forward_chat_completion_streaming(
-    client: &Client,
+    client: &ProviderClient,
     model: &LlmModel,
     request: &ChatCompletionRequest,
     router_state: &RouterState,
@@ -2890,11 +3288,6 @@ pub async fn forward_chat_completion_streaming(
     // forwarder.
     let converse = crate::services::bedrock_runtime::serves_chat(model);
     let mut url = providers::build_url(model, "/chat/completions", true);
-    let mut auth_headers = if converse {
-        Vec::new()
-    } else {
-        providers::build_headers(model)
-    };
 
     let mut body = serde_json::to_value(request)
         .map_err(|e| LlmRouterError::SerializationError(e.to_string()))?;
@@ -2922,15 +3315,15 @@ pub async fn forward_chat_completion_streaming(
         }
     }
 
-    let signed_body: Option<Vec<u8>> = if converse {
+    // The SigV4 headers and the exact bytes they cover.
+    let signed: Option<(Vec<(String, String)>, Vec<u8>)> = if converse {
         let wire = crate::services::bedrock_runtime::converse::to_converse(&body, model, true)
             .map_err(LlmRouterError::from_converse)?;
         let call = crate::services::bedrock_runtime::signed_call(model, "converse-stream", &wire)
             .map_err(LlmRouterError::UpstreamError)?;
         url = call.url;
-        auth_headers = call.headers;
         body = wire;
-        Some(call.body)
+        Some((call.headers, call.body))
     } else {
         None
     };
@@ -2948,32 +3341,30 @@ pub async fn forward_chat_completion_streaming(
     // client-level setting that cannot be set per-request, so an
     // unreachable host fails fast (~10s) rather than hanging to
     // `timeout_secs`.
-    let mut req = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .timeout(Duration::from_secs(timeout_secs));
-
-    for (k, v) in &auth_headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-    // Emit call-chain headers on
-    // streaming upstream calls too. Same source (route-handler
-    // task-local) as the non-streaming path above.
-    if let Some(pairs) = crate::services::call_chain::current_outbound_headers() {
-        for (k, v) in pairs {
-            req = req.header(k, v);
-        }
-    }
-
     // Capture the exact streaming body POSTed upstream for audit logging
     // (same rationale as the non-streaming path).
     record_outbound_body(&body);
 
-    let req = match signed_body {
+    // The final send attaches the authentication, the model's extra headers
+    // and the call-chain headers, and reports the response (on the success
+    // and error paths alike: a disputed call is usually a failed one, and
+    // that is exactly when the vendor asks for its request id).
+    let req = match &signed {
         // The bytes the signature covers.
-        Some(bytes) => req.body(bytes),
-        None => req.json(&body),
-    };
+        Some((headers, bytes)) => UpstreamRequest::post(&url, model, ProviderAuth::Signed(headers))
+            .header("content-type", "application/json")
+            .body(bytes.clone()),
+        None => UpstreamRequest::post(
+            &url,
+            model,
+            ProviderAuth::Adapter {
+                model,
+                endpoint: "/chat/completions",
+            },
+        )
+        .json(&body),
+    }
+    .timeout(Duration::from_secs(timeout_secs));
     // The routing group's `stream_timeout`: the longest this member is
     // waited for to send its FIRST chunk. A member that stays silent past
     // it is given up on (an upstream error with no status, which the
@@ -2987,20 +3378,18 @@ pub async fn forward_chat_completion_streaming(
         ))
     };
     let sent = match first_chunk_deadline {
-        Some((limit, deadline)) => tokio::time::timeout_at(deadline, req.send())
-            .await
-            .map_err(|_| no_first_chunk(limit))?,
-        None => req.send().await,
+        Some((limit, deadline)) => {
+            tokio::time::timeout_at(deadline, upstream_send::send(client, req))
+                .await
+                .map_err(|_| no_first_chunk(limit))?
+        }
+        None => upstream_send::send(client, req).await,
     };
     let mut resp = sent.map_err(|e| {
         // End request tracking on connection error
         router_state.end_request(&model.id);
         LlmRouterError::UpstreamError(e.to_string())
     })?;
-
-    // Recorded on both the success and error paths: a disputed call is
-    // usually a failed one, and that is exactly when the vendor asks for it.
-    crate::middleware::run_end::record_upstream_response(resp.status().as_u16(), resp.headers());
 
     // The answer's head is here; its first chunk has to be, too, before
     // the deadline. The chunk read here is put back in front of the rest.
@@ -3324,16 +3713,21 @@ mod tests {
     //     bug.
 
     #[test]
-    fn is_fallback_worthy_covers_availability_errors_but_not_bad_requests() {
-        // Fail over on "this model is unavailable/erroring" — auth, rate-limit,
-        // server, timeout, conflict.
-        for s in [401u16, 403, 408, 409, 429, 500, 502, 503, 504, 529] {
-            assert!(super::is_fallback_worthy(s), "status {s} should fail over");
-        }
-        // Never fail over a malformed request — every model rejects it.
-        for s in [400u16, 422] {
+    fn only_availability_and_throttle_statuses_fall_over() {
+        use crate::services::llm_adapter::error_class::classify_error;
+        // Fail over on "this model is unavailable or throttled": a
+        // timeout, a conflict, a rate limit, a server error.
+        for s in [404u16, 408, 409, 429, 500, 502, 503, 504, 529] {
             assert!(
-                !super::is_fallback_worthy(s),
+                classify_error(s, &Value::Null).may_fall_over(),
+                "status {s} should fail over"
+            );
+        }
+        // Never fail over a refusal: a malformed request,
+        // an authentication or permission refusal, a bill.
+        for s in [400u16, 401, 402, 403, 422] {
+            assert!(
+                !classify_error(s, &Value::Null).may_fall_over(),
                 "status {s} must NOT fail over"
             );
         }
@@ -3904,7 +4298,7 @@ mod tests {
     }
 
     fn headers_carry(model: &LlmModel, secret: &str) -> bool {
-        providers::build_headers(model)
+        providers::auth_headers(model, "")
             .iter()
             .any(|(k, v)| v.contains(secret) || k.starts_with("x-brutor-"))
     }
@@ -4047,7 +4441,7 @@ mod tests {
         model.provider_config = Some("not-json".into());
         assert_eq!(refusal_type(&model), Some("provider_auth_unsupported"));
         assert!(
-            providers::build_headers(&model)
+            providers::auth_headers(&model, "")
                 .iter()
                 .all(|(k, _)| !k.starts_with("x-brutor-"))
         );

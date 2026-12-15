@@ -525,6 +525,7 @@ def _assurance_dimensions(
     ready_baselines: int,
     open_drift: List[AISystemDriftEvent],
     contract_compliance: Dict[str, Any],
+    contract_in_force: bool,
     suite,
     last_replay,
     evidence_rows,
@@ -572,9 +573,15 @@ def _assurance_dimensions(
 
     envelope_eval = contract_compliance.get("envelope")
     if not contract_compliance.get("under_signature"):
+        # An approved contract can be in force without an envelope: the
+        # envelope is one part of it, and the rest (resources, policies,
+        # outcomes) is signed all the same. Say which half is missing.
         contract = (
             "missing",
-            "No approved operating envelope is in force — nothing is "
+            "The active contract carries no operating envelope — nothing is "
+            "formally assured until a version with one is signed off."
+            if contract_in_force
+            else "No approved operating envelope is in force — nothing is "
             "formally assured until one is signed off.",
         )
     elif envelope_eval and envelope_eval.get("breached"):
@@ -936,6 +943,7 @@ def _assurance_conclusion(
     runs: Dict[str, Any],
     open_drift: List[AISystemDriftEvent],
     under_signature: bool,
+    contract_in_force: bool,
 ) -> Dict[str, Any]:
     """The executive interpretation: status, what we know, what prevents
     full assurance, recommended action — and the assembled paragraph.
@@ -987,7 +995,11 @@ def _assurance_conclusion(
             f"{len(open_drift)} behavioural drift finding(s) are under triage"
         )
     if not under_signature:
-        caveats.append("the operating contract is not approved")
+        caveats.append(
+            "the active contract carries no operating envelope"
+            if contract_in_force
+            else "the operating contract is not approved"
+        )
     elif cost["withheld"]:
         caveats.append(
             f"the cost claim is withheld: {cost['withheld_calls']} calls ran without a "
@@ -1112,6 +1124,7 @@ def _recommended_controls(
     frameworks: Optional[Dict[str, Any]],
     runs: Dict[str, Any],
     contract_compliance: Dict[str, Any],
+    contract_in_force: bool,
     open_drift: List[AISystemDriftEvent],
     conf,
     suite,
@@ -1168,6 +1181,14 @@ def _recommended_controls(
                 "high",
                 "An operating envelope is declared but no approved contract "
                 "carries it — nothing is evaluated until it is signed off.",
+            )
+        elif contract_in_force:
+            rec(
+                "declare_envelope",
+                "medium",
+                "The active contract carries no operating envelope, so there is "
+                "no signed bound to assure the system against. Declare one, then "
+                "mint, approve and promote a version that carries it.",
             )
         else:
             rec(
@@ -1852,6 +1873,7 @@ def build_report(
         ready_baselines=baselines_section["ready"],
         open_drift=open_drift,
         contract_compliance=contract_compliance,
+        contract_in_force=active_contract is not None,
         suite=suite,
         last_replay=last_replay,
         evidence_rows=evidence_rows,
@@ -1880,6 +1902,7 @@ def build_report(
                 runs=runs,
                 open_drift=open_drift,
                 under_signature=under_signature,
+                contract_in_force=active_contract is not None,
             ),
             "level": level,
             "dimensions": dimensions,
@@ -2098,6 +2121,7 @@ def build_report(
             frameworks=frameworks,
             runs=runs,
             contract_compliance=contract_compliance,
+            contract_in_force=active_contract is not None,
             open_drift=open_drift,
             conf=conf,
             suite=suite,

@@ -25,6 +25,7 @@ from app.api.v1.models.admin.model_request_defaults import (
 from app.services.config_as_code.kinds.operator_metadata import ModelMetadata
 from app.api.v1.pagination import OffsetPage
 from app.services.llm.drop_param_paths import DropParamPaths
+from app.services.llm.extra_headers import ExtraHeaders
 from app.constants.llm import LLModelMode, LLModelProvider
 from app.api.v1.models.admin.resource_fields import ResourceVersionField
 from app.api.v1.models.admin.resource_fields import ResourceMetaFields
@@ -133,17 +134,17 @@ RETIRE_DATE_DESCRIPTION = (
     "it is never a routing-group member or a fallback. A model that is retired, or whose "
     "provider is disabled, cannot be saved as a member of a routing group or in a fallback list."
 )
-_FALLBACK_NOT_COUNTED = (
-    " A call that reaches this model as another model's fallback is not counted against "
-    "this limit in this release."
+_FALLBACK_COUNTED = (
+    " A call that reaches this model as another model's fallback is counted too: the fallback "
+    "is admitted against this limit before it is sent, and skipped when it is reached."
 )
 RATE_LIMIT_RPM_DESCRIPTION = (
     "Requests per minute the model takes, for the whole tenant. Applied by the gateway to a "
-    "direct call and to a call routed to the model as a routing-group member." + _FALLBACK_NOT_COUNTED
+    "direct call and to a call routed to the model as a routing-group member." + _FALLBACK_COUNTED
 )
 RATE_LIMIT_TPM_DESCRIPTION = (
     "Tokens per minute the model takes, for the whole tenant. Applied by the gateway to a "
-    "direct call and to a call routed to the model as a routing-group member." + _FALLBACK_NOT_COUNTED
+    "direct call and to a call routed to the model as a routing-group member." + _FALLBACK_COUNTED
 )
 
 class LLMModelGroupInfo(BrutorModel):
@@ -365,7 +366,7 @@ class LLModelCreate(ResourceVersionField):
 
     # Provider-Specific Configuration
     api_version: Optional[str] = Field(None, max_length=50, description="API version (Azure, Bedrock, etc.)")
-    extra_headers: Optional[Dict[str, str]] = Field(None, description="Additional HTTP headers")
+    extra_headers: Optional[ExtraHeaders] = Field(None, description="Additional HTTP headers")
 
     # Advanced configuration
     # NOTE: retry/fallback are routing-group concerns — a model has no
@@ -697,7 +698,7 @@ class LLModelUpdate(ResourceVersionField):
 
     # Provider-Specific
     api_version: Optional[str] = Field(None, max_length=50)
-    extra_headers: Optional[Dict[str, str]] = None
+    extra_headers: Optional[ExtraHeaders] = None
 
     # Advanced (retry/fallback are routing-group concerns)
     model_metadata: Optional[ModelMetadata] = None
@@ -1229,7 +1230,7 @@ class HealthCheckResponse(BrutorModel):
     """Response from health check"""
     model_id: str
     model_name: str
-    status: str  # 'healthy', 'unhealthy', 'timeout'
+    status: str  # 'healthy', 'unhealthy', 'timeout', 'requires_tier', 'credential_refused' (the provider refused the model's credential: the model is not marked, an Inbox item is raised)
     response_time_ms: Optional[float] = None
     error_message: Optional[str] = None
     timestamp: str

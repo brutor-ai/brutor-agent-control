@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from fastapi.responses import StreamingResponse
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.operation_permissions import credential
@@ -25,6 +26,7 @@ from app.constants.tenant import TenantResourceTypes
 from app.services.tenant.tenant_service import TenantService
 from app.database import get_db
 from app.database.models.admin import TenantAdmin
+from app.database.models.end_user import EndUser
 from app.core.admin_user.admin_principal import AdminPrincipal
 
 from app.core.admin_user.dependencies import (
@@ -59,6 +61,48 @@ class EndUserListPage(BrutorModel):
     users: List[Dict[str, Any]]
     pagination: PageInfo
     filters: Dict[str, Any]
+
+
+def _end_user_or_404(db: Session, user_id: int, tenant_id: str) -> EndUser:
+    """End user `user_id` of `tenant_id`, or 404."""
+    user = db.query(EndUser).filter(EndUser.id == user_id, EndUser.tenant_id == tenant_id).first()
+    if user is None:
+        raise HTTPException(status_code=404, detail=f"User {user_id} not found in tenant {tenant_id}")
+    return user
+
+
+def _failed(
+    request: Request,
+    db: Session,
+    admin: Any,
+    admin_type: Any,
+    error: BaseException,
+    *,
+    action: str,
+    before: Optional[Dict[str, Any]],
+    details: Dict[str, Any],
+    what: str,
+) -> HTTPException:
+    """A change of an end user that failed: roll its transaction back (so
+    nothing of it stands), audit the attempt, and answer the failure. A
+    database that cannot be reached is 503, any other failure 500; neither
+    answer carries the error's text."""
+    db.rollback()
+    admin_audit.record(
+        request, db, admin, admin_type,
+        action=action,
+        resource_type=TenantResourceTypes.END_USERS.value,
+        before=before,
+        # Nothing changed: the record's state after is its state before.
+        after=before,
+        details={**details, "error": type(error).__name__},
+        outcome=admin_audit.FAILED,
+    )
+    unreachable = isinstance(error, OperationalError)
+    return HTTPException(
+        status_code=503 if unreachable else 500,
+        detail=f"{what} failed{' (the database is unreachable)' if unreachable else ''}; nothing was changed.",
+    )
 
 def create_end_user_router(
     end_user_auth: EndUserAuthentication,
@@ -174,7 +218,6 @@ def create_end_user_router(
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         admin: AdminPrincipal = Depends(require_permission(Permission.END_USER_UPDATE)),
-        audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
     ):
         """Create a new end user within the admin's tenant."""
         from app.database.models.end_user import EndUser
@@ -278,33 +321,18 @@ def create_end_user_router(
                     if user.primary_group_id is None:
                         user.primary_group_id = gid
 
-        db.commit()
-
-        # Audit log — `UnifiedAdminAuditLogger.log()` is synchronous and
-        # takes a different keyword set than the old `log_action` name
-        # (which never existed on the class). Extract request metadata
-        # manually because `log()` accepts discrete fields, not a
-        # Request object.
-        audit.log(
+        # The record of the creation, in the shape of every admin change
+        # (`app/services/admin_audit`): written with the commit of the
+        # creation it reports, dropped with its rollback.
+        admin_audit.record(
+            request, db, admin_obj, admin_type,
             action="create_end_user",
-            db=db,
-            admin=admin_obj,
-            admin_id=admin_id,
-            admin_type=admin_type,
-            success=True,
             resource_type=TenantResourceTypes.END_USERS.value,
-            resource_id=str(user.id),
-            tenant_id=effective_tenant_id,
-            details={
-                "username": req.username,
-                "email": req.email,
-                "groups_added": groups_added,
-            },
-            ip_address=client_ip(request),
-            user_agent=request.headers.get("user-agent"),
-            request_method=request.method,
-            request_path=str(request.url.path),
+            before=None,
+            after=user,
+            details={"groups_added": groups_added},
         )
+        db.commit()
 
         # Send welcome email
         if req.send_welcome_email and req.email:
@@ -403,7 +431,17 @@ def create_end_user_router(
     @router.patch(
         "/{user_id}/status",
         summary="Update end user status",
-        description="Activate or deactivate an end user account"
+        description=(
+            "Activate or deactivate an end user account. Deactivation ends every session and "
+            "credential issued to the person so far. The change and its audit record are one "
+            "transaction: the answer is 200 only once both are committed. A failure answers "
+            "500 (503 when the database is unreachable), changes nothing, and is audited."
+        ),
+        responses={
+            404: {"description": "No such end user in the tenant"},
+            500: {"description": "The change failed; nothing was changed"},
+            503: {"description": "The database is unreachable; nothing was changed"},
+        },
     )
     def update_end_user_status(
         user_id: int,
@@ -412,86 +450,51 @@ def create_end_user_router(
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         admin: AdminPrincipal = Depends(require_permission(Permission.END_USER_UPDATE)),
-        audit: UnifiedAdminAuditLogger = Depends(get_audit_logger)
     ):
         """Update end user status with tenant isolation and audit logging"""
         admin, admin_type = admin_and_type
+        tenant_id = acting_tenant_id(request, admin)
+        action = "end_user_status_update"
+        requested = {"is_active": status_update.is_active}
 
-        # Eager load admin attributes
-        admin_id = admin.id
-        admin_tenant_id = acting_tenant_id(request, admin)
-        admin_username = admin.username
-        admin_type_value = admin_type.value if hasattr(admin_type, 'value') else str(admin_type)
-
+        user = _end_user_or_404(db, user_id, tenant_id)
+        before = admin_audit.snapshot(user)
         try:
-            # Get user to verify existence and tenant
-            user = block_on(end_user_auth.get_gateway_user(user_id, tenant_id=admin_tenant_id, db=db))
-            if not user:
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"User {user_id} not found in tenant {admin_tenant_id}"
-                )
-
-            # Update status
-            updated_user = block_on(end_user_auth.update_gateway_user_status(
+            updated = block_on(end_user_auth.update_gateway_user_status(
                 user_id=user_id,
                 is_active=status_update.is_active,
-                tenant_id=admin_tenant_id,
+                tenant_id=tenant_id,
                 db=db
             ))
-
-            # Audit log
-            audit.log(
-                action="end_user_status_update",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=admin_tenant_id,
-                success=True,
+            if updated is None:
+                # Gone between the read and the write (deleted meanwhile).
+                raise HTTPException(status_code=404, detail=f"User {user_id} not found in tenant {tenant_id}")
+            admin_audit.record(
+                request, db, admin, admin_type,
+                action=action,
                 resource_type=TenantResourceTypes.END_USERS.value,
-                resource_id=str(user_id),
-                details={
-                    "username": user["username"],
-                    "old_status": user["is_active"],
-                    "new_status": status_update.is_active
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
+                before=before,
+                after=updated,
+                details={"requested": requested},
             )
-
-            logger.info("End user status updated", context={
-                "admin_id": admin_id,
-                "admin_type": admin_type_value,
-                "admin_username": admin_username,
-                "tenant_id": admin_tenant_id,
-                "user_id": user_id,
-                "username": user["username"],
-                "old_status": user["is_active"],
-                "new_status": status_update.is_active
-            })
-
-            return {
-                "message": "User status updated successfully",
-                "user": updated_user
-            }
-
+            db.commit()
         except HTTPException:
             raise
         except Exception as e:
-            # get_db() handles rollback automatically
-            logger.error("Failed to update end user status", context={
-                "admin_id": admin_id,
-                "admin_type": admin_type_value,
-                "user_id": user_id,
-                "error": str(e)
-            }, exc_info=True)
+            raise _failed(request, db, admin, admin_type, e, action=action, before=before,
+                          details={"requested": requested}, what="The status change") from e
 
-            raise HTTPException(
-                status_code=500,
-                detail=f"Failed to update user status: {str(e)}"
-            )
+        logger.info("End user status updated", context={
+            "admin_id": admin.id,
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "old_status": before.get("is_active"),
+            "new_status": status_update.is_active
+        })
+        return {
+            "message": "User status updated successfully",
+            "user": updated.to_dict(),
+        }
 
     @router.patch(
         "/{user_id}/primary-group",
@@ -568,7 +571,21 @@ def create_end_user_router(
     @router.delete(
         "/{user_id}",
         summary="Delete end user",
-        description="Delete an end user and cleanup associated data (API keys, OAuth tokens)"
+        description=(
+            "Delete an end user and what the database removes with it: the rows that refer to the "
+            "person and are deleted with it (API keys, group memberships, identity provider links, "
+            "recovery codes, knowledge-base connector identities, ...) and the rows that are kept "
+            "with the reference cleared (the owner of an agent identity, usage records, ...). The "
+            "audit record names who deleted whom, when, the person as it was, and what was removed "
+            "and cleared, with counts. The deletion and its record are one transaction: the answer "
+            "is 200 only once both are committed. A failure answers 500 (503 when the database is "
+            "unreachable), deletes nothing, and is audited."
+        ),
+        responses={
+            404: {"description": "No such end user in the tenant"},
+            500: {"description": "The deletion failed; nothing was deleted"},
+            503: {"description": "The database is unreachable; nothing was deleted"},
+        },
     )
     def delete_end_user(
         user_id: int,
@@ -576,91 +593,53 @@ def create_end_user_router(
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         admin: AdminPrincipal = Depends(require_permission(Permission.END_USER_DELETE)),
-        audit: UnifiedAdminAuditLogger = Depends(get_audit_logger)
     ):
         """Delete end user with tenant isolation, cascade cleanup, and audit logging"""
         admin, admin_type = admin_and_type
-
-        # Eager load admin attributes
         admin_id = admin.id
         admin_tenant_id = acting_tenant_id(request, admin)
         admin_username = admin.username
-        admin_type_value = admin_type.value if hasattr(admin_type, 'value') else str(admin_type)
+        action = "end_user_delete"
 
-        # Initialize for error handling
-        username = None
-        user_tenant_id = None
-
+        user = _end_user_or_404(db, user_id, admin_tenant_id)
+        before = admin_audit.snapshot(user)
+        username = user.username
         try:
-            # Get user to verify existence
-            user = block_on(end_user_auth.get_gateway_user(user_id, tenant_id=admin_tenant_id, db=db))
-            if not user:
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"User {user_id} not found in tenant {admin_tenant_id}"
-                )
-
-            username = user["username"]
-            user_tenant_id = admin_tenant_id
-
-            # Delete user
-            block_on(end_user_auth.delete_gateway_user_account(user_id, tenant_id=admin_tenant_id, db=db))
-
-            # Audit successful deletion
-            audit.log(
-                action="end_user_delete",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=user_tenant_id,
-                success=True,
+            gone = block_on(end_user_auth.delete_gateway_user_account(user_id, tenant_id=admin_tenant_id, db=db))
+            if gone is None:
+                # Gone between the read and the write (deleted meanwhile).
+                raise HTTPException(status_code=404, detail=f"User {user_id} not found in tenant {admin_tenant_id}")
+            admin_audit.record(
+                request, db, admin, admin_type,
+                action=action,
                 resource_type=TenantResourceTypes.END_USERS.value,
-                resource_id=str(user_id),
-                details={
-                    "username": username,
-                    "cleanup": {
-                        "api_keys_deleted": "TBD",
-                        "tokens_revoked": "TBD"
-                    }
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
+                before=before,
+                after=None,
+                details=gone,
             )
-
-            logger.info("End user deleted", context={
-                "admin_id": admin_id,
-                "admin_type": admin_type_value,
-                "admin_username": admin_username,
-                "tenant_id": user_tenant_id,
-                "deleted_user_id": user_id,
-                "deleted_username": username
-            })
-
-            return {
-                "message": "User deleted successfully",
-                "user_id": user_id,
-                "username": username,
-                "deleted_at": datetime.now(timezone.utc).isoformat() + "Z",
-                "deleted_by": admin_username
-            }
-
+            db.commit()
         except HTTPException:
             raise
         except Exception as e:
-            # get_db() handles rollback automatically
-            logger.error("Failed to delete end user", context={
-                "admin_id": admin_id,
-                "admin_type": admin_type_value,
-                "user_id": user_id,
-                "error": str(e)
-            }, exc_info=True)
+            raise _failed(request, db, admin, admin_type, e, action=action, before=before,
+                          details={}, what="The deletion") from e
 
-            raise HTTPException(
-                status_code=500,
-                detail=f"Failed to delete user: {str(e)}"
-            )
+        logger.info("End user deleted", context={
+            "admin_id": admin_id,
+            "tenant_id": admin_tenant_id,
+            "deleted_user_id": user_id,
+            "deleted_username": username,
+            **gone,
+        })
+
+        return {
+            "message": "User deleted successfully",
+            "user_id": user_id,
+            "username": username,
+            "deleted_at": datetime.now(timezone.utc).isoformat(),
+            "deleted_by": admin_username,
+            **gone,
+        }
 
     @router.get(
         "/export/csv",

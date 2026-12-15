@@ -42,10 +42,12 @@ from app.env_vars import BRUTOR_DEFAULT_JUDGE_MODEL, BRUTOR_EMBEDDING_MODEL
 # The models tried first, in this order, as a new tenant's default judge:
 # cheap and fast ones, because a judge runs on every governed request that
 # hits a policy. They are ids of the seeded catalog
-# (tests/test_model_defaults_in_catalog.py holds them to it); neither is
-# enabled by default, so they apply once an operator has enabled one, and a
-# tenant without them gets its first enabled chat model.
-DEFAULT_JUDGE_MODEL_CANDIDATES = ("gpt-6-luna", "claude-haiku-5-5")
+# (tests/test_model_defaults_in_catalog.py holds them to it). `gpt-5.2`,
+# enabled by default, comes first: it is a new tenant's judge, although
+# `gpt-6-luna` is enabled by default too (a cheap chat model is not the judge).
+# The others apply once an operator has enabled one, and a tenant with none
+# of them gets its first enabled chat model.
+DEFAULT_JUDGE_MODEL_CANDIDATES = ("gpt-5.2", "gpt-6-luna", "claude-haiku-5-5")
 
 
 @dataclass

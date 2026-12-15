@@ -5,13 +5,21 @@
 
 * `channel` (NOT NULL): the channel of the credential the action came
   through, decided by the server (`app/core/audit_attribution.py`). The
-  database accepts the five channels only.
+  database accepts the five channels, and `unrecorded`: a row written before
+  the channel was recorded (an earlier release's), which the server never
+  decides for a new row.
 * `client`: the client's own label (`X-Brutor-Client`), at most 128
   characters of a product token and its comment. Self-reported.
 * An index on each for the trail's filters and facets (per tenant on the
   tenants' trail).
 
-No data is migrated: an installation starts from scratch.
+An installation of 0.11.33 that holds data is upgraded with it (by a
+package's `./docker-start.sh --upgrade-from`). This revision was released
+(0.11.34) saying "No data is migrated"; as released it could only succeed on
+empty audit trails (a NOT NULL column without a default), so it is changed
+in place rather than followed by another: no installation can have applied
+it to rows it would now treat differently. Each trail's rows get `channel` =
+`unrecorded` before the column becomes NOT NULL.
 
 Revision ID: aud1_audit_attribution
 Revises: rcv1_received_partner_card
@@ -30,6 +38,8 @@ depends_on: Union[str, Sequence[str], None] = None
 # Written out: a revision is a fixed record, not a reader of today's code
 # (`tests/test_aud1_audit_attribution_migration.py` holds them equal).
 CHANNELS = ("api_token", "cli", "console", "service_account", "system")
+#: The channel of a row written before the channel was recorded.
+UNRECORDED = "unrecorded"
 MAX_CLIENT_LEN = 128
 CLIENT_PATTERN = r"^[A-Za-z0-9._:/;=()+,-]+( [A-Za-z0-9._:/;=()+,-]+)*$"
 
@@ -53,9 +63,14 @@ TRAILS = {
 
 
 def upgrade() -> None:
-    allowed = ", ".join(f"'{c}'" for c in sorted(CHANNELS))
+    allowed = ", ".join(f"'{c}'" for c in sorted((*CHANNELS, UNRECORDED)))
     for table, (channel_index, client_index, leading) in TRAILS.items():
-        op.add_column(table, sa.Column("channel", sa.String(20), nullable=False, comment=CHANNEL_COMMENT))
+        # Nullable first: the rows an earlier release wrote say so, then the
+        # column is NOT NULL.
+        op.add_column(table, sa.Column("channel", sa.String(20), nullable=True, comment=CHANNEL_COMMENT))
+        op.execute(sa.text(f"UPDATE {table} SET channel = :unrecorded").bindparams(unrecorded=UNRECORDED))
+        op.alter_column(table, "channel", existing_type=sa.String(20), nullable=False,
+                        existing_comment=CHANNEL_COMMENT)
         op.add_column(table, sa.Column("client", sa.String(MAX_CLIENT_LEN), nullable=True, comment=CLIENT_COMMENT))
         op.create_check_constraint(f"ck_{table}_channel", table, f"channel IN ({allowed})")
         op.create_check_constraint(f"ck_{table}_client", table, f"client ~ '{CLIENT_PATTERN}'")

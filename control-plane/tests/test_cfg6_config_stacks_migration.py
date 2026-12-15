@@ -3,8 +3,8 @@
 
 """The revision of the stored `Stack` kind: `config_stacks`.
 
-* It follows `cfg5_group_bindings`, is the one head, and its id fits the
-  version table's VARCHAR(32).
+* It follows `cfg5_group_bindings`, and its id fits the version table's
+  VARCHAR(32).
 * The model states what it creates: the columns, the tenant's cascade, one
   stack of a name per tenant, the name and description bounds.
 * The schema refuses a second stack of one name in a tenant (the same name
@@ -33,7 +33,7 @@ def _revision():
     return module
 
 
-def test_it_follows_the_group_bindings_revision_and_is_the_head():
+def test_it_follows_the_group_bindings_revision():
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
@@ -43,7 +43,8 @@ def test_it_follows_the_group_bindings_revision_and_is_the_head():
     root = Path(__file__).resolve().parents[1]
     config = Config(str(root / "alembic.ini"))
     config.set_main_option("script_location", str(root / "alembic"))
-    assert ScriptDirectory.from_config(config).get_heads() == [REVISION]
+    # A later revision follows it; the head is that one's test's.
+    assert ScriptDirectory.from_config(config).get_revision(REVISION).down_revision == PREVIOUS
 
 
 def test_the_model_says_what_the_revision_creates():

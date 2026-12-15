@@ -46,6 +46,12 @@ interface LLModelTabProps {
     initialFocusModelId?: string | null;
 }
 
+/** A health check the provider answered by refusing the model's credential (401, 403): the
+ *  model is not marked unhealthy, and the Assurance Inbox holds the finding. */
+const CREDENTIAL_REFUSED =
+    "The provider refused the model's credential: the model is not marked unhealthy and its calls " +
+    'do not fall over. Renew or correct its key (Mission Control → Inbox).';
+
 const LLModelTab: React.FC<LLModelTabProps> = ({ initialFocusModelId = null }) => {
     const { gatewayClient, llmProxyUrl } = useGateway();
     const ownership = useConfigOwnership('Model', gatewayClient);
@@ -280,6 +286,8 @@ const LLModelTab: React.FC<LLModelTabProps> = ({ initialFocusModelId = null }) =
                         : `Health check passed: ${modelName}`,
                     { id: inFlightId },
                 );
+            } else if (result.status === 'credential_refused') {
+                toast.error(`Health check: ${modelName} — ${CREDENTIAL_REFUSED}`, { id: inFlightId, duration: 9000 });
             } else {
                 toast.error(
                     `Health check failed: ${modelName} — ${modelErrorText(result.error_message, 'Connection failed')}`,
@@ -399,6 +407,8 @@ const LLModelTab: React.FC<LLModelTabProps> = ({ initialFocusModelId = null }) =
 
             if (result.status === 'healthy') {
                 toast.success(`Connection successful! Latency: ${result.response_time_ms?.toFixed(0)}ms`);
+            } else if (result.status === 'credential_refused') {
+                toast.error(CREDENTIAL_REFUSED, { duration: 9000 });
             } else {
                 toast.error(
                     `Connection failed: ${modelErrorText(result.error_message, 'Unknown error')}`,

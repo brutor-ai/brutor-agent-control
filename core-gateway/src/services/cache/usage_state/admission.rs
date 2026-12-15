@@ -969,6 +969,9 @@ pub struct LiveHold {
     /// What the hold was admitted for (the model of an LLM call), so a
     /// settle for something else can redirect.
     meta: std::sync::Mutex<Option<String>>,
+    /// The shape the hold was admitted for, so a fallback candidate of the
+    /// same request is admitted against the same request.
+    shape: std::sync::Mutex<Option<Shape>>,
 }
 
 impl UsageState {
@@ -1080,6 +1083,7 @@ impl UsageState {
                     adopted: AtomicBool::new(false),
                     billable: AtomicBool::new(false),
                     meta: std::sync::Mutex::new(None),
+                    shape: std::sync::Mutex::new(None),
                 }),
             );
         }
@@ -1276,6 +1280,22 @@ impl UsageState {
         {
             *m = Some(meta.to_string());
         }
+    }
+
+    /// Record the shape a live hold was admitted for (see [`LiveHold`]).
+    pub fn set_hold_shape(&self, hold_id: &str, shape: Shape) {
+        if let Some(h) = self.live_holds.get(hold_id)
+            && let Ok(mut m) = h.shape.lock()
+        {
+            *m = Some(shape);
+        }
+    }
+
+    /// The shape a live hold was admitted for, if recorded.
+    pub fn hold_shape(&self, hold_id: &str) -> Option<Shape> {
+        self.live_holds
+            .get(hold_id)
+            .and_then(|h| h.shape.lock().ok().and_then(|m| *m))
     }
 
     /// What a live hold was admitted for, if recorded.
@@ -2708,6 +2728,7 @@ mod tests {
                 adopted: AtomicBool::new(false),
                 billable: AtomicBool::new(false),
                 meta: std::sync::Mutex::new(None),
+                shape: std::sync::Mutex::new(None),
             });
             *h = old;
         }

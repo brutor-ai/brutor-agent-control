@@ -656,6 +656,16 @@ const OWNERSHIP_ROWS: Array<[string, string, (v: unknown) => string | null]> = [
 ];
 
 /**
+ * Where a frozen autonomy level came from. It is resolved strictest-wins
+ * across the system and the parents it inherits from; the closure records
+ * that chain, not which link set the level, so this names the chain only.
+ */
+function autonomySourceText(parents: number): string {
+    if (parents <= 0) return 'resolved on this AI System: no parent group in its chain';
+    return `the strictest across this AI System and its ${parents} parent ${parents === 1 ? 'group' : 'groups'}`;
+}
+
+/**
  * Ownership & purpose as the contract sealed it.
  *
  * The same declarations a group's General → Ownership & Purpose tab shows,
@@ -674,8 +684,10 @@ function OwnershipBlock({
     const rows = OWNERSHIP_ROWS.map(([key, label, fmt]) => [label, fmt(system[key])] as const).filter(
         (r): r is readonly [string, string] => r[1] !== null,
     );
-    const chain = Array.isArray(closure.inheritance_chain)
-        ? (closure.inheritance_chain as string[]).length
+    // `inheritance_chain` starts with the system itself, then the parents it
+    // inherits from: a chain of one is a top-level system, not "1 group".
+    const parents = Array.isArray(closure.inheritance_chain)
+        ? (closure.inheritance_chain as string[]).length - 1
         : null;
     return (
         <div data-testid="closure-ownership">
@@ -694,8 +706,8 @@ function OwnershipBlock({
                     <span className="text-muted shrink-0 w-32">Autonomy</span>
                     <span className="text-default">
                         {(closure.autonomy_level as string) ?? 'not set'}
-                        {chain !== null && (
-                            <span className="text-muted"> · inherited through {chain} group(s)</span>
+                        {parents !== null && (
+                            <span className="text-muted"> · {autonomySourceText(parents)}</span>
                         )}
                     </span>
                 </div>

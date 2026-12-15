@@ -196,4 +196,33 @@ describe('GuardrailForm — the surfaces the Control Plane answers', () => {
         expect(payload.builtin.pii_surfaces).toEqual(['chat_input', 'mcp_input', 'ext_surface']);
         expect(payload.builtin.pii_per_surface).toEqual({ chat_input: { action: 'block' }, ext_surface: { action: 'warn' } });
     });
+
+    it('offers prompt injection and jailbreak no surface that carries a model\'s generation', () => {
+        renderForm(buildExistingConfig());
+        openChecksTab();
+        fireEvent.click(screen.getByRole('button', { name: 'Prompt Injection' }));
+        expect(screen.getAllByText('MCP output').length).toBeGreaterThan(0);
+        expect(screen.queryByText('Chat output')).toBeNull();
+        fireEvent.click(screen.getByRole('button', { name: 'Jailbreak' }));
+        expect(screen.getAllByText('Skill output').length).toBeGreaterThan(0);
+        expect(screen.queryByText('Chat output')).toBeNull();
+    });
+
+    it('drops such a stored surface from the injection lists on save', async () => {
+        const base = buildExistingConfig() as { builtin: Record<string, Record<string, unknown>> };
+        renderForm({
+            ...base,
+            builtin: {
+                ...base.builtin,
+                prompt_injection: { ...base.builtin.prompt_injection, surfaces: ['chat_input', 'chat_output', 'mcp_output'], per_surface: { chat_output: { action: 'warn' }, mcp_output: { action: 'block' } } },
+                jailbreak: { ...base.builtin.jailbreak, surfaces: ['chat_input', 'batch_output'] },
+            },
+        });
+        clickSubmit();
+        await vi.waitFor(() => expect(mockUpdate).toHaveBeenCalled());
+        const payload = sentBody(mockUpdate.mock.calls[0][1]);
+        expect(payload.builtin.prompt_injection_surfaces).toEqual(['chat_input', 'mcp_output']);
+        expect(payload.builtin.prompt_injection_per_surface).toEqual({ mcp_output: { action: 'block' } });
+        expect(payload.builtin.jailbreak_surfaces).toEqual(['chat_input']);
+    });
 });

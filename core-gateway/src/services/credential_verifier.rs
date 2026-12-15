@@ -64,8 +64,24 @@
 //! administrator's session ([`TOKEN_TYPE_ADMIN`]) alone. A portal session
 //! ([`TOKEN_TYPE_PORTAL`]) is then refused on every surface, like any other
 //! token the installation does not issue. That is the Community behaviour.
+//!
+//! ## An administrator's session answers
+//!
+//! Whether an administrator's session stands is a database read. The answer
+//! is kept per gateway ([`AdminSessionAnswers`], one per `AppState`, so one
+//! per replica) for at most [`ADMIN_SESSION_ANSWER_TTL`]. The control plane
+//! publishes `administrator` on the invalidation channel whenever an
+//! administrator's standing changes (deactivated, reactivated, deleted, a
+//! new role, a password set by another, sessions ended); every replica then
+//! drops that administrator's answers
+//! ([`CredentialVerifiers::forget_administrator`]), so its next request is
+//! decided on the database as it is now. A message that is lost is closed
+//! by the lifetime, and by the flush of every answer when the listener
+//! (re)subscribes. An error is never kept: it is a refusal of that request
+//! only.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use sqlx::PgPool;
@@ -73,6 +89,108 @@ use sqlx::PgPool;
 use crate::models::auth::GatewayJwtClaims;
 use crate::services::auth::{self, AuthError};
 use crate::services::session_issuer_keys::SessionIssuerKeys;
+
+/// How long an answer to "does this administrator's session stand?" is
+/// reused before the database is asked again: the bound on how long a
+/// change of the administrator whose notification was lost is not yet seen
+/// by a replica.
+pub const ADMIN_SESSION_ANSWER_TTL: Duration = Duration::from_secs(30);
+
+/// Whose answer an entry is: the session (`jti`) of administrator `admin`
+/// of kind `admin_type`, in `tenant` (empty for an administrator of no
+/// tenant).
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct AdminSessionKey {
+    admin_type: String,
+    tenant: String,
+    admin: String,
+    jti: String,
+}
+
+impl AdminSessionKey {
+    /// The key of `claims`, or None when they name no session or no
+    /// administrator (such a token is refused by its verifier, unkept).
+    fn of(claims: &GatewayJwtClaims) -> Option<Self> {
+        let jti = claims.jti.as_deref().filter(|j| !j.is_empty())?;
+        let admin = claims.user_id.as_deref().filter(|u| !u.is_empty())?;
+        Some(Self {
+            admin_type: claims.admin_type.clone().unwrap_or_default(),
+            tenant: claims.tenant_id.clone().unwrap_or_default(),
+            admin: admin.to_string(),
+            jti: jti.to_string(),
+        })
+    }
+}
+
+/// The administrators' session answers of one gateway: `Ok` for a session
+/// that stands, the refusal's text for one that does not. Clones share the
+/// entries.
+#[derive(Clone)]
+pub struct AdminSessionAnswers {
+    answers: moka::sync::Cache<AdminSessionKey, Result<(), String>>,
+    /// Bumped by every forget, before it evicts: a verdict read from the
+    /// database before a forget is never kept after it
+    /// ([`crate::services::cache::Generation`]).
+    generation: crate::services::cache::Generation,
+}
+
+impl AdminSessionAnswers {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            answers: moka::sync::Cache::builder()
+                .max_capacity(50_000)
+                .time_to_live(ttl)
+                .build(),
+            generation: Default::default(),
+        }
+    }
+
+    fn get(&self, key: &AdminSessionKey) -> Option<Result<(), String>> {
+        self.answers.get(key)
+    }
+
+    /// Keep the verifier's verdict, read since generation `started`: a
+    /// session that stands, or a refusal of it. An error of the verifier
+    /// (its store could not be read) is never kept, and neither is a
+    /// verdict an administrator's change may have overtaken (a forget since
+    /// `started`): the next request reads again.
+    fn keep(&self, key: AdminSessionKey, verdict: &Result<(), AuthError>, started: u64) {
+        let answer = match verdict {
+            Ok(()) => Ok(()),
+            Err(AuthError::InvalidJwt(why)) => Err(why.clone()),
+            Err(_) => return,
+        };
+        if self.generation.current() != started {
+            return;
+        }
+        self.answers.insert(key.clone(), answer);
+        // A forget that came between the check and the insert evicts
+        // before or after it: either it removed the entry, or it bumped
+        // the generation, which is seen here.
+        if self.generation.current() != started {
+            self.answers.invalidate(&key);
+        }
+    }
+
+    /// Drop every answer of administrator `admin` of `tenant`.
+    fn forget(&self, tenant: &str, admin: &str) {
+        self.generation.bump();
+        let gone: Vec<AdminSessionKey> = self
+            .answers
+            .iter()
+            .filter(|(key, _)| key.admin == admin && key.tenant == tenant)
+            .map(|(key, _)| (*key).clone())
+            .collect();
+        for key in gone {
+            self.answers.invalidate(&key);
+        }
+    }
+
+    fn forget_all(&self) {
+        self.generation.bump();
+        self.answers.invalidate_all();
+    }
+}
 
 /// An administrator's session, minted by the control plane.
 pub const TOKEN_TYPE_ADMIN: &str = "admin";
@@ -251,6 +369,9 @@ pub struct CredentialVerifiers {
     /// The person's session cutoff, where the portal registered it. None in
     /// a Community gateway, which has nothing that ends a person's sessions.
     person_cutoff: Option<Arc<dyn PersonSessionCutoff>>,
+    /// The administrators' session answers of this gateway (see the
+    /// module's documentation).
+    admin_sessions: AdminSessionAnswers,
 }
 
 impl CredentialVerifiers {
@@ -264,6 +385,7 @@ impl CredentialVerifiers {
             session_keys: Arc::new(SessionIssuerKeys::none()),
             session_cookie: None,
             person_cutoff: None,
+            admin_sessions: AdminSessionAnswers::new(ADMIN_SESSION_ANSWER_TTL),
         }
     }
 
@@ -412,9 +534,52 @@ impl CredentialVerifiers {
                     "unknown admin_type '{admin_type}' on admin token"
                 )));
             };
-            kind.verify(db, claims).await?;
+            self.verify_admin_session(db, claims, kind.as_ref()).await?;
         }
         Ok(VerifiedCredential { token_type })
+    }
+
+    /// The verdict of `kind` on an administrator's session, from this
+    /// gateway's answers when it has one (see the module's documentation).
+    async fn verify_admin_session(
+        &self,
+        db: &PgPool,
+        claims: &GatewayJwtClaims,
+        kind: &dyn CredentialVerifier,
+    ) -> Result<(), AuthError> {
+        let Some(key) = AdminSessionKey::of(claims) else {
+            return kind.verify(db, claims).await;
+        };
+        if let Some(answer) = self.admin_sessions.get(&key) {
+            return answer.map_err(AuthError::InvalidJwt);
+        }
+        let started = self.admin_sessions.generation.current();
+        let verdict = kind.verify(db, claims).await;
+        self.admin_sessions.keep(key, &verdict, started);
+        verdict
+    }
+
+    /// Administrator `admin_id` of `tenant_id` (empty: an administrator of
+    /// no tenant) changed: drop every answer this gateway keeps for its
+    /// sessions, so its next request is decided on the database. What the
+    /// `administrator` invalidation message does.
+    pub fn forget_administrator(&self, tenant_id: &str, admin_id: &str) {
+        self.admin_sessions.forget(tenant_id, admin_id);
+    }
+
+    /// Drop every administrator's session answer: after the invalidation
+    /// listener (re)subscribes, when a message may have been missed.
+    pub fn forget_admin_sessions(&self) {
+        self.admin_sessions.forget_all();
+    }
+
+    /// The registry with its administrators' session answers kept for
+    /// `ttl` instead of [`ADMIN_SESSION_ANSWER_TTL`]: for a test of the
+    /// bound.
+    #[cfg(test)]
+    fn with_admin_session_ttl(mut self, ttl: Duration) -> Self {
+        self.admin_sessions = AdminSessionAnswers::new(ttl);
+        self
     }
 
     /// A verified session whose token names no tenant, acting on the tenant
@@ -491,6 +656,7 @@ mod tests {
             typ: Some("admin".into()),
             admin_type: admin_type.map(String::from),
             jti: Some("a-session".into()),
+            user_id: Some("an-admin".into()),
             exp: Some(u64::MAX / 2),
             ..Default::default()
         }
@@ -813,5 +979,182 @@ mod tests {
             registry.verify(&pool(), &end_user).await,
             Err(AuthError::InvalidJwt(_))
         ));
+    }
+
+    /// A kind of administrator whose verdict the test sets, counting how
+    /// often it was asked.
+    struct Counted {
+        asked: std::sync::atomic::AtomicUsize,
+        verdict: std::sync::Mutex<Result<(), AuthError>>,
+    }
+
+    impl Counted {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                asked: Default::default(),
+                verdict: std::sync::Mutex::new(Ok(())),
+            })
+        }
+        fn asked(&self) -> usize {
+            self.asked.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn answer(&self, verdict: Result<(), AuthError>) {
+            *self.verdict.lock().unwrap() = verdict;
+        }
+    }
+
+    #[async_trait]
+    impl CredentialVerifier for Arc<Counted> {
+        async fn verify(&self, _: &PgPool, _: &GatewayJwtClaims) -> Result<(), AuthError> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match &*self.verdict.lock().unwrap() {
+                Ok(()) => Ok(()),
+                Err(AuthError::InvalidJwt(why)) => Err(AuthError::InvalidJwt(why.clone())),
+                Err(other) => Err(AuthError::Unavailable(other.to_string())),
+            }
+        }
+    }
+
+    fn registry_with(kind: &Arc<Counted>, ttl: Duration) -> CredentialVerifiers {
+        let mut registry =
+            CredentialVerifiers::community(RefuseUnregistered).with_admin_session_ttl(ttl);
+        registry
+            .register_admin_type("probe", Arc::new(kind.clone()))
+            .expect("registers");
+        registry
+    }
+
+    fn of(admin: &str, jti: &str, tenant: &str) -> GatewayJwtClaims {
+        GatewayJwtClaims {
+            typ: Some("admin".into()),
+            admin_type: Some("probe".into()),
+            user_id: Some(admin.into()),
+            jti: Some(jti.into()),
+            tenant_id: Some(tenant.into()),
+            exp: Some(u64::MAX / 2),
+            ..Default::default()
+        }
+    }
+
+    /// An answer is kept: the second request is not read again, refusal or
+    /// not.
+    #[tokio::test]
+    async fn an_administrators_session_answer_is_kept() {
+        let kind = Counted::new();
+        let registry = registry_with(&kind, ADMIN_SESSION_ANSWER_TTL);
+        let a = of("adm-a", "s1", "acme");
+        registry.verify(&pool(), &a).await.expect("stands");
+        registry.verify(&pool(), &a).await.expect("stands");
+        assert_eq!(kind.asked(), 1);
+
+        kind.answer(Err(AuthError::InvalidJwt("not active".into())));
+        let b = of("adm-b", "s2", "acme");
+        for _ in 0..2 {
+            assert!(matches!(
+                registry.verify(&pool(), &b).await,
+                Err(AuthError::InvalidJwt(why)) if why == "not active"
+            ));
+        }
+        assert_eq!(kind.asked(), 2);
+    }
+
+    /// The control plane's message drops that administrator's answers, of
+    /// that tenant, and no other's.
+    #[tokio::test]
+    async fn forgetting_an_administrator_drops_its_answers_only() {
+        let kind = Counted::new();
+        let registry = registry_with(&kind, ADMIN_SESSION_ANSWER_TTL);
+        let mine = [of("adm-a", "s1", "acme"), of("adm-a", "s2", "acme")];
+        let others = [of("adm-b", "s3", "acme"), of("adm-a", "s4", "other-tenant")];
+        for claims in mine.iter().chain(others.iter()) {
+            registry.verify(&pool(), claims).await.expect("stands");
+        }
+        assert_eq!(kind.asked(), 4);
+
+        kind.answer(Err(AuthError::InvalidJwt("deactivated".into())));
+        registry.forget_administrator("acme", "adm-a");
+        for claims in &mine {
+            assert!(registry.verify(&pool(), claims).await.is_err());
+        }
+        for claims in &others {
+            registry.verify(&pool(), claims).await.expect("still kept");
+        }
+        assert_eq!(
+            kind.asked(),
+            6,
+            "only the forgotten administrator's sessions were read"
+        );
+
+        registry.forget_admin_sessions();
+        for claims in &others {
+            assert!(registry.verify(&pool(), claims).await.is_err());
+        }
+    }
+
+    /// A lost message is closed by the answers' lifetime: after it, the
+    /// session is read again.
+    #[tokio::test]
+    async fn an_answer_lives_for_its_lifetime_only() {
+        assert_eq!(ADMIN_SESSION_ANSWER_TTL, Duration::from_secs(30));
+        let kind = Counted::new();
+        let registry = registry_with(&kind, Duration::from_millis(200));
+        let a = of("adm-a", "s1", "acme");
+        registry.verify(&pool(), &a).await.expect("stands");
+        kind.answer(Err(AuthError::InvalidJwt("deactivated".into())));
+        registry.verify(&pool(), &a).await.expect("kept");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(registry.verify(&pool(), &a).await.is_err());
+        assert_eq!(kind.asked(), 2);
+    }
+
+    /// An error of the verifier is never kept: the next request reads
+    /// again (and an error is a refusal, never `Ok`).
+    #[tokio::test]
+    async fn an_error_is_never_kept() {
+        let kind = Counted::new();
+        let registry = registry_with(&kind, ADMIN_SESSION_ANSWER_TTL);
+        kind.answer(Err(AuthError::Internal("store down".into())));
+        let a = of("adm-a", "s1", "acme");
+        for _ in 0..2 {
+            assert!(registry.verify(&pool(), &a).await.is_err());
+        }
+        assert_eq!(kind.asked(), 2);
+        kind.answer(Ok(()));
+        registry
+            .verify(&pool(), &a)
+            .await
+            .expect("read again, stands");
+    }
+
+    /// A verdict read before a forget is not kept after it: a check that
+    /// read the administrator as active while the control plane deactivated
+    /// it does not re-admit it for the answers' lifetime.
+    #[test]
+    fn a_verdict_overtaken_by_a_forget_is_not_kept() {
+        let answers = AdminSessionAnswers::new(ADMIN_SESSION_ANSWER_TTL);
+        let key = AdminSessionKey::of(&of("adm-a", "s1", "acme")).unwrap();
+        let started = answers.generation.current();
+        answers.forget("acme", "adm-a");
+        answers.keep(key.clone(), &Ok(()), started);
+        assert!(answers.get(&key).is_none());
+        let started = answers.generation.current();
+        answers.keep(key.clone(), &Ok(()), started);
+        assert_eq!(answers.get(&key), Some(Ok(())));
+    }
+
+    /// A token that names no session or no administrator is not kept: its
+    /// verifier refuses it each time.
+    #[tokio::test]
+    async fn a_token_without_a_session_or_an_administrator_is_not_kept() {
+        let kind = Counted::new();
+        let registry = registry_with(&kind, ADMIN_SESSION_ANSWER_TTL);
+        let mut no_admin = of("adm-a", "s1", "acme");
+        no_admin.user_id = None;
+        let mut no_session = of("adm-a", "s1", "acme");
+        no_session.jti = Some(String::new());
+        for claims in [&no_admin, &no_session, &no_admin] {
+            let _ = registry.verify(&pool(), claims).await;
+        }
+        assert_eq!(kind.asked(), 3);
     }
 }

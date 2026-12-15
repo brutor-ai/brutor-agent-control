@@ -769,6 +769,31 @@ class LLModel(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
 
         self.updated_at = datetime.now(timezone.utc)
 
+    def record_credential_refusal(
+        self,
+        status_code: int,
+        error_message: Optional[str] = None,
+        probe_type: Optional[str] = None,
+    ) -> None:
+        """Record a health probe the provider answered by refusing the
+        model's credential (401 or 403).
+
+        The model's health is left as it was: the status, the consecutive
+        failures and the last success do not move. A refused credential is
+        not the model failing, and an unhealthy mark would gate the model so
+        that calls fall over to another, which a refusal never does.
+        The check is recorded (when, and which probe); the refusal itself goes to the Assurance Inbox.
+        """
+        now = datetime.now(timezone.utc)
+        self.last_health_check = now
+        if probe_type:
+            self.last_probe_type = probe_type
+        self.health_check_error = (
+            f"The provider refused the model's credential (HTTP {status_code})"
+            + (f": {error_message}" if error_message else "")
+        )
+        self.updated_at = now
+
     def get_health_status_dict(self) -> Dict[str, Any]:
         """Get health status as dictionary"""
         return {

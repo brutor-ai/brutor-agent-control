@@ -7,14 +7,20 @@ With tenant isolation and comprehensive content policy configuration
 """
 
 from typing import Annotated, Optional, List, Dict, Any, Literal
-from pydantic import Field, WithJsonSchema, field_validator, model_validator, ConfigDict
+from pydantic import ConfigDict, Field, ValidationInfo, WithJsonSchema, field_validator, model_validator
 from app.core.model_base import BrutorModel
 from pydantic_core import PydanticCustomError
 
 from fastapi import HTTPException
 
 from app.composition.hooks import GUARDRAIL_SURFACES, community_values, vocabulary
-from app.constants.guardrail_surfaces import GUARDRAIL_CHECK_SURFACES, unknown_surfaces_message
+from app.constants.guardrail_surfaces import (
+    GUARDRAIL_CHECK_SURFACES,
+    INJECTION_CHECK_UNJUDGED_SURFACES,
+    INJECTION_CHECKS,
+    unjudged_surfaces_message,
+    unknown_surfaces_message,
+)
 from app.api.v1.models.admin.guardrail_provider_settings import (
     CONFIG_SCHEMA as _PROVIDER_CONFIG_SCHEMA,
     SETTINGS_SCHEMA as _PROVIDER_SETTINGS_SCHEMA,
@@ -302,6 +308,17 @@ def _validate_banned_entries(entries: Any, key: str, where: str) -> None:
                 raise ValueError(f"{where}: invalid regex pattern at index {i}: {value!r} — {problem}")
 
 
+def _refuse_unjudged_surfaces(check_name: str, surfaces) -> None:
+    """Prompt injection and jailbreak never run on a surface that carries a
+    model's own generation (`INJECTION_CHECK_UNJUDGED_SURFACES`): a list or
+    an override naming one is refused, not stored to do nothing."""
+    if check_name not in INJECTION_CHECKS:
+        return
+    unjudged = [s for s in surfaces if s in INJECTION_CHECK_UNJUDGED_SURFACES]
+    if unjudged:
+        raise ValueError(unjudged_surfaces_message(check_name, unjudged))
+
+
 def _validate_per_surface_override(
     v: Optional[Dict[str, Dict[str, Any]]],
     check_name: str,
@@ -325,6 +342,7 @@ def _validate_per_surface_override(
         raise ValueError(f"{check_name}_per_surface must be an object")
 
     allowed_keys = _PER_SURFACE_ALLOWED_KEYS[check_name]
+    _refuse_unjudged_surfaces(check_name, v.keys())
     cleaned: Dict[str, Dict[str, Any]] = {}
     for surface_token, override in v.items():
         if surface_token not in stored_check_surfaces():
@@ -710,13 +728,14 @@ class GuardrailBuiltinConfig(BrutorModel):
         'secrets_surfaces',
     )
     @classmethod
-    def _validate_check_surfaces(cls, v: Optional[List[str]]) -> Optional[List[str]]:
+    def _validate_check_surfaces(cls, v: Optional[List[str]], info: ValidationInfo) -> Optional[List[str]]:
         if v is None:
             return v
         known = stored_check_surfaces()
         bad = [s for s in v if s not in known]
         if bad:
             raise ValueError(unknown_surfaces_message(bad))
+        _refuse_unjudged_surfaces(info.field_name.removesuffix("_surfaces"), v)
         seen = set()
         deduped = []
         for s in v:

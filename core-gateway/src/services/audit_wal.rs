@@ -1104,24 +1104,45 @@ mod tests {
 
     /// Calls admitted together share one flush: a burst costs a few
     /// `sync_data`s, not one each.
+    ///
+    /// The burst is made, not hoped for: it arrives while a commit is being
+    /// written (the test holds the intent files, as a commit in progress
+    /// does), so the committer has taken at most its first intent when the
+    /// other 399 are sent, and they wait for the next commit together. With
+    /// 400 tasks spawned and nothing held, a loaded two-core runner let the
+    /// committer write each intent before the next was sent (CI, "Community
+    /// alone": 400 commits).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_intents_share_group_commits() {
+        use std::future::Future;
+        use std::task::{Context, Poll};
         let root = tmp();
         let wal = std::sync::Arc::new(AuditWal::open(&root, 1 << 30).unwrap());
         let log = IntentLog::open(wal.clone()).unwrap();
-        let mut tasks = tokio::task::JoinSet::new();
-        for n in 0..400 {
-            let log = log.clone();
-            tasks.spawn(async move { log.begin(&intent(n)).await });
+        let mut begins: Vec<_> = (0..400)
+            .map(|n| {
+                let log = log.clone();
+                Box::pin(async move { log.begin(&intent(n)).await })
+            })
+            .collect();
+        let held = log.files.lock().unwrap();
+        // A begin sends its intent when it is first polled, then waits for
+        // the commit, which cannot be written while the files are held.
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for begin in &mut begins {
+            assert!(matches!(begin.as_mut().poll(&mut cx), Poll::Pending));
         }
-        while let Some(r) = tasks.join_next().await {
-            r.unwrap().unwrap();
+        drop(held);
+        for r in futures::future::join_all(begins).await {
+            r.unwrap();
         }
         let (commits, intents) = log.commit_stats();
         assert_eq!(intents, 400);
+        // The commit in progress (at most the first intent), then the rest
+        // in one: a group holds up to GROUP_COMMIT_MAX.
         assert!(
-            commits < 400,
-            "{commits} commits for 400 intents: no batching"
+            commits <= 2,
+            "{commits} commits for 400 intents sent during one: no batching"
         );
         assert_eq!(log.open_intents(), 400);
         let _ = fs::remove_dir_all(root);

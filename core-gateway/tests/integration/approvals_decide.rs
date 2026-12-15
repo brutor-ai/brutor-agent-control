@@ -58,6 +58,8 @@ async fn setup(pool: &PgPool) -> Env {
         pool.clone(),
         None,
         reqwest::Client::new(),
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         TelemetryState {
             prometheus_handle: None,
         },

@@ -57,14 +57,9 @@ def _run(h, sid, i, *, model=MODEL, tool=PRICE, unpriced=None, contract_id=None,
             unpriced_tool_call_count=sum(unpriced.values()), unpriced_by_kind=unpriced,
             llm_call_count=1, action_count=2, contract_id=contract_id,
         ))
-        s.add(AISystemRunSegment(
-            id=f"seg-{sid}-{i}", run_id=f"run-{sid}-{i}", tenant_id="t1", root_task_id=f"root-{sid}-{i}",
-            root_system_id=sid, caller_system_id=None, segment_system_id=sid, min_depth=0,
-            first_action_at=started, last_action_at=started + timedelta(seconds=30),
-            action_count=2, llm_call_count=1, tool_call_count=1, cost_usd=model + tool, tool_cost_usd=tool,
-            unpriced_tool_call_count=sum(unpriced.values()), unpriced_by_kind=unpriced,
-            models_used={"gpt-x": 1}, outcome="answered",
-        ))
+        # No segment of its own: the run ledger writes a segment only for a
+        # system other than the run's root (core run_segments.rs), so the
+        # root's spend is its run less its delegates' segments.
 
     h.seed(fn)
 
@@ -151,6 +146,10 @@ class TestSection:
             first_action_at=started, last_action_at=started, action_count=1, cost_usd=0.3,
             tool_cost_usd=0.3, models_used={}, outcome="answered",
         )))
+        # The run is the sum of its parts (root-own + segments): the delegate's
+        # 0.3 is in the root's run total.
+        h.seed(lambda s: s.query(AISystemRun).filter(AISystemRun.id == f"run-{root}-0").update(
+            {"total_cost_usd": MODEL + 0.3, "tool_cost_usd": 0.3}))
         _row(h, svc, 0, 0, cost=0.3)
         h.seed(lambda s: s.query(ProxyLog).filter(ProxyLog.id == f"log-{svc}-0-0").update(
             {"root_task_id": f"root-{root}-0"}))

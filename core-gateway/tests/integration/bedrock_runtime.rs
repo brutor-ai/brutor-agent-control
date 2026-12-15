@@ -2380,15 +2380,24 @@ impl Egress {
     }
 
     pub(crate) fn state(&self, pool: PgPool) -> SharedState {
+        let proxy = || reqwest::Proxy::all(format!("http://{}", self.addr)).expect("proxy");
         let client = reqwest::Client::builder()
-            .proxy(reqwest::Proxy::all(format!("http://{}", self.addr)).expect("proxy"))
+            .proxy(proxy())
             .build()
             .expect("client");
+        // The provider client too: every send with the row's credential is
+        // the final send's, on this client.
+        let provider =
+            brutor_gateway_core::services::upstream_send::ProviderClient::from_policy_builder(
+                reqwest::Client::builder().proxy(proxy()),
+            )
+            .expect("a provider client");
         let state = AppState::new(
             AppConfig::for_test("postgresql://placeholder/replaced".to_string()),
             pool,
             None,
             client,
+            provider,
             TelemetryState {
                 prometheus_handle: None,
             },

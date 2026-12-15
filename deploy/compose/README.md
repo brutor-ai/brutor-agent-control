@@ -16,9 +16,12 @@ one list of what is missing or must be upgraded (see [Start](#start)).
   the first that honours the `errnoRet` of the skill runner's seccomp profile
   (Docker Engine 23.0 release notes: "Add support for `DefaultErrnoRet` in
   `seccomp` profiles").
-- Docker Compose v2, 2.7.0 or later (`docker compose version`): the package's
-  Compose files use secrets from the environment and process limits (2.6.1)
-  and build secrets from the environment (2.7.0, docker/compose#9615).
+- Docker Compose v2, 2.24.0 or later (`docker compose version`): the package's
+  health checks probe every second until their first success (`start_interval`,
+  2.24.0, docker/compose#10939), so each service starts a second after the
+  ones it waits for are ready; the Compose files also use secrets from the
+  environment and process limits (2.6.1) and build secrets from the
+  environment (2.7.0, docker/compose#9615).
 - For Agent Skill scripts: one file-system layer for the skill runner's
   sandbox, its private root or Landlock (it uses both where it can). The
   private root needs the mounts the package's seccomp profile
@@ -31,8 +34,9 @@ one list of what is missing or must be upgraded (see [Start](#start)).
   (see [Agent Skill scripts are refused](#agent-skill-scripts-are-refused-sandbox_unavailable));
   the gVisor overlay (`docker-compose.gvisor.yml`, with the `runsc` runtime)
   is the other way to run them.
-- These ports free on your machine: 3002, 5050, 8100, 5432, 8300. Each
-  can be changed in `.env`.
+- These ports free on your machine: 3002, 5050, 8100, 8300. Each can be
+  changed in `.env`. Postgres is not published (5432 only with the opt-in
+  overlay, see [Connecting a database tool](#connecting-a-database-tool)).
 - CPUs: at least 2 for Docker (the control plane and the gateway are limited
   to 2 each; Docker refuses a limit above what it has).
 - Memory: the seven containers use about 0.5 GB at idle on a fresh install
@@ -68,7 +72,7 @@ The check prints one list, `ok`, `info`, `WARNING` or `MISSING` per line,
 with what to do:
 
 - MISSING stops the start before anything is started: Docker not installed or
-  not running, Docker Engine older than 23.0.0, Compose older than 2.7.0,
+  not running, Docker Engine older than 23.0.0, Compose older than 2.24.0,
   fewer CPUs than a service is limited to, less memory than one service's
   limit, less free disk than the images take, a port another program uses.
 - WARNING is printed and the start goes on: memory below the sum of the
@@ -490,39 +494,59 @@ docker compose up -d --force-recreate install-ca core control-plane
 
 Every Brutor image of the package carries one tag, `BRUTOR_VERSION`; the
 package's `docker-compose.yml` has the release it was made for as the default.
-To move an installation to a newer release:
-
-1. Copy the data of the database, with the stack stopped. The Control Plane
-   changes the database schema when a newer release starts, and an older
-   release does not serve a database a newer one has changed, so this copy is
-   the way back.
-
-   ```bash
-   docker compose stop
-   docker run --rm -v brutor-postgres-data:/data -v "$(pwd)/backups:/backup" \
-     postgres:16.14-alpine tar czf /backup/postgres-before-upgrade.tar.gz -C /data .
-   ```
-
-2. Download the newer package, unpack it and put the `.env` of this
-   installation in its folder, in place of the one it came with. If your
-   `.env` has a `BRUTOR_VERSION` line, set it to the new release.
-3. From the new folder, run `./docker-start.sh` (`.\docker-start.ps1` on Windows). Compare
-   your `.env` with the one the new package came with first: a line the new
-   release no longer reads has no effect, and a component refuses to start
-   with a `BRUTOR_` name it does not know. The Control Plane brings
-   the database to the new release at its start, and the Core Gateway starts
-   once the Control Plane is healthy.
-4. Check it as after the first start: `docker compose ps` shows every service
-   as `healthy`.
-
-To go back, stop the stack, put the copy back and start the earlier package
-with the same `.env`. What was written after the copy is lost.
+To move an installation to a newer release, download the newer package,
+unpack it in a folder of its own beside this one, and from that new folder:
 
 ```bash
-docker compose down
-docker run --rm -v brutor-postgres-data:/data -v "$(pwd)/backups:/backup" \
-  postgres:16.14-alpine sh -c 'find /data -mindepth 1 -delete && tar xzf /backup/postgres-before-upgrade.tar.gz -C /data'
+./docker-start.sh --upgrade-from /path/to/this/folder        # .\docker-start.ps1 -UpgradeFrom C:\path\to\this\folder
 ```
+
+It changes nothing until its checks pass, and then:
+
+- checks that the data on this machine is the installation of the folder you
+  name: its volumes carry that installation's id and the fingerprint of its
+  secrets, or, from a release before 0.11.36 (volumes without labels), its
+  database opens with that folder's `DB_USER` and `DB_PASSWORD`;
+- refuses a downgrade (the folder runs a newer release than the new package:
+  a release does not run data a newer one has written) and an edition switch
+  (an Enterprise Edition installation does not move to the Community Edition;
+  a Community installation moves to the Enterprise Edition with the
+  Enterprise package's own `--upgrade-from`, below);
+- stops the old installation (its data stays) and backs it up into the old
+  folder, `upgrade-backups/<time>/`: a `pg_dump` of each database, an archive
+  of every volume with its labels, both `.env` files, with `SHA256SUMS`. The
+  folder holds the installation's keys: keep it as you keep `.env`. It prints
+  where;
+- carries into the new `.env` every value the old download generated (the
+  database and Valkey passwords, `ENCRYPTION_KEY`, the signing keys, the
+  deployment id, the first password, ...) and the settings the data depends
+  on (`DB_USER`, `DB_NAME`, `WITNESS_DB_NAME`, the retired and trusted signing
+  keys, the edition and release the installation was first started with).
+  Everything else is the new package's: the images, the new settings. It
+  names each setting of the old `.env` it did not carry, so that a change you
+  made there can be made again here;
+- gives the volumes of a release before 0.11.36 the installation's labels
+  (each is made again and filled from its archive, then compared file by
+  file with what it held);
+- starts: the Control Plane brings the database to the new release at its
+  start. It prints the release before and after, and the backup's folder;
+- renames the old folder's `docker-compose.yml` to
+  `docker-compose.yml.upgraded` and leaves `UPGRADED.txt` there: a Compose
+  command in that folder would act on the upgraded installation's data.
+
+The way back, from the new folder: it stops the stack, makes every volume
+again as it was before the upgrade (with its labels), puts back the new
+folder's `.env` and the old folder's `docker-compose.yml`, and starts
+nothing. What was written after the upgrade is lost.
+
+```bash
+./docker-start.sh --restore-from /path/to/this/folder/upgrade-backups/<time>
+(cd /path/to/this/folder && docker compose up -d)
+```
+
+The dumps restore one database by hand too
+(`pg_restore -d <database> postgres-<database>.dump`, into an empty
+database of the same release).
 
 ## Community Edition to Enterprise Edition
 
@@ -576,13 +600,44 @@ terminal and without `--force` it removes nothing.
 
 After it, delete the package folder; nothing else was installed.
 
+## Data from another installation
+
+A Docker volume keeps its data when the stack is removed without `-v`, and
+the package's volumes have fixed names (`brutor-postgres-data`, ...). A new
+download on a machine where another installation ran would start on that
+installation's data, which its own secrets cannot open: the database refuses
+the password (`password authentication failed for user "brutor"` in
+`docker compose logs postgres`) and the Control Plane never becomes healthy.
+
+So every volume carries four labels from `.env`, made with it and never
+changed: the installation's id (`BRUTOR_DEPLOYMENT_ID`), the edition and
+release it was first started with (`INSTALLATION_EDITION`,
+`INSTALLATION_VERSION`) and a fingerprint of `DB_PASSWORD` and
+`ENCRYPTION_KEY` (`INSTALLATION_SECRETS_FINGERPRINT`, their SHA-256, from
+which neither can be recovered). Before it starts anything, `./docker-start.sh` (and
+`.\docker-start.ps1`) reads the labels of every volume of the package on this machine.
+The same installation starts without a word. Otherwise it starts nothing,
+changes nothing, says what it found (edition, release, installation id,
+the date the volumes were made, their names) and the choices:
+
+| Found | The choices |
+|---|---|
+| Another installation's data | Keep it and upgrade it to this release: `./docker-start.sh --upgrade-from <its folder>` (it names the folder when it finds it on this machine). Or start fresh: `./docker-cleanup.sh`, which DELETES that data for good, then `./docker-start.sh`. Or start that installation from its own folder. |
+| Data without labels (made by a release before 0.11.36, or by hand) | The same: it is taken for another installation's. `--upgrade-from` checks that its database opens with that folder's `.env`. |
+| This installation's data, but `DB_PASSWORD` or `ENCRYPTION_KEY` in `.env` changed since | Put back the `.env` the installation was started with (an upgrade's backup has a copy, `old.env`). Or start fresh with `./docker-cleanup.sh`. |
+| The Enterprise Edition's data, in the Community package | Start it with the Enterprise package. |
+
+`docker compose up -d` without the script does not check: Compose itself
+offers to recreate a volume whose labels differ ("Recreate (data will be
+lost)?"). Answer no, and start with `./docker-start.sh`.
+
 ## One installation per machine
 
 One installation of Brutor Agent Control runs on a machine at a time, in
 either edition: this package and the Enterprise package are the same
 installation's. They name the Compose project (`brutor-agent-control`), the
 volumes (`brutor-postgres-data`, ...), the Docker network `brutor-network`
-and the default ports (3002, 5050, 8100, 5432, 8300) alike: the Enterprise
+and the default ports (3002, 5050, 8100, 8300) alike: the Enterprise
 Edition starts on this installation's data (see
 [Community Edition to Enterprise Edition](#community-edition-to-enterprise-edition)). A
 second copy of this package in another folder is the same installation: it
@@ -601,7 +656,7 @@ docker compose down        # data is kept
 
 | Service | Purpose |
 |---|---|
-| `postgres` | Database |
+| `postgres` | Database (not published on this machine; see [Connecting a database tool](#connecting-a-database-tool)) |
 | `install-ca` | Runs once at each start: makes this installation's certificate authority (once, kept on a volume) and the certificates it signs for Valkey and the spire profile's OIDC Discovery Provider and SPIRE Server bundle endpoint; the control plane and the core gateway trust that CA, and those on `extra_trust`, besides the system's roots (`BRUTOR_EXTRA_CA_FILE`) |
 | `redis` | Valkey, an open source key-value store that speaks the Redis protocol: usage limits, sessions and cache invalidation. TLS only, with the certificate of `install-ca`, and a password per component |
 | `control-plane` | Admin API; owns the database schema |
@@ -629,6 +684,23 @@ your host's kernel, install gVisor (`sudo runsc install && sudo systemctl
 restart docker`) and start with the overlay:
 `docker compose -f docker-compose.yml -f docker-compose.gvisor.yml up -d`.
 Guide: https://docs.brutor.ai/agent-skills/sandbox/#gvisor-backend
+
+## Connecting a database tool
+
+Postgres is not published on this machine: the services reach it inside the
+Compose network. For a quick query, use psql in its container:
+
+    docker compose exec postgres psql -U brutor -d brutor
+
+To connect psql, pgAdmin or DBeaver from this machine, add the overlay
+`docker-compose.postgres-port.yml`, which publishes Postgres on 127.0.0.1 only,
+at `DB_PORT` (5432 unless set in `.env`). To keep it for every start, stop and
+cleanup, name it in `.env` (on Windows separate the files with `;`):
+
+    COMPOSE_FILE=docker-compose.yml:docker-compose.postgres-port.yml
+
+then run `./docker-start.sh` again. Connect to `127.0.0.1:<DB_PORT>`, database
+`DB_NAME`, user `DB_USER`, password `DB_PASSWORD` (all in `.env`).
 
 ## Agent Skill scripts are refused (sandbox_unavailable)
 

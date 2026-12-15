@@ -67,7 +67,7 @@ describe('the identity findings', () => {
     it('key in production: the workload identity guide, and revoke the key', () => {
         const actions = identityFindingActions(identity('key_in_production', KEY));
         expect(kinds(actions)).toEqual(['workload_identity_guide:Move to workload identity', 'revoke_key:Revoke key']);
-        expect(actions[0]).toMatchObject({ href: 'https://docs.brutor.ai/build-an-agent/identity/production/' });
+        expect(actions[0]).toMatchObject({ href: 'https://docs.brutor.ai/build-demo-system-agent/identity/production/' });
     });
 
     it('first seen network: Expected, bind a plain key to the networks it names (never an erased one), revoke', () => {

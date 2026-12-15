@@ -241,9 +241,9 @@ export interface GatewayStats {
 }
 
 /**
- * Identity Provider Configuration. `protocol` is `oidc`, the console's one
- * protocol, or, for a stored provider the console shows locked, another
- * (`saml`).
+ * Identity Provider Configuration. `protocol` is `oidc` or `aws_iam`, the
+ * console's protocols, or, for a stored provider the console shows locked,
+ * another (`protocolAvailability.ts`).
  */
 /**
  * NOT aliasable: the Control Plane's `IdPDetailResponse.idp` is a

@@ -40,7 +40,8 @@ pub const BASIS_CONSUMABLE: [&str; 2] = ["ok", "capped"];
 pub const UNRESOLVED_CLAUSE: &str =
     "the delegate this policy consumes from is not reachable from this AI System";
 /// Where a `consumes` refusal links, followed by its reason.
-pub const DOCS_BASE: &str = "https://docs.brutor.ai/build-an-agent/consume-a-delegate-outcome/#";
+pub const DOCS_BASE: &str =
+    "https://docs.brutor.ai/build-demo-system-agent/consume-a-delegate-outcome/#";
 /// The alert a sealed record of an unreadable key version raises.
 pub const KEY_UNAVAILABLE_ALERT: &str = record_id::KEY_UNAVAILABLE_ALERT;
 /// Ruleset patterns per policy.

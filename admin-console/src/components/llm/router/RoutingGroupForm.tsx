@@ -40,6 +40,13 @@ import { fallbackOptions, FallbackOption } from './fallbackTargets';
  * common, embedding next as second-most common, then the
  * remaining text-style surfaces, then media surfaces.
  */
+/** The closed vocabulary of `required_capabilities`, in the order the form lists it. */
+const REQUIRED_CAPABILITIES: { value: string; label: string }[] = [
+    { value: 'streaming', label: 'Streaming' },
+    { value: 'function_calling', label: 'Function calling' },
+    { value: 'vision', label: 'Vision' },
+];
+
 const ROUTING_GROUP_MODES: { value: RoutingGroupMode; label: string; subtitle: string }[] = [
     { value: 'chat',                  label: 'Chat completions',     subtitle: '/v1/chat/completions — multi-turn conversations' },
     { value: 'responses',             label: 'Responses',            subtitle: '/v1/responses — OpenAI Responses API' },
@@ -305,31 +312,13 @@ const FallbackGroupPicker: React.FC<{
 // ─── Form state ──────────────────────────────────────────────────────────────
 
 /**
- * The fields of a routing group's requests the gateway does not read:
- * alerting, the pre-call capability check and the router's own retry and
- * blocking tuning. The Control Plane refuses a value for one (`false` for
- * `alerting_enabled` aside) and no response shows them, so the form holds none.
- */
-type RoutingGroupUnavailableField =
-    | 'alerting_enabled'
-    | 'alerting_threshold'
-    | 'alerting_webhook_url'
-    | 'alerting_config'
-    | 'required_capabilities'
-    | 'routing_max_retries'
-    | 'routing_retry_delay'
-    | 'ttl_for_blocked_models'
-    | 'router_settings';
-
-/**
  * What the form holds: the fields of the Control Plane's create request (an
- * update takes the same ones, without the id), and the four fallback lists
+ * update takes the same ones, without the id), and the three fallback lists
  * under their own names, which are sent under the contract's on submit.
  */
-type RoutingGroupFormState = Omit<Partial<RoutingGroupCreate>, RoutingGroupUnavailableField> & {
+type RoutingGroupFormState = Partial<RoutingGroupCreate> & {
     _fallback_models: string[];
     _context_window_fallbacks: string[];
-    _content_policy_fallbacks: string[];
     _default_fallbacks: string[];
 };
 
@@ -388,7 +377,6 @@ const RoutingGroupForm: React.FC<RoutingGroupFormProps> = ({
         cooldown_time: 60,
         _fallback_models: [] as string[],
         _context_window_fallbacks: [] as string[],
-        _content_policy_fallbacks: [] as string[],
         _default_fallbacks: [] as string[],
         max_fallbacks: 5,
         num_retries: 3,
@@ -416,9 +404,9 @@ const RoutingGroupForm: React.FC<RoutingGroupFormProps> = ({
                 cooldown_time: routingGroup.cooldown_time,
                 _fallback_models: routingGroup.fallback_models || [],
                 _context_window_fallbacks: routingGroup.context_window_fallbacks || [],
-                _content_policy_fallbacks: routingGroup.content_policy_fallbacks || [],
                 _default_fallbacks: routingGroup.default_fallbacks || [],
                 max_fallbacks: routingGroup.max_fallbacks ?? 5,
+                required_capabilities: routingGroup.required_capabilities ?? [],
                 num_retries: routingGroup.num_retries,
                 retry_after: routingGroup.retry_after,
                 rpm_limit: routingGroup.rpm_limit,
@@ -480,7 +468,7 @@ const RoutingGroupForm: React.FC<RoutingGroupFormProps> = ({
 
         setSubmitting(true);
         try {
-            const { _fallback_models, _context_window_fallbacks, _content_policy_fallbacks, _default_fallbacks, ...fields } = formData;
+            const { _fallback_models, _context_window_fallbacks, _default_fallbacks, ...fields } = formData;
             // What the form left empty is not sent.
             const body = Object.fromEntries(
                 Object.entries(fields).filter(([, value]) => value !== undefined && value !== null && value !== ''),
@@ -490,10 +478,12 @@ const RoutingGroupForm: React.FC<RoutingGroupFormProps> = ({
             // has to go explicitly or it silently stays on the server.
             if (isEditing || _fallback_models.length > 0) body.fallback_models = _fallback_models;
             if (isEditing || _context_window_fallbacks.length > 0) body.context_window_fallbacks = _context_window_fallbacks;
-            if (isEditing || _content_policy_fallbacks.length > 0) body.content_policy_fallbacks = _content_policy_fallbacks;
             if (isEditing || _default_fallbacks.length > 0) body.default_fallbacks = _default_fallbacks;
+            if (!isEditing && !body.required_capabilities?.length) delete body.required_capabilities;
             if (isEditing) {
                 body.description = formData.description ?? '';
+                // An emptied requirement is cleared, not left as it was.
+                body.required_capabilities = formData.required_capabilities?.length ? formData.required_capabilities : null;
                 // An emptied stream timeout is cleared, not left as it was.
                 body.stream_timeout = formData.stream_timeout ?? null;
             }
@@ -523,7 +513,7 @@ const RoutingGroupForm: React.FC<RoutingGroupFormProps> = ({
             }
             case 'fallbacks':
                 return (formData._fallback_models.length || formData._context_window_fallbacks.length ||
-                    formData._content_policy_fallbacks.length || formData._default_fallbacks.length) ? '●' : undefined;
+                    formData._default_fallbacks.length) ? '●' : undefined;
             case 'ratelimits':
                 return (formData.rpm_limit || formData.tpm_limit || formData.max_parallel_requests) ? '●' : undefined;
             default:
@@ -644,6 +634,24 @@ const RoutingGroupForm: React.FC<RoutingGroupFormProps> = ({
                                 </div>
                             );
                         })()}
+                        <fieldset>
+                            <legend className="block text-sm font-medium text-secondary mb-1">Required capabilities</legend>
+                            <div className="flex flex-wrap gap-x-6 gap-y-2">
+                                {REQUIRED_CAPABILITIES.map(c => (
+                                    <label key={c.value} className="flex items-center space-x-2">
+                                        <input type="checkbox"
+                                               checked={(formData.required_capabilities ?? []).includes(c.value)}
+                                               onChange={(e) => {
+                                                   const held = (formData.required_capabilities ?? []).filter(v => v !== c.value);
+                                                   updateField('required_capabilities', e.target.checked ? [...held, c.value] : held);
+                                               }}
+                                               className="w-4 h-4 text-primary-600 border-strong rounded focus:ring-primary-500" />
+                                        <span className="text-sm text-secondary">{c.label}</span>
+                                    </label>
+                                ))}
+                            </div>
+                            <FieldHint text="Every member must declare each one you tick (the model's own settings). A member that lacks one is never picked, and a model that lacks one cannot join." />
+                        </fieldset>
                         <label className="flex items-center space-x-2">
                             <input type="checkbox" checked={formData.enabled}
                                    onChange={(e) => updateField('enabled', e.target.checked)}
@@ -731,13 +739,6 @@ const RoutingGroupForm: React.FC<RoutingGroupFormProps> = ({
                             hint="Tried when input exceeds model's context window"
                             selected={formData._context_window_fallbacks}
                             onChange={(ids) => updateField('_context_window_fallbacks', ids)}
-                            options={options}
-                        />
-                        <FallbackGroupPicker
-                            label="Content Policy Fallbacks"
-                            hint="Tried when model rejects content due to safety filters"
-                            selected={formData._content_policy_fallbacks}
-                            onChange={(ids) => updateField('_content_policy_fallbacks', ids)}
                             options={options}
                         />
                         <FallbackGroupPicker

@@ -59,7 +59,7 @@ pub const MEMBER: &str = "network_requirement";
 pub const DETAIL_TYPE: &str = "type.brutor.ai/NetworkRequirement";
 
 /// Where the documentation explains each refusal (an anchor per code).
-pub const ERRORS_PATH: &str = "/build-an-agent/identity/errors/";
+pub const ERRORS_PATH: &str = "/build-demo-system-agent/identity/errors/";
 
 /// The rule's verdict on one call that it refuses (enforce) or would
 /// refuse (audit). Stored on the judged context with the ladder's verdict,

@@ -4616,7 +4616,7 @@
             }
           ],
           "default": null,
-          "description": "Requests per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is not counted against this limit in this release.",
+          "description": "Requests per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is counted too: the fallback is admitted against this limit before it is sent, and skipped when it is reached.",
           "title": "Ratelimitrpm"
         },
         "rateLimitTpm": {
@@ -4630,7 +4630,7 @@
             }
           ],
           "default": null,
-          "description": "Tokens per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is not counted against this limit in this release.",
+          "description": "Tokens per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is counted too: the fallback is admitted against this limit before it is sent, and skipped when it is reached.",
           "title": "Ratelimittpm"
         },
         "costPerInputToken": {

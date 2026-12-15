@@ -1416,7 +1416,7 @@ mod tests {
     #[tokio::test]
     async fn extract_content_refuses_the_metadata_service() {
         let params = ExtractParams::default();
-        let err = extract_content("http://169.254.169.254/latest/meta-data/", &params)
+        let err = extract_content("https://169.254.169.254/latest/meta-data/", &params)
             .await
             .expect_err("denied");
         assert!(err.0.contains("refused by policy"), "{}", err.0);

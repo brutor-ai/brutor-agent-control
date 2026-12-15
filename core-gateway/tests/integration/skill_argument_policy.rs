@@ -1132,6 +1132,7 @@ async fn a_failed_group_lookup_refuses_as_unavailable_not_as_no_group(pool: PgPo
         session_token_type: None,
         agent_impl: Default::default(),
         admission_hold: None,
+        fallback_admission: None,
     };
 
     let group = skill_orchestrator::resolve_group(&pool, &auth, T, None)

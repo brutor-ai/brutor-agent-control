@@ -48,6 +48,7 @@
 //! 7. Return the audio bytes.
 
 use crate::services::json_body::JsonBody;
+use crate::services::upstream_send::{self, ProviderAuth, UpstreamRequest};
 use axum::{
     Json, Router,
     extract::State,
@@ -70,8 +71,8 @@ use crate::services::llm_preflight::{
 };
 use crate::services::media_storage::{MediaKind, ObjectKey};
 use crate::services::multimodal_pipeline::{
-    MediaRequest, MediaUnitCounters, MultimodalOutcome, abandon_gate, acquire_gate,
-    multimodal_preflight, record_multimodal_outcome,
+    MediaRequest, MediaUnitCounters, MultimodalOutcome, ProviderError, abandon_gate, acquire_gate,
+    multimodal_preflight, record_multimodal_outcome, send_media,
 };
 
 const DEFAULT_RETENTION_DAYS: i64 = 30;
@@ -357,56 +358,33 @@ async fn speech_in_run(
         }
     }
 
-    // Model-level failover: try this model, then its same-mode
-    // `fallback_models` chain (each candidate re-dispatches to its own provider).
-    let fb_chain = crate::services::llm_router::resolve_fallback_chain(
-        &state.db,
-        &tenant_id,
-        &model,
-        &state.router_state,
-        Some(&state.encryption),
-        Some(&state.model_cache),
-        Some(&state.provider_cache),
+    // Model-level failover: this model, then its same-mode `fallback_models`
+    // (`multimodal_pipeline::send_media`; each candidate is sent to its own
+    // provider).
+    let (st, rq) = (&state, &req);
+    let sent = send_media(
+        &state,
+        &mut pre,
         crate::services::providers::ProviderApi::Speech,
+        &mut gate_guard,
+        |cand: LlmModel| async move {
+            match cand.provider.to_lowercase().as_str() {
+                "openai" => call_openai_speech(st, &cand, rq).await,
+                "elevenlabs" | "eleven_labs" | "eleven-labs" => {
+                    call_elevenlabs_speech(st, &cand, rq).await
+                }
+                "google" | "google_cloud" | "google-cloud" => call_google_tts(st, &cand, rq).await,
+                other => Err(ProviderError::not_sent(format!(
+                    "provider {other:?} is not a TTS provider"
+                ))),
+            }
+        },
     )
     .await;
-    let mut tts_candidates: Vec<LlmModel> = Vec::with_capacity(1 + fb_chain.len());
-    tts_candidates.push((*model).clone());
-    tts_candidates.extend(fb_chain);
-
-    let n_tts = tts_candidates.len();
-    let mut bytes_result: Result<Bytes, String> = Err("no TTS candidates".to_string());
-    let mut serving_model: LlmModel = (*model).clone();
-    for (idx, cand) in tts_candidates.iter().enumerate() {
-        let r = match cand.provider.to_lowercase().as_str() {
-            "openai" => call_openai_speech(&state, cand, &req).await,
-            "elevenlabs" | "eleven_labs" | "eleven-labs" => {
-                call_elevenlabs_speech(&state, cand, &req).await
-            }
-            "google" | "google_cloud" | "google-cloud" => call_google_tts(&state, cand, &req).await,
-            other => Err(format!("provider {other:?} is not a TTS provider")),
-        };
-        serving_model = cand.clone();
-        if r.is_ok() {
-            if idx > 0 {
-                tracing::info!(model = %cand.model_name, "audio speech: served via model-level fallback");
-                state.router_state.record_success(&cand.id);
-            }
-            bytes_result = r;
-            break;
-        }
-        bytes_result = r;
-        if idx + 1 < n_tts {
-            state
-                .router_state
-                .record_failure(&cand.id, 502, 60, "tts model-level fallback");
-        }
-    }
-    let model = std::sync::Arc::new(serving_model);
-    // The records name the model that served.
-    if bytes_result.is_ok() && model.id != pre.model.id {
-        pre.served_model = Some((*model).clone());
-    }
+    // The serving fallback's admission hold lives until the call ends.
+    let _fallback_hold = sent.fallback_hold;
+    let model = std::sync::Arc::new(sent.model);
+    let bytes_result = sent.result;
     let audio_bytes = match bytes_result {
         Ok(b) => b,
         Err(err) => {
@@ -632,7 +610,7 @@ async fn call_openai_speech(
     state: &SharedState,
     model: &LlmModel,
     req: &SpeechRequest,
-) -> Result<Bytes, String> {
+) -> Result<Bytes, ProviderError> {
     let api_key = model
         .api_key
         .clone()
@@ -665,13 +643,13 @@ async fn call_openai_speech(
     let format = req.response_format.to_lowercase();
     let concat_safe = matches!(format.as_str(), "mp3" | "aac" | "pcm" | "flac");
     if !concat_safe {
-        return Err(format!(
+        return Err(ProviderError::not_sent(format!(
             "input is {} chars — exceeds OpenAI's 4096 cap. \
              Long inputs require a concat-safe format (mp3, aac, flac, pcm); \
              got {:?}.",
             req.input.chars().count(),
             req.response_format
-        ));
+        )));
     }
 
     tracing::debug!(
@@ -697,7 +675,10 @@ async fn call_openai_speech(
     for (i, chunk) in chunks.iter().enumerate() {
         let raw = openai_speech_single(state, &api_key, &url, model, req, chunk)
             .await
-            .map_err(|e| format!("chunk {}/{} failed: {e}", i + 1, total_chunks))?;
+            .map_err(|e| ProviderError {
+                message: format!("chunk {}/{} failed: {e}", i + 1, total_chunks),
+                failure: e.failure,
+            })?;
 
         let bytes_to_append: &[u8] = if i == 0 || !strip_leading {
             &raw
@@ -748,7 +729,7 @@ async fn openai_speech_single(
     model: &LlmModel,
     req: &SpeechRequest,
     input: &str,
-) -> Result<Bytes, String> {
+) -> Result<Bytes, ProviderError> {
     let body = json!({
         "model": model.model_name,
         "voice": req.voice,
@@ -757,21 +738,19 @@ async fn openai_speech_single(
         "speed": req.speed,
     });
 
-    let resp = state
-        .http_client
-        .post(url)
-        .bearer_auth(api_key)
+    let request = UpstreamRequest::post(url, model, ProviderAuth::Bearer(api_key))
         .json(&body)
-        .timeout(Duration::from_secs(model.timeout.unwrap_or(120.0) as u64))
-        .send()
+        .timeout(Duration::from_secs(model.timeout.unwrap_or(120.0) as u64));
+    let resp = upstream_send::send(&state.provider_client, request)
         .await
         .map_err(|e| format!("HTTP send: {e}"))?;
     let status = resp.status();
     let body = resp.bytes().await.map_err(|e| format!("read body: {e}"))?;
     if !status.is_success() {
-        return Err(format!(
-            "OpenAI {status}: {}",
-            String::from_utf8_lossy(&body)
+        return Err(ProviderError::answered(
+            status,
+            &String::from_utf8_lossy(&body),
+            format!("OpenAI {status}: {}", String::from_utf8_lossy(&body)),
         ));
     }
     Ok(body)
@@ -932,7 +911,7 @@ async fn call_elevenlabs_speech(
     state: &SharedState,
     model: &LlmModel,
     req: &SpeechRequest,
-) -> Result<Bytes, String> {
+) -> Result<Bytes, ProviderError> {
     let api_key = model
         .api_key
         .clone()
@@ -941,7 +920,8 @@ async fn call_elevenlabs_speech(
         model,
         crate::services::providers::ProviderApi::Speech,
     )?;
-    let output_format = elevenlabs_output_format(&req.response_format)?;
+    let output_format =
+        elevenlabs_output_format(&req.response_format).map_err(ProviderError::not_sent)?;
     let url = crate::services::providers::join_api_url(
         &base_url,
         &format!(
@@ -962,22 +942,27 @@ async fn call_elevenlabs_speech(
         },
     });
 
-    let resp = state
-        .http_client
-        .post(&url)
-        .header("xi-api-key", api_key)
-        .header("accept", "audio/mpeg")
-        .json(&body)
-        .timeout(Duration::from_secs(model.timeout.unwrap_or(120.0) as u64))
-        .send()
+    let request = UpstreamRequest::post(
+        &url,
+        model,
+        ProviderAuth::KeyHeader {
+            name: "xi-api-key",
+            key: &api_key,
+        },
+    )
+    .header("accept", "audio/mpeg")
+    .json(&body)
+    .timeout(Duration::from_secs(model.timeout.unwrap_or(120.0) as u64));
+    let resp = upstream_send::send(&state.provider_client, request)
         .await
         .map_err(|e| format!("HTTP send: {e}"))?;
     let status = resp.status();
     let bytes = resp.bytes().await.map_err(|e| format!("read body: {e}"))?;
     if !status.is_success() {
-        return Err(format!(
-            "ElevenLabs {status}: {}",
-            String::from_utf8_lossy(&bytes)
+        return Err(ProviderError::answered(
+            status,
+            &String::from_utf8_lossy(&bytes),
+            format!("ElevenLabs {status}: {}", String::from_utf8_lossy(&bytes)),
         ));
     }
     Ok(bytes)
@@ -1031,7 +1016,7 @@ async fn call_google_tts(
     state: &SharedState,
     model: &LlmModel,
     req: &SpeechRequest,
-) -> Result<Bytes, String> {
+) -> Result<Bytes, ProviderError> {
     let api_key = model
         .api_key
         .clone()
@@ -1047,8 +1032,9 @@ async fn call_google_tts(
             "voice {:?} doesn't look like a Google voice name (expected e.g. 'en-US-Wavenet-D')",
             req.voice
         )
-    })?;
-    let audio_encoding = google_audio_encoding(&req.response_format)?;
+    }).map_err(ProviderError::not_sent)?;
+    let audio_encoding =
+        google_audio_encoding(&req.response_format).map_err(ProviderError::not_sent)?;
 
     let body = json!({
         "input": { "text": req.input },
@@ -1062,23 +1048,30 @@ async fn call_google_tts(
         },
     });
 
-    let resp = state
-        .http_client
-        .post(&url)
-        // Google accepts the API key in the X-Goog-Api-Key header
-        // (preferred) or as a `?key=` query param; we use the
-        // header so the key never lands in proxy logs as a URL
-        // segment.
-        .header("X-Goog-Api-Key", api_key)
-        .json(&body)
-        .timeout(Duration::from_secs(model.timeout.unwrap_or(120.0) as u64))
-        .send()
+    // Google accepts the API key in the X-Goog-Api-Key header (preferred)
+    // or as a `?key=` query param; the header keeps the key out of proxy
+    // logs as a URL segment.
+    let request = UpstreamRequest::post(
+        &url,
+        model,
+        ProviderAuth::KeyHeader {
+            name: "x-goog-api-key",
+            key: &api_key,
+        },
+    )
+    .json(&body)
+    .timeout(Duration::from_secs(model.timeout.unwrap_or(120.0) as u64));
+    let resp = upstream_send::send(&state.provider_client, request)
         .await
         .map_err(|e| format!("HTTP send: {e}"))?;
     let status = resp.status();
     let raw = resp.text().await.map_err(|e| format!("read body: {e}"))?;
     if !status.is_success() {
-        return Err(format!("Google TTS {status}: {raw}"));
+        return Err(ProviderError::answered(
+            status,
+            &raw,
+            format!("Google TTS {status}: {raw}"),
+        ));
     }
     let parsed: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("parse Google body: {e}"))?;

@@ -48,11 +48,13 @@ MODEL_ID = re.compile(
     r")$"
 )
 
-# The nine models a new tenant gets enabled, one per modality and provider
-# baseline.
+# The ten models a new tenant gets enabled, one per modality and provider
+# baseline, plus `gpt-6-luna`, the cheap chat model the Agent Runtime
+# quickstart defaults to.
 DEFAULT_ENABLED = {
     ("openai", "gpt-5.5"),
     ("openai", "gpt-5.2"),
+    ("openai", "gpt-6-luna"),
     ("openai", "text-embedding-3-small"),
     ("openai", "gpt-image-2.6-flare"),
     ("openai", "tts-1"),
@@ -133,7 +135,7 @@ def test_the_judge_preference_names_chat_models_of_the_catalog():
         assert name in chat, f"judge preference {name!r} is not a chat model of the catalog"
 
 
-def test_the_models_enabled_by_default_are_the_nine_of_the_catalog_decision():
+def test_the_models_enabled_by_default_are_the_ten_of_the_catalog_decisions():
     enabled = {(m["provider"], m["model_name"]) for m in _catalog() if m.get("enabled")}
     assert enabled == DEFAULT_ENABLED
 

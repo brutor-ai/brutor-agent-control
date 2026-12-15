@@ -49,7 +49,10 @@ from app.database.models.admin import (
 from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
 from app.core.admin_user import browser_session, cli_sessions, lockout
 from app.core.admin_user.session_kinds import ClientKind
-from app.core.admin_user.services.session_revocation import deactivate_admin_sessions
+from app.core.admin_user.services.session_revocation import (
+    announce_administrator_change,
+    deactivate_admin_sessions,
+)
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.core.admin_user.dependencies import (
     get_auth_service,
@@ -355,7 +358,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         db: Session = Depends(get_db),
         current_admin_and_type = Depends(get_current_admin),
         auth_service: UnifiedAuthService = Depends(get_auth_service),
-        audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
         _: Any = Depends(require_permission(Permission.ADMIN_USER_CREATE))
     ):
         """Create new tenant administrator"""
@@ -409,25 +411,10 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             # Eager load newly created admin attributes
             created_admin_id = admin.id
 
-            audit.log(
-                action="tenant_admin_created",
-                admin=current_admin,
-                admin_type=admin_type,
-                tenant_id=create_request.tenant_id,
-                success=True,
-                resource_type="tenant_admin",
-                resource_id=created_admin_id,
-                details={
-                    "username": create_request.username,
-                    "tenant_id": create_request.tenant_id,
-                    "role_id": admin.role_id,  # Log assigned role_id
-                    "role_name": admin.role.name if admin.role else None,  # Log role name
-                    "created_admin_id": created_admin_id
-                },
-                ip_address=client_ip(request),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
+            admin_audit.record(
+                request, db, current_admin, admin_type,
+                action="tenant_admin_created", resource_type="tenant_admin",
+                before=None, after=admin,
             )
 
             logger.info("Tenant admin created", context={
@@ -694,6 +681,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
 
         session_row.deactivate("revoked_by_admin")
         db.flush()
+        announce_administrator_change(request, session_row.admin_id, session_row.tenant_id)
 
         audit.log(
             action="tenant_admin_session_revoked",
@@ -805,7 +793,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             db: Session = Depends(get_db),
             current_admin_and_type=Depends(get_current_admin),
             auth_service: UnifiedAuthService = Depends(get_auth_service),
-            audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
             _: Any = Depends(require_permission(Permission.ADMIN_USER_UPDATE))
     ) -> AdminResponse:
         """Update tenant administrator"""
@@ -881,6 +868,9 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                     detail="Another administrator of this tenant has this e-mail address",
                 )
 
+            before = admin_audit.snapshot(target_admin)
+            sessions_ended = 0
+
             # Update allowed fields
             allowed_fields = ['email', 'full_name', 'is_active']
             updated_fields = {}
@@ -895,7 +885,15 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             if update_data.get('password') is not None:
                 target_admin.set_password(update_data['password'])
                 updated_fields['password'] = '***'  # Don't log actual password
-                deactivate_admin_sessions(db, target_admin, "password_reset_by_admin")
+                sessions_ended += deactivate_admin_sessions(db, target_admin, "password_reset_by_admin")
+
+            # A deactivated administrator's sessions end with it: the
+            # control plane refuses an inactive account, and the gateway is
+            # told below, so neither admits its token again.
+            if update_data.get('is_active') is False:
+                sessions_ended += deactivate_admin_sessions(db, target_admin, "deactivated")
+            if 'is_active' in update_data or update_data.get('password') is not None:
+                announce_administrator_change(request, target_admin.id, target_admin.tenant_id)
 
             target_admin.updated_at = datetime.now(timezone.utc)
             target_admin.updated_by = current_admin_id
@@ -903,23 +901,17 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             db.flush()
             db.refresh(target_admin)
 
-            # Audit log
-            audit.log(
-                action="tenant_admin_updated",
-                admin=current_admin,
-                admin_type=admin_type,
-                tenant_id=target_admin.tenant_id,
-                success=True,
-                resource_type="tenant_admin",
-                resource_id=admin_id,
+            # The password is not in the administrator's state: that it was
+            # replaced is said here (never what it is), and how many sign-ins
+            # ended. (Keys that name a password or a session are redacted.)
+            admin_audit.record(
+                request, db, current_admin, admin_type,
+                action="tenant_admin_updated", resource_type="tenant_admin",
+                before=before, after=target_admin,
                 details={
-                    "updated_admin_id": admin_id,
-                    "updated_fields": updated_fields
+                    "credential_replaced": 'password' in updated_fields,
+                    "sign_ins_ended": sessions_ended,
                 },
-                ip_address=client_ip(request),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
             )
 
             logger.info("Tenant admin updated", context={
@@ -963,7 +955,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             hard_delete: bool = False,  # Optional: allow hard delete for system admins
             db: Session = Depends(get_db),
             current_admin_and_type=Depends(get_current_admin),
-            audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
             _: Any = Depends(require_permission(Permission.ADMIN_USER_DELETE))
     ) -> Dict[str, Any]:
         """Delete or deactivate tenant administrator"""
@@ -988,7 +979,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
 
             # Eager load target admin attributes
             target_admin_id = target_admin.id
-            target_admin_username = target_admin.username
             target_admin_tenant_id = target_admin.tenant_id
 
             # Tenant admins can only delete admins from their own tenant
@@ -1013,36 +1003,32 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 )
 
             deletion_type = "hard" if hard_delete else "soft"
+            before = admin_audit.snapshot(target_admin)
+            sessions_ended = 0
 
             if hard_delete:
-                # Hard delete - actually remove from database
+                # Hard delete - actually remove from database (its sessions
+                # go with it)
+                sessions_ended = deactivate_admin_sessions(db, target_admin, "deleted")
                 db.delete(target_admin)
             else:
-                # Soft delete - just deactivate
+                # Soft delete - deactivate, and end its sessions
                 target_admin.is_active = False
                 target_admin.updated_at = datetime.now(timezone.utc)
                 target_admin.updated_by = current_admin_id
+                sessions_ended = deactivate_admin_sessions(db, target_admin, "deleted")
 
             db.flush()
+            announce_administrator_change(request, target_admin_id, target_admin_tenant_id)
 
-            # Audit log
-            audit.log(
-                action=f"tenant_admin_{deletion_type}_deleted",
-                admin=current_admin,
-                admin_type=admin_type,
-                tenant_id=target_admin_tenant_id,
-                success=True,
-                resource_type="tenant_admin",
-                resource_id=target_admin_id,
-                details={
-                    "deleted_admin_id": target_admin_id,
-                    "deleted_username": target_admin_username,
-                    "deletion_type": deletion_type
-                },
-                ip_address=client_ip(request),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
+            # A hard delete leaves no administrator (`after` is null; its
+            # sessions went with it); a soft one leaves it deactivated.
+            admin_audit.record(
+                request, db, current_admin, admin_type,
+                action=f"tenant_admin_{deletion_type}_deleted", resource_type="tenant_admin",
+                before=before, after=None if hard_delete else target_admin,
+                resource_id=target_admin_id, tenant_id=target_admin_tenant_id,
+                details={"deletion_type": deletion_type, "sign_ins_ended": sessions_ended},
             )
 
             logger.info(f"Tenant admin {deletion_type} deleted", context={
@@ -1763,6 +1749,8 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             success = auth_service.logout(found.token, db) if found else False
 
         if success:
+            # The gateways drop their answer for the session at once.
+            announce_administrator_change(request, current_admin_id, current_admin_tenant_id)
 
             audit.log(
                 action=f"{admin_type}_admin_logout",
@@ -2298,7 +2286,6 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         request: Request,
         admin_and_type: tuple = Depends(get_current_admin),
         db: Session = Depends(get_db),
-        audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
         _: Any = Depends(require_permission(Permission.ROLES_ASSIGN))
     ):
         """Assign a role to a tenant admin"""
@@ -2337,39 +2324,20 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         # that holds it.
         refuse_role_beyond_the_caller(admin, role)
 
-        # Store old role info for audit log
-        old_role_id = target_admin.role_id
-        old_role_name = None
-        if old_role_id:
-            old_role = db.query(TenantRole).filter(TenantRole.id == old_role_id).first()
-            old_role_name = old_role.name if old_role else None
+        before = admin_audit.snapshot(target_admin)
 
         # Assign role
         target_admin.role_id = role.id
         db.flush()
         db.refresh(target_admin)
+        announce_administrator_change(request, target_admin.id, target_admin.tenant_id)
 
-        # Audit log
-        audit.log(
-            action="role_assigned",
-            admin=admin,
-            admin_type=admin_type,
-            tenant_id=tenant_id,
-            success=True,
-            resource_type="role_assignment",
-            resource_id=admin_id,
-            details={
-                "target_admin_id": admin_id,
-                "target_admin_username": target_admin.username,
-                "new_role_id": role.id,
-                "new_role_name": role.name,
-                "old_role_id": old_role_id,
-                "old_role_name": old_role_name
-            },
-            ip_address=client_ip(request),
-            request_method=request.method,
-            request_path=str(request.url.path),
-            db=db
+        # The administrator before and after: its role (id and name) and
+        # the permissions it holds through it.
+        admin_audit.record(
+            request, db, admin, admin_type,
+            action="role_assigned", resource_type="role_assignment",
+            before=before, after=target_admin, resource_id=admin_id, tenant_id=tenant_id,
         )
 
         logger.info("Role assigned to admin", context={

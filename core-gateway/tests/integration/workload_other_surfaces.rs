@@ -362,22 +362,31 @@ async fn the_mcp_proxy_refuses_an_agent_identity_past_its_expiry(pool: PgPool) {
             .len()
     };
 
-    // The identity expires in two seconds: nothing is changed, and nothing
-    // says so, when it does.
-    sqlx::query(
-        "UPDATE agent_identities SET expires_at = now() + interval '2 seconds' WHERE id = $1",
-    )
-    .bind(AGENT)
-    .execute(&pool)
-    .await
-    .expect("expire soon");
-    // The control: the agent is served while its identity stands.
+    // The identity expires in an hour. The control: the agent is served
+    // while its identity stands (and its token is cached for as long).
+    sqlx::query("UPDATE agent_identities SET expires_at = now() + interval '1 hour' WHERE id = $1")
+        .bind(AGENT)
+        .execute(&pool)
+        .await
+        .expect("expire in an hour");
     let (status, body) = ask().await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let calls = server_calls().await;
     assert!(calls >= 1, "the server was not asked");
 
-    tokio::time::sleep(std::time::Duration::from_millis(3_100)).await;
+    // The hour passes: the expiry is behind the database's clock, which
+    // judges the identity, and behind the token cache's, which ended the
+    // cached entry at it. Nothing says so. The test moves the clocks, not
+    // the wall: an expiry seconds ahead of a request that takes longer on a
+    // loaded machine refused the control.
+    sqlx::query(
+        "UPDATE agent_identities SET expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(AGENT)
+    .execute(&pool)
+    .await
+    .expect("the hour passed");
+    brutor_gateway_core::services::verified_token_cache::advance_clock_for_tests(3_600);
     let (status, body) = ask().await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "identity expired: {body}");
     assert_eq!(

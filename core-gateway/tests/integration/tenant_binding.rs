@@ -166,7 +166,6 @@ async fn a_key_naming_another_tenant_is_refused(pool: PgPool) {
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_tenant_administrators_token_is_held_to_its_sessions_tenant(pool: PgPool) {
     seed_world(&pool).await;
-    brutor_gateway_core::services::auth::clear_admin_session_cache();
     let now = common::db_now().unix_seconds();
     let forged = crate::credential_surface_matrix::sign(&serde_json::json!({
         "typ": "admin", "admin_type": "tenant",

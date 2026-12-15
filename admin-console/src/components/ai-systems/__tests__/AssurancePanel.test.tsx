@@ -364,6 +364,68 @@ describe('AssurancePanel', () => {
 
     // -- the executive layer (report spec 1.2) ----------------------------
 
+    it('names the missing operating envelope, not the contract, and links to the envelope sub-tab', async () => {
+        // An approved, active contract without an envelope: the report says
+        // the envelope is missing, and every place that says so opens
+        // Contract → Operating envelope.
+        const onOpenEnvelope = vi.fn();
+        mockReport.mockResolvedValue({
+            not_covered: [],
+            contract_compliance: { under_signature: false, config_drifted: false },
+            assurance_summary: {
+                conclusion: 'x',
+                status: { code: 'conditionally_assured', label: 'Conditionally assured · observed history' },
+                what_we_know: 'Hello World Agent operated within its observed historical behaviour.',
+                what_prevents_full_assurance: [
+                    'the active contract carries no operating envelope',
+                    'no independent evidence is attached',
+                ],
+                recommended_action: 'Remain under monitored operation.',
+                level: { level: 1, label: 'Observable', means: 'm' },
+                dimensions: {
+                    contract_assurance: {
+                        status: 'missing',
+                        detail: 'The active contract carries no operating envelope — nothing is formally assured until a version with one is signed off.',
+                    },
+                    independent_evidence: { status: 'missing', detail: 'No external evidence is attached.' },
+                },
+            },
+        });
+        render(<AssurancePanel aiSystemId="sys-1" onOpenEnvelope={onOpenEnvelope} />);
+        const blockers = await screen.findByTestId('assurance-blockers');
+        expect(blockers).toHaveTextContent('the active contract carries no operating envelope');
+        expect(blockers).not.toHaveTextContent('not approved');
+        // One link on the envelope bullet, none on the others.
+        const links = screen.getAllByTestId('open-operating-envelope');
+        expect(links).toHaveLength(3);
+        expect(blockers.querySelectorAll('[data-testid="open-operating-envelope"]')).toHaveLength(1);
+        expect(screen.getByTestId('dimension-contract_assurance').querySelectorAll('[data-testid="open-operating-envelope"]')).toHaveLength(1);
+        expect(screen.getByTestId('dimension-independent_evidence').querySelector('[data-testid="open-operating-envelope"]')).toBeNull();
+        expect(screen.getByTestId('contract-compliance').querySelectorAll('[data-testid="open-operating-envelope"]')).toHaveLength(1);
+        for (const link of links) {
+            expect(link).toHaveTextContent('Open the operating envelope');
+            fireEvent.click(link);
+        }
+        expect(onOpenEnvelope).toHaveBeenCalledTimes(links.length);
+    });
+
+    it('offers no envelope link where nothing can open it', async () => {
+        mockReport.mockResolvedValue({
+            not_covered: [],
+            contract_compliance: { under_signature: false, config_drifted: false },
+            assurance_summary: {
+                conclusion: 'x',
+                what_we_know: 'w',
+                what_prevents_full_assurance: ['the active contract carries no operating envelope'],
+                level: { level: 1, label: 'Observable', means: 'm' },
+                dimensions: { contract_assurance: { status: 'missing', detail: 'd' } },
+            },
+        });
+        render(<AssurancePanel aiSystemId="sys-1" />);
+        await screen.findByTestId('assurance-blockers');
+        expect(screen.queryByTestId('open-operating-envelope')).not.toBeInTheDocument();
+    });
+
     it('leads with the assurance status and the three executive rows', async () => {
         mockReport.mockResolvedValue({
             not_covered: [],

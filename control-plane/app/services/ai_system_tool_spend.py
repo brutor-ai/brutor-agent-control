@@ -35,11 +35,17 @@ are graded partial, never withheld.
 
 ## The report section
 
-`tool_spend` states, over the system's segments of runs in the period
-(attribution follows the agent: a delegate's spend inside another system's
-run is the delegate's), the model and tool spend, the priced and unpriced
+`tool_spend` states, over the system's part of the runs in the period, the
+model and tool spend, the priced and unpriced
 calls per kind, the unpriced calls per item, both requirement flags, and the
 claim about the per-run cost ceiling when the active contract declares one.
+
+The system's part follows the run ledger's attribution (`run_segments.rs`):
+its OWN share of the runs it roots (the run minus the segments of the systems
+it delegated to: root-own + Σ segments = run, exactly) plus its segments of
+other systems' runs (a delegate's spend inside another system's run is the
+delegate's). A segment is by definition a share of a run the system did NOT
+root, so reading segments alone answers $0 for a plain agent's own runs.
 """
 
 from __future__ import annotations
@@ -267,39 +273,69 @@ def tool_spend_section(
     envelope_eval: Optional[Dict[str, Any]],
 ) -> Dict[str, Any]:
     """The report's `tool_spend` section (see the module docstring)."""
+    from app.database.models.ai_system_run import AISystemRun
     from app.database.models.ai_system_run_segment import AISystemRunSegment
     from app.services import ai_system_envelope as env
 
     tenant_id = system.tenant_id
-    segments = (
-        db.query(
-            AISystemRunSegment.root_task_id,
-            AISystemRunSegment.root_system_id,
-            AISystemRunSegment.cost_usd,
-            AISystemRunSegment.tool_cost_usd,
-            AISystemRunSegment.unpriced_tool_call_count,
-            AISystemRunSegment.unpriced_by_kind,
-        )
-        .filter(
-            AISystemRunSegment.tenant_id == tenant_id,
-            AISystemRunSegment.segment_system_id == system.id,
-            AISystemRunSegment.first_action_at >= since,
-        )
-        .all()
-    )
     model_cost = 0.0
     tool_cost = 0.0
     unpriced = 0
     unpriced_by_kind: Dict[str, int] = {}
     roots: Dict[str, Optional[str]] = {}
-    for root, root_system, cost, tcost, n, kinds in segments:
+
+    def _add(sign: int, cost: Any, tcost: Any, n: Any, kinds: Any) -> None:
+        nonlocal model_cost, tool_cost, unpriced
         tool = float(tcost or 0)
-        tool_cost += tool
-        model_cost += float(cost or 0) - tool
-        unpriced += int(n or 0)
+        tool_cost += sign * tool
+        model_cost += sign * (float(cost or 0) - tool)
+        unpriced += sign * int(n or 0)
         for kind, count in (kinds if isinstance(kinds, dict) else {}).items():
-            unpriced_by_kind[kind] = unpriced_by_kind.get(kind, 0) + int(count or 0)
-        roots[root] = root_system
+            unpriced_by_kind[kind] = unpriced_by_kind.get(kind, 0) + sign * int(count or 0)
+
+    # Its own share of the runs it roots: each run, minus the segments of the
+    # systems it delegated to inside that run.
+    own_runs = (
+        AISystemRun.tenant_id == tenant_id,
+        AISystemRun.ai_system_id == system.id,
+        AISystemRun.started_at >= since,
+    )
+    for root, cost, tcost, n, kinds in db.query(
+        AISystemRun.root_task_id,
+        AISystemRun.total_cost_usd,
+        AISystemRun.tool_cost_usd,
+        AISystemRun.unpriced_tool_call_count,
+        AISystemRun.unpriced_by_kind,
+    ).filter(*own_runs):
+        _add(1, cost, tcost, n, kinds)
+        roots[root] = system.id
+    for cost, tcost, n, kinds in (
+        db.query(
+            AISystemRunSegment.cost_usd,
+            AISystemRunSegment.tool_cost_usd,
+            AISystemRunSegment.unpriced_tool_call_count,
+            AISystemRunSegment.unpriced_by_kind,
+        )
+        .join(AISystemRun, AISystemRun.id == AISystemRunSegment.run_id)
+        .filter(*own_runs, AISystemRunSegment.segment_system_id != system.id)
+    ):
+        _add(-1, cost, tcost, n, kinds)
+
+    # Its segments of other systems' runs.
+    for root, root_system, cost, tcost, n, kinds in db.query(
+        AISystemRunSegment.root_task_id,
+        AISystemRunSegment.root_system_id,
+        AISystemRunSegment.cost_usd,
+        AISystemRunSegment.tool_cost_usd,
+        AISystemRunSegment.unpriced_tool_call_count,
+        AISystemRunSegment.unpriced_by_kind,
+    ).filter(
+        AISystemRunSegment.tenant_id == tenant_id,
+        AISystemRunSegment.segment_system_id == system.id,
+        AISystemRunSegment.first_action_at >= since,
+    ):
+        _add(1, cost, tcost, n, kinds)
+        roots.setdefault(root, root_system)
 
     priced_by_kind, unpriced_items = _rows_of_system(db, tenant_id, system.id, roots)
 

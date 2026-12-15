@@ -125,8 +125,8 @@ pub trait BackendAdapter: Send + Sync {
     /// Returns `None` if this backend doesn't support token counting natively.
     fn count_tokens_url(&self, model: &LlmModel) -> Option<String>;
 
-    /// Build auth and provider-specific headers for this backend.
-    fn auth_headers(&self, model: &LlmModel) -> Vec<(String, String)>;
+    // (How a request to the backend authenticates is
+    // `anthropic_adapter::native_auth`; the final send attaches it.)
 
     /// Filter `anthropic-beta` flags for this backend.
     /// Returns the filtered comma-separated string, or `None` to omit the header.

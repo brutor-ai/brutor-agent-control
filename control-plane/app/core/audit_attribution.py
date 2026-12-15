@@ -20,6 +20,11 @@ address):
   | `service_account` | a service account's token (`bsa_...`) |
   | `system` | none: the platform itself (a scheduler, a sweep, a command on the server) |
 
+  One more value is stored and never decided: `unrecorded`, the channel of
+  a row an earlier release wrote before the channel was recorded (the
+  revision `aud1_audit_attribution` marks an upgraded installation's rows
+  so). The trail shows it and filters by it; no new row has it.
+
   A sign-in has no credential yet: its rows name the session it issues (a
   cookie to a browser page, `console`; a CLI session, `cli`, whether a
   password sign-in or the device sign-in's poll issues it; any other bearer
@@ -71,9 +76,15 @@ class Channel(str, enum.Enum):
     API_TOKEN = "api_token"
     SERVICE_ACCOUNT = "service_account"
     SYSTEM = "system"
+    #: A row written before the channel was recorded (an upgraded
+    #: installation's earlier rows). Never decided for a new row.
+    UNRECORDED = "unrecorded"
 
 
+#: What a row's `channel` may hold.
 CHANNELS = frozenset(c.value for c in Channel)
+#: What the server decides for a new row: every channel but `unrecorded`.
+RECORDED_CHANNELS = CHANNELS - {Channel.UNRECORDED.value}
 
 #: The header a client names itself in. The same header the core reads for
 #: the runtime's client label.
@@ -140,7 +151,7 @@ def bound_user_agent(raw: Optional[str]) -> Optional[str]:
 def _channel(value: Union[Channel, str]) -> str:
     """The channel's code; ValueError for a word that is not a channel."""
     code = value.value if isinstance(value, Channel) else value
-    if code not in CHANNELS:
+    if code not in RECORDED_CHANNELS:
         raise ValueError(f"not an audit channel: {value!r}")
     return code
 
@@ -238,6 +249,7 @@ __all__ = [
     "Channel",
     "MAX_CLIENT_LEN",
     "MAX_USER_AGENT_LEN",
+    "RECORDED_CHANNELS",
     "bound_user_agent",
     "close_scope",
     "confirm_channel",

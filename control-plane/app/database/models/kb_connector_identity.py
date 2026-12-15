@@ -54,13 +54,9 @@ ALLOWED_IDENTITY_CONNECTOR_TYPES = (
     CONNECTOR_TYPE_SHAREPOINT,
 )
 
-MAPPING_SOURCE_SCIM = "scim"
-MAPPING_SOURCE_OIDC_CLAIM = "oidc_claim"
 MAPPING_SOURCE_MANUAL = "manual"
 MAPPING_SOURCE_SELF_LINK = "self_link"
 ALLOWED_MAPPING_SOURCES = (
-    MAPPING_SOURCE_SCIM,
-    MAPPING_SOURCE_OIDC_CLAIM,
     MAPPING_SOURCE_MANUAL,
     MAPPING_SOURCE_SELF_LINK,
 )
@@ -108,7 +104,7 @@ class KbConnectorIdentityMapping(Base):
         nullable=True,
         comment=(
             "When the source system last confirmed this principal belongs "
-            "to the user — set by self-link OAuth callback or SCIM sync."
+            "to the user — set by the Portal's self-link OAuth callback."
         ),
     )
 
@@ -147,8 +143,7 @@ class KbConnectorIdentityMapping(Base):
             name="ck_kb_identity_connector_type",
         ),
         CheckConstraint(
-            "mapping_source IN "
-            "('scim','oidc_claim','manual','self_link')",
+            "mapping_source IN ('manual', 'self_link')",
             name="ck_kb_identity_mapping_source",
         ),
         Index(

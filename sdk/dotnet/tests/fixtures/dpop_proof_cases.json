@@ -2022,7 +2022,7 @@
       "name": "certificate / token",
       "form": "certificate",
       "credential_binding": "token",
-      "expect": {"status": 403, "code": "CREDENTIAL_BINDING_REQUIRED", "credential_binding": {"required": "token", "presented": "certificate", "docs_path": "/build-an-agent/identity/errors/#credential_binding_required"}, "sentence": "CREDENTIAL_BINDING_REQUIRED: Agent 'screener' must authenticate with a token; this request presented a certificate"}
+      "expect": {"status": 403, "code": "CREDENTIAL_BINDING_REQUIRED", "credential_binding": {"required": "token", "presented": "certificate", "docs_path": "/build-demo-system-agent/identity/errors/#credential_binding_required"}, "sentence": "CREDENTIAL_BINDING_REQUIRED: Agent 'screener' must authenticate with a token; this request presented a certificate"}
     },
     {
       "name": "bearer_on_mtls / token",
@@ -2046,19 +2046,19 @@
       "name": "workload_jwt / mtls",
       "form": "workload_jwt",
       "credential_binding": "mtls",
-      "expect": {"status": 403, "code": "CREDENTIAL_BINDING_REQUIRED", "credential_binding": {"required": "mtls", "presented": "bearer", "docs_path": "/build-an-agent/identity/errors/#credential_binding_required"}, "sentence": "CREDENTIAL_BINDING_REQUIRED: Agent 'screener' must authenticate with a certificate; this request presented a bearer token"}
+      "expect": {"status": 403, "code": "CREDENTIAL_BINDING_REQUIRED", "credential_binding": {"required": "mtls", "presented": "bearer", "docs_path": "/build-demo-system-agent/identity/errors/#credential_binding_required"}, "sentence": "CREDENTIAL_BINDING_REQUIRED: Agent 'screener' must authenticate with a certificate; this request presented a bearer token"}
     },
     {
       "name": "brutor_token_bearer / mtls",
       "form": "brutor_token_bearer",
       "credential_binding": "mtls",
-      "expect": {"status": 403, "code": "CREDENTIAL_BINDING_REQUIRED", "credential_binding": {"required": "mtls", "presented": "bearer", "docs_path": "/build-an-agent/identity/errors/#credential_binding_required"}, "sentence": "CREDENTIAL_BINDING_REQUIRED: Agent 'screener' must authenticate with a certificate; this request presented a bearer token"}
+      "expect": {"status": 403, "code": "CREDENTIAL_BINDING_REQUIRED", "credential_binding": {"required": "mtls", "presented": "bearer", "docs_path": "/build-demo-system-agent/identity/errors/#credential_binding_required"}, "sentence": "CREDENTIAL_BINDING_REQUIRED: Agent 'screener' must authenticate with a certificate; this request presented a bearer token"}
     },
     {
       "name": "brutor_token_dpop / mtls",
       "form": "brutor_token_dpop",
       "credential_binding": "mtls",
-      "expect": {"status": 403, "code": "CREDENTIAL_BINDING_REQUIRED", "credential_binding": {"required": "mtls", "presented": "dpop", "docs_path": "/build-an-agent/identity/errors/#credential_binding_required"}, "sentence": "CREDENTIAL_BINDING_REQUIRED: Agent 'screener' must authenticate with a certificate; this request presented a DPoP-bound token"}
+      "expect": {"status": 403, "code": "CREDENTIAL_BINDING_REQUIRED", "credential_binding": {"required": "mtls", "presented": "dpop", "docs_path": "/build-demo-system-agent/identity/errors/#credential_binding_required"}, "sentence": "CREDENTIAL_BINDING_REQUIRED: Agent 'screener' must authenticate with a certificate; this request presented a DPoP-bound token"}
     },
     {
       "name": "certificate / mtls",
@@ -2088,13 +2088,13 @@
       "name": "workload_jwt / pop",
       "form": "workload_jwt",
       "credential_binding": "pop",
-      "expect": {"status": 403, "code": "CREDENTIAL_BINDING_REQUIRED", "credential_binding": {"required": "pop", "presented": "bearer", "docs_path": "/build-an-agent/identity/errors/#credential_binding_required"}, "sentence": "CREDENTIAL_BINDING_REQUIRED: Agent 'screener' must authenticate with proof of possession; this request presented a bearer token"}
+      "expect": {"status": 403, "code": "CREDENTIAL_BINDING_REQUIRED", "credential_binding": {"required": "pop", "presented": "bearer", "docs_path": "/build-demo-system-agent/identity/errors/#credential_binding_required"}, "sentence": "CREDENTIAL_BINDING_REQUIRED: Agent 'screener' must authenticate with proof of possession; this request presented a bearer token"}
     },
     {
       "name": "brutor_token_bearer / pop",
       "form": "brutor_token_bearer",
       "credential_binding": "pop",
-      "expect": {"status": 403, "code": "CREDENTIAL_BINDING_REQUIRED", "credential_binding": {"required": "pop", "presented": "bearer", "docs_path": "/build-an-agent/identity/errors/#credential_binding_required"}, "sentence": "CREDENTIAL_BINDING_REQUIRED: Agent 'screener' must authenticate with proof of possession; this request presented a bearer token"}
+      "expect": {"status": 403, "code": "CREDENTIAL_BINDING_REQUIRED", "credential_binding": {"required": "pop", "presented": "bearer", "docs_path": "/build-demo-system-agent/identity/errors/#credential_binding_required"}, "sentence": "CREDENTIAL_BINDING_REQUIRED: Agent 'screener' must authenticate with proof of possession; this request presented a bearer token"}
     },
     {
       "name": "brutor_token_dpop / pop",

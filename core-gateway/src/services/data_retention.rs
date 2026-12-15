@@ -474,6 +474,7 @@ mod tests {
             session_token_type: None,
             agent_impl: crate::services::agent_impl::request_carriers(),
             admission_hold: None,
+            fallback_admission: None,
         };
         let mut log = crate::services::proxy_logger::build_proxy_log(
             "llm", &auth, "POST", "/v1/chat", None, None, 200, 1.0, true, None, "corr",

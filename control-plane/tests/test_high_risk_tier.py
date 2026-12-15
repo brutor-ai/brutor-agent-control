@@ -181,6 +181,7 @@ class TestTheAssuranceReport:
             frameworks=frameworks,
             runs={"total_runs": 10, "asserted_pct": 0.0, "chain_integrity_pct": 1.0},
             contract_compliance={"under_signature": True, "envelope": None},
+            contract_in_force=True,
             open_drift=[],
             conf=SimpleNamespace(undeclared_clients=["curl-dev"], unused_resources=[]),
             suite=object(),

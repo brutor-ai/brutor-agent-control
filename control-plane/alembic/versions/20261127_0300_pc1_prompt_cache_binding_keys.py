@@ -13,13 +13,22 @@ runtime reads by:
   policy);
 * `uq_rgpcp_group_model`: one row per group and model (the override).
 
-No data is migrated: an installation starts from scratch.
+An installation of 0.11.33 that holds data is upgraded with it (by a
+package's `./docker-start.sh --upgrade-from`). This revision was released
+(0.11.34) saying "No data is migrated"; as released it could only succeed on
+no binding (it dropped the table), so it is changed in place rather than
+followed by another: no installation can have applied it to rows it would
+now treat differently. The bindings are kept: read before the table is made
+again and written into it, the first by policy id where an earlier release
+let a group have two defaults or two overrides of one model (the others are
+logged).
 
 Revision ID: pc1_prompt_cache_binding_keys
 Revises: aid1_approved_builds
 Create Date: 2026-11-27
 """
 
+import logging
 from typing import Sequence, Union
 
 import sqlalchemy as sa
@@ -34,6 +43,11 @@ TABLE = "resource_group_prompt_cache_policies"
 
 
 def upgrade() -> None:
+    bind = op.get_bind()
+    before = bind.execute(sa.text(
+        f"SELECT resource_group_id, prompt_cache_policy_id, model_id FROM {TABLE} "
+        f"ORDER BY resource_group_id, model_id, prompt_cache_policy_id"
+    )).all()
     op.drop_table(TABLE)
     op.create_table(
         TABLE,
@@ -53,6 +67,26 @@ def upgrade() -> None:
                     postgresql_where=sa.text("model_id IS NULL"), sqlite_where=sa.text("model_id IS NULL"))
     op.create_index("uq_rgpcp_group_model", TABLE, ["resource_group_id", "model_id"], unique=True,
                     postgresql_where=sa.text("model_id IS NOT NULL"), sqlite_where=sa.text("model_id IS NOT NULL"))
+    _keep_bindings(bind, before)
+
+
+def _keep_bindings(bind, rows) -> None:
+    """The bindings an earlier release made: one default per group and one
+    override per group and model, the first by policy id."""
+    kept, seen = [], set()
+    for group_id, policy_id, model_id in rows:
+        if (group_id, model_id) in seen:
+            continue
+        seen.add((group_id, model_id))
+        kept.append({"g": group_id, "p": policy_id, "m": model_id})
+    if kept:
+        bind.execute(sa.text(
+            f"INSERT INTO {TABLE} (resource_group_id, prompt_cache_policy_id, model_id) VALUES (:g, :p, :m)"
+        ), kept)
+    if len(kept) != len(rows):
+        logging.getLogger("alembic.runtime.migration").warning(
+            "%s: %d of %d bindings kept; a group had two defaults or two overrides of one model",
+            TABLE, len(kept), len(rows))
 
 
 def downgrade() -> None:

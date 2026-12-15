@@ -78,7 +78,7 @@ async fn tick(state: &brutor_gateway_core::services::SharedState, pool: &PgPool)
     brutor_gateway_core::services::video_pipeline::run_once(
         pool,
         state.media_storage.clone(),
-        &state.http_client,
+        &state.provider_client,
         &state.encryption,
     )
     .await;

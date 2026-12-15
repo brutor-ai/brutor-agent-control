@@ -4967,7 +4967,8 @@
                 "cli",
                 "api_token",
                 "service_account",
-                "system"
+                "system",
+                "unrecorded"
               ],
               "default": null,
               "env": null,
@@ -5185,7 +5186,8 @@
                 "cli",
                 "api_token",
                 "service_account",
-                "system"
+                "system",
+                "unrecorded"
               ],
               "default": null,
               "env": null,
@@ -5409,7 +5411,8 @@
                 "cli",
                 "api_token",
                 "service_account",
-                "system"
+                "system",
+                "unrecorded"
               ],
               "default": null,
               "env": null,

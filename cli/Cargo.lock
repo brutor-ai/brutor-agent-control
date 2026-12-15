@@ -374,7 +374,7 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "brutor-api"
-version = "0.11.35"
+version = "0.11.36"
 dependencies = [
  "serde",
  "serde_json",
@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "brutor-cli"
-version = "0.11.35"
+version = "0.11.36"
 dependencies = [
  "assert_cmd",
  "base64 0.22.1",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "brutor-example-provider"
-version = "0.11.35"
+version = "0.11.36"
 dependencies = [
  "brutor-cli",
  "jsonschema 0.33.0",
@@ -4396,7 +4396,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.11.35"
+version = "0.11.36"
 dependencies = [
  "brutor-cli",
  "brutor-evidence",

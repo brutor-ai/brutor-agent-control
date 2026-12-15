@@ -527,7 +527,9 @@ export type LLMCatalogCreateRequest = ApiRequestBody<'/v1/admin/llm-catalog', 'p
 export interface HealthCheckResponse {
     model_id: string;
     model_name: string;
-    status: 'healthy' | 'unhealthy' | 'timeout';
+    /** `credential_refused`: the provider refused the model's credential (401, 403). The
+     *  model is not marked unhealthy; an Assurance Inbox item (`provider_credential`) is raised. */
+    status: 'healthy' | 'unhealthy' | 'timeout' | 'requires_tier' | 'credential_refused';
     response_time_ms?: number;
     error_message?: string;
     timestamp: string;
@@ -909,9 +911,10 @@ export interface RoutingGroup {
     // Fallback Configuration
     fallback_models?: string[];
     context_window_fallbacks?: string[];
-    content_policy_fallbacks?: string[];
     default_fallbacks?: string[];
     max_fallbacks?: number;
+    /** Capabilities every member must declare: streaming, function_calling, vision. */
+    required_capabilities?: string[] | null;
 
     // Retry & Timeout Configuration
     num_retries: number;
@@ -966,7 +969,6 @@ export interface RoutingGroupListItem {
     fallback_count: number;
     fallback_models?: string[];
     context_window_fallbacks?: string[];
-    content_policy_fallbacks?: string[];
     default_fallbacks?: string[];
     // Rate limits
     rpm_limit?: number;

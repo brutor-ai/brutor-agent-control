@@ -54,7 +54,7 @@ from app.core.admin_user.dependencies import (
     tenant_scope,
 )
 from app.core.admin_user.permissions import Permission
-from app.core.admin_user.services.session_revocation import deactivate_admin_sessions
+from app.core.admin_user.services.session_revocation import announce_administrator_change, deactivate_admin_sessions
 from app.core.refusal import Refusal
 from app.database import get_db
 from app.database.models.admin_mfa import (
@@ -259,6 +259,7 @@ def create_mfa_reset_router() -> APIRouter:
         if is_platform_wide(admin_type):
             requested = admin_audit.snapshot(reset)
             ended = complete_reset(db, reset, target, now)
+            announce_administrator_change(request, target.id, getattr(target, "tenant_id", None))
             audited(request, db, admin, admin_type, reset, "admin_mfa_reset_completed", requested,
                     sessions_ended=ended, dual_control=False)
             db.commit()
@@ -311,6 +312,7 @@ def create_mfa_reset_router() -> APIRouter:
         reset.approved_by_id = admin.id
         reset.approved_by_name = admin.username
         ended = complete_reset(db, reset, target, now)
+        announce_administrator_change(request, target.id, getattr(target, "tenant_id", None))
         audited(request, db, admin, admin_type, reset, "admin_mfa_reset_completed", before,
                 sessions_ended=ended, dual_control=True)
         db.commit()

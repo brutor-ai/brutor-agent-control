@@ -218,7 +218,7 @@ class PrincipalRegistry:
                 for reserved in session_kinds.OPAQUE_PREFIXES
             ):
                 raise ValueError(f"principal {spec.name}: its bearer prefix overlaps a session kind's token prefix")
-            if spec.audit_channel is not None and spec.audit_channel not in audit_attribution.CHANNELS:
+            if spec.audit_channel is not None and spec.audit_channel not in audit_attribution.RECORDED_CHANNELS:
                 raise ValueError(f"principal {spec.name}: unknown audit channel {spec.audit_channel!r}")
             if spec.bearer_prefix is not None and any(
                 other.bearer_prefix and (other.bearer_prefix.startswith(spec.bearer_prefix)

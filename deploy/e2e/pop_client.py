@@ -74,7 +74,7 @@ _TOKEN = re.compile(r"[a-z][a-z0-9_]*|[A-Z][A-Z0-9_]*")
 def _reason(body: Any) -> tuple[str | None, str | None]:
     """A refusal's code and reason: the coded envelope's fields, or, on the OpenAI-compatible
     routes and the Anthropic and Gemini envelopes, the message `<code>: <reason>: <sentence>`
-    (docs.brutor.ai, build-an-agent/identity/errors)."""
+    (docs.brutor.ai, build-demo-system-agent/identity/errors)."""
     if not isinstance(body, dict):
         return None, None
     error = body.get("error")

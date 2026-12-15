@@ -419,3 +419,47 @@ class TestDeprecatedMeansAnnouncedOrNear:
         ):
             assert rows[key].retire_date is not None, key
             assert rows[key].deprecated is False, key
+
+
+class TestFreshTenantDefaults:
+    """What a new tenant gets without an operator touching the catalog.
+
+    `gpt-6-luna` is enabled by default: the Agent Runtime quickstart defaults to it, so a fresh tenant must be
+    able to call it with no "enable the model" step. It is not the judge:
+    a new tenant's default judge stays `gpt-5.2`.
+    """
+
+    def test_a_fresh_tenant_gets_gpt_6_luna_enabled(self, db, logger):
+        create_llm_models(
+            db=db, tenant_id="t1",
+            default_group_id="group-t1-default", logger=logger,
+        )
+        luna = db.execute(
+            select(LLModel).where(LLModel.tenant_id == "t1",
+                                  LLModel.model_name == "gpt-6-luna")
+        ).scalars().all()
+        assert len(luna) == 1
+        assert luna[0].enabled is True
+        assert luna[0].mode == "chat"
+        assert luna[0].catalog_id is not None
+
+    def test_gpt_5_2_stays_a_fresh_tenants_default_judge(self, db, logger, monkeypatch):
+        from types import SimpleNamespace
+
+        from app.composition.provisioning import _default_judge_model
+
+        monkeypatch.delenv("BRUTOR_DEFAULT_JUDGE_MODEL", raising=False)
+        create_llm_models(
+            db=db, tenant_id="t1",
+            default_group_id="group-t1-default", logger=logger,
+        )
+        tenant = db.get(Tenant, "t1")
+        _default_judge_model(SimpleNamespace(
+            db=db, tenant=tenant, result=SimpleNamespace(warnings=[]), logger=logger,
+        ))
+        enabled = {m.model_name for m in db.execute(
+            select(LLModel).where(LLModel.tenant_id == "t1", LLModel.enabled.is_(True))
+        ).scalars()}
+        assert "gpt-6-luna" in enabled
+        judge = db.get(LLModel, tenant.default_judge_model_id)
+        assert judge is not None and judge.model_name == "gpt-5.2"

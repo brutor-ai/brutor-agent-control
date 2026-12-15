@@ -58,6 +58,8 @@ pub fn bare_state() -> crate::services::AppState {
         crate::services::outbound_policy::client_builder()
             .build()
             .expect("an outbound client"),
+        crate::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         crate::services::telemetry::TelemetryState {
             prometheus_handle: None,
         },
@@ -289,6 +291,7 @@ pub const RECORDED_HANDLERS: &[&str] = &[
     "agent_certificate_denial: -: agent_certificate_denial",
     "issuer_signing_key: -: issuer_signing_key",
     "integration_credential: -: integration_credential",
+    "administrator: -: administrator",
 ];
 
 /// `(resource type, evicted when the id matches, evicted when it does not)`
@@ -343,6 +346,9 @@ pub const DISPATCH_TABLE: &[(&str, &str, &str)] = &[
     ("issuer_signing_key", "", ""),
     // The mTLS partner route's credential lookups (not observed here).
     ("integration_credential", "", ""),
+    // The administrators' session answers (not observed here;
+    // `tests/integration/admin_deactivation_replicas.rs` does).
+    ("administrator", "", ""),
     // Not a type the dispatcher names: everything of the tenant's that
     // the catch-all knows goes.
     ("a_type_nobody_registered", BROAD_EVICTION, BROAD_EVICTION),

@@ -62,6 +62,7 @@ fn person(user: i32) -> AuthContext {
         session_token_type: None,
         agent_impl: Default::default(),
         admission_hold: None,
+        fallback_admission: None,
     }
 }
 

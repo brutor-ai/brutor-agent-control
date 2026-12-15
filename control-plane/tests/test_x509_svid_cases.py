@@ -33,7 +33,7 @@ from tests.core_repo import core_repo_path, core_revision
 from tests.pop_admin_harness import IDPS, harness_fixture, refusal, spiffe_idp
 
 SCHEMA = "brutor/x509-svid-cases/1"
-SHA256 = "2d0a7a3113859933f6efd06db84f578a8250297c1bdd60a0c9cd8a5006775481"
+SHA256 = "3eb5e56a98841596a6dfa3d20c81e8a527d0a64a2a1e7d5215e7d48f2801c925"
 FIXTURES_ENV = "BRUTOR_POP_FIXTURES_DIR"
 
 

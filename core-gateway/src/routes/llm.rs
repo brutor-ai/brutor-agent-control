@@ -42,6 +42,7 @@ use crate::services::response_cache::{
     self, CacheBody, CacheKey, ResponseCacheSession, StoreFacts, StorePlan,
 };
 use crate::services::system_alerts::{SystemAlertInput, spawn_raise};
+use crate::services::upstream_send::{self, ProviderAuth, UpstreamRequest};
 use crate::services::url_params::Path;
 use crate::services::{SharedState, auth, llm_router, providers, proxy_metrics, usage};
 
@@ -1163,7 +1164,11 @@ pub(crate) async fn chat_completions(
                         crate::services::call_chain::OUTBOUND_CHAIN_HEADERS.scope(
                             outbound_chain_owned,
                             llm_router::forward_streaming_with_model_fallback(
-                                &state, &model, &request,
+                                &state,
+                                &model,
+                                &request,
+                                target_group.as_ref(),
+                                auth_ctx.admission_hold.as_deref(),
                             ),
                         ),
                     )
@@ -1174,7 +1179,26 @@ pub(crate) async fn chat_completions(
         )
         .await;
         match fwd_outcome {
-            Ok(upstream_resp) => {
+            Ok(served) => {
+                // The stream is the model that opened it: logged, priced
+                // and settled as that model.
+                let llm_router::StreamServed {
+                    response: upstream_resp,
+                    model,
+                    used_fallback: stream_used_fallback,
+                    fallback_reason: stream_fallback_reason,
+                    fallback_hold,
+                    fallback_guard,
+                } = served;
+                let (fallback_admission, stream_fallback_hold) =
+                    fallback_hold.map(|h| h.served()).unzip();
+                let mut stream_fallback_dispatch =
+                    crate::services::llm_resilience::HeldDispatch::new(fallback_guard);
+                let auth_ctx = {
+                    let mut a = auth_ctx.clone();
+                    a.fallback_admission = fallback_admission;
+                    a
+                };
                 let byte_stream = upstream_resp.bytes_stream();
                 let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, axum::Error>>(32);
 
@@ -1279,6 +1303,8 @@ pub(crate) async fn chat_completions(
                         // dropped when this task ends (normal completion, client
                         // disconnect, or error), releasing the cluster-wide slot.
                         let _stream_conc_guard = stream_conc_guard;
+                        // And the serving fallback's admission and slots.
+                        let _stream_fallback_hold = stream_fallback_hold;
                         // Output-guardrail state machine for this stream.
                         // `process()` runs the full orchestrator over the
                         // streamed content — sync buffer-and-release with
@@ -1728,7 +1754,8 @@ pub(crate) async fn chat_completions(
                         log.llm_completion_tokens = completion_tokens;
                         log.llm_total_tokens = total_tokens;
                         log.llm_streaming = Some(true);
-                        log.llm_used_fallback = Some(false);
+                        log.llm_used_fallback = Some(stream_used_fallback);
+                        log.llm_fallback_reason = stream_fallback_reason.clone();
                         populate_llm_request_fields(&mut log, &request_body_val);
 
                         // Estimate cost
@@ -1997,6 +2024,7 @@ pub(crate) async fn chat_completions(
                         let stream_total_tokens = prompt_tokens
                             .zip(completion_tokens)
                             .map(|(p, c)| (p as i64) + (c as i64));
+                        stream_fallback_dispatch.succeed();
                         llm_router::record_stream_success(
                             &state_bg.router_state,
                             &model_bg.id,
@@ -2044,8 +2072,17 @@ pub(crate) async fn chat_completions(
                 let duration = start.elapsed().as_millis() as f64;
 
                 // Live health status update on streaming error (a parameter
-                // the caller chose says nothing about the model's health).
-                if e.caller_error().is_none() {
+                // the caller chose says nothing about the model's health,
+                // nor does a refusal, a billing stop or an oversized prompt:
+                // the classes of `llm_adapter::error_class`).
+                let health_failure = match &e {
+                    llm_router::LlmRouterError::UpstreamHttpError { status, body } => {
+                        crate::services::llm_adapter::error_class::classify_error(*status, body)
+                            .is_health_signal()
+                    }
+                    other => other.caller_error().is_none(),
+                };
+                if health_failure {
                     state.mcp_health.record_llm_failure(
                         state.db.clone(),
                         &tenant_id,
@@ -2222,7 +2259,7 @@ pub(crate) async fn chat_completions(
                             // reaches the cache the handler cannot see.
                             {
                                 let forward = llm_router::forward_with_fallbacks(
-                                    &state.http_client,
+                                    &state.provider_client,
                                     &state.db,
                                     &model,
                                     &request,
@@ -2231,6 +2268,7 @@ pub(crate) async fn chat_completions(
                                     Some(prompt_cache.as_ref()),
                                     Some(&state),
                                     target_group.as_ref(),
+                                    auth_ctx.admission_hold.as_deref(),
                                 );
                                 // A grounded answer is not cached here
                                 // either: no dispatch cache.
@@ -2252,7 +2290,30 @@ pub(crate) async fn chat_completions(
         )
         .await;
         match fwd_outcome {
-            Ok((mut resp_body, status_code, used_model, used_fallback)) => {
+            Ok(forwarded) => {
+                let llm_router::Forwarded {
+                    body: mut resp_body,
+                    status: status_code,
+                    model: used_model,
+                    used_fallback,
+                    fallback_reason,
+                    class: upstream_class,
+                    fallback_hold,
+                    fallback_guard,
+                } = forwarded;
+                // The serving fallback's admission settles with this call's
+                // usage; its dispatch guard and hold live until the call ends.
+                let (fallback_admission, fallback_hold_guard) =
+                    fallback_hold.map(|h| h.served()).unzip();
+                let _fallback_hold_guard = fallback_hold_guard;
+                if let Some(g) = fallback_guard {
+                    g.record_success();
+                }
+                let auth_ctx = {
+                    let mut a = auth_ctx.clone();
+                    a.fallback_admission = fallback_admission;
+                    a
+                };
                 let duration = start.elapsed().as_millis() as f64;
                 let success = (200..300).contains(&status_code);
 
@@ -2263,7 +2324,13 @@ pub(crate) async fn chat_completions(
                         &tenant_id,
                         &used_model.id,
                     );
-                } else {
+                } else if upstream_class.is_none_or(|c| c.is_health_signal()) {
+                    // Only a health failure marks the model: a refusal, a
+                    // billing stop or an oversized prompt is about the
+                    // request or the account, and an unhealthy mark would
+                    // gate the model and send later calls round the refusal
+                    // Their class is on the audit row.
+                    //
                     // Include the upstream's response body in the
                     // recorded error so operators can read the actual
                     // failure reason in the Admin Console (e.g. HF's
@@ -2371,9 +2438,12 @@ pub(crate) async fn chat_completions(
                 if input_pii_redacted {
                     proxy_logger::apply_pii_detected(&mut log);
                 }
-                if used_fallback {
-                    log.llm_fallback_reason =
-                        Some(format!("Fallback to {}", used_model.model_name));
+                log.llm_fallback_reason = fallback_reason.clone();
+                // The class of the provider's answer when it was not an
+                // ordinary one: a refusal, a billing stop,
+                // a throttle, an availability failure.
+                if let Some(c) = upstream_class {
+                    log.error_type = Some(c.code().to_string());
                 }
                 populate_llm_request_fields(
                     &mut log,
@@ -3288,7 +3358,6 @@ pub(crate) async fn responses(
         "/chat/completions"
     };
     let url = providers::build_url(&model, endpoint, false);
-    let auth_headers = providers::build_headers(&model);
 
     let mut body = serde_json::to_value(&request).unwrap_or_default();
     if use_responses_api {
@@ -3358,7 +3427,7 @@ pub(crate) async fn responses(
             request,
             &headers,
             url,
-            auth_headers,
+            endpoint,
             body,
             correlation_id,
             tenant_id,
@@ -3392,21 +3461,22 @@ pub(crate) async fn responses(
         }
     }
 
-    let mut req = state
-        .http_client
-        .post(&url)
-        .header("Content-Type", "application/json");
-    for (k, v) in &auth_headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
+    let req = UpstreamRequest::post(
+        &url,
+        &model,
+        ProviderAuth::Adapter {
+            model: &model,
+            endpoint,
+        },
+    )
+    .json(&body);
 
     let start = Instant::now();
     let request_body_str = serde_json::to_string(&body).unwrap_or_default();
 
-    match req.json(&body).send().await {
+    match upstream_send::send(&state.provider_client, req).await {
         Ok(resp) => {
             let status = resp.status().as_u16();
-            crate::middleware::run_end::record_upstream_response(status, resp.headers());
             let duration = start.elapsed().as_millis() as f64;
             let mut resp_body: Value = crate::services::providers::upstream_json(resp).await;
             let success = (200..300).contains(&status);
@@ -4200,20 +4270,19 @@ pub(crate) async fn completions(
     };
     tracing::debug!(converted_to_chat, endpoint, "Text completion routing");
     let url = providers::build_url(&model, endpoint, false);
-    let auth_headers = providers::build_headers(&model);
+    let req = UpstreamRequest::post(
+        &url,
+        &model,
+        ProviderAuth::Adapter {
+            model: &model,
+            endpoint,
+        },
+    )
+    .json(&body);
 
-    let mut req = state
-        .http_client
-        .post(&url)
-        .header("Content-Type", "application/json");
-    for (k, v) in &auth_headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-
-    match req.json(&body).send().await {
+    match upstream_send::send(&state.provider_client, req).await {
         Ok(resp) => {
             let status = resp.status().as_u16();
-            crate::middleware::run_end::record_upstream_response(status, resp.headers());
             let duration = start.elapsed().as_millis() as f64;
             let resp_body: Value = crate::services::providers::upstream_json(resp).await;
             let success = (200..300).contains(&status);
@@ -4489,7 +4558,8 @@ async fn responses_streaming(
     request: ResponsesRequest,
     headers: &HeaderMap,
     url: String,
-    auth_headers: Vec<(String, String)>,
+    // The provider endpoint (`/responses`): the adapter authenticates it.
+    endpoint: &'static str,
     body: Value,
     correlation_id: String,
     tenant_id: String,
@@ -4520,15 +4590,17 @@ async fn responses_streaming(
     // Probe traffic skips metric writes — see chat_completions doc.
     let is_probe = crate::services::catalog_probe::is_health_probe_request(headers, &auth_ctx);
 
-    let mut req = state
-        .http_client
-        .post(&url)
-        .header("Content-Type", "application/json");
-    for (k, v) in &auth_headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
+    let req = UpstreamRequest::post(
+        &url,
+        &model,
+        ProviderAuth::Adapter {
+            model: &model,
+            endpoint,
+        },
+    )
+    .json(&body);
 
-    let upstream_resp = match req.json(&body).send().await {
+    let upstream_resp = match upstream_send::send(&state.provider_client, req).await {
         Ok(r) => r,
         Err(e) => {
             let duration = start.elapsed().as_millis() as f64;
@@ -4539,7 +4611,6 @@ async fn responses_streaming(
     };
 
     let status = upstream_resp.status().as_u16();
-    crate::middleware::run_end::record_upstream_response(status, upstream_resp.headers());
     let success = (200..300).contains(&status);
 
     // Non-2xx upstream — log and return as JSON. Clients can
@@ -5655,97 +5726,90 @@ pub(crate) async fn embeddings(
         }
     }
 
-    // Model-level failover: try this model, then its ordered
-    // `fallback_models` chain (same-mode models), until one returns 2xx. The
-    // helper resolves + decrypts each candidate and records per-model cooldown.
-    let fb_chain = llm_router::resolve_fallback_chain(
-        &state.db,
-        &tenant_id,
-        &model,
-        &state.router_state,
-        Some(&state.encryption),
-        Some(&state.model_cache),
-        Some(&state.provider_cache),
-        providers::ProviderApi::Embeddings,
-    )
-    .await;
-    let mut candidates: Vec<crate::models::db::LlmModel> = Vec::with_capacity(1 + fb_chain.len());
-    candidates.push(model);
-    // A fallback whose credential cannot be made ready (a Microsoft Entra ID
-    // row whose sign-in fails) is not tried; the first model was made ready
-    // by the preflight.
-    for fallback in fb_chain {
-        match providers::authorize(&state.http_client, &fallback).await {
-            Ok(()) => candidates.push(fallback),
-            Err(refusal) => tracing::warn!(
-                model = %fallback.model_name,
-                error_type = refusal.error_type,
-                "embeddings fallback not tried: its sign-in failed"
-            ),
-        }
-    }
-
+    // Model-level failover: this model, then its ordered `fallback_models`
+    // chain (same-mode models), walked by `llm_router::send_with_model_fallbacks`:
+    // a refusal or a billing stop never falls over, no candidate is asked
+    // twice, one attempt budget, and the requested model's checks (the
+    // sign-in of an Entra ID row included) on every candidate.
+    //
     // What the successful calls of a failed multi-call Bedrock request had
     // used: recorded below whichever candidate answers in the end.
     let partial_usage = crate::services::bedrock_runtime::embeddings::PartialUsageSink::default();
-    let send_outcome = llm_router::send_first_success_with(&candidates, &state.router_state, |m| {
-        // A Bedrock embedding row is InvokeModel in the model's own
-        // shape, signed, one call per text for Titan
-        // (`bedrock_runtime::embeddings`); its answer comes back as an
-        // OpenAI-compatible provider's would.
-        if crate::services::bedrock_runtime::serves_embeddings(m) {
-            let (state, model, input) = (state.clone(), m.clone(), request.input.clone());
-            let dimensions = request.dimensions;
-            let partial_usage = partial_usage.clone();
-            return llm_router::CandidateSend::Deferred(Box::pin(async move {
-                crate::services::bedrock_runtime::embeddings::embed(
-                    &state.http_client,
-                    &model,
-                    &input,
-                    dimensions,
-                    &partial_usage,
+    let sent = llm_router::send_with_model_fallbacks(
+        &state,
+        &model,
+        providers::ProviderApi::Embeddings,
+        target_group.as_ref(),
+        auth_ctx.admission_hold.as_deref(),
+        |m: crate::models::db::LlmModel| {
+            // A Bedrock embedding row is InvokeModel in the model's own
+            // shape, signed, one call per text for Titan
+            // (`bedrock_runtime::embeddings`); its answer comes back as an
+            // OpenAI-compatible provider's would.
+            let candidate = if crate::services::bedrock_runtime::serves_embeddings(&m) {
+                let (state, input) = (state.clone(), request.input.clone());
+                let dimensions = request.dimensions;
+                let partial_usage = partial_usage.clone();
+                llm_router::CandidateSend::Deferred(Box::pin(async move {
+                    crate::services::bedrock_runtime::embeddings::embed(
+                        &state.provider_client,
+                        &m,
+                        &input,
+                        dimensions,
+                        &partial_usage,
+                    )
+                    .await
+                }))
+            } else {
+                let mut b = json!({
+                    "model": m.model_name,
+                    "input": request.input.clone(),
+                    "encoding_format": request.encoding_format,
+                    "dimensions": request.dimensions,
+                });
+                providers::prepare_embedding(&mut b, &m);
+                let req = UpstreamRequest::post(
+                    providers::build_url(&m, "/embeddings", false),
+                    &m,
+                    ProviderAuth::Adapter {
+                        model: &m,
+                        endpoint: "/embeddings",
+                    },
                 )
-                .await
-            }));
-        }
-        let mut b = json!({
-            "model": m.model_name,
-            "input": request.input.clone(),
-            "encoding_format": request.encoding_format,
-            "dimensions": request.dimensions,
-        });
-        providers::prepare_embedding(&mut b, m);
-        let ah = providers::build_headers_for(m, "/embeddings");
-        let mut req = state
-            .http_client
-            .post(providers::build_url(m, "/embeddings", false))
-            .header("Content-Type", "application/json");
-        for (k, v) in &ah {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        llm_router::CandidateSend::Request(Box::new(req.json(&b)))
-    })
+                .json(&b);
+                llm_router::CandidateSend::Request(Box::new(req))
+            };
+            let client = &state.provider_client;
+            async move { llm_router::send_candidate(client, candidate).await }
+        },
+    )
     .await;
 
-    // Rebind primary-scoped locals to the model that actually served (or last
-    // failed) so the existing logging/usage blocks below are unchanged.
-    let used_fallback = matches!(
-        &send_outcome,
-        llm_router::FallbackSend::Response {
-            used_fallback: true,
-            ..
-        } | llm_router::FallbackSend::Transport {
-            used_fallback: true,
-            ..
-        }
-    );
-    let model = match &send_outcome {
-        llm_router::FallbackSend::Response { model, .. }
-        | llm_router::FallbackSend::Transport { model, .. } => model.clone(),
+    // The serving fallback's admission settles with this call's usage; its
+    // dispatch guard closes on its answer and its hold lives until the call
+    // ends.
+    let (fallback_admission, _fallback_hold) = sent.fallback_hold.map(|h| h.served()).unzip();
+    if let Some(g) = sent.fallback_guard {
+        g.record_success();
+    }
+    let auth_ctx = {
+        let mut a = auth_ctx;
+        a.fallback_admission = fallback_admission;
+        a
     };
-    if used_fallback {
+    // Rebind primary-scoped locals to the model that actually served (or last
+    // failed) so the logging/usage blocks below name it.
+    let model = sent.model;
+    if sent.used_fallback && sent.result.is_ok() {
         tracing::info!(model = %model.model_name, "embeddings: served via model-level fallback");
     }
+    // The provider's answer (2xx, or the non-2xx the caller is answered
+    // with), or the send that failed.
+    let send_outcome = match sent.result {
+        Ok(response) => Ok(response),
+        Err(llm_router::UpstreamFailure::Answered { response, .. }) => Ok(*response),
+        Err(llm_router::UpstreamFailure::Transport(e)) => Err(e),
+    };
     let url = providers::build_url(&model, "/embeddings", false);
     let mut body = json!({
         "model": model.model_name,
@@ -5794,7 +5858,7 @@ pub(crate) async fn embeddings(
     }
 
     match send_outcome {
-        llm_router::FallbackSend::Response { response: resp, .. } => {
+        Ok(resp) => {
             let status = resp.status().as_u16();
             let duration = start.elapsed().as_millis() as f64;
             let mut resp_body: Value = crate::services::providers::upstream_json(resp).await;
@@ -6003,7 +6067,7 @@ pub(crate) async fn embeddings(
             .await;
             response
         }
-        llm_router::FallbackSend::Transport { error: e, .. } => {
+        Err(e) => {
             let duration = start.elapsed().as_millis() as f64;
             let mut log = proxy_logger::build_proxy_log(
                 "llm",
@@ -6716,34 +6780,16 @@ fn downstream_provider_error_response(
 /// provider's app logic (transport/connect/timeout) or the provider
 /// itself responded with a network-level failure. Returning a code
 /// keeps each failure mode a separate dedup row.
-fn classify_reqwest_error(e: &reqwest::Error) -> String {
-    if e.is_timeout() {
-        "timeout".into()
-    } else if e.is_connect() {
-        "connect_refused".into()
-    } else if e.is_status() {
-        e.status()
-            .map(|s| s.as_u16().to_string())
-            .unwrap_or_else(|| "http_error".into())
-    } else if e.is_decode() {
-        "decode_error".into()
-    } else if e.is_body() {
-        "body_error".into()
-    } else {
-        "transport".into()
-    }
-}
-
-/// Error response for a direct `reqwest` call to an LLM provider
-/// (the `responses`, `completions`, and `embeddings` handlers don't go
-/// through `llm_router`; they hit the provider themselves). All such
-/// failures are downstream by construction — we'd already have bailed
-/// out before this point if the problem were local.
+/// Error response for a send of the `responses`, `completions`, and
+/// non-chat handlers, which call the provider through the final send
+/// themselves rather than through `llm_router`. All such failures are
+/// downstream by construction — we'd already have bailed out before this
+/// point if the problem were local.
 fn reqwest_error_response(
     state: &SharedState,
     tenant_id: &str,
     model: &crate::models::db::LlmModel,
-    err: &reqwest::Error,
+    err: &upstream_send::UpstreamSendError,
 ) -> Response {
     downstream_provider_error_response(
         state,
@@ -6752,7 +6798,7 @@ fn reqwest_error_response(
         &model.model_name,
         &model.provider,
         StatusCode::BAD_GATEWAY,
-        Some(classify_reqwest_error(err)),
+        Some(err.code().to_string()),
         &err.to_string(),
     )
 }
@@ -7478,7 +7524,7 @@ pub(crate) async fn probe_catalog(
         api_key: decrypted_key,
     };
 
-    let result = match crate::services::catalog_probe::run(&state.http_client, &inputs).await {
+    let result = match crate::services::catalog_probe::run(&state.provider_client, &inputs).await {
         Ok(r) => r,
         Err(crate::services::catalog_probe::CatalogProbeError::NoCatalogUrl) => {
             return (
@@ -8174,49 +8220,6 @@ mod tests {
                 "{err:?} must be local, not downstream"
             );
         }
-    }
-
-    #[test]
-    fn classify_reqwest_error_returns_stable_codes() {
-        // We can't easily construct each `reqwest::Error` variant from
-        // outside the crate, but we can exercise the real error types
-        // via a URL builder + request. The critical invariant is:
-        //
-        // * every branch returns a non-empty, lowercase snake_case code
-        // * none of the branches panic
-        //
-        // String value is pinned so a downstream DB migration keyed on
-        // these codes stays stable.
-        //
-        // We go through a guaranteed-to-fail connect attempt to
-        // produce a real `reqwest::Error` whose `is_connect()` is true.
-        use tokio::runtime::Builder;
-        let rt = Builder::new_current_thread().enable_all().build().unwrap();
-        let err = rt.block_on(async {
-            reqwest::Client::new()
-                // Port 1 is reserved; connect must fail.
-                .get("http://127.0.0.1:1/")
-                .timeout(std::time::Duration::from_millis(50))
-                .send()
-                .await
-                .expect_err("connect must fail")
-        });
-        let code = classify_reqwest_error(&err);
-        // Must be one of the known codes — not the empty string, and
-        // not one we didn't author.
-        assert!(
-            [
-                "timeout",
-                "connect_refused",
-                "transport",
-                "decode_error",
-                "body_error",
-                "http_error",
-            ]
-            .iter()
-            .any(|&known| known == code),
-            "unexpected classifier output: {code:?}"
-        );
     }
 
     // ── Streaming prompt-cache accumulator (Gap #8) ────────────────

@@ -13,7 +13,8 @@
 # can answer:
 #
 #   Community   no Enterprise package and no Enterprise-only library is
-#               importable; the sources are in the image; the console script
+#               importable; the sources are in the image, their bytecode only
+#               beside them in __pycache__; the console script
 #               runs; a first start without the administrator's password is
 #               refused and names the variable; with it (and with no licence
 #               key and no token secret) the image creates its schema,
@@ -71,7 +72,7 @@ HOST_ARGS=(--add-host=host.docker.internal:host-gateway)
 ENTERPRISE_MODULES="brutor_enterprise docker kubernetes qdrant_client aiohttp croniter"
 # One route of several Enterprise features (editions.yaml,
 # control_plane.enterprise_route_prefixes).
-ENTERPRISE_PATHS="/v1/admin/tenants /scim/v2/Users /v1/admin/knowledge-base/collections /v1/admin/users/system/login"
+ENTERPRISE_PATHS="/v1/admin/tenants /v1/admin/mcp-registries /v1/admin/knowledge-base/collections /v1/admin/users/system/login"
 
 # The application reads DATABASE_URL when it is imported; `--help` connects to nothing.
 NO_DATABASE="postgresql://nobody:nothing@127.0.0.1:1/none"
@@ -234,8 +235,10 @@ smoke_community() {
         fi
     done
     if docker run --rm "$image" sh -c 'test ! -e /app/enterprise' ; then ok "no /app/enterprise"; else fail "/app/enterprise is in the image"; fi
-    if docker run --rm "$image" sh -c 'test -f /app/app/app.py && ! find /app/app -name "*.pyc" | grep -q .'; then
-        ok "the sources are in the image, no bytecode-only tree"
+    # The sources stay as sources; their bytecode is only beside them, in
+    # __pycache__ (compileall in the Dockerfile), never in their place.
+    if docker run --rm "$image" sh -c 'test -f /app/app/app.py && ls /app/app/__pycache__/app.cpython-*.pyc >/dev/null 2>&1 && ! find /app/app -name "*.pyc" -not -path "*/__pycache__/*" | grep -q .'; then
+        ok "the sources are in the image, their bytecode beside them, no bytecode-only tree"
     else
         fail "the image does not hold the sources as sources"
     fi

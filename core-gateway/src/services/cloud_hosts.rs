@@ -20,7 +20,8 @@
 //! embeddings (`bedrock_runtime`), the Bedrock guardrail
 //! (`guardrails::bedrock`), the Claude backend on Vertex AI
 //! (`anthropic_adapter::backend::vertex`) and the Gemini route's Vertex
-//! branch (`routes::gemini`). The media store's S3 client and the KMS
+//! branch (`routes::gemini`), and the S3 staging of a Bedrock batch job
+//! (`cloud_batch::s3_request`). The media store's S3 client and the KMS
 //! envelope build no host themselves (the AWS SDK does, from the operator's
 //! `BRUTOR_MEDIA_S3_REGION`; the KMS unwrap is not implemented in this binary).
 //! The operator's range fetch (`--fetch-cloud-ip-ranges`) downloads the two
@@ -64,6 +65,28 @@ pub fn aws_region(region: &str) -> Result<&str, String> {
 pub fn aws_service_base(service: &'static str, region: &str) -> Result<String, String> {
     let region = aws_region(region)?;
     Ok(format!("https://{service}.{region}.amazonaws.com"))
+}
+
+/// The Amazon S3 address of `bucket` in `region`, and whether the bucket
+/// goes in the path: `https://<bucket>.s3.<region>.amazonaws.com` for a
+/// bucket whose name is a DNS label (`a-z 0-9 -`, 3 to 63), else
+/// `https://s3.<region>.amazonaws.com` with the bucket in the path (a dotted
+/// host name does not match S3's certificate), as the AWS SDKs address it.
+/// The bucket is a configured value: a name of any other shape is never
+/// put into a host.
+pub fn aws_s3_bucket_base(bucket: &str, region: &str) -> Result<(String, bool), String> {
+    let region = aws_region(region)?;
+    let label = (3..=63).contains(&bucket.len())
+        && bucket
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !bucket.starts_with('-')
+        && !bucket.ends_with('-');
+    Ok(if label {
+        (format!("https://{bucket}.s3.{region}.amazonaws.com"), false)
+    } else {
+        (format!("https://s3.{region}.amazonaws.com"), true)
+    })
 }
 
 /// The Bedrock Runtime endpoint of a region.

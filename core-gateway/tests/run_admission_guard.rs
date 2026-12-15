@@ -499,6 +499,8 @@ async fn a_state_assembled_without_an_extension_asks_nothing_and_admits() {
             .expect("a lazy pool"),
         None,
         reqwest::Client::new(),
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         TelemetryState {
             prometheus_handle: None,
         },

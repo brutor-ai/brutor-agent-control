@@ -205,8 +205,6 @@ describe('RouterStatusSubTab', () => {
                                 healthy_models: 1,
                                 error_rate: 12,
                                 has_fallbacks: true,
-                                // Alerting is not in this release: a value would not be shown.
-                                ...({ alerting_enabled: true } as object),
                             }),
                             groupStatus({ id: 'g2', name: 'Two', routing_strategy: 'odd', total_models: 1, healthy_models: 0, error_rate: 3 }),
                             groupStatus({ id: 'g3', name: 'Three', total_models: 0, healthy_models: 0, error_rate: 1 }),

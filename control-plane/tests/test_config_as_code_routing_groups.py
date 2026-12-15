@@ -511,7 +511,7 @@ class TestModelFallbacks:
             # group, the peer group after it in the same kind.
             _group(g, fallbackModels=[_mref(m1), _gref(peer), _mref(m2)], defaultFallbacks=[_mref(m2)],
                    contextWindowFallbacks=[_gref(peer), _mref(m1)]),
-            _group(peer, contentPolicyFallbacks=[_mref(m1)]),
+            _group(peer, defaultFallbacks=[_mref(m1)]),
             _model(m1), _model(m2),
         ]
         plan = _plan(h, docs, stack)
@@ -523,7 +523,7 @@ class TestModelFallbacks:
         assert _stored(h, g) == [id1, peer, id2]
         assert _stored(h, g, "default_fallbacks") == [id2]
         assert _stored(h, g, "context_window_fallbacks") == [peer, id1]
-        assert _stored(h, peer, "content_policy_fallbacks") == [id1]
+        assert _stored(h, peer, "default_fallbacks") == [id1]
         assert _apply(h, docs, stack).json()["committed"] is False
         r = h.client.get(f"{BASE}/export", params=[("kind", "RoutingGroup"), ("kind", "Model"), ("stack", stack)],
                          headers=h.headers("t1"))
@@ -671,7 +671,7 @@ class TestModelFallbackChecks:
         r = _api_group(h, g, default_fallbacks=[f"rg-peer-{stack}"])
         assert r.status_code == 422 and "virtual model" in r.text, r.text
         assert _api_group(h, g).status_code == 201
-        r = h.client.patch(f"{API}/{g}", json={"content_policy_fallbacks": ["no-such-model"]}, headers=h.headers("t1"))
+        r = h.client.patch(f"{API}/{g}", json={"default_fallbacks": ["no-such-model"]}, headers=h.headers("t1"))
         assert r.status_code == 422 and "names no routing group and no model" in r.text
 
 
@@ -727,7 +727,7 @@ class TestSchemaAndPermissions:
         entry = kinds["RoutingGroup"]["properties"]["spec"]["properties"]["fallbackModels"]["items"]
         entry = kinds["RoutingGroup"].get("$defs", {}).get(entry.get("$ref", "").rsplit("/", 1)[-1], entry)
         assert set(entry["properties"]) == {"routingGroupRef", "modelRef"}
-        assert not {"id", "name", "alertingEnabled", "routerSettings"} & set(group)
+        assert not {"id", "name", "alertingEnabled", "routerSettings", "contentPolicyFallbacks"} & set(group)
 
     def test_a_group_needs_the_router_permissions(self, h):
         stack = _stack()

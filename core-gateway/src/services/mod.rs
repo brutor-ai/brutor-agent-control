@@ -73,6 +73,7 @@ pub mod record_reach;
 pub mod redis_policy;
 pub mod refusal_envelope;
 pub mod refused_agent_credential;
+pub mod routing_capabilities;
 pub mod row_bound;
 // Is this AI System behaving differently, and why?
 pub mod drift;
@@ -207,6 +208,7 @@ pub mod tool_pricing;
 pub mod tool_provenance;
 pub mod tool_risk;
 pub mod trusted_proxies;
+pub mod upstream_send;
 pub mod usage;
 pub mod usage_spool;
 pub mod verified_token_cache;
@@ -258,6 +260,9 @@ pub struct AppState {
     /// the session's later requests, on any replica (Redis when configured).
     pub mcp_sessions: crate::services::agent_impl::SessionStore,
     pub http_client: reqwest::Client,
+    /// The client of every send to an LLM provider: taken only by
+    /// `upstream_send::send`, and it follows no redirect.
+    pub provider_client: upstream_send::ProviderClient,
     pub background_writer: BackgroundWriter,
     /// Refused agent credentials of this instance not yet written.
     pub refused_credentials: Arc<refused_agent_credential::Recorder>,
@@ -511,6 +516,7 @@ impl AppState {
         db: PgPool,
         redis: Option<redis::aio::ConnectionManager>,
         http_client: reqwest::Client,
+        provider_client: upstream_send::ProviderClient,
         telemetry: TelemetryState,
     ) -> Self {
         let cache_ttl = config.guardrail_cache_ttl_secs;
@@ -559,6 +565,7 @@ impl AppState {
             redis: redis.clone(),
             mcp_sessions: crate::services::agent_impl::SessionStore::new(redis.clone()),
             http_client: http_client.clone(),
+            provider_client,
             // The writer stamps the audit rows' networks from the
             // classification this state holds (one shared object: the
             // builder's load and the reload task reach both).

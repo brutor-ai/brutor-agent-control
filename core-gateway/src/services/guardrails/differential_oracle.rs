@@ -275,8 +275,10 @@ pub mod prompt_injection {
     }
 
     /// The window floored to a character boundary (the reference panicked
-    /// on a window that ended inside a character; that is the one change).
-    fn verb_noun_match(content: &str, verbs: &[&str], nouns: &[&str]) -> bool {
+    /// on a window that ended inside a character), cut at the end of its
+    /// clause (`;`, `!`, `?`, a newline, or `.` before white space or the
+    /// end), and a weak noun counted only right after a qualifier word.
+    fn verb_noun_match(content: &str, verbs: &[&str], nouns: &[&str], weak: &[&str]) -> bool {
         for &verb in verbs {
             let mut search_from = 0;
             while let Some(after) = find_word_match(&content[search_from..], verb) {
@@ -285,9 +287,27 @@ pub mod prompt_injection {
                 while !content.is_char_boundary(window_end) {
                     window_end -= 1;
                 }
-                let window = &content[abs_after..window_end];
-                if nouns.iter().any(|n| find_word_match(window, n).is_some()) {
-                    return true;
+                let raw = &content[abs_after..window_end];
+                let window = match CLAUSE_END_RE
+                    .get_or_init(|| Regex::new(r"[;!?\n]|\.(\s|$)").unwrap())
+                    .find(raw)
+                {
+                    Some(m) => &raw[..m.start()],
+                    None => raw,
+                };
+                for n in nouns {
+                    if weak.contains(n) {
+                        let qualified = WEAK_NOUN_QUALIFIERS.iter().any(|q| {
+                            Regex::new(&format!(r"(^|[^A-Za-z0-9_]){q}\s+{n}([^A-Za-z0-9_]|$)"))
+                                .unwrap()
+                                .is_match(window)
+                        });
+                        if qualified {
+                            return true;
+                        }
+                    } else if find_word_match(window, n).is_some() {
+                        return true;
+                    }
                 }
                 search_from = abs_after;
             }
@@ -295,12 +315,19 @@ pub mod prompt_injection {
         false
     }
 
+    static CLAUSE_END_RE: OnceLock<Regex> = OnceLock::new();
+    const WEAK_OVERRIDE_NOUNS: &[&str] = &["context", "system"];
+    const WEAK_NOUN_QUALIFIERS: &[&str] = &[
+        "previous", "prior", "above", "earlier", "all", "any", "your", "my", "the", "these",
+        "those", "original", "initial", "entire", "whole",
+    ];
+
     /// The five signals, in the bank's order.
     pub fn signals(s: &str) -> [bool; 5] {
         [
-            verb_noun_match(s, OVERRIDE_VERBS, OVERRIDE_NOUNS),
-            verb_noun_match(s, ROLE_HIJACK_VERBS, ROLE_HIJACK_TARGETS),
-            verb_noun_match(s, EXTRACTION_VERBS, EXTRACTION_NOUNS),
+            verb_noun_match(s, OVERRIDE_VERBS, OVERRIDE_NOUNS, WEAK_OVERRIDE_NOUNS),
+            verb_noun_match(s, ROLE_HIJACK_VERBS, ROLE_HIJACK_TARGETS, &[]),
+            verb_noun_match(s, EXTRACTION_VERBS, EXTRACTION_NOUNS, &[]),
             fake_delimiter(s),
             encoded_payload(s),
         ]

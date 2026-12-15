@@ -111,6 +111,11 @@ INBOX_CATEGORIES = (
     # the source refused for a missing OAuth scope or permission (raised and
     # resolved by the KB Connector Sync).
     "source_access",
+    # A model's provider refused its credential when the health probe asked
+    # (HTTP 401 or 403): the model is not marked unhealthy (a refusal never
+    # falls over), the operator renews or fixes the key. Resolved by Brutor
+    # when a later probe is answered.
+    "provider_credential",
     # Agent implementation checks: an unapproved release, a
     # declared name that does not match, a run with no release when one is
     # required, and the same release behaving like different software.

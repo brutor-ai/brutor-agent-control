@@ -93,9 +93,8 @@ const CREATE_FIELDS = [
 ];
 /** What the form sends back for a stored group, sorted. */
 const UPDATE_FIELDS = [
-    'content_policy_fallbacks',
     'context_window_fallbacks', 'cooldown_time', 'default_fallbacks', 'description', 'enabled',
-    'fallback_models', 'max_fallbacks', 'mode', 'name', 'num_retries', 'retry_after', 'routing_strategy',
+    'fallback_models', 'max_fallbacks', 'mode', 'name', 'num_retries', 'required_capabilities', 'retry_after', 'routing_strategy',
     'stream_timeout', 'version',
 ];
 const SECTION_LABELS = [
@@ -361,15 +360,45 @@ describe('RoutingGroupForm', () => {
             expect(screen.queryByLabelText('Enable alerting')).toBeNull();
             expect(screen.queryByText('Alerting')).toBeNull();
         });
+    });
 
-        it('shows no alerting of a group, which no response carries, and sends none', async () => {
-            renderEdit({ ...group(), ...({ alerting_enabled: true, alerting_threshold: 90, alerting_webhook_url: 'https://hooks.test/old' } as object) } as RoutingGroup);
-            section('Failure Handling');
-            expect(screen.queryByTestId('routing-group-alerting-unavailable')).toBeNull();
-            expect(screen.queryByText(/hooks\.test/)).toBeNull();
+    describe('required capabilities', () => {
+        const box = (label: string) => screen.getByLabelText(label) as HTMLInputElement;
+
+        it('offers the three capabilities, none ticked, and sends none on create', async () => {
+            renderCreate();
+            fillRequired();
+            for (const label of ['Streaming', 'Function calling', 'Vision']) expect(box(label).checked).toBe(false);
+            const payload = await submitCreate();
+            expect(payload).not.toHaveProperty('required_capabilities');
+        });
+
+        it('sends the ticked ones on create, and drops one unticked again', async () => {
+            renderCreate();
+            fillRequired();
+            fireEvent.click(box('Vision'));
+            fireEvent.click(box('Streaming'));
+            fireEvent.click(box('Function calling'));
+            fireEvent.click(box('Function calling'));
+            const payload = await submitCreate();
+            expect(payload.required_capabilities).toEqual(['Vision', 'Streaming'].map(l => l.toLowerCase()));
+        });
+
+        it('shows what a group requires, and clears it with null when all are unticked', async () => {
+            renderEdit(group({ required_capabilities: ['vision', 'function_calling'] }));
+            expect(box('Vision').checked).toBe(true);
+            expect(box('Function calling').checked).toBe(true);
+            expect(box('Streaming').checked).toBe(false);
+            fireEvent.click(box('Vision'));
+            fireEvent.click(box('Function calling'));
             const payload = await submitUpdate();
-            expect(payload).not.toHaveProperty('alerting_enabled');
-            expect(payload).not.toHaveProperty('alerting_webhook_url');
+            expect(payload.required_capabilities).toBeNull();
+        });
+
+        it('sends the list unchanged on an edit that does not touch it', async () => {
+            renderEdit(group({ required_capabilities: ['streaming'] }));
+            const payload = await submitUpdate();
+            expect(payload.required_capabilities).toEqual(['streaming']);
         });
     });
 
@@ -381,12 +410,10 @@ describe('RoutingGroupForm', () => {
             addFallback('General Fallbacks', 'Group B');
             addFallback('General Fallbacks', 'Group A');
             addFallback('Context Window Fallbacks', 'Group A');
-            addFallback('Content Policy Fallbacks', 'Group B');
             addFallback('Default Fallbacks', 'Self');
             const payload = await submitCreate();
             expect(payload.fallback_models).toEqual(['g-b', 'g-a']);
             expect(payload.context_window_fallbacks).toEqual(['g-a']);
-            expect(payload.content_policy_fallbacks).toEqual(['g-b']);
             expect(payload.default_fallbacks).toEqual(['g-self']);
         });
 
@@ -451,7 +478,7 @@ describe('RoutingGroupForm', () => {
         it('says when there is nothing to fall back to', () => {
             render(<RoutingGroupForm isEditing={false} onSubmit={onSubmit} onCancel={onCancel} />);
             section('Fallbacks');
-            expect(screen.getAllByRole('button', { name: 'No routing groups or models available' })).toHaveLength(4);
+            expect(screen.getAllByRole('button', { name: 'No routing groups or models available' })).toHaveLength(3);
         });
 
         it('closes the picker on an outside click', () => {
@@ -495,7 +522,6 @@ describe('RoutingGroupForm', () => {
                 group({
                     fallback_models: ['g-a'],
                     context_window_fallbacks: ['g-a'],
-                    content_policy_fallbacks: ['g-b'],
                     default_fallbacks: ['g-b'],
                 })
             );
@@ -503,7 +529,6 @@ describe('RoutingGroupForm', () => {
             for (const label of [
                 'General Fallbacks',
                 'Context Window Fallbacks',
-                'Content Policy Fallbacks',
                 'Default Fallbacks',
             ]) {
                 fireEvent.click(within(picker(label)).getByTitle('Remove'));
@@ -511,7 +536,6 @@ describe('RoutingGroupForm', () => {
             const payload = await submitUpdate();
             expect(payload.fallback_models).toEqual([]);
             expect(payload.context_window_fallbacks).toEqual([]);
-            expect(payload.content_policy_fallbacks).toEqual([]);
             expect(payload.default_fallbacks).toEqual([]);
         });
 

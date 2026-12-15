@@ -236,6 +236,9 @@ def get_models():
             ),
             "usage": "High-volume chat, classification, extraction",
             "mode": LLModelMode.CHAT.value,
+            # Default-enabled: the Agent Runtime quickstart defaults to it,
+            # so a new tenant calls it with no step to enable a model.
+            "enabled": True,
             "cost_per_input_token": 0.1,
             "cost_per_output_token": 0.5,
             "supports_vision": True,

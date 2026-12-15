@@ -152,6 +152,14 @@ tokio::task_local! {
     /// response stream, reads the same flag (`llm_preflight::PreflightHold`).
     pub static UPSTREAM_BILLABLE: std::sync::Arc<std::sync::atomic::AtomicBool>;
 
+    /// The last answer an LLM provider gave this request, as its status and
+    /// the model row whose credential the request carried (`None` for a send
+    /// of no model row). Last writer wins, as for the request id: on a
+    /// fallback the answer that counts is the final send's. Read by this
+    /// middleware to tell the platform's health probe which status came
+    /// from the provider ([`UPSTREAM_STATUS_HEADER`]).
+    pub static UPSTREAM_ANSWER: UpstreamAnswer;
+
     /// Values that must live as long as this request's RESPONSE — until its
     /// body has been sent in full or dropped (client gone) — not merely as
     /// long as the handler: an LLM call's admission hold, which a streaming
@@ -434,14 +442,67 @@ pub fn record_upstream_request_id(headers: &reqwest::header::HeaderMap) {
     }
 }
 
-/// Record an LLM provider's response: its request id (for the audit row) and,
-/// when it is 2xx, that the call is now billable. One call at every send
-/// site, so neither can be forgotten without the other.
-pub fn record_upstream_response(status: u16, headers: &reqwest::header::HeaderMap) {
+/// Record an LLM provider's response: its request id (for the audit row),
+/// its status and the model row it answered for (for the health probe's
+/// answer, [`UPSTREAM_STATUS_HEADER`]) and, when it is 2xx, that the call is
+/// now billable. Called by the final send alone, so none can be forgotten
+/// without the others.
+pub fn record_upstream_response(
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+    model_id: Option<&str>,
+) {
     record_upstream_request_id(headers);
+    let _ = UPSTREAM_ANSWER.try_with(|a| {
+        if let Ok(mut slot) = a.lock() {
+            *slot = Some((status, model_id.map(str::to_string)));
+        }
+    });
     if (200..300).contains(&status) {
         mark_upstream_billable();
     }
+}
+
+/// The last provider answer of a request (see `UPSTREAM_ANSWER`).
+pub type UpstreamAnswer = std::sync::Arc<std::sync::Mutex<Option<(u16, Option<String>)>>>;
+
+/// On the platform's health probe (a request carrying
+/// `x-brutor-internal-health-check`), the status the LLM provider answered
+/// the probe's last send with. Absent when no provider answered: the status
+/// of such a response is the gateway's own (an access refusal, a policy, a
+/// transport failure). The control plane reads it to tell a provider that
+/// refused the model's credential (401, 403) from the gateway refusing the
+/// probe.
+pub const UPSTREAM_STATUS_HEADER: &str = "x-brutor-upstream-status";
+
+/// With [`UPSTREAM_STATUS_HEADER`]: the model row whose credential that
+/// send carried, so the probe of one model never takes another model's
+/// answer (a fallback's) for its own.
+pub const UPSTREAM_MODEL_HEADER: &str = "x-brutor-upstream-model-id";
+
+/// Stamp the probe's response with the provider's last answer. Only a
+/// request that carries the probe header is stamped: the header pair is
+/// for the control plane's probe, and tells its caller nothing the
+/// response's own status and fallback header do not.
+fn stamp_upstream_answer(mut response: Response, probe: bool, answer: &UpstreamAnswer) -> Response {
+    if !probe {
+        return response;
+    }
+    let Some((status, model_id)) = answer.lock().ok().and_then(|a| a.clone()) else {
+        return response;
+    };
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::HeaderName::from_static(UPSTREAM_STATUS_HEADER),
+        axum::http::HeaderValue::from(status),
+    );
+    if let Some(value) = model_id.and_then(|id| axum::http::HeaderValue::from_str(&id).ok()) {
+        headers.insert(
+            axum::http::HeaderName::from_static(UPSTREAM_MODEL_HEADER),
+            value,
+        );
+    }
+    response
 }
 
 /// The provider answered this request 2xx (see `UPSTREAM_BILLABLE`). Call
@@ -1046,6 +1107,8 @@ where
 
             let keep_alive: KeepAlive = Default::default();
             let model_step: ModelStepSlot = Default::default();
+            let upstream_answer: UpstreamAnswer = Default::default();
+            let probe = crate::services::catalog_probe::carries_probe_header(req.headers());
             // Boxed to a `dyn Future + Send`: the nested scopes are deep
             // enough that the compiler cannot otherwise prove the outer
             // future `Send` for every lifetime of the session-store borrow.
@@ -1071,6 +1134,8 @@ where
                                                 std::cell::RefCell::new(None),
                                                 UPSTREAM_BILLABLE.scope(
                                                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                                                UPSTREAM_ANSWER.scope(
+                                                upstream_answer.clone(),
                                                 GUARDRAIL_EVIDENCE.scope(
                                                     std::cell::RefCell::new(None),
                                                     GUARDRAILS_SKIPPED.scope(
@@ -1103,6 +1168,7 @@ where
                                                     ),
                                                 ),
                                                 ),
+                                                ),
                                             ),
                                         ),
                                     ),
@@ -1116,6 +1182,7 @@ where
             let response = scoped.await?;
             // The request's model call: completed before its reply.
             let response = finish_model_step(response, &model_step).await;
+            let response = stamp_upstream_answer(response, probe, &upstream_answer);
             // An `initialize`'s clientInfo is bound to the
             // session id the server issued, for the session's later calls.
             if let Some(pending) = pending_session {

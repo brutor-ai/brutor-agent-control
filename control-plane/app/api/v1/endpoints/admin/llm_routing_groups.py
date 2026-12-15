@@ -207,7 +207,7 @@ def create_llm_router_admin_router(
         - Automatic failover and cooldown
         - Cost optimization and budget tracking
         - Performance-based routing strategies
-        - Caching and alerting
+        - Capability requirements for members
         
         Query Parameters:
         - enabled_only: Filter to only enabled groups (default: false)
@@ -342,7 +342,7 @@ def create_llm_router_admin_router(
         Optional configuration:
         - routing_strategy: Load balancing strategy (default: usage-based-routing-v2)
         - cooldown_time: Cooldown duration in seconds (default: 60)
-        - alerting_enabled: Enable alerts (default: false)
+        - required_capabilities: streaming, function_calling, vision (members must declare all)
         - rpm_limit / tpm_limit: Per-routing-group rate caps
 
         Spend caps and response caching live elsewhere — configure
@@ -389,7 +389,7 @@ def create_llm_router_admin_router(
         - Change routing_strategy for different load balancing
         - Update cooldown_time and num_retries for failure handling
         - Tune rpm_limit / tpm_limit for rate caps
-        - Enable/disable alerting
+        - Set required_capabilities
 
         Spend caps now live on the resource group's
         `usage_limits` rows; response caching is configured per-

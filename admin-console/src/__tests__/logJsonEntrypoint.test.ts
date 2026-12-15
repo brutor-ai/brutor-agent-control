@@ -18,12 +18,13 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { readRegistry } from '../../scripts/tool-env.mjs';
+import { writeNginxStandIn } from '../test/nginxStandIn';
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const SCRIPT = path.join(ROOT, 'docker-entrypoint.sh');
@@ -62,11 +63,7 @@ function start(env: Record<string, string>, nginxSays = ''): Run {
     const bin = path.join(dir, 'bin');
     for (const d of [bin, paths.webRoot, paths.confDir]) mkdirSync(d);
     const args = path.join(dir, 'nginx-args');
-    writeFileSync(
-        path.join(bin, 'nginx'),
-        `#!/bin/sh\nprintf '%s\\n' "$@" > "${args}"\nprintf '%s' '${nginxSays.replace(/'/g, "'\\''")}' >&2\nexit 0\n`,
-    );
-    chmodSync(path.join(bin, 'nginx'), 0o755);
+    writeNginxStandIn(bin, `printf '%s\\n' "$@" > "${args}"\nprintf '%s' '${nginxSays.replace(/'/g, "'\\''")}' >&2\nexit 0\n`);
     let source = readFileSync(SCRIPT, 'utf8');
     for (const key of Object.keys(IN_IMAGE) as (keyof typeof IN_IMAGE)[]) {
         expect(source, `the script names ${IN_IMAGE[key]}`).toContain(IN_IMAGE[key]);

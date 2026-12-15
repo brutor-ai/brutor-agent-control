@@ -555,7 +555,6 @@ pub struct LlmRoutingGroup {
     // Fallback configuration
     pub fallback_models: Option<serde_json::Value>,
     pub context_window_fallbacks: Option<serde_json::Value>,
-    pub content_policy_fallbacks: Option<serde_json::Value>,
     pub default_fallbacks: Option<serde_json::Value>,
     pub max_fallbacks: Option<i32>,
     // Capabilities a member must have
@@ -564,23 +563,10 @@ pub struct LlmRoutingGroup {
     pub num_retries: Option<i32>,
     pub retry_after: Option<i32>,
     pub stream_timeout: Option<f64>,
-    pub retry_policy: Option<serde_json::Value>,
-    pub allowed_fails_policy: Option<serde_json::Value>,
-    // Load balancing tuning
-    pub routing_max_retries: Option<i32>,
-    pub routing_retry_delay: Option<f64>,
-    pub ttl_for_blocked_models: Option<i32>,
     // Rate limiting (group-level)
     pub max_parallel_requests: Option<i32>,
     pub rpm_limit: Option<i32>,
     pub tpm_limit: Option<i32>,
-    // Alerting
-    pub alerting_enabled: Option<bool>,
-    pub alerting_threshold: Option<i32>,
-    pub alerting_webhook_url: Option<String>,
-    pub alerting_config: Option<serde_json::Value>,
-    // Advanced
-    pub router_settings: Option<serde_json::Value>,
     // `custom_metadata` is the operator's own and never read: the row has
     // no field for it.
     // Status

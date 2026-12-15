@@ -671,17 +671,26 @@ async fn a_scoped_step_names_its_activation_on_its_row_and_record(pool: PgPool) 
                 id.as_str()
             );
             assert_eq!(meta["skill"]["activation_id"], id.as_str(), "{meta}");
-            // And the durable copy of the activation.
-            let n: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM agent_skill_activations WHERE id = $1 AND skill_id = $2",
-            )
-            .bind(&id)
-            .bind(SKILL)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            assert_eq!(n, 1);
-            return;
+            // And the durable copy of the activation. It is written off the
+            // request's path (`skill_activation::persist`: evidence and the
+            // admin view, never read for liveness), separately from the log
+            // row, so it is waited for in its own right.
+            for _ in 0..100 {
+                let n: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM agent_skill_activations WHERE id = $1 AND skill_id = $2",
+                )
+                .bind(&id)
+                .bind(SKILL)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert!(n <= 1, "{n} durable rows for one activation");
+                if n == 1 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            panic!("the activation's durable row never landed");
         }
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     }

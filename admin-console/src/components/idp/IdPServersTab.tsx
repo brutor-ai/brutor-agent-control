@@ -65,7 +65,7 @@ const IdPServersTab: React.FC = () => {
     const toast = useToast();
 
     // A stored provider of a protocol this console does not have (any but
-    // OIDC) is listed and can be looked at. The control plane refuses to
+    // OIDC and AWS IAM, or none stated) is listed and can be looked at. The control plane refuses to
     // test, discover, change or delete it, so those are not offered: each
     // says why instead.
     const whyUnavailable = (idp: IdPConfig | null): string | null => {
@@ -537,7 +537,7 @@ const IdPServersTab: React.FC = () => {
                                         {unavailable ? (
                                             // A protocol the console does not have: its own name, not "OIDC".
                                             <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-surface-raised text-default">
-                                                {idp.protocol}
+                                                {unavailableProtocol(idp)}
                                             </span>
                                         ) : (
                                             <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-blue-100 text-blue-800">

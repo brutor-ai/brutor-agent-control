@@ -460,7 +460,7 @@ class TestAnEnterpriseStart:
         with db.begin() as conn:
             insert_tenant(conn, "acme")
             insert_row(conn, "policy_bundles")
-            insert_row(conn, "idp_servers", protocol="saml")
+            insert_row(conn, "tenant_admins", idp_subject="name-id-of-someone")
         assert _start(db, frozenset({MULTI_TENANT})) == ENTERPRISE
         assert _start(db, frozenset({MULTI_TENANT})) == ENTERPRISE
 
@@ -512,7 +512,6 @@ class TestACommunityStart:
             insert_row(conn, "tenant_roles")
             insert_row(conn, "tenant_admins")
             insert_row(conn, "idp_servers", protocol="oidc")
-            insert_row(conn, "idp_servers", protocol=None)
             insert_row(conn, "llm_model")
             insert_row(conn, "proxy_logs")
         assert _start(db) == COMMUNITY
@@ -558,12 +557,11 @@ class TestACommunityStart:
         assert "tenants: 2" in str(refusal)
         _assert_names_both_ways_forward(str(refusal))
 
-    def test_a_stored_saml_row_is_no_finding(self, db):
-        """SAML single sign-on is not in this release: nothing reads a
-        stored `saml` identity provider or an administrator's external
-        identity, and the guard does not look for them."""
+    def test_an_administrators_external_identity_is_no_finding(self, db):
+        """SAML single sign-on is not in this release: an administrator's
+        external identity is no Enterprise data, and the guard does not look
+        for it. (The schema holds no `saml` identity provider.)"""
         with db.begin() as conn:
-            insert_row(conn, "idp_servers", protocol="saml")
             insert_row(conn, "tenant_admins", idp_subject="name-id-of-someone")
         assert _start(db) == COMMUNITY
 

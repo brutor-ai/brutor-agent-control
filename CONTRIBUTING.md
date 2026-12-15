@@ -416,6 +416,35 @@ changed files from git (the pull request's base to `HEAD`), not from the API.
   To move to a newer one, change `RUNNER_IMAGE` in `scripts/ci_local.py` to a dated tag at
   least two weeks old and its index digest (`docker buildx imagetools inspect <tag>`).
 
+## Flaky tests
+
+A test is flaky when it fails on a commit and passes when the same commit runs again. A red
+build must always mean something, so a flaky test is a defect, in the test or in the code it
+tests, and it is fixed like one.
+
+- **Nothing is quarantined.** A flaky test is not skipped, ignored, marked as expected to fail,
+  retried until it passes (nextest runs CI with `retries = 0`), or given a longer sleep or time
+  limit. Each of those hides the defect and the next one like it.
+- **The budget: fixed within 7 days** of the first failure that shows it. Whoever sees one
+  opens an issue that names the test and links the failed run, and the owner of the component
+  is told the same day. A fix that is not ready within the budget is still owed; the weekly
+  report shows it as over budget.
+- **The weekly report.** `python3 scripts/flaky_tests.py` reads `main`'s CI history (the last
+  30 days, read only, with the `gh` command line) and lists every test that failed and then
+  passed on the same commit, with the failed runs, its age and whether it is over budget. It
+  exits 1 when it lists one, so the weekly CI job that runs it fails and notifies the owner.
+  `--branch`, `--days`, `--budget-days`, `--json` and `--markdown` change what it reads and
+  writes; `--self-test` checks its parsing.
+- **How to fix one.** Find what the test assumes about time: a wall-clock bound on how long
+  something takes, an expiry a little in the future, a fixed sleep before a check, an order two
+  tasks happen to run in. Replace it with a controlled clock (an injected one, a database time
+  set well in the past or the future, a Redis expiry set by the test) or with explicit
+  synchronisation (wait for the event itself, not for time to pass). Never with a longer
+  sleep, a longer time limit or a retry.
+- **Evidence.** Show the test failing under induced load before the fix (for example a second
+  test run in parallel, or more test threads than the machine has cores) and passing at least
+  50 runs under the same load after it. Put both in the pull request.
+
 ## How a pull request gets in
 
 This repository is published from the maintainers' repository, which holds the Enterprise

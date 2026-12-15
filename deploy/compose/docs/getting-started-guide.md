@@ -17,7 +17,7 @@ The package's `.env` already holds the secrets and the administrator's
 password, generated for your download. There is nothing to edit.
 
 The script checks this machine first and prints one list: Docker installed and
-running, Docker Engine 23.0.0 or later, Compose 2.7.0 or later, the CPUs,
+running, Docker Engine 23.0.0 or later, Compose 2.24.0 or later, the CPUs,
 memory and disk Docker has, the ports, and the skill sandbox (the skill
 runner's own self-test, run once in a throwaway container). A MISSING line
 stops it before anything starts, with what to do; a WARNING does not. Where the

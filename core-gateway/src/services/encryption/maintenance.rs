@@ -658,6 +658,36 @@ fn publish_remaining(report: &PassReport) {
     }
 }
 
+/// One line for a run of the re-encryption passes over every store: at
+/// `info`, at `warn` when a store's pass stopped (each also has its own
+/// warning). A store's own line (`reencryption_pass` on
+/// `brutor::key_audit`) is at `debug` unless it did or left something
+/// ([`KeyEvent::level`]), so a run with nothing to do is this one line.
+pub fn log_pass_summary(reports: &[Result<PassReport, StoreError>], elapsed: Duration) {
+    let done: Vec<&PassReport> = reports.iter().filter_map(|r| r.as_ref().ok()).collect();
+    let stores = reports.len();
+    let stopped = stores - done.len();
+    let scanned: u64 = done.iter().map(|r| r.scanned).sum();
+    let rewrapped: u64 = done.iter().map(|r| r.rewrapped).sum();
+    let failed: u64 = done.iter().map(|r| r.failed).sum();
+    let conflicts: u64 = done.iter().map(|r| r.conflicts).sum();
+    let remaining: u64 = done.iter().map(|r| r.remaining_total()).sum();
+    let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    if stopped > 0 {
+        tracing::warn!(
+            target: "brutor::keyring",
+            stores, scanned, rewrapped, failed, conflicts, remaining, stopped, duration_ms,
+            "keyring: re-encryption pass"
+        );
+    } else {
+        tracing::info!(
+            target: "brutor::keyring",
+            stores, scanned, rewrapped, failed, conflicts, remaining, stopped, duration_ms,
+            "keyring: re-encryption pass"
+        );
+    }
+}
+
 /// [`reencrypt_once`] under the advisory lock: `None` when another replica
 /// holds it.
 pub async fn reencrypt_locked(
@@ -730,13 +760,15 @@ pub fn spawn(
         loop {
             tick.tick().await;
             encryption.keyring().observe(brutor_keyring::now());
+            let started = std::time::Instant::now();
             match reencrypt_locked(&pool, &encryption, &stores).await {
                 Ok(Some(reports)) => {
-                    for report in reports {
+                    for report in &reports {
                         if let Err(e) = report {
                             tracing::warn!(error = %e, "keyring: a re-encryption pass stopped; the next one carries on");
                         }
                     }
+                    log_pass_summary(&reports, started.elapsed());
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -745,4 +777,143 @@ pub fn spawn(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `tracing` writes while `f` runs, at every level, one line each.
+    fn logged(f: impl FnOnce()) -> Vec<String> {
+        #[derive(Clone, Default)]
+        struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    fn report(store: &str, scanned: u64) -> PassReport {
+        PassReport {
+            store: store.into(),
+            scanned,
+            ..PassReport::default()
+        }
+    }
+
+    /// The sink and the summary as a run writes them: each store's event,
+    /// then the run's line.
+    fn run(reports: &[Result<PassReport, StoreError>]) -> Vec<String> {
+        logged(|| {
+            for r in reports.iter().flatten() {
+                GatewayKeySink.record(&KeyEvent::ReencryptionPass {
+                    store: r.store.clone(),
+                    scanned: r.scanned,
+                    rewrapped: r.rewrapped,
+                    conflicts: r.conflicts,
+                    failed: r.failed,
+                    remaining: r.remaining_total(),
+                });
+            }
+            log_pass_summary(reports, Duration::from_millis(42));
+        })
+    }
+
+    fn at<'a>(lines: &'a [String], level: &str) -> Vec<&'a String> {
+        lines
+            .iter()
+            .filter(|l| l.split_whitespace().nth(1) == Some(level))
+            .collect()
+    }
+
+    #[test]
+    fn a_run_with_nothing_to_do_is_one_info_line_and_a_debug_line_per_store() {
+        let reports = vec![
+            Ok(report("evidence_signing_keys.encrypted_seed", 2)),
+            Ok(report("oauth_cimd_clients.idp_client_secret_encrypted", 0)),
+            Ok(report("mcp_service_tokens.encrypted_access_token", 1)),
+        ];
+        let lines = run(&reports);
+        let info = at(&lines, "INFO");
+        assert_eq!(info.len(), 1, "{lines:#?}");
+        for part in [
+            "keyring: re-encryption pass",
+            "stores=3",
+            "scanned=3",
+            "rewrapped=0",
+            "failed=0",
+            "conflicts=0",
+            "remaining=0",
+            "stopped=0",
+            "duration_ms=42",
+        ] {
+            assert!(info[0].contains(part), "{part}: {}", info[0]);
+        }
+        let debug = at(&lines, "DEBUG");
+        assert_eq!(debug.len(), 3, "{lines:#?}");
+        assert!(
+            debug
+                .iter()
+                .all(|l| l.contains("brutor::key_audit") && l.contains("reencryption_pass"))
+        );
+        assert!(at(&lines, "WARN").is_empty(), "{lines:#?}");
+    }
+
+    #[test]
+    fn a_busy_run_names_each_store_that_did_or_left_something() {
+        let mut moved = report("evidence_signing_keys.encrypted_seed", 4);
+        moved.rewrapped = 4;
+        let mut broken = report("mcp_service_tokens.encrypted_access_token", 3);
+        broken.failed = 1;
+        broken.conflicts = 1;
+        broken.remaining.insert("kr-a".into(), 2);
+        let reports = vec![
+            Ok(moved),
+            Ok(report("oauth_cimd_clients.idp_client_secret_encrypted", 5)),
+            Ok(broken),
+        ];
+        let lines = run(&reports);
+        let info = at(&lines, "INFO");
+        assert_eq!(info.len(), 2, "{lines:#?}");
+        assert!(info[0].contains("evidence_signing_keys.encrypted_seed"));
+        assert!(
+            info[1].contains("stores=3")
+                && info[1].contains("rewrapped=4")
+                && info[1].contains("remaining=2")
+        );
+        let warn = at(&lines, "WARN");
+        assert_eq!(warn.len(), 1, "{lines:#?}");
+        assert!(warn[0].contains("mcp_service_tokens.encrypted_access_token"));
+        assert_eq!(at(&lines, "DEBUG").len(), 1, "{lines:#?}");
+    }
+
+    #[test]
+    fn a_run_where_a_store_stopped_is_a_warning() {
+        let reports = vec![
+            Ok(report("evidence_signing_keys.encrypted_seed", 1)),
+            Err(StoreError {
+                store: "mcp_service_tokens.encrypted_access_token".into(),
+                reason: "the table does not read".into(),
+            }),
+        ];
+        let lines = run(&reports);
+        let warn = at(&lines, "WARN");
+        assert_eq!(warn.len(), 1, "{lines:#?}");
+        assert!(warn[0].contains("stopped=1") && warn[0].contains("stores=2"));
+    }
 }

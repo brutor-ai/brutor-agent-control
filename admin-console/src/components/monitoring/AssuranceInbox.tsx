@@ -173,6 +173,7 @@ const CATEGORY_ICONS: Record<string, React.FC<{ className?: string }>> = {
   external_finding: Globe,
   integration: KeyRound,
   source_access: KeyRound,
+  provider_credential: KeyRound,
 };
 
 const CATEGORY_MEANING: Record<string, string> = {
@@ -933,6 +934,11 @@ export const AssuranceInbox: React.FC<AssuranceInboxProps> = ({
                     {getString(selected.evidence || {}, 'summary') ?? ''}{' '}
                     The people these reads would name are left out of the source&apos;s documents until a
                     permission pass completes with the access; the item resolves itself then.
+                  </p>
+                )}
+                {selected.category === 'provider_credential' && (
+                  <p className="text-xs text-secondary mb-1" data-testid="inbox-provider-credential-meaning">
+                    {getString(selected.evidence || {}, 'summary') ?? ''}
                   </p>
                 )}
                 <pre className="text-xs bg-surface-alt rounded p-2 overflow-x-auto">

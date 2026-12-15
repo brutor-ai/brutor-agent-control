@@ -24,6 +24,44 @@ from app.database.models.end_user import EndUser
 from app.core.logging_system import BrutorLogger
 
 
+def what_goes_with(db: Session, user_id: int) -> Dict[str, Dict[str, int]]:
+    """What deleting end user `user_id` takes with it, counted now (before
+    the delete): every row that refers to the person through a foreign key.
+
+    `removed`: rows deleted with the person (`ON DELETE CASCADE`), by table.
+    `detached`: rows kept with the reference set to null (`ON DELETE SET
+    NULL`), by `table.column`. Only what is there is listed.
+
+    Read from the schema, not from a list kept here: a table added later
+    that refers to the person is counted without a change to this function.
+    A reference of any other kind refuses the delete in the database, which
+    the caller reports as a failure.
+    """
+    from sqlalchemy import select
+
+    import app.database.models  # noqa: F401 - every model, so every reference is in the metadata
+    from app.database import Base
+
+    people = EndUser.__table__
+    removed: Dict[str, int] = {}
+    detached: Dict[str, int] = {}
+    for table in Base.metadata.tables.values():
+        for fk in table.foreign_keys:
+            if fk.column.table is not people or fk.column.name != "id":
+                continue
+            ondelete = (fk.ondelete or "").upper()
+            count = db.execute(
+                select(func.count()).select_from(table).where(fk.parent == user_id)
+            ).scalar_one()
+            if not count:
+                continue
+            if ondelete == "CASCADE":
+                removed[table.name] = removed.get(table.name, 0) + count
+            elif ondelete == "SET NULL":
+                detached[f"{table.name}.{fk.parent.name}"] = count
+    return {"removed": dict(sorted(removed.items())), "detached": dict(sorted(detached.items()))}
+
+
 class EndUserAuthentication:
     """
     End-user account service with multi-tenant support: the accounts of
@@ -128,96 +166,59 @@ class EndUserAuthentication:
         tenant_id: str,
         is_active: bool,
         db: Session
-    ) -> bool:
+    ) -> Optional[EndUser]:
+        """Activate or deactivate end user `user_id` of `tenant_id`.
+
+        Returns the user, changed and flushed (the caller commits), or None
+        when the tenant has no such user. A failure is raised, never turned
+        into an answer: the caller must not report a change that was not
+        made. Deactivation ends every session and credential issued to the
+        person so far (`EndUser.deactivate`).
         """
-        Update user active status within tenant
-
-        Args:
-            user_id: User ID
-            tenant_id: Tenant ID (for verification)
-            is_active: New active status
-            db: Database session
-
-        Returns:
-            True if updated
-        """
-        try:
-            user = db.query(EndUser).filter_by(
-                id=user_id,
-                tenant_id=tenant_id
-            ).first()
-
-            if not user:
-                return False
-
-            if is_active:
-                user.activate()
-            else:
-                user.deactivate()
-            db.flush()
-
-            self.logger.info("User status updated", context={
-                "user_id": user_id,
-                "username": user.username,
-                "tenant_id": tenant_id,
-                "is_active": is_active
-            })
-
-            return True
-
-        except Exception as e:
-            self.logger.error("Failed to update user status", context={
-                "user_id": user_id,
-                "tenant_id": tenant_id,
-                "error": str(e)
-            }, exc_info=True)
-            return False
+        user = db.query(EndUser).filter_by(id=user_id, tenant_id=tenant_id).first()
+        if user is None:
+            return None
+        if is_active:
+            user.activate()
+        else:
+            user.deactivate()
+        db.flush()
+        self.logger.info("User status updated", context={
+            "user_id": user_id,
+            "username": user.username,
+            "tenant_id": tenant_id,
+            "is_active": is_active
+        })
+        return user
 
     async def delete_gateway_user_account(
         self,
         user_id: int,
-        tenant_id: str,  
+        tenant_id: str,
         db: Session
-    ) -> bool:
+    ) -> Optional[Dict[str, Dict[str, int]]]:
+        """Delete end user `user_id` of `tenant_id`, with what the database
+        removes with it.
+
+        Returns what went with the person (`what_goes_with`, counted before
+        the delete), the user deleted and flushed (the caller commits); None
+        when the tenant has no such user. A failure is raised, never turned
+        into an answer.
         """
-        Delete user account within tenant
-        
-        Args:
-            user_id: User ID
-            tenant_id: Tenant ID (for verification)
-            db: Database session
-            
-        Returns:
-            True if deleted
-        """
-        try:
-            user = db.query(EndUser).filter_by(
-                id=user_id,
-                tenant_id=tenant_id  
-            ).first()
-
-            if not user:
-                return False
-
-            username = user.username
-            db.delete(user)
-            db.flush()
-
-            self.logger.info("User account deleted", context={
-                "user_id": user_id,
-                "username": username,
-                "tenant_id": tenant_id  
-            })
-
-            return True
-
-        except Exception as e:
-            self.logger.error("Failed to delete user", context={
-                "user_id": user_id,
-                "tenant_id": tenant_id,  
-                "error": str(e)
-            }, exc_info=True)
-            return False
+        user = db.query(EndUser).filter_by(id=user_id, tenant_id=tenant_id).first()
+        if user is None:
+            return None
+        username = user.username
+        gone = what_goes_with(db, user_id)
+        db.delete(user)
+        db.flush()
+        self.logger.info("User account deleted", context={
+            "user_id": user_id,
+            "username": username,
+            "tenant_id": tenant_id,
+            **gone,
+        })
+        return gone
 
     async def get_gateway_user(
         self,

@@ -142,7 +142,6 @@ NOT_REQUEST_CONTENT: Dict[str, str] = {
     "kubernetes_deployments.cpu_request": "a resource request of a deployment",
     "kubernetes_deployments.memory_request": "a resource request of a deployment",
     "llm_model.system_prompt": "a model's configured system prompt, configuration",
-    "llm_routing_group.content_policy_fallbacks": "routing configuration",
     "mcp_catalog_entries.tool_preview": "a catalog entry's published tool list",
     "notifications.body": "a notification the platform wrote to an administrator",
     "policy_bundle_versions.message": "an administrator's note on a policy bundle version, configuration",

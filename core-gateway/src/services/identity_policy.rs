@@ -54,7 +54,7 @@ pub const DOCS_BASE_URL: &str = "https://docs.brutor.ai";
 
 /// Where the documentation explains a credential refusal.
 pub const CREDENTIAL_ERRORS_PATH: &str =
-    "/build-an-agent/identity/errors/#credential_assurance_insufficient";
+    "/build-demo-system-agent/identity/errors/#credential_assurance_insufficient";
 
 /// The code of a credential refusal: the first word of its sentence, and the
 /// `code` of every envelope that has one.
@@ -2196,7 +2196,7 @@ mod tests {
                 "presented": "key",
                 "presented_kind": "api_key",
                 "reason": "below_minimum",
-                "docs_url": "https://docs.brutor.ai/build-an-agent/identity/errors/#credential_assurance_insufficient",
+                "docs_url": "https://docs.brutor.ai/build-demo-system-agent/identity/errors/#credential_assurance_insufficient",
             })
         );
     }

@@ -56,7 +56,8 @@
 #   BRUTOR_E2E_KEEP=1        keep the installation and the run's folder at the end
 #   BRUTOR_E2E_CAPTURE_DIR   copy every command's output there
 #   BRUTOR_CONTROL_PLANE_PORT, BRUTOR_GATEWAY_PORT, BRUTOR_ADMIN_CONSOLE_PORT,
-#   DB_PORT, WITNESS_PORT    the published ports, as the package reads them
+#   WITNESS_PORT             the published ports, as the package reads them
+#                            (Postgres is not published unless an overlay does)
 #
 # It removes everything it started, volumes included, at the end unless
 # BRUTOR_E2E_KEEP=1. Linux or macOS with Docker, bash, python3, curl and jq.

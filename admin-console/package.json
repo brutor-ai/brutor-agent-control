@@ -1,13 +1,13 @@
 {
   "name": "brutor-agent-control-admin-console",
-  "version": "0.11.35",
+  "version": "0.11.36",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "lint": "NODE_OPTIONS=--max-old-space-size=4096 eslint . --max-warnings 2464",
+    "lint": "NODE_OPTIONS=--max-old-space-size=4096 eslint . --max-warnings 2456",
     "test": "vitest",
     "test:run": "vitest run",
     "test:coverage": "vitest run --coverage",

@@ -40,6 +40,7 @@ use crate::models::db::{LlmModel, ResourceGroup};
 use crate::services::proxy_logger::{
     self, body_preview, extract_user_agent, populate_llm_request_fields,
 };
+use crate::services::upstream_send::{self, UpstreamRequest};
 use crate::services::{SharedState, llm_router, proxy_metrics, usage};
 
 pub use backend::is_native_anthropic_provider;
@@ -51,28 +52,53 @@ const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
 // Provider-specific auth resolution
 // ---------------------------------------------------------------------------
 
-/// Resolve provider-specific auth headers after the request body is finalized.
-///
-/// This is separate from `BackendAdapter::auth_headers()` because:
-/// - **Bedrock**: SigV4 signing requires the full serialized request body
-/// - **Vertex**: Token fetch is async (needs `.await`)
-/// - **Anthropic Direct**: Simple `x-api-key` (handled by `auth_headers()`, this is a no-op)
-async fn resolve_provider_auth(
+/// How the request to the model's native Anthropic backend authenticates,
+/// resolved once the request body is final:
+/// - **Bedrock**: SigV4 over the full serialized request body;
+/// - **Vertex**: the row's service-account token (fetched async);
+/// - **Anthropic Direct**: the row's key in `x-api-key`.
+pub(crate) async fn native_auth(
     model: &LlmModel,
     url: &str,
     body_bytes: &[u8],
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<NativeAuth, String> {
     match model.provider.as_str() {
         // Signed with the row's own credential or not sent: a row
         // without one is refused at dispatch, and here again.
-        "bedrock" | "bedrock_converse" => backend::bedrock::sign_request(model, url, body_bytes),
+        "bedrock" | "bedrock_converse" => {
+            backend::bedrock::sign_request(model, url, body_bytes).map(NativeAuth::Signed)
+        }
         "vertex_ai" | "vertex" => {
             let token = backend::vertex::get_access_token(model).await?;
-            Ok(vec![("Authorization".into(), format!("Bearer {token}"))])
+            Ok(NativeAuth::Bearer(token))
         }
-        _ => {
-            // Anthropic Direct and others: auth_headers() already returned everything
-            Ok(vec![])
+        // Anthropic Direct: the row's API key in `x-api-key`.
+        _ => Ok(NativeAuth::ApiKey(model.api_key.clone())),
+    }
+}
+
+/// How a request to a native Anthropic backend authenticates
+/// ([`native_auth`]); the final send attaches it.
+pub(crate) enum NativeAuth {
+    /// Anthropic Direct: `x-api-key` (none on a row without a key).
+    ApiKey(Option<String>),
+    /// Bedrock: SigV4 headers over the exact body bytes.
+    Signed(Vec<(String, String)>),
+    /// Vertex: the row's service-account token.
+    Bearer(String),
+}
+
+impl NativeAuth {
+    pub(crate) fn provider_auth(&self) -> crate::services::upstream_send::ProviderAuth<'_> {
+        use crate::services::upstream_send::ProviderAuth;
+        match self {
+            NativeAuth::ApiKey(Some(key)) => ProviderAuth::KeyHeader {
+                name: "x-api-key",
+                key,
+            },
+            NativeAuth::ApiKey(None) => ProviderAuth::None,
+            NativeAuth::Signed(headers) => ProviderAuth::Signed(headers),
+            NativeAuth::Bearer(token) => ProviderAuth::Bearer(token),
         }
     }
 }
@@ -166,21 +192,21 @@ pub async fn forward_native_streaming(
     // 4. Build upstream URL (no ?beta=true)
     let upstream_url = backend.messages_url(model, true);
 
-    // 5. Build headers
-    let mut req_headers: Vec<(String, String)> = backend.auth_headers(model);
+    // 5. Build headers (the authentication is the final send's)
+    let mut req_headers: Vec<(&'static str, String)> = Vec::new();
 
     // Forward anthropic-version header
     if let Some(ref ver) = metadata.anthropic_version {
-        req_headers.push(("anthropic-version".into(), ver.clone()));
+        req_headers.push(("anthropic-version", ver.clone()));
     } else {
-        req_headers.push(("anthropic-version".into(), "2023-06-01".into()));
+        req_headers.push(("anthropic-version", "2023-06-01".into()));
     }
 
     // Filter and forward anthropic-beta headers
     if let Some(ref beta) = metadata.anthropic_beta
         && let Some(filtered) = backend.filter_beta_headers(beta)
     {
-        req_headers.push(("anthropic-beta".into(), filtered));
+        req_headers.push(("anthropic-beta", filtered));
     }
 
     // Force stream=true in body
@@ -190,40 +216,29 @@ pub async fn forward_native_streaming(
 
     // 6. Resolve provider-specific auth (SigV4 for Bedrock, OAuth for Vertex)
     let body_bytes = serde_json::to_vec(&body).unwrap_or_default();
-    match resolve_provider_auth(model, &upstream_url, &body_bytes).await {
-        Ok(extra_headers) => req_headers.extend(extra_headers),
+    let auth = match native_auth(model, &upstream_url, &body_bytes).await {
+        Ok(auth) => auth,
         Err(e) => {
             return anthropic_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("Provider auth failed: {e}"),
             );
         }
-    }
+    };
 
     // 7. Track request in router state
     state.router_state.increment_rpm(&model.id);
     state.router_state.begin_request(&model.id);
 
-    // 8. Send upstream request
+    // 8. Send upstream request. The final send attaches the authentication,
+    // the model's extra headers and the call chain (set by the route handler
+    // via `OUTBOUND_CHAIN_HEADERS.scope(...)`).
     let timeout_secs = model.timeout.map(|t| t as u64).unwrap_or(120);
-    let mut req = state
-        .http_client
-        .post(&upstream_url)
-        .header("Content-Type", "application/json")
+    let mut req = UpstreamRequest::post(&upstream_url, model, auth.provider_auth())
+        .header("content-type", "application/json")
         .timeout(std::time::Duration::from_secs(timeout_secs));
-
-    for (k, v) in &req_headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-
-    // Propagate the gateway's call
-    // chain onto the native Anthropic upstream. Set by the route
-    // handler via `OUTBOUND_CHAIN_HEADERS.scope(...)`; absent on
-    // call-paths that don't yet wire chain propagation.
-    if let Some(pairs) = crate::services::call_chain::current_outbound_headers() {
-        for (k, v) in pairs {
-            req = req.header(k, v);
-        }
+    for (k, v) in req_headers {
+        req = req.header(k, v);
     }
 
     // Cluster-wide RG / per-model concurrency gate for the stream
@@ -256,23 +271,20 @@ pub async fn forward_native_streaming(
         }
     };
 
-    let upstream_resp = match req.body(body_bytes).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            state.router_state.end_request(&model.id);
-            let duration = start.elapsed().as_millis() as f64;
-            proxy_metrics::record_request("llm", "POST", 502, &model.provider);
-            proxy_metrics::record_latency("llm", "POST", &model.provider, duration / 1000.0);
-            return anthropic_error(
-                StatusCode::BAD_GATEWAY,
-                &format!("Upstream connection error: {e}"),
-            );
-        }
-    };
-    crate::middleware::run_end::record_upstream_response(
-        upstream_resp.status().as_u16(),
-        upstream_resp.headers(),
-    );
+    let upstream_resp =
+        match upstream_send::send(&state.provider_client, req.body(body_bytes)).await {
+            Ok(r) => r,
+            Err(e) => {
+                state.router_state.end_request(&model.id);
+                let duration = start.elapsed().as_millis() as f64;
+                proxy_metrics::record_request("llm", "POST", 502, &model.provider);
+                proxy_metrics::record_latency("llm", "POST", &model.provider, duration / 1000.0);
+                return anthropic_error(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("Upstream connection error: {e}"),
+                );
+            }
+        };
 
     if !upstream_resp.status().is_success() {
         state.router_state.end_request(&model.id);
@@ -1021,18 +1033,19 @@ pub async fn forward_native_non_streaming(
 
     // 3. Build upstream URL + headers
     let upstream_url = backend.messages_url(model, false);
-    let mut req_headers: Vec<(String, String)> = backend.auth_headers(model);
+    // (The authentication is the final send's.)
+    let mut req_headers: Vec<(&'static str, String)> = Vec::new();
 
     if let Some(ref ver) = metadata.anthropic_version {
-        req_headers.push(("anthropic-version".into(), ver.clone()));
+        req_headers.push(("anthropic-version", ver.clone()));
     } else {
-        req_headers.push(("anthropic-version".into(), "2023-06-01".into()));
+        req_headers.push(("anthropic-version", "2023-06-01".into()));
     }
 
     if let Some(ref beta) = metadata.anthropic_beta
         && let Some(filtered) = backend.filter_beta_headers(beta)
     {
-        req_headers.push(("anthropic-beta".into(), filtered));
+        req_headers.push(("anthropic-beta", filtered));
     }
 
     // Ensure stream=false
@@ -1042,15 +1055,15 @@ pub async fn forward_native_non_streaming(
 
     // 4. Resolve provider-specific auth (SigV4 for Bedrock, OAuth for Vertex)
     let body_bytes = serde_json::to_vec(&body).unwrap_or_default();
-    match resolve_provider_auth(model, &upstream_url, &body_bytes).await {
-        Ok(extra_headers) => req_headers.extend(extra_headers),
+    let auth = match native_auth(model, &upstream_url, &body_bytes).await {
+        Ok(auth) => auth,
         Err(e) => {
             return anthropic_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("Provider auth failed: {e}"),
             );
         }
-    }
+    };
 
     // Cluster-wide RG / per-model concurrency gate — held for the request
     // (drops at fn return, releasing the slot). Acquired before begin_request
@@ -1082,28 +1095,17 @@ pub async fn forward_native_non_streaming(
     state.router_state.begin_request(&model.id);
 
     let timeout_secs = model.timeout.map(|t| t as u64).unwrap_or(120);
-    let mut req = state
-        .http_client
-        .post(&upstream_url)
-        .header("Content-Type", "application/json")
+    let mut req = UpstreamRequest::post(&upstream_url, model, auth.provider_auth())
+        .header("content-type", "application/json")
         .timeout(std::time::Duration::from_secs(timeout_secs));
-
-    for (k, v) in &req_headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-
-    // Chain headers on the native
-    // non-streaming send (see forward_native_streaming above).
-    if let Some(pairs) = crate::services::call_chain::current_outbound_headers() {
-        for (k, v) in pairs {
-            req = req.header(k, v);
-        }
+    for (k, v) in req_headers {
+        req = req.header(k, v);
     }
 
     let request_body_str = serde_json::to_string(&body).unwrap_or_default();
     let model_requested = body.get("model").and_then(|m| m.as_str()).map(String::from);
 
-    let result = req.body(body_bytes).send().await;
+    let result = upstream_send::send(&state.provider_client, req.body(body_bytes)).await;
     state.router_state.end_request(&model.id);
 
     let upstream_resp = match result {
@@ -1120,7 +1122,6 @@ pub async fn forward_native_non_streaming(
     };
 
     let status_code = upstream_resp.status().as_u16();
-    crate::middleware::run_end::record_upstream_response(status_code, upstream_resp.headers());
     let mut resp_body: Value = upstream_resp
         .json()
         .await

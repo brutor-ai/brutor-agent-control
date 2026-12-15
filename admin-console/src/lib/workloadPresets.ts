@@ -67,7 +67,7 @@ export const MIN_LIFETIME_CEILING_S = 60;
 
 export interface WorkloadPreset {
     label: string;
-    /** The docs page that sets this kind up, under /build-an-agent/identity/. */
+    /** The docs page that sets this kind up, under /build-demo-system-agent/identity/. */
     guidePage: string;
     /** What the kind needs beyond a name. */
     needsIssuer: boolean;
@@ -102,7 +102,7 @@ export const WORKLOAD_PRESETS: Readonly<Record<WorkloadKind, WorkloadPreset>> = 
 };
 
 export function presetGuideUrl(kind: WorkloadKind): string {
-    return `https://docs.brutor.ai/build-an-agent/identity/${WORKLOAD_PRESETS[kind].guidePage}/`;
+    return `https://docs.brutor.ai/build-demo-system-agent/identity/${WORKLOAD_PRESETS[kind].guidePage}/`;
 }
 
 // ---------------------------------------------------------------------------

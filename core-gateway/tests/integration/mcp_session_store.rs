@@ -82,6 +82,8 @@ async fn replica_in(
         pool.clone(),
         Some(redis),
         reqwest::Client::new(),
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         telemetry,
     ))
 }

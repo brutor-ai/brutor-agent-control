@@ -97,6 +97,15 @@ def workflow_files(repo: Path = REPO) -> List[Path]:
     return sorted(workflows_dir(repo).glob("*.y*ml"))
 
 
+def own_workflow_files(repo: Path = REPO) -> List[Path]:
+    """This component's own workflows: every one of this repository's, or in
+    the public repository the root workflows `PUBLIC` names (the root also
+    holds the public repository's own workflows, which are no component's)."""
+    if layout(repo) == REPOSITORY:
+        return workflow_files(repo)
+    return sorted({workflow_path(name, repo) for name in PUBLIC})
+
+
 def monorepo_core_dir(repo: Path = REPO) -> Optional[str]:
     """In the public layout, the core's directory as a workflow names it:
     `${{ github.workspace }}/core-gateway`, the same checkout. None in this

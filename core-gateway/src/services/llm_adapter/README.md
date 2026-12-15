@@ -395,7 +395,7 @@ account) is not read: such a row has no credential
   the route the SSE of an OpenAI-compatible provider (usage from the
   `metadata` event, `[DONE]` only after `messageStop`).
 - **Embeddings.** `embeddings::embed`, called by the embeddings route
-  through `llm_router::send_first_success_with`. At most
+  through `llm_router::send_with_model_fallbacks`. At most
   `MAX_CONCURRENT_CALLS` (4) calls in flight; one failed call fails the
   request, starts no further call, and the calls that succeeded are
   recorded: their tokens and cost on the audit row of the failed request
@@ -421,9 +421,9 @@ OpenAI). Both refusals are one check, `providers::dispatch_refusal(model,
 api)`: on the requested model in `llm_preflight::enforce_actor_planes`
 (every LLM, media and batch route), on every chat fallback and routing-group
 member in `llm_router::forward_chat_completion{,_streaming}`, and on every
-model-level fallback candidate in `llm_router::resolve_fallback_chain`
-(embeddings, speech, transcription, images, streaming chat), which drops a
-candidate it refuses. The rows whose URL a native backend builds from the
+model-level fallback candidate in `llm_router::FallbackWalk`
+(chat, streamed or not, embeddings, speech, transcription, images), which
+skips a candidate it refuses without spending an attempt. The rows whose URL a native backend builds from the
 region or project are exempt where that backend serves them: Claude on
 Bedrock or Vertex and Gemini on Vertex on the chat route, Bedrock and Vertex
 rows on the Messages route, Vertex rows on the Gemini route, and the

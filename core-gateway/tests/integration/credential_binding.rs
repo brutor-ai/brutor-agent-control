@@ -123,7 +123,7 @@ async fn a_bearer_token_is_admitted_or_refused_by_the_binding(pool: PgPool) {
         assert_eq!(member["presented"], "bearer");
         assert_eq!(
             member["docs_path"],
-            "/build-an-agent/identity/errors/#credential_binding_required"
+            "/build-demo-system-agent/identity/errors/#credential_binding_required"
         );
     }
 }

@@ -46,7 +46,6 @@ FALLBACK = "a fallback"
 GROUP_FALLBACK_FIELDS = (
     "fallback_models",
     "context_window_fallbacks",
-    "content_policy_fallbacks",
     "default_fallbacks",
 )
 

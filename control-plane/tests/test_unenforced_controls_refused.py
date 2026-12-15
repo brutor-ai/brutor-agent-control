@@ -213,31 +213,6 @@ def test_an_unenforced_search_setting_is_refused(key, value):
     assert SearchProviderConfig().model_dump()[key] is None
 
 
-# --- Routing groups -----------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "key,value",
-    [
-        ("alerting_enabled", True),
-        ("alerting_threshold", 60),
-        ("alerting_webhook_url", "https://hooks.example/x"),
-        ("alerting_config", {"a": 1}),
-        ("required_capabilities", ["vision"]),
-        ("routing_max_retries", 5),
-        ("routing_retry_delay", 1.0),
-        ("ttl_for_blocked_models", 60),
-        ("router_settings", {"x": 1}),
-    ],
-)
-def test_an_unenforced_routing_group_field_is_refused(key, value):
-    from app.api.v1.models.admin.llm_routing_group import RoutingGroupResponse, RoutingGroupUpdate
-
-    with pytest.raises(ValidationError, match=NOT_AVAILABLE):
-        RoutingGroupUpdate(**{key: value})
-    assert key not in RoutingGroupResponse.model_fields
-
-
 # --- Health-check settings ----------------------------------------------------------------------
 
 
@@ -285,11 +260,12 @@ def test_the_health_check_settings_the_console_and_the_sweep_read_are_accepted()
 # --- Descriptions -------------------------------------------------------------------------------
 
 
-def test_a_fallback_call_is_not_counted_against_the_models_own_per_minute_limits():
+def test_a_fallback_call_is_counted_against_the_models_own_per_minute_limits():
     from app.api.v1.models.admin import llm_model
 
     for text in (llm_model.RATE_LIMIT_RPM_DESCRIPTION, llm_model.RATE_LIMIT_TPM_DESCRIPTION):
-        assert "fallback" in text and "not counted" in text
+        assert "fallback is counted" in text and "admitted against this limit" in text
+        assert "not counted" not in text
 
 
 def test_drop_params_says_what_it_switches():

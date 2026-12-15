@@ -1174,7 +1174,16 @@ export function AISystemRunsTab({ aiSystemId, onOpenRun, initialSection, identit
 
             {section === 'compliance' && <AISystemComplianceTab aiSystemId={aiSystemId} setActiveTab={setActiveTab} />}
 
-            {section === 'assurance' && <AssurancePanel aiSystemId={aiSystemId} setActiveTab={setActiveTab} />}
+            {section === 'assurance' && (
+                <AssurancePanel
+                    aiSystemId={aiSystemId}
+                    setActiveTab={setActiveTab}
+                    onOpenEnvelope={() => {
+                        setContractSub('envelope');
+                        setSection('contract');
+                    }}
+                />
+            )}
 
             {/* A run opened from a handle or a backtest shows over whichever section is open. */}
             <>

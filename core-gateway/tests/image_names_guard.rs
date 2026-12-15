@@ -227,7 +227,10 @@ fn each_dockerfile_carries_the_labels_of_its_edition() {
 fn the_workflows_name_the_images_as_the_list_does() {
     let root = roots::tree("community").expect("the Community root");
     let found = workflows::find(&root, COMPONENT, "docker-build.yml");
-    for path in &found.all {
+    // This component's own workflows: the public repository's root also holds
+    // workflows of its own (a contribution's fork check compares
+    // github.repository and names no image), which are no component's.
+    for path in &found.mine {
         let text = fs::read_to_string(path).expect("a workflow");
         let derived = derived_names(&text);
         assert!(

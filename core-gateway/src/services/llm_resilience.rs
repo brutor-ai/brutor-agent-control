@@ -364,6 +364,34 @@ pub fn leaked_guards() -> u64 {
     LEAKED_GUARDS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A dispatch guard held for the length of a stream (a fallback that opened
+/// it): its slots are held until the stream ends. [`HeldDispatch::succeed`]
+/// records the stream's success; a stream that ends any other way (an error,
+/// a client that left) abandons the guard, which says nothing about the
+/// model's health either way.
+pub struct HeldDispatch(Option<DispatchGuard>);
+
+impl HeldDispatch {
+    pub fn new(guard: Option<DispatchGuard>) -> Self {
+        Self(guard)
+    }
+
+    /// The stream completed.
+    pub fn succeed(&mut self) {
+        if let Some(g) = self.0.take() {
+            g.record_success();
+        }
+    }
+}
+
+impl Drop for HeldDispatch {
+    fn drop(&mut self) {
+        if let Some(g) = self.0.take() {
+            g.abandon();
+        }
+    }
+}
+
 impl Drop for DispatchGuard {
     fn drop(&mut self) {
         // Classify the drop into one of:

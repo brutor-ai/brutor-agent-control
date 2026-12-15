@@ -23,7 +23,7 @@ const FIXTURE: &str = include_str!("fixtures/run_policy_condition_cases.json");
 
 /// The recorded hash of the shared file: a copy that drifted from the
 /// normative one fails here.
-const FIXTURE_SHA256: &str = "93450526c5052cb1e489c84de5c59604cd858c9a81554f753f230d5d6a5c6cd7";
+const FIXTURE_SHA256: &str = "e65608c36ce71159be74de24f2c4fc2ca9cedf1871de8c6e5fcc03dfc40c1976";
 
 /// Sections the core does not run yet, and what runs them.
 const PENDING: &[(&str, &str)] = &[

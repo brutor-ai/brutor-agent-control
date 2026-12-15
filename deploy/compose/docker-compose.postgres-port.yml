@@ -1,0 +1,23 @@
+# =============================================================================
+# Opt-in overlay: publish Postgres on this host, for a database tool.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.postgres-port.yml up -d
+#
+# or, so that ./docker-start.sh, ./docker-cleanup.sh and every plain
+# `docker compose` command use it too, in .env:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.postgres-port.yml
+#
+# (on Windows the separator is `;`). Without it the database is not published
+# on this host: the services reach it inside the Compose network, and backups
+# and psql run in its container (`docker compose exec postgres psql -U brutor`).
+#
+# With it, Postgres listens on 127.0.0.1 only, at DB_PORT (5432 unless set in
+# .env), for psql, pgAdmin or DBeaver on this machine. Connect with the user
+# DB_USER and the password DB_PASSWORD from .env.
+# =============================================================================
+
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:${DB_PORT:-5432}:5432"

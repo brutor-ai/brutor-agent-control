@@ -1178,11 +1178,36 @@ pub(crate) async fn messages(
         // (read by llm_router's reqwest builder).
         match Box::pin(crate::services::call_chain::OUTBOUND_CHAIN_HEADERS.scope(
             outbound_chain_owned.clone(),
-            llm_router::forward_streaming_with_model_fallback(&state, &model, &request),
+            llm_router::forward_streaming_with_model_fallback(
+                &state,
+                &model,
+                &request,
+                target_group.as_ref(),
+                auth_ctx.admission_hold.as_deref(),
+            ),
         ))
         .await
         {
-            Ok(upstream_resp) => {
+            Ok(served) => {
+                // The stream is the model that opened it: logged, priced
+                // and settled as that model.
+                let llm_router::StreamServed {
+                    response: upstream_resp,
+                    model,
+                    used_fallback: stream_used_fallback,
+                    fallback_reason: stream_fallback_reason,
+                    fallback_hold,
+                    fallback_guard,
+                } = served;
+                let (fallback_admission, stream_fallback_hold) =
+                    fallback_hold.map(|h| h.served()).unzip();
+                let mut stream_fallback_dispatch =
+                    crate::services::llm_resilience::HeldDispatch::new(fallback_guard);
+                let auth_ctx = {
+                    let mut a = auth_ctx.clone();
+                    a.fallback_admission = fallback_admission;
+                    a
+                };
                 let byte_stream = upstream_resp.bytes_stream();
                 let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, axum::Error>>(32);
 
@@ -1263,6 +1288,8 @@ pub(crate) async fn messages(
                 crate::services::audit_admission::spawn_in_call(async move {
                     // Hold the RG concurrency slot for the whole stream.
                     let _stream_conc_guard = stream_conc_guard;
+                    // And the serving fallback's admission and slots.
+                    let _stream_fallback_hold = stream_fallback_hold;
                     let mut sse_buf = crate::services::sse::SseByteBuffer::new();
                     let mut total_chunks = 0u32;
                     let mut total_response_bytes = 0usize;
@@ -1473,7 +1500,8 @@ pub(crate) async fn messages(
                     log.llm_completion_tokens = completion_tokens;
                     log.llm_total_tokens = total_tokens;
                     log.llm_streaming = Some(true);
-                    log.llm_used_fallback = Some(false);
+                    log.llm_used_fallback = Some(stream_used_fallback);
+                    log.llm_fallback_reason = stream_fallback_reason.clone();
                     populate_llm_request_fields(&mut log, &request_body_val);
 
                     log.llm_estimated_cost_usd = crate::routes::llm_helpers::estimate_llm_cost(
@@ -1650,6 +1678,7 @@ pub(crate) async fn messages(
                     let stream_total_tokens = prompt_tokens
                         .zip(completion_tokens)
                         .map(|(p, c)| (p as i64) + (c as i64));
+                    stream_fallback_dispatch.succeed();
                     llm_router::record_stream_success(
                         &state_bg.router_state,
                         &model_bg.id,
@@ -1772,7 +1801,7 @@ pub(crate) async fn messages(
             // no identity the router neither reads nor writes that cache.
             {
                 let forward = llm_router::forward_with_fallbacks(
-                    &state.http_client,
+                    &state.provider_client,
                     &state.db,
                     &model,
                     &request,
@@ -1781,6 +1810,7 @@ pub(crate) async fn messages(
                     Some(prompt_cache.as_ref()),
                     Some(&state),
                     target_group.as_ref(),
+                    auth_ctx.admission_hold.as_deref(),
                 );
                 crate::services::response_cache::with_dispatch_cache(
                     state.response_cache.dispatch_cache(&headers, &auth_ctx),
@@ -1790,7 +1820,30 @@ pub(crate) async fn messages(
         ))
         .await
         {
-            Ok((mut resp_body, status_code, used_model, used_fallback)) => {
+            Ok(forwarded) => {
+                let llm_router::Forwarded {
+                    body: mut resp_body,
+                    status: status_code,
+                    model: used_model,
+                    used_fallback,
+                    fallback_reason,
+                    class: upstream_class,
+                    fallback_hold,
+                    fallback_guard,
+                } = forwarded;
+                // The serving fallback's admission settles with this call's
+                // usage; its hold lives until the call ends.
+                let (fallback_admission, fallback_hold_guard) =
+                    fallback_hold.map(|h| h.served()).unzip();
+                let _fallback_hold_guard = fallback_hold_guard;
+                if let Some(g) = fallback_guard {
+                    g.record_success();
+                }
+                let auth_ctx = {
+                    let mut a = auth_ctx.clone();
+                    a.fallback_admission = fallback_admission;
+                    a
+                };
                 let duration = start.elapsed().as_millis() as f64;
                 let success = (200..300).contains(&status_code);
 
@@ -1869,9 +1922,11 @@ pub(crate) async fn messages(
                         provider_region_for_audit.as_deref(),
                     ),
                 }
-                if used_fallback {
-                    log.llm_fallback_reason =
-                        Some(format!("Fallback to {}", used_model.model_name));
+                log.llm_fallback_reason = fallback_reason.clone();
+                // The class of the provider's answer when it was not an
+                // ordinary one.
+                if let Some(c) = upstream_class {
+                    log.error_type = Some(c.code().to_string());
                 }
                 populate_llm_request_fields(
                     &mut log,
@@ -2352,33 +2407,44 @@ pub(crate) async fn count_tokens(
                 "Proxying count_tokens to native backend"
             );
 
-            let mut req_headers = be.auth_headers(&model);
-
             // Forward anthropic-version
             let version = headers
                 .get("anthropic-version")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("2023-06-01");
-            req_headers.push(("anthropic-version".into(), version.to_string()));
-
-            // Forward filtered beta headers
-            if let Some(beta) = headers.get("anthropic-beta").and_then(|v| v.to_str().ok())
-                && let Some(filtered) = be.filter_beta_headers(beta)
+            let body_bytes = serde_json::to_vec(&anthropic_body).unwrap_or_default();
+            // The backend's authentication, attached by the final send.
+            let sent = match crate::services::anthropic_adapter::native_auth(
+                &model,
+                &count_url,
+                &body_bytes,
+            )
+            .await
             {
-                req_headers.push(("anthropic-beta".into(), filtered));
-            }
+                Ok(auth) => {
+                    let mut req = crate::services::upstream_send::UpstreamRequest::post(
+                        &count_url,
+                        &model,
+                        auth.provider_auth(),
+                    )
+                    .header("content-type", "application/json")
+                    .header("anthropic-version", version)
+                    .timeout(std::time::Duration::from_secs(30))
+                    .body(body_bytes);
+                    // Forward filtered beta headers
+                    if let Some(beta) = headers.get("anthropic-beta").and_then(|v| v.to_str().ok())
+                        && let Some(filtered) = be.filter_beta_headers(beta)
+                    {
+                        req = req.header("anthropic-beta", filtered);
+                    }
+                    crate::services::upstream_send::send(&state.provider_client, req).await
+                }
+                Err(reason) => Err(crate::services::upstream_send::UpstreamSendError::NotSent(
+                    reason,
+                )),
+            };
 
-            let mut req = state
-                .http_client
-                .post(&count_url)
-                .header("Content-Type", "application/json")
-                .timeout(std::time::Duration::from_secs(30));
-
-            for (k, v) in &req_headers {
-                req = req.header(k.as_str(), v.as_str());
-            }
-
-            match req.json(&anthropic_body).send().await {
+            match sent {
                 Ok(resp) if resp.status().is_success() => {
                     let body: Value = resp.json().await.unwrap_or(json!({}));
                     return Json(body).into_response();

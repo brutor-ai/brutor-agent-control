@@ -50,6 +50,7 @@
 //! 8. Compute cost = `cost_per_audio_minute × duration / 60`.
 //! 9. Return the JSON body augmented with `brutor_*` extensions.
 
+use crate::services::upstream_send::{self, ProviderAuth, ProviderClient, Row, UpstreamRequest};
 use axum::{
     Json, Router,
     extract::{Multipart, State},
@@ -71,8 +72,8 @@ use crate::services::llm_preflight::{
 };
 use crate::services::media_storage::{MediaKind, ObjectKey};
 use crate::services::multimodal_pipeline::{
-    MediaRequest, MediaUnitCounters, MultimodalOutcome, abandon_gate, acquire_gate,
-    multimodal_preflight, record_multimodal_outcome,
+    MediaRequest, MediaUnitCounters, MultimodalOutcome, ProviderError, abandon_gate, acquire_gate,
+    multimodal_preflight, record_multimodal_outcome, send_media,
 };
 
 const DEFAULT_RETENTION_DAYS: i64 = 30;
@@ -499,63 +500,39 @@ async fn transcribe_in_run(
 
     // ----------------------------------------------------------
     // Provider dispatch. OpenAI Whisper is first-class.
-    // ----------------------------------------------------------
-    // Model-level failover: try this model, then its same-mode
-    // `fallback_models` chain (each candidate re-dispatches to its own provider).
-    let fb_chain = crate::services::llm_router::resolve_fallback_chain(
-        &state.db,
-        &tenant_id,
-        &model,
-        &state.router_state,
-        Some(&state.encryption),
-        Some(&state.model_cache),
-        Some(&state.provider_cache),
+    // Model-level failover: this model, then its same-mode `fallback_models`
+    // (`multimodal_pipeline::send_media`; each candidate is sent to its own
+    // provider).
+    let (st, form, audio) = (&state, &body, &bytes);
+    let sent = send_media(
+        &state,
+        &mut pre,
         crate::services::providers::ProviderApi::Transcription,
+        &mut gate_guard,
+        |cand: LlmModel| async move {
+            match cand.provider.to_lowercase().as_str() {
+                "openai" => call_openai_transcribe(st, &cand, form, audio).await,
+                "deepgram" => call_deepgram_transcribe(st, &cand, form, audio).await,
+                "assemblyai" | "assembly_ai" | "assembly-ai" => {
+                    call_assemblyai_transcribe(st, &cand, form, audio).await
+                }
+                "elevenlabs" | "eleven_labs" | "eleven-labs" => {
+                    call_elevenlabs_transcribe(st, &cand, form, audio).await
+                }
+                "google" | "google_cloud" | "google-cloud" => {
+                    call_google_stt(st, &cand, form, audio).await
+                }
+                other => Err(ProviderError::not_sent(format!(
+                    "provider {other:?} is not an STT provider"
+                ))),
+            }
+        },
     )
     .await;
-    let mut stt_candidates: Vec<LlmModel> = Vec::with_capacity(1 + fb_chain.len());
-    stt_candidates.push((*model).clone());
-    stt_candidates.extend(fb_chain);
-
-    let n_stt = stt_candidates.len();
-    let mut provider_result: Result<Value, String> = Err("no STT candidates".to_string());
-    let mut serving_model: LlmModel = (*model).clone();
-    for (idx, cand) in stt_candidates.iter().enumerate() {
-        let r = match cand.provider.to_lowercase().as_str() {
-            "openai" => call_openai_transcribe(&state, cand, &body, &bytes).await,
-            "deepgram" => call_deepgram_transcribe(&state, cand, &body, &bytes).await,
-            "assemblyai" | "assembly_ai" | "assembly-ai" => {
-                call_assemblyai_transcribe(&state, cand, &body, &bytes).await
-            }
-            "elevenlabs" | "eleven_labs" | "eleven-labs" => {
-                call_elevenlabs_transcribe(&state, cand, &body, &bytes).await
-            }
-            "google" | "google_cloud" | "google-cloud" => {
-                call_google_stt(&state, cand, &body, &bytes).await
-            }
-            other => Err(format!("provider {other:?} is not an STT provider")),
-        };
-        serving_model = cand.clone();
-        if r.is_ok() {
-            if idx > 0 {
-                tracing::info!(model = %cand.model_name, "audio transcribe: served via model-level fallback");
-                state.router_state.record_success(&cand.id);
-            }
-            provider_result = r;
-            break;
-        }
-        provider_result = r;
-        if idx + 1 < n_stt {
-            state
-                .router_state
-                .record_failure(&cand.id, 502, 60, "stt model-level fallback");
-        }
-    }
-    let model = std::sync::Arc::new(serving_model);
-    // The records name the model that served.
-    if provider_result.is_ok() && model.id != pre.model.id {
-        pre.served_model = Some((*model).clone());
-    }
+    // The serving fallback's admission hold lives until the call ends.
+    let _fallback_hold = sent.fallback_hold;
+    let model = std::sync::Arc::new(sent.model);
+    let provider_result = sent.result;
     let mut json_body = match provider_result {
         Ok(v) => v,
         Err(err) => {
@@ -841,7 +818,7 @@ async fn call_openai_transcribe(
     model: &LlmModel,
     body: &ParsedBody,
     bytes: &Bytes,
-) -> Result<Value, String> {
+) -> Result<Value, ProviderError> {
     let api_key = model
         .api_key
         .clone()
@@ -899,19 +876,20 @@ async fn call_openai_transcribe(
         form = form.text("temperature", format!("{temp}"));
     }
 
-    let resp = state
-        .http_client
-        .post(&url)
-        .bearer_auth(api_key)
+    let request = UpstreamRequest::post(&url, model, ProviderAuth::Bearer(&api_key))
         .multipart(form)
-        .timeout(Duration::from_secs(model.timeout.unwrap_or(180.0) as u64))
-        .send()
+        .timeout(Duration::from_secs(model.timeout.unwrap_or(180.0) as u64));
+    let resp = upstream_send::send(&state.provider_client, request)
         .await
         .map_err(|e| format!("HTTP send: {e}"))?;
     let status = resp.status();
     let raw = resp.text().await.map_err(|e| format!("read body: {e}"))?;
     if !status.is_success() {
-        return Err(format!("OpenAI {status}: {raw}"));
+        return Err(ProviderError::answered(
+            status,
+            &raw,
+            format!("OpenAI {status}: {raw}"),
+        ));
     }
     let parsed: Value =
         serde_json::from_str(&raw).map_err(|e| format!("parse OpenAI body: {e}"))?;
@@ -939,7 +917,7 @@ async fn call_deepgram_transcribe(
     model: &LlmModel,
     body: &ParsedBody,
     bytes: &Bytes,
-) -> Result<Value, String> {
+) -> Result<Value, ProviderError> {
     let api_key = model
         .api_key
         .clone()
@@ -977,25 +955,33 @@ async fn call_deepgram_transcribe(
         }
     }
 
-    let resp = state
-        .http_client
-        .post(url)
-        .header("Authorization", format!("Token {api_key}"))
-        .header(
-            "Content-Type",
-            body.file_content_type
-                .as_deref()
-                .unwrap_or("application/octet-stream"),
-        )
-        .body(bytes.to_vec())
-        .timeout(Duration::from_secs(model.timeout.unwrap_or(180.0) as u64))
-        .send()
+    let request = UpstreamRequest::post(
+        url.as_str(),
+        model,
+        ProviderAuth::Scheme {
+            scheme: "Token",
+            credential: &api_key,
+        },
+    )
+    .header(
+        "content-type",
+        body.file_content_type
+            .as_deref()
+            .unwrap_or("application/octet-stream"),
+    )
+    .body(bytes.to_vec())
+    .timeout(Duration::from_secs(model.timeout.unwrap_or(180.0) as u64));
+    let resp = upstream_send::send(&state.provider_client, request)
         .await
         .map_err(|e| format!("HTTP send: {e}"))?;
     let status = resp.status();
     let raw = resp.text().await.map_err(|e| format!("read body: {e}"))?;
     if !status.is_success() {
-        return Err(format!("Deepgram {status}: {raw}"));
+        return Err(ProviderError::answered(
+            status,
+            &raw,
+            format!("Deepgram {status}: {raw}"),
+        ));
     }
     let parsed: Value =
         serde_json::from_str(&raw).map_err(|e| format!("parse Deepgram body: {e}"))?;
@@ -1066,7 +1052,7 @@ async fn call_assemblyai_transcribe(
     model: &LlmModel,
     body: &ParsedBody,
     bytes: &Bytes,
-) -> Result<Value, String> {
+) -> Result<Value, ProviderError> {
     let api_key = model
         .api_key
         .clone()
@@ -1077,22 +1063,20 @@ async fn call_assemblyai_transcribe(
     )?;
 
     // Step 1: upload.
-    let upload_resp = state
-        .http_client
-        .post(crate::services::providers::join_api_url(
-            &base_url,
-            "/v2/upload",
-        ))
-        .header("Authorization", &api_key)
-        .header(
-            "Content-Type",
-            body.file_content_type
-                .as_deref()
-                .unwrap_or("application/octet-stream"),
-        )
-        .body(bytes.to_vec())
-        .timeout(Duration::from_secs(model.timeout.unwrap_or(180.0) as u64))
-        .send()
+    let request = UpstreamRequest::post(
+        crate::services::providers::join_api_url(&base_url, "/v2/upload"),
+        model,
+        ProviderAuth::Raw(&api_key),
+    )
+    .header(
+        "content-type",
+        body.file_content_type
+            .as_deref()
+            .unwrap_or("application/octet-stream"),
+    )
+    .body(bytes.to_vec())
+    .timeout(Duration::from_secs(model.timeout.unwrap_or(180.0) as u64));
+    let upload_resp = upstream_send::send(&state.provider_client, request)
         .await
         .map_err(|e| format!("upload send: {e}"))?;
     let upload_status = upload_resp.status();
@@ -1101,7 +1085,11 @@ async fn call_assemblyai_transcribe(
         .await
         .map_err(|e| format!("upload body: {e}"))?;
     if !upload_status.is_success() {
-        return Err(format!("AssemblyAI upload {upload_status}: {upload_raw}"));
+        return Err(ProviderError::answered(
+            upload_status,
+            &upload_raw,
+            format!("AssemblyAI upload {upload_status}: {upload_raw}"),
+        ));
     }
     let upload_json: Value =
         serde_json::from_str(&upload_raw).map_err(|e| format!("parse upload: {e}"))?;
@@ -1135,16 +1123,14 @@ async fn call_assemblyai_transcribe(
         submit_body["word_boost"] = json!([prompt]);
     }
 
-    let submit_resp = state
-        .http_client
-        .post(crate::services::providers::join_api_url(
-            &base_url,
-            "/v2/transcript",
-        ))
-        .header("Authorization", &api_key)
-        .json(&submit_body)
-        .timeout(Duration::from_secs(60))
-        .send()
+    let request = UpstreamRequest::post(
+        crate::services::providers::join_api_url(&base_url, "/v2/transcript"),
+        model,
+        ProviderAuth::Raw(&api_key),
+    )
+    .json(&submit_body)
+    .timeout(Duration::from_secs(60));
+    let submit_resp = upstream_send::send(&state.provider_client, request)
         .await
         .map_err(|e| format!("submit send: {e}"))?;
     let submit_status = submit_resp.status();
@@ -1153,7 +1139,11 @@ async fn call_assemblyai_transcribe(
         .await
         .map_err(|e| format!("submit body: {e}"))?;
     if !submit_status.is_success() {
-        return Err(format!("AssemblyAI submit {submit_status}: {submit_raw}"));
+        return Err(ProviderError::answered(
+            submit_status,
+            &submit_raw,
+            format!("AssemblyAI submit {submit_status}: {submit_raw}"),
+        ));
     }
     let submitted: Value =
         serde_json::from_str(&submit_raw).map_err(|e| format!("parse submit: {e}"))?;
@@ -1173,21 +1163,26 @@ async fn call_assemblyai_transcribe(
             return Err("AssemblyAI transcript did not complete before timeout".into());
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let poll = state
-            .http_client
-            .get(crate::services::providers::join_api_url(
+        let request = UpstreamRequest::get(
+            crate::services::providers::join_api_url(
                 &base_url,
                 &format!("/v2/transcript/{job_id}"),
-            ))
-            .header("Authorization", &api_key)
-            .timeout(Duration::from_secs(15))
-            .send()
+            ),
+            model,
+            ProviderAuth::Raw(&api_key),
+        )
+        .timeout(Duration::from_secs(15));
+        let poll = upstream_send::send(&state.provider_client, request)
             .await
             .map_err(|e| format!("poll send: {e}"))?;
         let s = poll.status();
         let raw = poll.text().await.map_err(|e| format!("poll body: {e}"))?;
         if !s.is_success() {
-            return Err(format!("AssemblyAI poll {s}: {raw}"));
+            return Err(ProviderError::answered(
+                s,
+                &raw,
+                format!("AssemblyAI poll {s}: {raw}"),
+            ));
         }
         let parsed: Value = serde_json::from_str(&raw).map_err(|e| format!("parse poll: {e}"))?;
         match parsed.get("status").and_then(|v| v.as_str()) {
@@ -1197,11 +1192,11 @@ async fn call_assemblyai_transcribe(
                     .get("error")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown error");
-                return Err(format!("AssemblyAI transcription failed: {msg}"));
+                return Err(format!("AssemblyAI transcription failed: {msg}").into());
             }
             Some("queued") | Some("processing") => continue,
             other => {
-                return Err(format!("AssemblyAI returned unknown status: {other:?}"));
+                return Err(format!("AssemblyAI returned unknown status: {other:?}").into());
             }
         }
     }
@@ -1277,7 +1272,7 @@ async fn call_elevenlabs_transcribe(
     model: &LlmModel,
     body: &ParsedBody,
     bytes: &Bytes,
-) -> Result<Value, String> {
+) -> Result<Value, ProviderError> {
     let api_key = model
         .api_key
         .clone()
@@ -1319,19 +1314,27 @@ async fn call_elevenlabs_transcribe(
         form = form.text("language_code", language.clone());
     }
 
-    let resp = state
-        .http_client
-        .post(&url)
-        .header("xi-api-key", api_key)
-        .multipart(form)
-        .timeout(Duration::from_secs(model.timeout.unwrap_or(180.0) as u64))
-        .send()
+    let request = UpstreamRequest::post(
+        &url,
+        model,
+        ProviderAuth::KeyHeader {
+            name: "xi-api-key",
+            key: &api_key,
+        },
+    )
+    .multipart(form)
+    .timeout(Duration::from_secs(model.timeout.unwrap_or(180.0) as u64));
+    let resp = upstream_send::send(&state.provider_client, request)
         .await
         .map_err(|e| format!("HTTP send: {e}"))?;
     let status = resp.status();
     let raw = resp.text().await.map_err(|e| format!("read body: {e}"))?;
     if !status.is_success() {
-        return Err(format!("ElevenLabs {status}: {raw}"));
+        return Err(ProviderError::answered(
+            status,
+            &raw,
+            format!("ElevenLabs {status}: {raw}"),
+        ));
     }
     let parsed: Value =
         serde_json::from_str(&raw).map_err(|e| format!("parse ElevenLabs body: {e}"))?;
@@ -1426,10 +1429,14 @@ enum GoogleAuth {
 }
 
 impl GoogleAuth {
-    fn apply(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    /// What the final send attaches.
+    fn provider_auth(&self) -> ProviderAuth<'_> {
         match self {
-            GoogleAuth::ApiKey(key) => req.header("X-Goog-Api-Key", key),
-            GoogleAuth::Bearer(token) => req.bearer_auth(token),
+            GoogleAuth::ApiKey(key) => ProviderAuth::KeyHeader {
+                name: "x-goog-api-key",
+                key,
+            },
+            GoogleAuth::Bearer(token) => ProviderAuth::Bearer(token),
         }
     }
 }
@@ -1466,7 +1473,9 @@ fn is_gcs_bucket_name(name: &str) -> bool {
 
 /// Where and how one Google transcription runs.
 struct GoogleStt<'a> {
-    client: &'a reqwest::Client,
+    client: &'a ProviderClient,
+    /// The row the credential is of (its extra headers go with each call).
+    model: Row<'a>,
     speech_base: String,
     storage_base: String,
     auth: GoogleAuth,
@@ -1498,7 +1507,7 @@ async fn call_google_stt(
     model: &LlmModel,
     body: &ParsedBody,
     bytes: &Bytes,
-) -> Result<Value, String> {
+) -> Result<Value, ProviderError> {
     let auth = if model.auth_type.as_deref() == Some("gcp_service_account") {
         GoogleAuth::Bearer(
             crate::services::anthropic_adapter::backend::vertex::get_access_token(model).await?,
@@ -1535,7 +1544,8 @@ async fn call_google_stt(
     }
 
     let stt = GoogleStt {
-        client: &state.http_client,
+        client: &state.provider_client,
+        model: Row::Model(model),
         speech_base,
         storage_base: GOOGLE_STORAGE_BASE.to_string(),
         auth,
@@ -1554,27 +1564,30 @@ async fn google_transcribe(
     stt: &GoogleStt<'_>,
     config: &Value,
     bytes: &Bytes,
-) -> Result<Value, String> {
+) -> Result<Value, ProviderError> {
     if bytes.len() <= GOOGLE_INLINE_MAX_BYTES {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes.as_ref());
         let url =
             crate::services::providers::join_api_url(&stt.speech_base, "/v1/speech:recognize");
-        let resp = stt
-            .auth
-            .apply(stt.client.post(&url))
+        let request = UpstreamRequest::post(&url, stt.model, stt.auth.provider_auth())
             .json(&json!({ "config": config, "audio": { "content": b64 } }))
-            .timeout(stt.sync_timeout)
-            .send()
+            .timeout(stt.sync_timeout);
+        let resp = upstream_send::send(stt.client, request)
             .await
             .map_err(|e| format!("HTTP send: {e}"))?;
         let status = resp.status();
         let raw = resp.text().await.map_err(|e| format!("read body: {e}"))?;
         if status.is_success() {
-            return serde_json::from_str(&raw).map_err(|e| format!("parse Google body: {e}"));
+            return serde_json::from_str(&raw)
+                .map_err(|e| format!("parse Google body: {e}").into());
         }
         if !google_sync_too_long(status.as_u16(), &raw) {
-            return Err(format!("Google STT {status}: {raw}"));
+            return Err(ProviderError::answered(
+                status,
+                &raw,
+                format!("Google STT {status}: {raw}"),
+            ));
         }
     }
     google_transcribe_long(stt, config, bytes).await
@@ -1593,32 +1606,32 @@ async fn google_transcribe_long(
     stt: &GoogleStt<'_>,
     config: &Value,
     bytes: &Bytes,
-) -> Result<Value, String> {
+) -> Result<Value, ProviderError> {
     let Some(bucket) = stt.staging_bucket.as_deref() else {
-        return Err(
+        return Err(ProviderError::not_sent(
             "The audio is longer than Google's synchronous limit (about a minute, 10 MB). \
              Google recognises longer audio only from Cloud Storage: set `gcs_staging_bucket` in \
              the model's provider_config, and authenticate the model with a Google service account."
                 .to_string(),
-        );
+        ));
     };
     // The name goes into the upload and delete URLs and the `gs://` URI:
     // only a bucket name, or nothing is sent.
     if !is_gcs_bucket_name(bucket) {
-        return Err(
+        return Err(ProviderError::not_sent(
             "The model's `gcs_staging_bucket` is not a Cloud Storage bucket name (3 to 63 \
              lower-case letters, digits, '-', '_' and '.', starting and ending with a letter or \
              digit). Nothing was sent. Set the bare bucket name in the model's provider_config."
                 .to_string(),
-        );
+        ));
     }
     let GoogleAuth::Bearer(_) = &stt.auth else {
-        return Err(
+        return Err(ProviderError::not_sent(
             "The audio is longer than Google's synchronous limit (about a minute, 10 MB), \
              and recognising it goes through Cloud Storage, which takes no API key: authenticate \
              the model with a Google service account (`gcp_service_account`)."
                 .to_string(),
-        );
+        ));
     };
     let object = format!("brutor-stt/{}", uuid::Uuid::new_v4());
     let encoded = object.replace('/', "%2F");
@@ -1628,19 +1641,21 @@ async fn google_transcribe_long(
         &stt.storage_base,
         &format!("/upload/storage/v1/b/{bucket}/o?uploadType=media&name={encoded}"),
     );
-    let resp = stt
-        .auth
-        .apply(stt.client.post(&upload))
-        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-        .body(bytes.clone())
-        .timeout(stt.long_timeout)
-        .send()
+    let request = UpstreamRequest::post(&upload, stt.model, stt.auth.provider_auth())
+        .header("content-type", "application/octet-stream")
+        .body(bytes.to_vec())
+        .timeout(stt.long_timeout);
+    let resp = upstream_send::send(stt.client, request)
         .await
         .map_err(|e| format!("Cloud Storage upload: {e}"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let raw = resp.text().await.unwrap_or_default();
-        return Err(format!("Cloud Storage upload {status}: {raw}"));
+        return Err(ProviderError::answered(
+            status,
+            &raw,
+            format!("Cloud Storage upload {status}: {raw}"),
+        ));
     }
 
     let result =
@@ -1651,13 +1666,9 @@ async fn google_transcribe_long(
         &stt.storage_base,
         &format!("/storage/v1/b/{bucket}/o/{encoded}"),
     );
-    match stt
-        .auth
-        .apply(stt.client.delete(&delete))
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-    {
+    let request = UpstreamRequest::delete(&delete, stt.model, stt.auth.provider_auth())
+        .timeout(Duration::from_secs(30));
+    match upstream_send::send(stt.client, request).await {
         Ok(r) if r.status().is_success() || r.status() == reqwest::StatusCode::NOT_FOUND => {}
         Ok(r) => {
             tracing::warn!(bucket, object, status = %r.status(), "staged audio could not be deleted")
@@ -1673,23 +1684,25 @@ async fn google_recognize_uri(
     config: &Value,
     uri: &str,
     deadline: tokio::time::Instant,
-) -> Result<Value, String> {
+) -> Result<Value, ProviderError> {
     let start = crate::services::providers::join_api_url(
         &stt.speech_base,
         "/v1/speech:longrunningrecognize",
     );
-    let resp = stt
-        .auth
-        .apply(stt.client.post(&start))
+    let request = UpstreamRequest::post(&start, stt.model, stt.auth.provider_auth())
         .json(&json!({ "config": config, "audio": { "uri": uri } }))
-        .timeout(stt.sync_timeout)
-        .send()
+        .timeout(stt.sync_timeout);
+    let resp = upstream_send::send(stt.client, request)
         .await
         .map_err(|e| format!("HTTP send: {e}"))?;
     let status = resp.status();
     let raw = resp.text().await.map_err(|e| format!("read body: {e}"))?;
     if !status.is_success() {
-        return Err(format!("Google STT {status}: {raw}"));
+        return Err(ProviderError::answered(
+            status,
+            &raw,
+            format!("Google STT {status}: {raw}"),
+        ));
     }
     let operation: Value =
         serde_json::from_str(&raw).map_err(|e| format!("parse Google body: {e}"))?;
@@ -1712,31 +1725,35 @@ async fn google_recognize_uri(
                         .get("message")
                         .and_then(|m| m.as_str())
                         .unwrap_or("no message")
-                ));
+                )
+                .into());
             }
             return current
                 .get("response")
                 .cloned()
-                .ok_or_else(|| "Google STT operation ended without a response".to_string());
+                .ok_or_else(|| "Google STT operation ended without a response".into());
         }
         if tokio::time::Instant::now() + stt.poll_interval > deadline {
             return Err(format!(
                 "Google STT recognition did not finish within {} s (operation {name})",
                 stt.long_timeout.as_secs()
-            ));
+            )
+            .into());
         }
         tokio::time::sleep(stt.poll_interval).await;
-        let resp = stt
-            .auth
-            .apply(stt.client.get(&poll))
-            .timeout(stt.sync_timeout)
-            .send()
+        let request = UpstreamRequest::get(&poll, stt.model, stt.auth.provider_auth())
+            .timeout(stt.sync_timeout);
+        let resp = upstream_send::send(stt.client, request)
             .await
             .map_err(|e| format!("HTTP send: {e}"))?;
         let status = resp.status();
         let raw = resp.text().await.map_err(|e| format!("read body: {e}"))?;
         if !status.is_success() {
-            return Err(format!("Google STT {status}: {raw}"));
+            return Err(ProviderError::answered(
+                status,
+                &raw,
+                format!("Google STT {status}: {raw}"),
+            ));
         }
         current = serde_json::from_str(&raw).map_err(|e| format!("parse Google body: {e}"))?;
     }
@@ -2413,13 +2430,14 @@ mod tests {
     // -- Google: audio past the synchronous limit ---------------------------
 
     fn stt<'a>(
-        client: &'a reqwest::Client,
+        client: &'a ProviderClient,
         base: &str,
         auth: GoogleAuth,
         bucket: Option<&str>,
     ) -> GoogleStt<'a> {
         GoogleStt {
             client,
+            model: Row::None,
             speech_base: base.to_string(),
             storage_base: base.to_string(),
             auth,
@@ -2478,7 +2496,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = reqwest::Client::new();
+        let client = ProviderClient::for_local_upstreams().expect("a provider client");
         let g = stt(
             &client,
             &server.uri(),
@@ -2525,7 +2543,7 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let client = reqwest::Client::new();
+        let client = ProviderClient::for_local_upstreams().expect("a provider client");
         let audio = Bytes::from_static(b"audio");
 
         let g = stt(
@@ -2534,7 +2552,10 @@ mod tests {
             GoogleAuth::Bearer("tok".into()),
             None,
         );
-        let err = google_transcribe(&g, &json!({}), &audio).await.unwrap_err();
+        let err = google_transcribe(&g, &json!({}), &audio)
+            .await
+            .unwrap_err()
+            .message;
         assert!(err.contains("gcs_staging_bucket"), "{err}");
 
         let g = stt(
@@ -2543,7 +2564,10 @@ mod tests {
             GoogleAuth::ApiKey("k".into()),
             Some("stage"),
         );
-        let err = google_transcribe(&g, &json!({}), &audio).await.unwrap_err();
+        let err = google_transcribe(&g, &json!({}), &audio)
+            .await
+            .unwrap_err()
+            .message;
         assert!(err.contains("service account"), "{err}");
     }
 
@@ -2602,7 +2626,7 @@ mod tests {
                 .mount(&server)
                 .await;
         }
-        let client = reqwest::Client::new();
+        let client = ProviderClient::for_local_upstreams().expect("a provider client");
         // Past the inline limit: no synchronous call either.
         let audio = Bytes::from(vec![0u8; GOOGLE_INLINE_MAX_BYTES + 1]);
         for bucket in ["other/o/x?uploadType=media&name=y", "Bad", "b%2F..%2Fc"] {
@@ -2612,7 +2636,10 @@ mod tests {
                 GoogleAuth::Bearer("tok".into()),
                 Some(bucket),
             );
-            let err = google_transcribe(&g, &json!({}), &audio).await.unwrap_err();
+            let err = google_transcribe(&g, &json!({}), &audio)
+                .await
+                .unwrap_err()
+                .message;
             assert!(err.contains("gcs_staging_bucket"), "{err}");
             assert!(!err.contains(bucket), "the value is not quoted: {err}");
         }
@@ -2657,7 +2684,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let client = reqwest::Client::new();
+        let client = ProviderClient::for_local_upstreams().expect("a provider client");
         let g = stt(
             &client,
             &server.uri(),
@@ -2665,7 +2692,10 @@ mod tests {
             Some("stage"),
         );
         let big = Bytes::from(vec![0u8; GOOGLE_INLINE_MAX_BYTES + 1]);
-        let err = google_transcribe(&g, &json!({}), &big).await.unwrap_err();
+        let err = google_transcribe(&g, &json!({}), &big)
+            .await
+            .unwrap_err()
+            .message;
         assert!(err.contains("bad audio"), "{err}");
     }
 

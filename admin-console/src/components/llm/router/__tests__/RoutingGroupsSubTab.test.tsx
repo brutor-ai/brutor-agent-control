@@ -258,19 +258,17 @@ describe('RoutingGroupsSubTab', () => {
             expect(screen.getByText('mystery').getAttribute('title')).toBe('Mode: mystery');
         });
 
-        it('badges fallbacks and limits, and no alerting, which is not in this release', async () => {
+        it('badges fallbacks and limits', async () => {
             setGroups(
                 listItem({
                     has_fallbacks: true,
                     fallback_count: 2,
-                    ...({ alerting_enabled: true } as object),
                     rpm_limit: 100,
                     tpm_limit: 5000,
                 })
             );
             await loadTab();
             expect(screen.getByTitle('2 fallback group(s)')).toBeTruthy();
-            expect(screen.queryByTitle('Alerting enabled')).toBeNull();
             expect(screen.getByTitle(`100 RPM, ${(5000).toLocaleString()} TPM`)).toBeTruthy();
         });
 
@@ -284,10 +282,9 @@ describe('RoutingGroupsSubTab', () => {
                     rpm_limit: 11,
                     tpm_limit: 1000,
                     has_fallbacks: true,
-                    fallback_count: 4,
+                    fallback_count: 3,
                     fallback_models: ['fb-general'],
                     context_window_fallbacks: ['fb-window'],
-                    content_policy_fallbacks: ['fb-policy'],
                     default_fallbacks: ['fb-default'],
                 })
             );
@@ -310,8 +307,8 @@ describe('RoutingGroupsSubTab', () => {
             expect(screen.getByText('Cooldown').nextElementSibling?.textContent).toBe('9s');
             expect(screen.queryByText(/Timeout/)).toBeNull();
             expect(screen.queryByText(/Fails/)).toBeNull();
-            expect(screen.getByText('Fallbacks (4)')).toBeTruthy();
-            for (const id of ['fb-general', 'fb-window', 'fb-policy', 'fb-default']) {
+            expect(screen.getByText('Fallbacks (3)')).toBeTruthy();
+            for (const id of ['fb-general', 'fb-window', 'fb-default']) {
                 expect(screen.getByText(id)).toBeTruthy();
             }
             expect(screen.getByText('Sick One')).toBeTruthy();

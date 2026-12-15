@@ -36,7 +36,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const FIXTURE: &str = include_str!("fixtures/dpop_proof_cases.json");
-const FIXTURE_SHA256: &str = "bcbdeee0d4a1f1fff310857836288d9cd994ea1f820ad65e158cb77bbe255b70";
+const FIXTURE_SHA256: &str = "b39f975c524ba3678ad72e10b9e7f7eec8c26f7b261b6e84fd1583f6a0016509";
 
 /// The domain of the fixture's nonce key (the fixture generator's
 /// derivation). Production keys never use it.

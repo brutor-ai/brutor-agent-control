@@ -1254,6 +1254,7 @@ fn context_of(
         actor_agent_id: Some(agent.agent_id.clone()),
         agent_impl: crate::services::agent_impl::request_carriers(),
         admission_hold: None,
+        fallback_admission: None,
     }
 }
 

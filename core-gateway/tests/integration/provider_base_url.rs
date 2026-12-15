@@ -104,15 +104,24 @@ impl Egress {
     /// The gateway of the edition under test, every outbound connection of
     /// its HTTP client going to this recorder.
     fn state(&self, pool: PgPool) -> SharedState {
+        let proxy = || reqwest::Proxy::all(format!("http://{}", self.addr)).expect("proxy");
         let client = reqwest::Client::builder()
-            .proxy(reqwest::Proxy::all(format!("http://{}", self.addr)).expect("proxy"))
+            .proxy(proxy())
             .build()
             .expect("client");
+        // The provider client too: every send with the row's credential is
+        // the final send's, on this client.
+        let provider =
+            brutor_gateway_core::services::upstream_send::ProviderClient::from_policy_builder(
+                reqwest::Client::builder().proxy(proxy()),
+            )
+            .expect("a provider client");
         let state = AppState::new(
             AppConfig::for_test("postgresql://placeholder/replaced".to_string()),
             pool,
             None,
             client,
+            provider,
             TelemetryState {
                 prometheus_handle: None,
             },
@@ -324,7 +333,7 @@ async fn a_row_with_no_destination_is_refused(pool: PgPool, surface: Surface) {
         brutor_gateway_core::services::video_pipeline::run_once(
             &pool,
             state.media_storage.clone(),
-            &state.http_client,
+            &state.provider_client,
             &state.encryption,
         )
         .await;

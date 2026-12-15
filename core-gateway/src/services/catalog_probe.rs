@@ -111,7 +111,7 @@ pub enum CatalogProbeError {
 /// proxy_metric row. `Err` is reserved for "this probe doesn't
 /// apply" outcomes the caller has to react to.
 pub async fn run(
-    http_client: &reqwest::Client,
+    client: &crate::services::upstream_send::ProviderClient,
     inputs: &CatalogProbeInputs,
 ) -> Result<CatalogProbeResult, CatalogProbeError> {
     if inputs.models_api_url.trim().is_empty() {
@@ -136,19 +136,26 @@ pub async fn run(
         });
     }
 
-    let mut req = http_client
-        .get(&resolved_url)
-        .timeout(Duration::from_secs(PROBE_TIMEOUT_SECS));
-    req = apply_auth(req, &inputs.provider_key, inputs.api_key.as_deref());
+    let mut req = crate::services::upstream_send::UpstreamRequest::get(
+        &resolved_url,
+        crate::services::upstream_send::Row::None,
+        probe_auth(&inputs.provider_key, inputs.api_key.as_deref()),
+    )
+    .timeout(Duration::from_secs(PROBE_TIMEOUT_SECS));
+    // Anthropic's /v1/models needs an anthropic-version header: without it
+    // the server 400s before it even authenticates.
+    if inputs.provider_key == "anthropic" {
+        req = req.header("anthropic-version", "2023-06-01");
+    }
 
     let started = Instant::now();
-    let outcome = req.send().await;
+    let outcome = crate::services::upstream_send::send(client, req).await;
     let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     match outcome {
         Err(e) => Ok(CatalogProbeResult {
             success: false,
-            status_code: e.status().map(|s| s.as_u16()),
+            status_code: None,
             latency_ms: Some(latency_ms),
             model_name_found: None,
             models_count: None,
@@ -229,49 +236,56 @@ fn resolve_catalog_url(
     Ok(template.replace(MODEL_API_URL_SENTINEL, &base))
 }
 
-/// Apply provider-specific auth. Most providers take Bearer; a few
-/// stragglers use header / query forms unique to them.
-fn apply_auth(
-    req: reqwest::RequestBuilder,
+/// How the probe authenticates: most providers take Bearer; a few use a
+/// header or scheme of their own. The final send attaches it.
+fn probe_auth<'a>(
     provider_key: &str,
-    api_key: Option<&str>,
-) -> reqwest::RequestBuilder {
-    let Some(key) = api_key else {
-        // Some self-hosted providers (Ollama, vLLM, LM Studio)
-        // don't require auth. We pass the request through — if the
-        // remote demands it the GET will 401 and we surface that.
-        return req;
+    api_key: Option<&'a str>,
+) -> crate::services::upstream_send::ProviderAuth<'a> {
+    use crate::services::upstream_send::ProviderAuth;
+    // Some self-hosted providers (Ollama, vLLM, LM Studio) don't require
+    // auth. The request goes without — if the remote demands it the GET
+    // will 401 and we surface that.
+    let Some(key) = api_key.filter(|k| !k.is_empty()) else {
+        return ProviderAuth::None;
     };
-    if key.is_empty() {
-        return req;
-    }
-
     match provider_key {
         // Anthropic doesn't use Bearer; their docs require x-api-key.
-        // Their /v1/models endpoint additionally needs an
-        // anthropic-version header — without it the server 400s
-        // before it even authenticates.
-        "anthropic" => req
-            .header("x-api-key", key)
-            .header("anthropic-version", "2023-06-01"),
-        // Gemini's Generative Language API uses ?key= query auth.
-        // The api_url already includes /v1beta/models, so we just
-        // append the query parameter.
-        "gemini" => req.query(&[("key", key)]),
+        "anthropic" => ProviderAuth::KeyHeader {
+            name: "x-api-key",
+            key,
+        },
+        // Gemini's Generative Language API takes the key in
+        // `x-goog-api-key`. (It was sent as `?key=`: a credential in the
+        // URL, which a transport error then repeated in the probe's
+        // message.)
+        "gemini" => ProviderAuth::KeyHeader {
+            name: "x-goog-api-key",
+            key,
+        },
         // Replicate uses `Authorization: Token <key>` rather than
         // Bearer. Different prefix, same header.
-        "replicate" => req.header("authorization", format!("Token {key}")),
+        "replicate" => ProviderAuth::Scheme {
+            scheme: "Token",
+            credential: key,
+        },
         // ElevenLabs uses xi-api-key.
-        "elevenlabs" => req.header("xi-api-key", key),
+        "elevenlabs" => ProviderAuth::KeyHeader {
+            name: "xi-api-key",
+            key,
+        },
         // Fal.ai (when present) uses `Authorization: Key <key>`.
         // We don't ship a catalog URL for fal_ai today but list it
         // here for symmetry with the operator-editable flow.
-        "fal_ai" => req.header("authorization", format!("Key {key}")),
+        "fal_ai" => ProviderAuth::Scheme {
+            scheme: "Key",
+            credential: key,
+        },
         // Default: OpenAI-style Bearer. Covers OpenAI, OpenRouter,
         // Mistral, Groq, Together, Fireworks, DeepInfra, xAI,
         // Cohere, AI21, Cerebras, SambaNova, DeepSeek, Moonshot,
         // Ollama (when an operator put a key on it), vLLM, LM Studio.
-        _ => req.bearer_auth(key),
+        _ => ProviderAuth::Bearer(key),
     }
 }
 
@@ -496,10 +510,14 @@ pub fn is_health_probe_request(
     headers: &axum::http::HeaderMap,
     auth: &crate::models::auth::AuthContext,
 ) -> bool {
-    auth.api_key_is_platform && has_probe_header(headers)
+    auth.api_key_is_platform && carries_probe_header(headers)
 }
 
-fn has_probe_header(headers: &axum::http::HeaderMap) -> bool {
+/// Whether a request carries the probe header, whoever sent it. Only for
+/// what a request may be told about its own call (the provider's answer,
+/// `run_end::UPSTREAM_STATUS_HEADER`); never an exemption, which is
+/// [`is_health_probe_request`]'s.
+pub fn carries_probe_header(headers: &axum::http::HeaderMap) -> bool {
     headers
         .get(HEALTH_PROBE_HEADER)
         .and_then(|h| h.to_str().ok())

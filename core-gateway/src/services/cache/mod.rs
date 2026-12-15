@@ -1420,10 +1420,10 @@ mod tests {
             RECORDED_HANDLERS
         );
         // No built-in handler belongs to an Enterprise feature.
-        // (The full composition's twenty-three — these and the extensions' —
+        // (The full composition's twenty-five — these and the extensions' —
         // are recorded in the Enterprise workspace.)
         assert!(RECORDED_HANDLERS.iter().all(|row| row.contains(": -: ")));
-        assert_eq!(RECORDED_HANDLERS.len(), 17);
+        assert_eq!(RECORDED_HANDLERS.len(), 18);
     }
 
     /// `builtin()` copies the list without the checks `register` makes, so

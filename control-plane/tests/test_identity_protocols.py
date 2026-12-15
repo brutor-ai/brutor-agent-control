@@ -115,14 +115,16 @@ def _row(h, idp_id):
 
 def _stored(h, protocol, tenant="t1", **columns) -> str:
     """An IdP row written straight into the database: what a composition
-    finds there, whoever wrote it."""
+    finds there, whoever wrote it. On Postgres `ck_idp_servers_protocol`
+    refuses a protocol other than `oidc` and `aws_iam`; the tests' SQLite
+    database does not have that check, so these tests show that the code
+    refuses such a row on its own as well."""
     n = next(_n)
     idp_id = f"idp-c8-{n}"
     fields = dict(
         id=idp_id, tenant_id=tenant, name=f"Stored {n}", issuer=f"https://stored{n}.example",
         type="generic_saml", enabled=True,
-        saml_idp_entity_id=f"urn:stored{n}", saml_idp_sso_url=f"https://stored{n}.example/sso",
-        saml_idp_certificate="CERT", registration_endpoint=f"https://stored{n}.example/register",
+        registration_endpoint=f"https://stored{n}.example/register",
         well_known_url=f"https://stored{n}.example/.well-known/openid-configuration",
     )
     fields.update(columns)
@@ -236,8 +238,8 @@ class TestFindingF43ASamlRowIsNotAnOAuthProvider:
         finally:
             s.close()
 
-    @pytest.mark.parametrize("protocol", [None, "ldap", "SAML", ""])
-    def test_a_row_of_no_or_an_unknown_protocol_is_not_one_either(self, h, protocol):
+    @pytest.mark.parametrize("protocol", ["ldap", "SAML", ""])
+    def test_a_row_of_an_unknown_protocol_is_not_one_either(self, h, protocol):
         headers = h.headers("t1")
         idp_id = _stored(h, protocol)
         assert _row(h, idp_id).protocol == protocol
@@ -348,12 +350,6 @@ class TestCommunityOidcWorks:
         row = _row(h, idp_id)
         assert row.protocol == "oidc"
         assert row.workload_audiences == ["agents"]
-        # Nothing of another protocol was written: the columns hold their defaults.
-        assert (row.saml_force_authn, row.saml_want_assertions_signed, row.trust_saml_email_unverified) == (
-            False, True, False,
-        )
-        assert row.target_user_type == "end_user"
-        assert row.saml_idp_sso_url is None
         assert idp_id in client.get(IDPS, headers=tenant).json()["idps"]
         r = client.patch(f"{IDPS}/{idp_id}", json={"description": "changed", "jwks_uri": "https://x.example/jwks"}, headers=tenant)
         assert r.status_code == 200, r.text
@@ -424,7 +420,7 @@ class TestCommunityRefusesTheEnterpriseProtocol:
         assert r.status_code == 422, r.text
         after = _row(h, idp_id)
         assert after.name == before.name
-        assert getattr(after, field) == getattr(before, field)
+        assert after.to_dict() == before.to_dict() and field not in after.to_dict()
 
     def test_every_request_field_is_common_or_a_protocols(self):
         """A new field of the request models has to be given to someone:
@@ -480,7 +476,7 @@ class TestTheFetchRecorderWorks:
         assert fetched != []
 
 
-@pytest.mark.parametrize("protocol", ["saml", None, "ldap", "OIDC"])
+@pytest.mark.parametrize("protocol", ["saml", "ldap", "OIDC"])
 class TestCommunityMeetsAStoredRowOfAnotherProtocol:
     """Shown, and nothing else. `OIDC` in capitals is not `oidc`: an exact,
     registered name or nothing."""
@@ -488,14 +484,11 @@ class TestCommunityMeetsAStoredRowOfAnotherProtocol:
     def test_it_is_listed_and_can_be_read(self, h, community, protocol):
         _app, client, tenant = community
         idp_id = _stored(h, protocol)
-        # (`IdPServer.to_dict` shows a row with no protocol as "oidc"; the
-        # router decides on the column, which is what is refused below.)
-        shown = protocol or "oidc"
         listed = client.get(IDPS, headers=tenant).json()["idps"]
-        assert listed[idp_id]["protocol"] == shown
+        assert listed[idp_id]["protocol"] == protocol
         r = client.get(f"{IDPS}/{idp_id}", headers=tenant)
         assert r.status_code == 200
-        assert r.json()["idp"]["protocol"] == shown
+        assert r.json()["idp"]["protocol"] == protocol
 
     def test_reading_it_with_a_reachability_check_fetches_nothing(self, h, community, protocol, monkeypatch):
         fetched = _no_fetch(monkeypatch)

@@ -337,6 +337,7 @@ async fn write_approval_decision_log(
         session_token_type: None,
         agent_impl: crate::services::agent_impl::request_carriers(),
         admission_hold: None,
+        fallback_admission: None,
     };
 
     // Surface determines the audit shape. MCP rows resolve the upstream server

@@ -101,6 +101,26 @@ impl KeyEvent {
         }
     }
 
+    /// The level of the event's log line ([`TracingSink`]): `warn` for a
+    /// failure (a re-encryption pass included, when a value failed),
+    /// `debug` for a re-encryption pass that re-encrypted nothing and left
+    /// nothing (the job passes over every store every few minutes; the
+    /// run's summary line says so at `info`), `info` otherwise. Every sink
+    /// receives every event, whatever its level.
+    pub fn level(&self) -> tracing::Level {
+        match self {
+            KeyEvent::ReencryptionPass { failed, .. } if *failed > 0 => tracing::Level::WARN,
+            KeyEvent::ReencryptionPass {
+                rewrapped: 0,
+                conflicts: 0,
+                remaining: 0,
+                ..
+            } => tracing::Level::DEBUG,
+            _ if self.is_failure() => tracing::Level::WARN,
+            _ => tracing::Level::INFO,
+        }
+    }
+
     /// Whether the event reports a failure.
     pub fn is_failure(&self) -> bool {
         matches!(
@@ -122,7 +142,7 @@ pub trait KeyAuditSink: Send + Sync {
 }
 
 /// Events as structured log lines on the `brutor::key_audit` target: one
-/// JSON object per event, at `warn` for a failure and `info` otherwise.
+/// JSON object per event, at the event's [`KeyEvent::level`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TracingSink;
 
@@ -130,10 +150,17 @@ impl KeyAuditSink for TracingSink {
     fn record(&self, event: &KeyEvent) {
         let json = serde_json::to_string(event)
             .unwrap_or_else(|_| format!("{{\"event\":\"{}\"}}", event.name()));
-        if event.is_failure() {
-            tracing::warn!(target: "brutor::key_audit", key_event = event.name(), detail = %json, "key operation");
-        } else {
-            tracing::info!(target: "brutor::key_audit", key_event = event.name(), detail = %json, "key operation");
+        let name = event.name();
+        match event.level() {
+            tracing::Level::WARN => {
+                tracing::warn!(target: "brutor::key_audit", key_event = name, detail = %json, "key operation")
+            }
+            tracing::Level::DEBUG => {
+                tracing::debug!(target: "brutor::key_audit", key_event = name, detail = %json, "key operation")
+            }
+            _ => {
+                tracing::info!(target: "brutor::key_audit", key_event = name, detail = %json, "key operation")
+            }
         }
     }
 }
@@ -195,5 +222,40 @@ mod tests {
         assert_eq!(json["kid"], "kr-b");
         assert_eq!(e.name(), "version_activated");
         assert!(!e.is_failure());
+    }
+
+    fn pass(rewrapped: u64, conflicts: u64, failed: u64, remaining: u64) -> KeyEvent {
+        KeyEvent::ReencryptionPass {
+            store: "oauth_cimd_clients.idp_client_secret_encrypted".into(),
+            scanned: 7,
+            rewrapped,
+            conflicts,
+            failed,
+            remaining,
+        }
+    }
+
+    /// A pass runs over every store every few minutes: one that did nothing
+    /// and left nothing is a debug line; one that did or left something is
+    /// info, warn when a value failed. Every other event keeps its level.
+    #[test]
+    fn a_quiet_pass_is_debug_and_a_busy_one_info_or_warn() {
+        use tracing::Level;
+        assert_eq!(pass(0, 0, 0, 0).level(), Level::DEBUG);
+        assert_eq!(pass(3, 0, 0, 0).level(), Level::INFO);
+        assert_eq!(pass(0, 1, 0, 1).level(), Level::INFO);
+        assert_eq!(pass(0, 0, 0, 2).level(), Level::INFO);
+        assert_eq!(pass(0, 0, 1, 1).level(), Level::WARN);
+        let activated = KeyEvent::VersionActivated {
+            kid: "kr-b".into(),
+            previous: "kr-a".into(),
+        };
+        assert_eq!(activated.level(), Level::INFO);
+        let failed = KeyEvent::ReencryptionValueFailed {
+            store: "s".into(),
+            id: "1".into(),
+            reason: "does not open".into(),
+        };
+        assert_eq!(failed.level(), Level::WARN);
     }
 }

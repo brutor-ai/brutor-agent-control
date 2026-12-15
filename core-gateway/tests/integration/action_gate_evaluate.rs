@@ -81,6 +81,8 @@ async fn state(pool: &PgPool, db: u32) -> SharedState {
         pool.clone(),
         Some(redis(db).await),
         reqwest::Client::new(),
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         brutor_gateway_core::services::telemetry::TelemetryState {
             prometheus_handle: None,
         },
@@ -358,6 +360,7 @@ fn caller(agent: &str) -> AuthContext {
         session_token_type: None,
         agent_impl: Default::default(),
         admission_hold: None,
+        fallback_admission: None,
     }
 }
 

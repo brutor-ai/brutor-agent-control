@@ -718,6 +718,7 @@ fn build_row(due: &Due) -> crate::models::db::ProxyLogInsert {
         actor_agent_id: Some(refused.agent_id.clone()),
         agent_impl: first.carriers.clone(),
         admission_hold: None,
+        fallback_admission: None,
     };
     let plural = if *count == 1 { "" } else { "s" };
     let reason = match refused.why {

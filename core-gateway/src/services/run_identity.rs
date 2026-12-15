@@ -2271,7 +2271,7 @@ async fn acting_ai_system(
 // ---------------------------------------------------------------------------
 
 /// Where the run-identity refusals are documented.
-pub const RUNS_DOCS_PATH: &str = "/build-an-agent/runs/";
+pub const RUNS_DOCS_PATH: &str = "/build-demo-system-agent/runs/";
 
 /// The response header a run-context refusal names its kind in.
 pub const RUN_CONTEXT_HEADER: &str = "brutor-run-context";
@@ -4356,6 +4356,8 @@ mod tests {
                 .expect("connect_lazy never fails on a syntactically valid URL"),
             None,
             reqwest::Client::new(),
+            crate::services::upstream_send::ProviderClient::for_local_upstreams()
+                .expect("a provider client"),
             crate::services::telemetry::TelemetryState {
                 prometheus_handle: None,
             },

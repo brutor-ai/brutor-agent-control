@@ -13,8 +13,8 @@ to a working test baseline for image + audio + transcribe modalities.
 
 One model per modality is seeded with `enabled=True` so the portal /
 admin UI / health-check harness see a usable baseline out of the box —
-matching the way `gpt-5.2` (chat), `gpt-5.5` (responses), and
-`text-embedding-3-small` (embedding) are enabled by default in
+matching the way `gpt-5.2` and `gpt-6-luna` (chat), `gpt-5.5` (responses),
+and `text-embedding-3-small` (embedding) are enabled by default in
 `openai_models_init.py` / `openai_embedding_models_init.py`.
 
 Cost values are in USD.

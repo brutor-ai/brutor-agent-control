@@ -52,6 +52,8 @@ struct UpstreamState {
     /// Requests of the other methods that reached the upstream (each
     /// attempt of a retried protocol request is one).
     protocol_calls: Arc<AtomicUsize>,
+    /// The `probe` argument of every tools/call that reached the upstream.
+    probes: Arc<Probes>,
     /// Response bodies the upstream is still writing (a stream the gateway
     /// stopped reading is dropped and counted out).
     open_streams: Arc<AtomicI64>,
@@ -62,7 +64,45 @@ struct Upstream {
     gate: tokio::sync::watch::Sender<bool>,
     calls: Arc<AtomicUsize>,
     protocol_calls: Arc<AtomicUsize>,
+    probes: Arc<Probes>,
     open_streams: Arc<AtomicI64>,
+}
+
+/// The calls that reached the upstream, by the `probe` number a test gave
+/// them: a test waits for its call to be dispatched instead of guessing how
+/// long that takes.
+#[derive(Default)]
+struct Probes {
+    seen: std::sync::Mutex<std::collections::HashSet<u64>>,
+    arrived: tokio::sync::Notify,
+}
+
+impl Probes {
+    fn arrive(&self, probe: u64) {
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(probe);
+        self.arrived.notify_waiters();
+    }
+
+    /// Returns once the call `probe` has reached the upstream.
+    async fn dispatched(&self, probe: u64) {
+        loop {
+            let arrived = self.arrived.notified();
+            tokio::pin!(arrived);
+            arrived.as_mut().enable();
+            if self
+                .seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&probe)
+            {
+                return;
+            }
+            arrived.await;
+        }
+    }
 }
 
 impl Upstream {
@@ -175,6 +215,9 @@ async fn upstream_post(State(s): State<UpstreamState>, body: Bytes) -> Response 
         .pointer("/params/arguments")
         .cloned()
         .unwrap_or(json!({}));
+    if let Some(probe) = args.get("probe").and_then(Value::as_u64) {
+        s.probes.arrive(probe);
+    }
     let reply = args.get("reply").and_then(Value::as_str).unwrap_or("json");
     let gate = args.get("gate").and_then(Value::as_bool).unwrap_or(false);
     let delay = Duration::from_millis(args.get("delay_ms").and_then(Value::as_u64).unwrap_or(0));
@@ -301,11 +344,13 @@ async fn start_upstream() -> Upstream {
     let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
     let calls = Arc::new(AtomicUsize::new(0));
     let protocol_calls = Arc::new(AtomicUsize::new(0));
+    let probes = Arc::new(Probes::default());
     let open_streams = Arc::new(AtomicI64::new(0));
     let state = UpstreamState {
         gate: gate_rx,
         calls: calls.clone(),
         protocol_calls: protocol_calls.clone(),
+        probes: probes.clone(),
         open_streams: open_streams.clone(),
     };
     let app = Router::new()
@@ -323,6 +368,7 @@ async fn start_upstream() -> Upstream {
         gate: gate_tx,
         calls,
         protocol_calls,
+        probes,
         open_streams,
     }
 }
@@ -352,6 +398,8 @@ async fn replica(pool: &PgPool) -> SharedState {
         pool.clone(),
         Some(redis_conn().await),
         reqwest::Client::new(),
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         brutor_gateway_core::services::telemetry::TelemetryState {
             prometheus_handle: None,
         },
@@ -521,18 +569,22 @@ fn call_body(args: Value) -> Value {
            "params": {"name": "work", "arguments": args}})
 }
 
+/// Waits until `check` holds: an event (a slot given back, a stream
+/// dropped, a row written off the request path) observed where it lands.
+/// No deadline of its own: it had 5 s, which a loaded machine overran
+/// ("the held call reaches the upstream"). A test that waits forever is
+/// killed and named by nextest (`.config/nextest.toml`), so a slow machine
+/// is never a failure and a missing event still is. Returns `true`, for the
+/// callers' `assert!`.
 async fn eventually<F, Fut>(mut check: F) -> bool
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    for _ in 0..100 {
-        if check().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    while !check().await {
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    false
+    true
 }
 
 async fn body_json(resp: Response) -> Value {
@@ -1043,40 +1095,42 @@ async fn the_listener_is_exempt_from_the_cumulative_limits(pool: PgPool) {
 
 /// `execution.timeout_seconds` bounds the headers, a slow body and a
 /// stream; the server's own timeout still bounds the headers when lower.
+///
+/// What cut a call is read from the call, not from the wall time the test
+/// takes around it (a loaded machine took 2.2 s for a call cut at 1 s): the
+/// upstream answers in full after 3 s, so a 504 is a timeout shorter than
+/// that, and the only one configured is the 1 s under test (the server's
+/// own is the default, far longer); a stream that never ends is cut, and
+/// says it was the timeout. Each call also ran to its timeout, not less.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn the_call_timeout_is_a_total(pool: PgPool) {
     let f = fixture(pool).await;
     f.set_group_limits(json!({"execution": {"timeout_seconds": 1}}))
         .await;
+    let at_least_the_timeout = |t: std::time::Instant| {
+        assert!(
+            t.elapsed() >= Duration::from_secs(1),
+            "cut before its timeout: {:?}",
+            t.elapsed()
+        )
+    };
 
     let t = std::time::Instant::now();
     let r = f.call(&f.key_a, json!({"delay_ms": 3000})).await;
     assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT, "slow headers");
-    assert!(
-        t.elapsed() < Duration::from_millis(2_000),
-        "{:?}",
-        t.elapsed()
-    );
+    at_least_the_timeout(t);
 
     let t = std::time::Instant::now();
     let r = f
         .call(&f.key_a, json!({"reply": "slow_body", "delay_ms": 3000}))
         .await;
     assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT, "slow body");
-    assert!(
-        t.elapsed() < Duration::from_millis(2_000),
-        "{:?}",
-        t.elapsed()
-    );
+    at_least_the_timeout(t);
 
     let t = std::time::Instant::now();
     let r = f.call(&f.key_a, json!({"reply": "sse_forever"})).await;
     assert_cut_stream(r, "timeout").await;
-    assert!(
-        t.elapsed() < Duration::from_millis(2_500),
-        "{:?}",
-        t.elapsed()
-    );
+    at_least_the_timeout(t);
     assert!(eventually(|| async { f.upstream.open_streams.load(Ordering::SeqCst) == 0 }).await);
     assert!(
         eventually(|| async {
@@ -1099,12 +1153,10 @@ async fn the_call_timeout_is_a_total(pool: PgPool) {
     f.set_server("timeout", 1).await;
     let t = std::time::Instant::now();
     let r = f.call(&f.key_a, json!({"delay_ms": 3000})).await;
+    // The group's 30 s would let the 3 s answer through: the 504 is the
+    // server's 1 s.
     assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT);
-    assert!(
-        t.elapsed() < Duration::from_millis(2_000),
-        "{:?}",
-        t.elapsed()
-    );
+    at_least_the_timeout(t);
 }
 
 /// A `tools/call` cut by the gateway's own timeout reaches the upstream
@@ -1149,12 +1201,21 @@ async fn a_tools_call_cut_by_its_timeout_reaches_the_upstream_once(pool: PgPool)
 }
 
 /// The retries of an idempotent request share the call's one deadline.
+///
+/// Counted in attempts, which the upstream sees, not in the wall time the
+/// test takes: a loaded machine adds its own time around the call (it took
+/// 2.9 s of a 2.85 s bound), and no wall-clock bound tells a slow machine
+/// from a deadline that is not shared. The attempts do: each is cut by a
+/// timeout, so a deadline the retries share leaves room for no more than
+/// it can hold, while retries with a deadline of their own would each start.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn retries_share_one_deadline(pool: PgPool) {
     let f = fixture(pool).await;
     f.set_group_limits(json!({"execution": {"timeout_seconds": 1}}))
         .await;
     f.set_server("retry_attempts", 3).await;
+    let attempts = || f.upstream.protocol_calls.load(Ordering::SeqCst);
+    let before = attempts();
     let t = std::time::Instant::now();
     let r = f
         .send(f.post(
@@ -1164,9 +1225,16 @@ async fn retries_share_one_deadline(pool: PgPool) {
         ))
         .await;
     assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT);
+    // The first attempt holds the whole second (the upstream answers after
+    // three): nothing is left for a retry, of the three allowed.
     assert!(
-        t.elapsed() < Duration::from_millis(1_800),
-        "four attempts fit in one second: {:?}",
+        attempts() - before <= 1,
+        "a retry after the call's deadline: {} attempts",
+        attempts() - before
+    );
+    assert!(
+        t.elapsed() >= Duration::from_millis(1_000),
+        "the call ran to its deadline: {:?}",
         t.elapsed()
     );
 
@@ -1176,6 +1244,7 @@ async fn retries_share_one_deadline(pool: PgPool) {
         .await;
     f.set_server("timeout", 1).await;
     f.set_server("retry_after_ms", 1).await;
+    let before = attempts();
     let t = std::time::Instant::now();
     let r = f
         .send(f.post(
@@ -1186,9 +1255,18 @@ async fn retries_share_one_deadline(pool: PgPool) {
         .await;
     assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT);
     let took = t.elapsed();
+    // Each attempt is cut at the server's 1 s: within the call's 2.5 s there
+    // is room for three at most (the last cut short by the deadline), where
+    // attempts with deadlines of their own would be four, and the call ran
+    // to its deadline.
+    let n = attempts() - before;
     assert!(
-        took >= Duration::from_millis(2_300) && took < Duration::from_millis(2_850),
-        "three attempts, the last cut at the call's deadline: {took:?}"
+        (1..=3).contains(&n),
+        "attempts within the call's deadline: {n}"
+    );
+    assert!(
+        took >= Duration::from_millis(2_300),
+        "the last attempt is cut at the call's deadline, not before: {took:?}"
     );
 }
 
@@ -1708,8 +1786,13 @@ async fn five_hundred_calls_with_random_hang_ups_leave_nothing_held(pool: PgPool
     .await;
     f.upstream.open_gate();
     let keys = [f.key_a.clone(), f.key_a2.clone(), f.key_b.clone()];
-    // 24 calls at a time: more than every allowance, few enough that the
-    // test database does not make every call time out before dispatch.
+    // 24 calls at a time: more than every allowance. Half the callers hang
+    // up at a random moment of the wall clock, wherever the call is then
+    // (admission, dispatch, the answer); the other half at a random moment
+    // after their call reached the upstream, or when they are refused. How
+    // far a call gets before a wall-clock moment depends on the machine's
+    // load (on a loaded one, none was dispatched before its caller hung up:
+    // "0 dispatched"); the second half is dispatched whatever the load.
     let at_once = Arc::new(tokio::sync::Semaphore::new(24));
     let mut tasks = Vec::new();
     for i in 0..500usize {
@@ -1717,20 +1800,34 @@ async fn five_hundred_calls_with_random_hang_ups_leave_nothing_held(pool: PgPool
         let reply = ["json", "sse", "sse_forever", "slow_body"][rng.random_range(0..4)];
         let delay = rng.random_range(0..40u64);
         let cut_after = Duration::from_millis(rng.random_range(1..800));
+        let after_dispatch = i % 2 == 1;
+        let probe = i as u64;
         let req = f.post(
             &keys[i % 3],
-            &call_body(json!({"reply": reply, "delay_ms": delay})),
+            &call_body(json!({"reply": reply, "delay_ms": delay, "probe": probe})),
         );
         let app = f.app.clone();
         let at_once = at_once.clone();
+        let probes = f.upstream.probes.clone();
         tasks.push(tokio::spawn(async move {
             let _turn = at_once.acquire_owned().await.expect("semaphore");
-            let _ = tokio::time::timeout(cut_after, async move {
+            let call = async move {
                 let resp = app.oneshot(req).await.expect("router");
                 let mut body = resp.into_body();
                 while let Some(Ok(_)) = body.frame().await {}
-            })
-            .await;
+            };
+            if !after_dispatch {
+                let _ = tokio::time::timeout(cut_after, call).await;
+                return;
+            }
+            tokio::pin!(call);
+            // Refused (the answer comes back), or dispatched: then the
+            // caller stays a random moment longer and hangs up.
+            tokio::select! {
+                () = &mut call => return,
+                () = probes.dispatched(probe) => {}
+            }
+            let _ = tokio::time::timeout(cut_after, call).await;
         }));
     }
     for t in tasks {

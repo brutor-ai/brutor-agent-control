@@ -257,7 +257,7 @@ Gates, run in this workspace (CI workflow `.github/workflows/core-gateway.yml`: 
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo deny --locked check
-cargo bench --no-run --locked
+cargo bench --no-run --locked --profile bench-compile
 cargo nextest run --locked --workspace --lib --tests --features db-tests
 ```
 

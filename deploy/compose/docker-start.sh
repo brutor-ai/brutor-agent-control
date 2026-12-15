@@ -28,6 +28,17 @@
 #   ./docker-start.sh --with-spire --print-bundle
 #                                         prints SPIRE's current trust bundle
 #                                         (PEM, for curl) and starts nothing
+#   ./docker-start.sh --upgrade-from <folder>
+#                                         upgrades the installation started from
+#                                         that package's folder to this release,
+#                                         with its data: checks, a backup in that
+#                                         folder, its .env's secrets carried here
+#   ./docker-start.sh --restore-from <backup>
+#                                         the way back from such an upgrade: the
+#                                         data and .env as they were; starts nothing
+# Before it starts anything it checks that the data on this machine is this
+# installation's (scripts/installation.sh): data another installation left
+# stops it, with the choices.
 # README.md says more about each. ./docker-cleanup.sh removes the installation.
 set -euo pipefail
 # Where a relative --azure-file is read from: the folder the script was started in.
@@ -61,6 +72,14 @@ PREFLIGHT_DISK_GB_MIN=5
 PREFLIGHT_DISK_GB_WANT=20
 # shellcheck source=scripts/preflight.sh
 . scripts/preflight.sh
+# Which installation the data on this machine is, the upgrade and the way
+# back: the same file in the Enterprise package.
+INSTALLATION_SCRIPT=./docker-start.sh
+INSTALLATION_THIS_EDITION=community
+# shellcheck source=scripts/installation.sh
+. scripts/installation.sh
+UPGRADE_FROM=""
+RESTORE_FROM=""
 
 while [ $# -gt 0 ]; do
   cloud_ranges_option "$@"
@@ -74,12 +93,29 @@ while [ $# -gt 0 ]; do
     continue
   fi
   case "$1" in
+    --upgrade-from)
+      [ $# -ge 2 ] || fail "--upgrade-from needs the folder of the package the installation was started from"
+      UPGRADE_FROM=$2
+      shift 2 ;;
+    --restore-from)
+      [ $# -ge 2 ] || fail "--restore-from needs a backup folder (<old folder>/upgrade-backups/<time>)"
+      RESTORE_FROM=$2
+      shift 2 ;;
     -h | --help)
       usage
       exit 0 ;;
-    *) fail "unknown option '$1': the options are --no-cloud-ranges, --azure-file <path>, --refresh-cloud-ranges, --with-spire, --with-mtls and --print-bundle (./docker-start.sh --help)" ;;
+    *) fail "unknown option '$1': the options are --no-cloud-ranges, --azure-file <path>, --refresh-cloud-ranges, --with-spire, --with-mtls, --print-bundle, --upgrade-from <folder> and --restore-from <backup> (./docker-start.sh --help)" ;;
   esac
 done
+if [ -n "$UPGRADE_FROM" ] && [ -n "$RESTORE_FROM" ]; then
+  fail "--upgrade-from and --restore-from exclude each other"
+fi
+if [ "$CLOUD_RANGES_REFRESH_ONLY" -eq 1 ] && [ -n "$UPGRADE_FROM$RESTORE_FROM" ]; then
+  fail "--refresh-cloud-ranges cannot be combined with --upgrade-from or --restore-from: the refresh starts nothing"
+fi
+if [ -n "$RESTORE_FROM" ] && [ "$WITH_SPIRE" -eq 1 ]; then
+  fail "--restore-from and --with-spire cannot be combined: the way back starts nothing"
+fi
 cloud_ranges_check
 # The mTLS override needs SPIRE (scripts/spire.sh); with it, Compose reads it
 # after COMPOSE_FILE's files.
@@ -98,6 +134,13 @@ fi
 # --print-bundle prints the running SPIRE Server's bundle and starts nothing.
 spire_print_bundle
 
+# --restore-from puts back the installation an upgrade started from and
+# starts nothing.
+if [ -n "$RESTORE_FROM" ]; then
+  installation_restore "$RESTORE_FROM"
+  exit 0
+fi
+
 rand_hex() {  # rand_hex <bytes>
   if command -v openssl >/dev/null 2>&1; then
     openssl rand -hex "$1"
@@ -110,6 +153,7 @@ rand_hex() {  # rand_hex <bytes>
 # that is already there is never touched.
 mint() {  # mint <KEY> <value>
   local key=$1 value=$2 tmp
+  INSTALLATION_GENERATED+=("$key")
   grep -Eq "^${key}=[[:space:]]*$" "$ENV_FILE" || return 0
   tmp=$(mktemp)
   awk -v k="$key" -v v="$value" '
@@ -133,6 +177,17 @@ mint BRUTOR_DEPLOYMENT_ID           "brutor-$(rand_hex 8)"
 mint BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD  "$(rand_hex 12)"
 mint REDIS_CORE_PASSWORD            "$(rand_hex 24)"
 mint REDIS_CONTROL_PLANE_PASSWORD   "$(rand_hex 24)"
+installation_fill
+
+# --upgrade-from: the installation in that folder, checked and backed up
+# there, and its .env's generated values and data settings carried into this
+# one (scripts/installation.sh). A start that fails from here on names the
+# way back.
+if [ -n "$UPGRADE_FROM" ]; then
+  installation_upgrade_prepare "$UPGRADE_FROM"
+  trap installation_upgrade_on_exit EXIT
+  installation_upgrade_carry
+fi
 
 value_of() { sed -n "s/^$1=//p" "$ENV_FILE" | head -n 1; }
 
@@ -177,6 +232,17 @@ Nothing was started and .env was not changed. For each line named above:
     started with: a new secret does not open data stored under the old one.
 HELP
   exit 1
+fi
+# The data on this machine must be this installation's (an upgrade first
+# gives the volumes from before the labels theirs); then the fingerprint line
+# follows the secrets in .env. Not for --refresh-cloud-ranges, which starts
+# nothing.
+if [ -n "$UPGRADE_FROM" ]; then
+  installation_upgrade_relabel
+fi
+if [ "$CLOUD_RANGES_REFRESH_ONLY" -eq 0 ]; then
+  installation_check
+  installation_record
 fi
 # What Compose substitutes for ${NAME:-default} in docker-compose.yml: the
 # shell's variable when it is set, else the line in .env, else the compose
@@ -263,4 +329,8 @@ SUMMARY_SIGN_IN=(
 SUMMARY_SECTIONS=""
 SUMMARY_DB_USER=$DB_USER_NAME
 SUMMARY_DB_NAME=$DB_DATABASE
+# --upgrade-from: the old folder retired, and what was done.
+if [ -n "$UPGRADE_FROM" ]; then
+  installation_upgrade_finish
+fi
 stack_summary

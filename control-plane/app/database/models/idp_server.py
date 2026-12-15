@@ -24,6 +24,9 @@ from app.database import Base
 #: `require`: every certificate of the chain must have one.
 CERTIFICATE_REVOCATION_MODES = ("if_published", "require")
 
+#: The values `idp_servers.protocol` may hold (`ck_idp_servers_protocol`).
+IDP_PROTOCOLS = ("oidc", "aws_iam")
+
 
 def _iso(value):
     """A stored instant as ISO-8601 with its offset (UTC when the database
@@ -100,41 +103,14 @@ class IdPServer(Base):
     description = Column(Text, nullable=True)
     logo_url = Column(String(500), nullable=True)
 
-    # ==========================================================================
-    # The protocol, and the SAML columns. Only 'oidc' is offered in this
-    # release (`app/composition/identity.py`): nothing writes the `saml_*`
-    # columns, `trust_saml_email_unverified`, `target_user_type` or
-    # `saml_group_to_end_user_group_mapping`, and no response shows them.
-    # They stay in the schema until the migrations are squashed.
-    # ==========================================================================
+    # The identity protocol (`app/composition/identity.py`): `oidc` (OIDC
+    # and plain OAuth 2.0) or `aws_iam` (an AWS IAM workload issuer). Never
+    # NULL; SAML single sign-on, when it comes, keeps its providers in
+    # tables of its own.
     protocol = Column(
-        String(20), nullable=True, default="oidc",
-        comment="Identity protocol: 'oidc' (default) or 'saml'",
+        String(20), nullable=False, default="oidc", server_default="oidc",
+        comment="Identity protocol: 'oidc' (OIDC and plain OAuth 2.0) or 'aws_iam' (an AWS IAM workload issuer)",
     )
-    saml_metadata_url = Column(Text, nullable=True)
-    saml_metadata_xml = Column(Text, nullable=True)
-    saml_idp_entity_id = Column(Text, nullable=True)
-    saml_idp_sso_url = Column(Text, nullable=True)
-    saml_idp_certificate = Column(Text, nullable=True)
-    saml_sp_entity_id = Column(Text, nullable=True)
-    saml_attribute_mapping = Column(JSON, nullable=True)
-    saml_group_attribute = Column(String(255), nullable=True)
-    saml_group_to_role_mapping = Column(JSON, nullable=True)
-    saml_force_authn = Column(Boolean, nullable=True, default=False)
-    saml_want_assertions_signed = Column(Boolean, nullable=True, default=True)
-    trust_saml_email_unverified = Column(
-        Boolean,
-        nullable=False,
-        server_default="false",
-        default=False,
-        comment=(
-            "When TRUE, the KB OIDC-derivation hook trusts the email "
-            "claim from this IdP as verified, even though SAML doesn't "
-            "carry an explicit email_verified flag. Set by tenant admin "
-            "during IdP registration."
-        ),
-    )
-    saml_last_metadata_refresh = Column(DateTime(timezone=True), nullable=True)
 
     # The core verifies workload-identity (agent) tokens
     # from this IdP against its JWKS and requires `aud` to be one of these.
@@ -206,28 +182,6 @@ class IdPServer(Base):
         comment="The last re-trust; only bundles loaded at or after it are used",
     )
 
-    target_user_type = Column(
-        String(20),
-        nullable=True,
-        default='end_user',
-        comment=(
-            "'end_user' (default) or 'tenant_admin'. Discriminates "
-            "which user table SAML JIT writes to. One IdP entry = "
-            "one audience; create two IdP entries for dual-audience "
-            "tenants."
-        ),
-    )
-
-    saml_group_to_end_user_group_mapping = Column(
-        JSON,
-        nullable=True,
-        comment=(
-            "IdP-group → EndUserGroup-name mapping for resource "
-            "access. Only used when target_user_type='end_user'. "
-            "Example: {\"okta-engineers\": \"engineering-team\"}."
-        ),
-    )
-
     # Timestamps
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
@@ -263,6 +217,17 @@ class IdPServer(Base):
             postgresql_where=text("protocol = 'oidc'"),
         ),
 
+        # The protocols the Community package registers
+        # (`app/composition/identity.py`, `BUILTIN_IDENTITY_PROTOCOLS`;
+        # `tests/test_r31_saml_scim_leftovers_migration.py` holds the two
+        # equal). A protocol an extension registers widens this check in a
+        # revision of its own. On Postgres only, like the checks below: the
+        # unit tests' SQLite database keeps rows of other protocols so that
+        # they show the code refusing such a row by itself too.
+        CheckConstraint(
+            f"protocol IN ({', '.join(repr(p) for p in IDP_PROTOCOLS)})",
+            name='ck_idp_servers_protocol',
+        ).ddl_if(dialect='postgresql'),
         CheckConstraint(
             "dcr_mode IN ('disabled', 'initial_access_token', 'open')",
             name='ck_idp_servers_dcr_mode',
@@ -406,7 +371,7 @@ class IdPServer(Base):
             "name": self.name,
             "issuer": self.issuer,
             "type": self.type,
-            "protocol": self.protocol or "oidc",
+            "protocol": self.protocol,
             "well_known_url": self.well_known_url,
             "authorization_endpoint": self.authorization_endpoint,
             "token_endpoint": self.token_endpoint,

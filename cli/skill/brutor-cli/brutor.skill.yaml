@@ -1,5 +1,5 @@
 format: brutor.skill/1
-version: "0.11.35"
+version: "0.11.36"
 risk_classes:
   - read_only
-bundle_digest: "sha256:6a12d6b73160f40c070fd847191327575e48ae98a923db6a033d5b7f540c1e35"
+bundle_digest: "sha256:5760cc71676775cbe068dded23f8a5b4a4716e13dadf4aa5a2841b2729f008f5"

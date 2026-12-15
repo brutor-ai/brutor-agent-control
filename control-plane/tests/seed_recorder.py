@@ -52,6 +52,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import tests.conftest  # noqa: F401  (registers the SQLite JSONB shims)
+from tests.utc_clock import SUITE_DAY
 
 SECOND_TENANT = "seed-recorder-tenant"
 
@@ -76,8 +77,10 @@ _SEED_ENV = {
 # retired (`init_llms.build_model_config`). On the wall clock, a catalog row
 # turns deprecated the day its retire date comes within the horizon, and the
 # recording stops matching with no change to the seed. A day the recordings
-# were made on; moving it is re-recording.
-SEED_DAY = _dt.date(2026, 12, 1)
+# were made on; moving it is re-recording. The suite's own day
+# (tests/utc_clock.py), stated here as well so that a recording made outside
+# pytest holds to it too.
+SEED_DAY = SUITE_DAY
 
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _BCRYPT = re.compile(r"\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}")

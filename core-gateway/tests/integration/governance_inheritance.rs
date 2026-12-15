@@ -58,6 +58,7 @@ fn auth_for_group(group_id: &str) -> AuthContext {
         session_token_type: None,
         agent_impl: Default::default(),
         admission_hold: None,
+        fallback_admission: None,
     }
 }
 

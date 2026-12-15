@@ -16,6 +16,7 @@
 // (`enterprise/tests/integration/main.rs`) and its own tests build on the
 // modules marked so. In this crate, where this file is the root, it changes
 // nothing.
+mod admin_deactivation_replicas;
 mod app_assembly;
 mod approvals_decide;
 mod approvals_list_page;
@@ -204,6 +205,7 @@ mod mcp_skills_server;
 mod media_api_key;
 mod media_audit_headers;
 mod media_budget_settle;
+mod media_fallback_repairs;
 mod media_quota;
 mod media_spend_admission;
 mod member_credentials;
@@ -227,6 +229,7 @@ pub mod openapi_coverage;
 mod otel_ingest;
 mod outbound_policy_e2e;
 pub mod outcome_basis;
+mod probe_upstream_answer;
 mod proxy_header_boundary;
 mod proxy_pipeline;
 mod quota_counter_redis;
@@ -238,8 +241,10 @@ mod redis_readiness;
 mod replay;
 mod replay_parity;
 mod replay_preview;
+mod replicate_poll;
 pub mod request_memo_reads;
 mod routing_group_all_busy;
+mod routing_repairs;
 mod run_abort;
 mod run_actions;
 mod run_budget;

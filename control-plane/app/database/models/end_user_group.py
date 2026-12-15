@@ -14,8 +14,8 @@ resource group to a user-group extends to every user *currently* in
 that group.
 
 The columns `source_external_id` and `idp_server_id` were written by
-those two; nothing writes them now, and they stay in the schema until
-the migrations are squashed.
+those two; nothing writes them now. They stay because the API and the
+console still show them.
 
 ## Why not just reuse `ResourceGroupMembership`
 
@@ -88,11 +88,7 @@ end_user_group_members = Table(
         String(16),
         nullable=False,
         default='manual',
-        comment=(
-            "'manual' (admin added), 'saml' (JIT reconciler), or "
-            "'scim' (SCIM PATCH op). Lets the reconciler tell apart "
-            "rows it should manage from rows it must leave alone."
-        ),
+        comment="'manual': an administrator added the member.",
         server_default="manual",
     ),
     Index('ix_end_user_group_members_user', 'end_user_id'),
@@ -171,11 +167,7 @@ class EndUserGroup(Base):
     name = Column(
         String(255),
         nullable=False,
-        comment=(
-            "Machine-friendly name (slug). Used by the SAML/SCIM "
-            "reconciler as the lookup key after source_external_id "
-            "fails. UNIQUE per tenant."
-        ),
+        comment="Machine-friendly name (slug). UNIQUE per tenant.",
     )
     display_name = Column(
         String(255),
@@ -188,7 +180,7 @@ class EndUserGroup(Base):
         String(16),
         nullable=False,
         default='manual',
-        comment="'manual' | 'saml' | 'scim' — how the group was created.",
+        comment="'manual': an administrator created the group.",
         server_default="manual",
     )
     source_external_id = Column(

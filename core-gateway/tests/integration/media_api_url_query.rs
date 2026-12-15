@@ -179,7 +179,7 @@ async fn video_keeps_the_query_of_the_api_url(pool: PgPool) {
     brutor_gateway_core::services::video_pipeline::run_once(
         &pool,
         state.media_storage.clone(),
-        &state.http_client,
+        &state.provider_client,
         &state.encryption,
     )
     .await;

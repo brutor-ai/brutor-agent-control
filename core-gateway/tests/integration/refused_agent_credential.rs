@@ -931,6 +931,8 @@ async fn a_redis_that_cannot_answer_leaves_the_bound_per_instance(pool: PgPool) 
             pool.clone(),
             Some(redis),
             reqwest::Client::new(),
+            brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+                .expect("a provider client"),
             brutor_gateway_core::services::telemetry::TelemetryState {
                 prometheus_handle: None,
             },

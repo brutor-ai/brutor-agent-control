@@ -22,6 +22,15 @@ from app.database import Base
 # Changing one silently repoints an operator's traffic.
 COMPLEXITY_TIERS = ("simple", "medium", "complex", "reasoning")
 
+# `required_capabilities`: the closed vocabulary, each mapped to the `llm_model`
+# flag a member must have set. WIRE CONTRACT with the gateway
+# (`services/routing_capabilities.rs`).
+ROUTING_GROUP_CAPABILITIES = {
+    "streaming": "supports_streaming",
+    "function_calling": "supports_function_calling",
+    "vision": "supports_vision",
+}
+
 
 class LLMRoutingGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     """
@@ -33,7 +42,6 @@ class LLMRoutingGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     - Failure handling and cooldown
     - Caching configuration
     - Pre-call checks and filtering
-    - Alerting configuration
 
     Models reference a routing_group_id to be part of load balancing.
     When calling the router with model="my-gpt-4-group", the router will:
@@ -178,16 +186,6 @@ class LLMRoutingGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         """
     )
 
-    content_policy_fallbacks = Column(
-        JSON(none_as_null=True),
-        nullable=True,
-        comment="""
-        Fallback routing group IDs for content policy violation errors.
-        Example: ["anthropic-group", "backup-group"]
-        Format: [{self.id: [...]}] - built automatically by to_router_settings().
-        """
-    )
-
     default_fallbacks = Column(
         JSON(none_as_null=True),
         nullable=True,
@@ -247,37 +245,6 @@ class LLMRoutingGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         """
     )
 
-    retry_policy = Column(
-        JSON,
-        nullable=True,
-        comment="""
-        Per-error-type retry counts. Overrides num_retries for specific error types.
-        Example: {
-            "AuthenticationErrorRetries": 0,
-            "TimeoutErrorRetries": 3,
-            "RateLimitErrorRetries": 3,
-            "ContentPolicyViolationErrorRetries": 0,
-            "InternalServerErrorRetries": 4
-        }
-        """
-    )
-
-    allowed_fails_policy = Column(
-        JSON,
-        nullable=True,
-        comment="""
-        Per-error-type allowed fails before cooldown. Overrides allowed_fails for specific errors.
-        Example: {
-            "BadRequestErrorAllowedFails": 1000,
-            "AuthenticationErrorAllowedFails": 10,
-            "TimeoutErrorAllowedFails": 12,
-            "RateLimitErrorAllowedFails": 10000,
-            "ContentPolicyViolationErrorAllowedFails": 15,
-            "InternalServerErrorAllowedFails": 20
-        }
-        """
-    )
-
     max_fallbacks = Column(
         Integer,
         nullable=True,
@@ -294,64 +261,6 @@ class LLMRoutingGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         ttl = time window (seconds) for averaging latency.
         lowest_latency_buffer = % buffer for considering multiple deployments.
         """
-    )
-
-    # =========================================================================
-    # ALERTING CONFIGURATION
-    # =========================================================================
-
-    alerting_enabled = Column(
-        Boolean,
-        default=False,
-        comment="Enable alerting for slow/hanging responses"
-    )
-
-    alerting_threshold = Column(
-        Integer,
-        default=300,
-        comment="Threshold for slow/hanging LLM responses (in seconds). Alerts sent if exceeded."
-    )
-
-    alerting_webhook_url = Column(
-        String(500),
-        nullable=True,
-        comment="Webhook URL for alerts (Slack, Teams, etc.). Alerts sent here when threshold exceeded."
-    )
-
-    alerting_config = Column(
-        JSON(none_as_null=True),
-        nullable=True,
-        comment="""
-        Additional alerting configuration.
-        Example: {
-            "alert_types": ["timeout", "failure", "rate_limit"],
-            "email_recipients": ["ops@example.com"],
-            "slack_channel": "#llm-alerts",
-            "alert_interval": 300  # Min seconds between duplicate alerts
-        }
-        """
-    )
-
-    # =========================================================================
-    # LOAD BALANCING TUNING
-    # =========================================================================
-
-    routing_max_retries = Column(
-        Integer,
-        default=3,
-        comment="Max retries across different models in the group before giving up"
-    )
-
-    routing_retry_delay = Column(
-        Float,
-        default=0.1,
-        comment="Delay between routing retries (seconds)"
-    )
-
-    ttl_for_blocked_models = Column(
-        Integer,
-        default=300,
-        comment="How long to keep a model blocked (seconds) after max failures. Overrides cooldown_time if set."
     )
 
     # =========================================================================
@@ -388,23 +297,6 @@ class LLMRoutingGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     # which has tenant + group + user scopes and integrates with
     # the proxy's per-request cost accounting. The columns were
     # dropped in migration `a037_drop_rg_cache_cost`.
-
-    router_settings = Column(
-        JSON(none_as_null=True),
-        nullable=True,
-        comment="""
-        Advanced router settings.
-        Example: {
-            "redis_host": "localhost",
-            "redis_port": 6379,
-            "redis_password": "...",
-            "routing_strategy_args": {...},
-            "enable_loadbalancing_on_batch_endpoints": true,
-            "enable_pre_call_checks": true,
-            "model_group_alias": {"my-alias": "my-group-id"}
-        }
-        """
-    )
 
     # =========================================================================
     # STATUS & METADATA
@@ -539,12 +431,6 @@ class LLMRoutingGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         if self.stream_timeout:
             settings["stream_timeout"] = self.stream_timeout
 
-        if self.retry_policy:
-            settings["retry_policy"] = self.retry_policy
-
-        if self.allowed_fails_policy:
-            settings["allowed_fails_policy"] = self.allowed_fails_policy
-
         if self.max_fallbacks is not None:
             settings["max_fallbacks"] = self.max_fallbacks
 
@@ -557,27 +443,8 @@ class LLMRoutingGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         if self.context_window_fallbacks:
             settings["context_window_fallbacks"] = [{self.id: self.context_window_fallbacks}]
 
-        if self.content_policy_fallbacks:
-            settings["content_policy_fallbacks"] = [{self.id: self.content_policy_fallbacks}]
-
         if self.default_fallbacks:
             settings["default_fallbacks"] = self.default_fallbacks
-
-        # =====================================================================
-        # ALERTING
-        # =====================================================================
-        if self.alerting_enabled:
-            alerting_config = {
-                "alerting_threshold": self.alerting_threshold or 300
-            }
-
-            if self.alerting_webhook_url:
-                alerting_config["webhook_url"] = self.alerting_webhook_url
-
-            if self.alerting_config:
-                alerting_config.update(self.alerting_config)
-
-            settings["alerting_config"] = alerting_config
 
         # =====================================================================
         # RATE LIMITING
@@ -596,12 +463,6 @@ class LLMRoutingGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         # =====================================================================
         if self.routing_strategy_args:
             settings["routing_strategy_args"] = self.routing_strategy_args
-
-        # =====================================================================
-        # ADVANCED — raw router_settings override (applied last)
-        # =====================================================================
-        if self.router_settings:
-            settings.update(self.router_settings)
 
         return settings
 
@@ -633,17 +494,13 @@ class LLMRoutingGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
             "num_retries": self.num_retries,
             "retry_after": self.retry_after,
             "stream_timeout": self.stream_timeout,
-            "retry_policy": self.retry_policy,
-            "allowed_fails_policy": self.allowed_fails_policy,
             # Fallbacks
             "fallback_models": self.fallback_models,
             "context_window_fallbacks": self.context_window_fallbacks,
-            "content_policy_fallbacks": self.content_policy_fallbacks,
             "default_fallbacks": self.default_fallbacks,
             "max_fallbacks": self.max_fallbacks,
-            # Alerting
-            "alerting_enabled": self.alerting_enabled,
-            "alerting_threshold": self.alerting_threshold,
+            # Pre-call filtering
+            "required_capabilities": self.required_capabilities,
             # Rate limiting
             "max_parallel_requests": self.max_parallel_requests,
             "rpm_limit": self.rpm_limit,

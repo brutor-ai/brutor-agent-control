@@ -81,6 +81,8 @@ fn state() -> brutor_gateway_core::services::SharedState {
         pool,
         None,
         reqwest::Client::new(),
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         TelemetryState {
             prometheus_handle: None,
         },

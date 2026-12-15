@@ -50,12 +50,12 @@ from app.api.v1.models.admin.in_use import in_use
 from app.constants.llm import LLModelMode
 from app.core.sync_bridge import block_on
 from app.database.models.llm_model import LLModel
-from app.database.models.llm_routing_group import LLMRoutingGroup, LLMRoutingGroupTier
+from app.database.models.llm_routing_group import ROUTING_GROUP_CAPABILITIES, LLMRoutingGroup, LLMRoutingGroupTier
 from app.middleware.trusted_proxies import client_ip
 from app.services.cache_invalidation import invalidate_proxy_cache
 
 #: The fallback lists of a group (each names other routing groups).
-FALLBACK_FIELDS = ("fallback_models", "context_window_fallbacks", "content_policy_fallbacks", "default_fallbacks")
+FALLBACK_FIELDS = ("fallback_models", "context_window_fallbacks", "default_fallbacks")
 #: The cache-invalidation type of a routing group change.
 INVALIDATION = "routing_group"
 
@@ -231,6 +231,38 @@ def check_fallbacks(db: Session, tenant_id: str, group_id: str, data: Dict[str, 
     return out
 
 
+def missing_capabilities(required: Any, flags: Dict[str, Any]) -> List[str]:
+    """The capabilities of `required` (a group's `required_capabilities`) that
+    a model with these `supports_*` flags does not declare."""
+    return [c for c in (required if isinstance(required, list) else [])
+            if not flags.get(ROUTING_GROUP_CAPABILITIES.get(c, ""), False)]
+
+
+def require_member_capabilities(db: Session, tenant_id: str, group_id: Optional[str], name: str,
+                                flags: Dict[str, Any]) -> None:
+    """422 when the model `name` (with these `supports_*` flags) would be a
+    member of `group_id` without a capability the group requires. A model's
+    own save asks this (it joins, or loses a capability)."""
+    if not group_id:
+        return
+    group = find(db, tenant_id, group_id)
+    lacking = missing_capabilities(group.required_capabilities if group is not None else None, flags)
+    if lacking:
+        raise HTTPException(status_code=422, detail=(
+            f"Model {name!r} cannot be a member of routing group {group_id!r}: the group requires "
+            f"{', '.join(lacking)}, which the model does not declare."))
+
+
+def _require_members_satisfy(db: Session, tenant_id: str, group_id: str, required: Any) -> None:
+    """422 when a current member of the group lacks a capability of `required`."""
+    for m in members(db, tenant_id, group_id):
+        lacking = missing_capabilities(required, {f: getattr(m, f) for f in ROUTING_GROUP_CAPABILITIES.values()})
+        if lacking:
+            raise HTTPException(status_code=422, detail=(
+                f"required_capabilities: member {m.name!r} does not declare {', '.join(lacking)}. Give the "
+                "model the capability or take it out of the group first."))
+
+
 def _audit(request: Any, audit: Any, admin: Any, admin_type: Any, tenant_id: str, db: Session, *, action: str,
            resource_type: str, resource_id: str, details: Dict[str, Any]) -> None:
     audit.log(
@@ -273,6 +305,8 @@ def update(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: st
     if row is None:
         raise HTTPException(status_code=404, detail=f"Routing group {group_id} not found")
     data = check_fallbacks(db, tenant_id, group_id, data, data.get("name") or row.name)
+    if data.get("required_capabilities"):
+        _require_members_satisfy(db, tenant_id, group_id, data["required_capabilities"])
     try:
         result = block_on(_service(logger).update_routing_group(db=db, tenant_id=tenant_id, group_id=group_id,
                                                                 update_data=data))

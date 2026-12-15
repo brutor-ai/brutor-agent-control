@@ -67,6 +67,7 @@
 //! staged for follow-ups; the dispatch site uses
 //! `model.provider` to pick the adapter.
 
+use crate::services::upstream_send::{self, ProviderAuth, ProviderClient, Row, UpstreamRequest};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -301,7 +302,12 @@ pub const CANCEL_SET_SQL: &str = "status = CASE WHEN status = 'pending' AND prov
 /// Read-only view of the row + the model being used. Passed to
 /// provider adapters so they don't take a copy of the world.
 pub struct ProviderCtx<'a> {
-    pub http: &'a reqwest::Client,
+    /// The provider client: every send with the row's key is the final
+    /// send's (`upstream_send`).
+    pub http: &'a ProviderClient,
+    pub model_id: &'a str,
+    /// The row's `extra_headers`, which go with every call (filtered).
+    pub extra_headers: Option<&'a Value>,
     pub model_provider: &'a str,
     pub model_name: &'a str,
     pub api_url: Option<&'a str>,
@@ -313,6 +319,15 @@ pub struct ProviderCtx<'a> {
 }
 
 impl ProviderCtx<'_> {
+    /// The row whose credential and extra headers the calls carry.
+    fn row(&self) -> Row<'_> {
+        Row::Columns {
+            id: self.model_id,
+            provider: self.model_provider,
+            extra_headers: self.extra_headers,
+        }
+    }
+
     /// Where this model's video API is: the row's `api_url`, or the known
     /// base of the row's own provider (`providers::upstream_base_for`).
     fn base(&self) -> Result<String, String> {
@@ -334,7 +349,7 @@ impl ProviderCtx<'_> {
 pub async fn run_once(
     db: &PgPool,
     storage: Arc<dyn Storage>,
-    http: &reqwest::Client,
+    http: &ProviderClient,
     encryption: &crate::services::encryption::EncryptionService,
 ) {
     if let Err(err) = drive_pending(db, http, encryption).await {
@@ -353,7 +368,7 @@ pub async fn run_once(
 pub fn spawn_loop(
     db: PgPool,
     storage: Arc<dyn Storage>,
-    http: reqwest::Client,
+    http: ProviderClient,
     encryption: crate::services::encryption::EncryptionService,
     tick_secs: u64,
 ) -> tokio::task::JoinHandle<()> {
@@ -388,7 +403,7 @@ struct PendingRow {
 
 async fn drive_pending(
     db: &PgPool,
-    http: &reqwest::Client,
+    http: &ProviderClient,
     encryption: &crate::services::encryption::EncryptionService,
 ) -> Result<(), sqlx::Error> {
     let token = claim_token();
@@ -447,6 +462,8 @@ async fn drive_pending(
         };
         let ctx = ProviderCtx {
             http,
+            model_id: &model.id,
+            extra_headers: model.extra_headers.as_ref(),
             model_provider: &model.provider,
             model_name: &model.model_name,
             api_url: model.api_url.as_deref(),
@@ -698,7 +715,7 @@ struct SubmittedRow {
 async fn drive_submitted(
     db: &PgPool,
     storage: Arc<dyn Storage>,
-    http: &reqwest::Client,
+    http: &ProviderClient,
     encryption: &crate::services::encryption::EncryptionService,
 ) -> Result<(), sqlx::Error> {
     let token = claim_token();
@@ -766,6 +783,8 @@ async fn drive_submitted(
         };
         let ctx = ProviderCtx {
             http,
+            model_id: &model.id,
+            extra_headers: model.extra_headers.as_ref(),
             model_provider: &model.provider,
             model_name: &model.model_name,
             api_url: model.api_url.as_deref(),
@@ -857,7 +876,7 @@ async fn drive_submitted(
 async fn drive_cancelling(
     db: &PgPool,
     storage: Arc<dyn Storage>,
-    http: &reqwest::Client,
+    http: &ProviderClient,
     encryption: &crate::services::encryption::EncryptionService,
 ) -> Result<(), sqlx::Error> {
     let token = claim_token();
@@ -921,6 +940,8 @@ async fn drive_cancelling(
         }
         let ctx = ProviderCtx {
             http,
+            model_id: &model.id,
+            extra_headers: model.extra_headers.as_ref(),
             model_provider: &model.provider,
             model_name: &model.model_name,
             api_url: model.api_url.as_deref(),
@@ -1198,6 +1219,8 @@ struct ModelLite {
     api_key_ciphertext: Option<String>,
     timeout: Option<f64>,
     cost_per_video_second: Option<f64>,
+    /// The row's extra headers, sent with every call (filtered).
+    extra_headers: Option<Value>,
 }
 
 impl ModelLite {
@@ -1280,7 +1303,7 @@ async fn load_model(
     sqlx::query_as::<_, ModelLite>(
         r#"
         SELECT m.id, m.tenant_id, p.key AS provider, m.model_name, m.api_url, m.api_key,
-               m.timeout, m.cost_per_video_second
+               m.timeout, m.cost_per_video_second, m.extra_headers
         FROM llm_model m
         JOIN llm_providers p ON p.id = m.provider_id
         WHERE m.id = $1 AND m.tenant_id = $2
@@ -1386,22 +1409,26 @@ mod fal {
                 &format!("/{}", app_path(ctx.model_name)),
             );
 
-            let resp = ctx
-                .http
-                .post(&url)
-                .header("Authorization", format!("Key {api_key}"))
-                .json(body)
-                .timeout(Duration::from_secs(ctx.timeout_secs.max(30)))
-                .send()
+            let request = UpstreamRequest::post(
+                &url,
+                ctx.row(),
+                ProviderAuth::Scheme {
+                    scheme: "Key",
+                    credential: api_key,
+                },
+            )
+            .json(body)
+            .timeout(Duration::from_secs(ctx.timeout_secs.max(30)));
+            let resp = upstream_send::send(ctx.http, request)
                 .await
-                // A request that was not built or not connected was not
-                // sent; once it left, fal may have taken it.
+                // A request that was not sent or not connected was not
+                // taken; once it left, fal may have taken it.
                 .map_err(|e| {
                     let msg = format!("submit send: {e}");
-                    if e.is_builder() || e.is_connect() {
-                        SubmitError::NotAccepted(msg)
-                    } else {
+                    if e.possibly_processed() {
                         SubmitError::Unknown(msg)
+                    } else {
+                        SubmitError::NotAccepted(msg)
                     }
                 })?;
             let status = resp.status();
@@ -1516,13 +1543,17 @@ mod fal {
                 if let Some(c) = cursor.as_deref() {
                     query.push(("cursor", c));
                 }
-                let resp = ctx
-                    .http
-                    .get(&url)
-                    .query(&query)
-                    .header("Authorization", format!("Key {api_key}"))
-                    .timeout(Duration::from_secs(ctx.timeout_secs.max(15)))
-                    .send()
+                let request = UpstreamRequest::get(
+                    &url,
+                    ctx.row(),
+                    ProviderAuth::Scheme {
+                        scheme: "Key",
+                        credential: api_key,
+                    },
+                )
+                .query(&query)
+                .timeout(Duration::from_secs(ctx.timeout_secs.max(15)));
+                let resp = upstream_send::send(ctx.http, request)
                     .await
                     .map_err(|e| format!("list send: {e}"))?;
                 let status = resp.status();
@@ -1623,12 +1654,16 @@ mod fal {
             if let Some(denied) = outbound_denied(&status_url) {
                 return Err(denied);
             }
-            let resp = ctx
-                .http
-                .get(&status_url)
-                .header("Authorization", format!("Key {api_key}"))
-                .timeout(Duration::from_secs(ctx.timeout_secs.max(15)))
-                .send()
+            let request = UpstreamRequest::get(
+                &status_url,
+                ctx.row(),
+                ProviderAuth::Scheme {
+                    scheme: "Key",
+                    credential: api_key,
+                },
+            )
+            .timeout(Duration::from_secs(ctx.timeout_secs.max(15)));
+            let resp = upstream_send::send(ctx.http, request)
                 .await
                 .map_err(|e| format!("status send: {e}"))?;
             let status_code = resp.status();
@@ -1685,12 +1720,16 @@ mod fal {
                     {
                         inline.clone()
                     } else {
-                        let resp = ctx
-                            .http
-                            .get(&response_url)
-                            .header("Authorization", format!("Key {api_key}"))
-                            .timeout(Duration::from_secs(ctx.timeout_secs.max(60)))
-                            .send()
+                        let request = UpstreamRequest::get(
+                            &response_url,
+                            ctx.row(),
+                            ProviderAuth::Scheme {
+                                scheme: "Key",
+                                credential: api_key,
+                            },
+                        )
+                        .timeout(Duration::from_secs(ctx.timeout_secs.max(60)));
+                        let resp = upstream_send::send(ctx.http, request)
                             .await
                             .map_err(|e| format!("result send: {e}"))?;
                         let primary_status = resp.status();
@@ -1707,13 +1746,17 @@ mod fal {
                             } else {
                                 format!("{response_url}?fallback=true")
                             };
-                            let resp2 = ctx
-                                .http
-                                .get(&fallback_url)
-                                .header("Authorization", format!("Key {api_key}"))
-                                .header("X-Fal-Fallback", "true")
-                                .timeout(Duration::from_secs(ctx.timeout_secs.max(60)))
-                                .send()
+                            let request = UpstreamRequest::get(
+                                &fallback_url,
+                                ctx.row(),
+                                ProviderAuth::Scheme {
+                                    scheme: "Key",
+                                    credential: api_key,
+                                },
+                            )
+                            .header("x-fal-fallback", "true")
+                            .timeout(Duration::from_secs(ctx.timeout_secs.max(60)));
+                            let resp2 = upstream_send::send(ctx.http, request)
                                 .await
                                 .map_err(|e| format!("result fallback send: {e}"))?;
                             if !resp2.status().is_success() {
@@ -1821,12 +1864,17 @@ mod fal {
             if let Some(denied) = outbound_denied(&cancel_url) {
                 return Err(denied);
             }
-            let resp = ctx
-                .http
-                .put(&cancel_url)
-                .header("Authorization", format!("Key {api_key}"))
-                .timeout(Duration::from_secs(ctx.timeout_secs.max(15)))
-                .send()
+            let request = UpstreamRequest::new(
+                reqwest::Method::PUT,
+                &cancel_url,
+                ctx.row(),
+                ProviderAuth::Scheme {
+                    scheme: "Key",
+                    credential: api_key,
+                },
+            )
+            .timeout(Duration::from_secs(ctx.timeout_secs.max(15)));
+            let resp = upstream_send::send(ctx.http, request)
                 .await
                 .map_err(|e| format!("cancel send: {e}"))?;
             let status = resp.status().as_u16();
@@ -1911,6 +1959,7 @@ mod tests {
             api_key_ciphertext,
             timeout: None,
             cost_per_video_second: None,
+            extra_headers: None,
         }
     }
 

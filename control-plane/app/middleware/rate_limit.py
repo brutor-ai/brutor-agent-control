@@ -43,7 +43,7 @@ import math
 import threading
 import time
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from app.core.refusal import Refusal
 
@@ -243,15 +243,21 @@ return {1, 0}
 """
 
 
-class _LocalStore:
-    """The same algorithm in this process, for when there is no Redis."""
+def _monotonic_ms() -> float:
+    return time.monotonic() * 1000
 
-    def __init__(self) -> None:
+
+class _LocalStore:
+    """The same algorithm in this process, for when there is no Redis.
+    `clock` gives the time in milliseconds (monotonic; a test passes its own)."""
+
+    def __init__(self, clock: Callable[[], float] = _monotonic_ms) -> None:
         self._lock = threading.Lock()
         self._tat: Dict[str, float] = {}
+        self._clock = clock
 
     def decide(self, keyed: Sequence[Tuple[str, Limit]]) -> Decision:
-        now = time.monotonic() * 1000
+        now = self._clock()
         with self._lock:
             wait = 0.0
             new: List[Tuple[str, float]] = []
@@ -282,10 +288,13 @@ def scope_key(policy: str, scope: str, value: str) -> str:
 class RateLimiter:
     """Decides requests against `POLICIES`; one per application."""
 
-    def __init__(self, redis_client=None, policies: Optional[Mapping[str, Policy]] = None) -> None:
+    def __init__(self, redis_client=None, policies: Optional[Mapping[str, Policy]] = None,
+                 clock: Callable[[], float] = _monotonic_ms) -> None:
+        """`clock`: the time in milliseconds of the per-process store (Redis
+        keeps its own, the server's `TIME`)."""
         self._redis = redis_client
         self._script = None
-        self._local = _LocalStore()
+        self._local = _LocalStore(clock)
         self._policies = dict(policies if policies is not None else POLICIES)
         self._degraded = False
 

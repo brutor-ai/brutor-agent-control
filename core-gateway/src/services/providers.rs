@@ -404,7 +404,7 @@ fn cloud_backend(model: &LlmModel, api: ProviderApi) -> Option<CloudBackend> {
 /// model by `llm_preflight::enforce_actor_planes` and on every fallback and
 /// routing-group member where it is about to be sent
 /// (`llm_router::forward_chat_completion{,_streaming}`,
-/// `llm_router::resolve_fallback_chain`).
+/// `llm_router::FallbackWalk`, every model-level fallback candidate).
 ///
 /// A row of a cloud provider (Amazon Bedrock, Vertex AI) is decided here
 /// and nowhere below: it is served by that provider's own backend on this
@@ -704,49 +704,118 @@ fn base_url_and_endpoint(model: &LlmModel, endpoint: &str, stream: bool) -> Stri
 /// or connected.
 pub const NO_UPSTREAM_SCHEME: &str = "no-upstream-base";
 
-/// Build authorization and provider-specific headers.
-pub fn build_headers(model: &LlmModel) -> Vec<(String, String)> {
-    build_headers_for(model, "")
-}
-
-/// Headers for one endpoint: a provider may authenticate an endpoint
-/// differently (Gemini embeddings).
-pub fn build_headers_for(model: &LlmModel, endpoint: &str) -> Vec<(String, String)> {
+/// The provider adapter's authentication headers for one endpoint of
+/// `model` (a provider may authenticate an endpoint differently: Gemini
+/// embeddings). Attached by the final send alone
+/// (`upstream_send::ProviderAuth::Adapter`); the model's extra headers are
+/// not among them (`extra_headers`, attached there too).
+pub fn auth_headers(model: &LlmModel, endpoint: &str) -> Vec<(String, String)> {
     // A row of a cloud provider is authenticated by its provider's own
     // backend (SigV4, a Google access token), never with an API-key header:
     // whatever is in its `api_key` is put in no header.
     if is_cloud_provider(&model.provider) {
         return Vec::new();
     }
-    let adapter = llm_adapter::get_adapter(&model.provider);
-    let mut headers = adapter.auth_headers_for_endpoint(model, endpoint);
-
     // (Azure's `api-version` is a query parameter, not a header: `build_url`.)
+    llm_adapter::get_adapter(&model.provider).auth_headers_for_endpoint(model, endpoint)
+}
 
-    // Extra headers from model config
-    if let Some(ref extra) = model.extra_headers
-        && let Some(obj) = extra.as_object()
-    {
-        for (k, v) in obj {
-            if let Some(s) = v.as_str() {
-                headers.push((k.clone(), s.to_string()));
-            }
+/// Header names a model's `extra_headers` may never set,
+/// lower case. An extra header is added after the provider's authentication,
+/// so without this list a model row could replace the credential, the
+/// provider organisation or project the request is billed to, the framing
+/// of the request, or a header the gateway itself sends. The seed of the
+/// provider registry's deny-list; the control plane refuses the same names
+/// at write (`app/services/llm/extra_headers.py`, kept equal by
+/// `tests/test_extra_headers.py` there).
+pub const EXTRA_HEADER_DENIED: &[&str] = &[
+    // Credentials, in every scheme a provider reads.
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "anthropic-api-key",
+    "xi-api-key",
+    // The organisation, project or quota project the request is billed to.
+    "openai-organization",
+    "openai-project",
+    "x-goog-user-project",
+    // The request's own framing.
+    "host",
+    "content-length",
+    "cookie",
+    // Hop-by-hop (RFC 9110 §7.6.1).
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// Header-name prefixes a model's `extra_headers` may never use, lower case:
+/// the AWS request-signing headers (`x-amz-date`, `x-amz-security-token`,
+/// `x-amz-content-sha256`, …), the proxy headers, and the gateway's own
+/// (`x-brutor-…`: the delegation chain, the internal health check).
+pub const EXTRA_HEADER_DENIED_PREFIXES: &[&str] = &["x-amz-", "proxy-", "x-brutor-"];
+
+/// Whether a model's `extra_headers` may not set the header `name`
+/// (case-insensitive, surrounding whitespace ignored).
+pub fn extra_header_denied(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    EXTRA_HEADER_DENIED.contains(&name.as_str())
+        || EXTRA_HEADER_DENIED_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+/// The model's `extra_headers` with string values, less every header
+/// [`extra_header_denied`] names. A denied header is dropped and logged by
+/// its name only: its value may be a credential.
+pub fn extra_headers(model: &LlmModel) -> Vec<(String, String)> {
+    extra_headers_of(&model.id, model.extra_headers.as_ref())
+}
+
+/// [`extra_headers`] of the model `model_id` whose `extra_headers` value is
+/// `extra` (a caller that read the row's columns itself).
+pub fn extra_headers_of(model_id: &str, extra: Option<&Value>) -> Vec<(String, String)> {
+    let Some(obj) = extra.and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(obj.len());
+    for (name, value) in obj {
+        let Some(value) = value.as_str() else {
+            continue;
+        };
+        if extra_header_denied(name) {
+            tracing::warn!(
+                model_id = %model_id,
+                header = %name,
+                "extra header of the model dropped: the header is one a model may not set"
+            );
+            continue;
         }
+        out.push((name.clone(), value.to_string()));
     }
-
-    headers
+    out
 }
 
 /// Make the credential the headers of `model` carry ready, for a request
 /// about to be sent: a Microsoft Entra ID row signs in (or reuses its cached
 /// token, `azure_entra`). Every other row needs nothing. Called at every send
 /// site of the generic forwarder, after [`dispatch_refusal`] and before
-/// [`build_headers`]; `Err` is the refusal, and nothing is sent.
-pub async fn authorize(http: &reqwest::Client, model: &LlmModel) -> Result<(), DispatchRefusal> {
+/// the final send; `Err` is the refusal, and nothing is sent. The token
+/// request goes on the provider client, which follows no redirect.
+pub async fn authorize(
+    client: &crate::services::upstream_send::ProviderClient,
+    model: &LlmModel,
+) -> Result<(), DispatchRefusal> {
     if !crate::services::azure_entra::applies(model) {
         return Ok(());
     }
-    crate::services::azure_entra::ensure_token(http, model)
+    crate::services::azure_entra::ensure_token(client.token_client(), model)
         .await
         .map_err(|(error_type, reason)| DispatchRefusal { error_type, reason })
 }
@@ -2167,10 +2236,7 @@ mod tests {
                     "{provider} {name} {endpoint}: {}",
                     build_url(&m, endpoint, false)
                 );
-                assert!(
-                    build_headers_for(&m, endpoint).is_empty(),
-                    "{provider} {name}"
-                );
+                assert!(auth_headers(&m, endpoint).is_empty(), "{provider} {name}");
             }
         }
     }
@@ -2527,7 +2593,7 @@ mod tests {
             build_url(&m, "/embeddings", false),
             "https://generativelanguage.googleapis.com/v1beta/openai/embeddings"
         );
-        let h = build_headers_for(&m, "/embeddings");
+        let h = auth_headers(&m, "/embeddings");
         assert!(
             h.contains(&("Authorization".into(), "Bearer k".into())),
             "{h:?}"
@@ -2536,8 +2602,7 @@ mod tests {
         // Native chat is unchanged: model-in-path URL and the native key header.
         assert!(build_url(&m, "/chat/completions", false).ends_with(":generateContent"));
         assert!(
-            build_headers_for(&m, "/chat/completions")
-                .contains(&("x-goog-api-key".into(), "k".into()))
+            auth_headers(&m, "/chat/completions").contains(&("x-goog-api-key".into(), "k".into()))
         );
         // The body names the model without a provider prefix.
         let legacy =
@@ -2789,7 +2854,7 @@ mod tests {
     fn build_headers_with_api_key() {
         let mut m = test_model();
         m.api_key = Some("sk-test-key".into());
-        let headers = build_headers(&m);
+        let headers = auth_headers(&m, "");
         assert!(
             headers
                 .iter()
@@ -2800,7 +2865,7 @@ mod tests {
     #[test]
     fn build_headers_no_api_key() {
         let m = test_model();
-        let headers = build_headers(&m);
+        let headers = auth_headers(&m, "");
         assert!(!headers.iter().any(|(k, _)| k == "Authorization"));
     }
 
@@ -2813,7 +2878,7 @@ mod tests {
         m.api_version = Some("2024-02-01".into());
         m.api_key = Some("key".into());
         m.api_url = Some("https://r.openai.azure.com/openai/deployments/d".into());
-        let headers = build_headers(&m);
+        let headers = auth_headers(&m, "");
         assert!(!headers.iter().any(|(k, _)| k == "api-version"));
         assert_eq!(
             build_url(&m, "/chat/completions", false),
@@ -2875,28 +2940,131 @@ mod tests {
         let mut m = test_model();
         m.provider = "openai".into();
         m.api_version = Some("2024-02-01".into());
-        let headers = build_headers(&m);
+        let headers = auth_headers(&m, "");
         assert!(!headers.iter().any(|(k, _)| k == "api-version"));
     }
 
     #[test]
-    fn build_headers_extra_headers() {
+    fn extra_headers_are_the_models_and_not_part_of_the_authentication() {
         let mut m = test_model();
         m.extra_headers = Some(json!({
             "X-Custom-Header": "custom-value",
             "X-Another": "another-value"
         }));
-        let headers = build_headers(&m);
-        assert!(
-            headers
-                .iter()
-                .any(|(k, v)| k == "X-Custom-Header" && v == "custom-value")
+        let mut extra = extra_headers(&m);
+        extra.sort();
+        assert_eq!(
+            extra,
+            vec![
+                ("X-Another".to_string(), "another-value".to_string()),
+                ("X-Custom-Header".to_string(), "custom-value".to_string()),
+            ]
         );
         assert!(
-            headers
+            !auth_headers(&m, "")
                 .iter()
-                .any(|(k, v)| k == "X-Another" && v == "another-value")
+                .any(|(k, _)| k.starts_with("X-"))
         );
+    }
+
+    /// An extra header was appended after the provider's
+    /// authentication, unfiltered, so a model row could replace the
+    /// credential or the organisation the request is billed to. (What is
+    /// sent is pinned end to end in `upstream_send`'s tests.)
+    #[test]
+    fn extra_headers_cannot_carry_the_credential_or_the_billing_identity() {
+        let mut m = test_model();
+        m.api_key = Some("sk-the-models-key".into());
+        m.extra_headers = Some(json!({
+            "Authorization": "Bearer sk-someone-elses",
+            "OpenAI-Organization": "org-other",
+            "openai-project": "proj-other",
+            "X-Custom-Header": "kept",
+        }));
+        assert_eq!(
+            extra_headers(&m),
+            vec![("X-Custom-Header".to_string(), "kept".to_string())]
+        );
+        let auth = auth_headers(&m, "");
+        assert_eq!(
+            auth,
+            vec![(
+                "Authorization".to_string(),
+                "Bearer sk-the-models-key".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn the_extra_header_deny_list_is_case_insensitive_and_covers_every_scheme() {
+        for name in [
+            "authorization",
+            "AUTHORIZATION",
+            " Authorization ",
+            "Proxy-Authorization",
+            "x-api-key",
+            "X-Api-Key",
+            "api-key",
+            "x-goog-api-key",
+            "anthropic-api-key",
+            "xi-api-key",
+            "openai-organization",
+            "OpenAI-Project",
+            "x-goog-user-project",
+            "x-amz-date",
+            "X-Amz-Security-Token",
+            "x-amz-content-sha256",
+            "x-amz-anything",
+            "host",
+            "Content-Length",
+            "cookie",
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "te",
+            "trailer",
+            "Transfer-Encoding",
+            "upgrade",
+            "x-brutor-delegation-sig",
+            "x-brutor-internal-health-check",
+        ] {
+            assert!(extra_header_denied(name), "{name} must be denied");
+        }
+        for name in [
+            "x-custom-header",
+            "anthropic-version",
+            "anthropic-beta",
+            "openai-beta",
+            "x-goog-api-client",
+            "x-request-tag",
+            "accept-language",
+        ] {
+            assert!(!extra_header_denied(name), "{name} must be allowed");
+        }
+        // Every listed name is lower case, as the comparison expects.
+        for name in EXTRA_HEADER_DENIED
+            .iter()
+            .chain(EXTRA_HEADER_DENIED_PREFIXES)
+        {
+            assert_eq!(*name, name.to_ascii_lowercase());
+        }
+    }
+
+    #[test]
+    fn extra_headers_drops_denied_and_non_string_values() {
+        let mut m = test_model();
+        m.extra_headers = Some(json!({
+            "x-amz-security-token": "tok",
+            "Host": "evil.example",
+            "X-Number": 3,
+            "X-Kept": "v",
+        }));
+        assert_eq!(
+            extra_headers(&m),
+            vec![("X-Kept".to_string(), "v".to_string())]
+        );
+        m.extra_headers = None;
+        assert!(extra_headers(&m).is_empty());
     }
 
     // -----------------------------------------------------------------------

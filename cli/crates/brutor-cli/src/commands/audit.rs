@@ -28,8 +28,17 @@ use crate::registry::{CommandError, CommandGroup, CommandOutput, Context};
 /// What `audit export` writes.
 pub const AUDIT_EXPORT_CONTENT: &str = "ai.brutor/admin-audit-log";
 
-/// The channels, as the server names them.
-pub const CHANNELS: [&str; 5] = ["console", "cli", "api_token", "service_account", "system"];
+/// The channels, as the server names them: the five it decides for a row, and
+/// `unrecorded`, a row an earlier release wrote before the channel was
+/// recorded (an upgraded installation's).
+pub const CHANNELS: [&str; 6] = [
+    "console",
+    "cli",
+    "api_token",
+    "service_account",
+    "system",
+    "unrecorded",
+];
 
 /// The columns `facets` counts.
 pub const FACET_FIELDS: [&str; 8] = [

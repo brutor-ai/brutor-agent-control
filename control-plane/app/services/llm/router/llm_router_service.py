@@ -38,9 +38,9 @@ ROUTING_GROUP_CLEARABLE_FIELDS = frozenset({
     "complexity_floor_tier",
     "fallback_models",
     "context_window_fallbacks",
-    "content_policy_fallbacks",
     "default_fallbacks",
     "max_fallbacks",
+    "required_capabilities",
     "stream_timeout",
     "max_parallel_requests",
     "rpm_limit",
@@ -140,9 +140,8 @@ class LLMRouterService:
                 # Count all fallback configurations
                 fb_models = group.fallback_models or []
                 fb_cw = group.context_window_fallbacks or []
-                fb_cp = group.content_policy_fallbacks or []
                 fb_def = group.default_fallbacks or []
-                fallback_count = len(fb_models) + len(fb_cw) + len(fb_cp) + len(fb_def)
+                fallback_count = len(fb_models) + len(fb_cw) + len(fb_def)
 
                 group_items.append({
                     "id": group.id,
@@ -160,10 +159,7 @@ class LLMRouterService:
                     "fallback_count": fallback_count,
                     "fallback_models": fb_models or None,
                     "context_window_fallbacks": fb_cw or None,
-                    "content_policy_fallbacks": fb_cp or None,
                     "default_fallbacks": fb_def or None,
-                    # Feature flags
-                    "alerting_enabled": group.alerting_enabled or False,
                     # Rate limits
                     "rpm_limit": group.rpm_limit,
                     "tpm_limit": group.tpm_limit,
@@ -231,24 +227,15 @@ class LLMRouterService:
                 "cooldown_time": routing_group.cooldown_time or 60,
                 "fallback_models": routing_group.fallback_models,
                 "context_window_fallbacks": routing_group.context_window_fallbacks,
-                "content_policy_fallbacks": routing_group.content_policy_fallbacks,
                 "default_fallbacks": routing_group.default_fallbacks,
                 "max_fallbacks": routing_group.max_fallbacks,
                 "required_capabilities": routing_group.required_capabilities,
                 "num_retries": routing_group.num_retries or 3,
                 "retry_after": routing_group.retry_after or 5,
                 "stream_timeout": routing_group.stream_timeout,
-                "alerting_enabled": routing_group.alerting_enabled or False,
-                "alerting_threshold": routing_group.alerting_threshold or 300,
-                "alerting_webhook_url": routing_group.alerting_webhook_url,
-                "alerting_config": routing_group.alerting_config,
-                "routing_max_retries": routing_group.routing_max_retries or 3,
-                "routing_retry_delay": routing_group.routing_retry_delay or 0.1,
-                "ttl_for_blocked_models": routing_group.ttl_for_blocked_models or 300,
                 "max_parallel_requests": routing_group.max_parallel_requests,
                 "rpm_limit": routing_group.rpm_limit,
                 "tpm_limit": routing_group.tpm_limit,
-                "router_settings": routing_group.router_settings,
                 "enabled": routing_group.enabled,
                 "custom_metadata": routing_group.custom_metadata,
                 "num_models": len([m for m in routing_group.models if not getattr(m, 'is_routing', False)]) if routing_group.models else 0,
@@ -314,28 +301,17 @@ class LLMRouterService:
                 cooldown_time=group_data.get("cooldown_time", 60),
                 fallback_models=group_data.get("fallback_models"),
                 context_window_fallbacks=group_data.get("context_window_fallbacks"),
-                content_policy_fallbacks=group_data.get("content_policy_fallbacks"),
                 default_fallbacks=group_data.get("default_fallbacks"),
                 max_fallbacks=group_data.get("max_fallbacks"),
                 complexity_config=group_data.get("complexity_config"),
                 complexity_floor_tier=group_data.get("complexity_floor_tier"),
                 stream_timeout=group_data.get("stream_timeout"),
-                required_capabilities=None,
+                required_capabilities=group_data.get("required_capabilities"),
                 num_retries=group_data.get("num_retries", 3),
                 retry_after=group_data.get("retry_after", 5),
-                # Not read by the gateway, and not available in this release
-                # (the request model refuses a value): the column defaults.
-                alerting_enabled=False,
-                alerting_threshold=300,
-                alerting_webhook_url=None,
-                alerting_config=None,
-                routing_max_retries=3,
-                routing_retry_delay=0.1,
-                ttl_for_blocked_models=300,
                 max_parallel_requests=group_data.get("max_parallel_requests"),
                 rpm_limit=group_data.get("rpm_limit"),
                 tpm_limit=group_data.get("tpm_limit"),
-                router_settings=None,
                 enabled=group_data.get("enabled", True),
                 custom_metadata=group_data.get("custom_metadata"),
                 # Passed only when the caller supplied one, so an omitted
@@ -787,7 +763,6 @@ class LLMRouterService:
                     "total_failed": g_total_failed,
                     "error_rate": round(g_error_rate, 2),
                     "avg_latency_ms": round(g_avg_latency, 1) if g_avg_latency is not None else None,
-                    "alerting_enabled": group.alerting_enabled or False,
                     "has_fallbacks": bool(group.fallback_models or group.context_window_fallbacks),
                     "models": model_summaries,
                 })

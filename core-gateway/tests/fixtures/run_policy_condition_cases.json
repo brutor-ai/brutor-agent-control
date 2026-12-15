@@ -117,6 +117,16 @@
       "expect": {"ok": false, "errors": ["condition_nested_comprehension"], "warnings": []}
     },
     {
+      "name": "a map literal beside + refused",
+      "profile": "run_policy_rule",
+      "matcher": null,
+      "expression": "size(action.args.items + {'a': 1}) > 0",
+      "facts": null,
+      "sensitive_args": ["/customer/iban"],
+      "arg_schema": null,
+      "expect": {"ok": false, "errors": ["no_matching_overload"], "warnings": []}
+    },
+    {
       "name": "empty",
       "profile": "run_policy_rule",
       "matcher": null,
@@ -852,6 +862,13 @@
       "expression": "action.args.amount + 1 == 2",
       "context": {"action": {"name": "mcp:payments/transfer_funds", "surface": "mcp", "args": {"amount": 1}}, "principal": {"kind": "agent", "ref": "agent:ag-1", "agent_id": "ag-1", "credential_kind": "workload_token", "credential_assurance": "workload_pop"}, "chain": {"depth": 1, "continuity": "handle"}, "time_unix": 1796126400, "event": null},
       "expect": true
+    },
+    {
+      "name": "a list plus a map errors, never a list of its keys",
+      "profile": "run_policy_rule",
+      "expression": "(action.args.items + action.args.limits)[1] == 'a'",
+      "context": {"action": {"name": "mcp:payments/transfer_funds", "surface": "mcp", "args": {"items": [1], "limits": {"a": 1, "b": 2, "c": 3, "d": 4}}}, "principal": {"kind": "agent", "ref": "agent:ag-1", "agent_id": "ag-1", "credential_kind": "workload_token", "credential_assurance": "workload_pop"}, "chain": {"depth": 1, "continuity": "handle"}, "time_unix": 1796126400, "event": null},
+      "expect": "error"
     },
     {
       "name": "absent argument errors",

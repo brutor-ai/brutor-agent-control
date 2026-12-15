@@ -59,6 +59,7 @@ use crate::services::llm_preflight::{
 };
 use crate::services::llm_refusal::{self, Refusal, RefusalScope, RunAttribution};
 use crate::services::llm_resilience::{self, DispatchGuard, GateRejection};
+use crate::services::llm_router;
 use crate::services::proxy_logger;
 
 /// Outcome of `multimodal_preflight`. The route holds onto this
@@ -101,7 +102,9 @@ pub struct MultimodalPreflight {
     /// The model that served, when it is not `model` (a model-level
     /// fallback), set by the route. The outcome's
     /// records name it as the model used and `model` as the one requested.
-    /// Admissions were reserved against `model` and are settled against it.
+    /// The call was admitted for `model` and is settled as the model that
+    /// served, as a chat fallback is (`usage::settle_llm_call`), with the
+    /// serving fallback's own admission (`AuthContext::fallback_admission`).
     pub served_model: Option<LlmModel>,
     /// The request's headers, as the caller sent them: every row the request
     /// writes carries them (credentials redacted) and its user agent, the
@@ -735,6 +738,132 @@ fn _record_gate_rejection(
     llm_resilience::gate_rejection_response(rej)
 }
 
+/// A media provider call that produced nothing: its message, as the caller
+/// and the audit row read it, and how it failed, for the fallback walk
+/// (`llm_router::CandidateFailure`). A message alone (`From<String>`) is a
+/// call that got no readable answer.
+#[derive(Debug)]
+pub struct ProviderError {
+    pub message: String,
+    pub failure: llm_router::CandidateFailure,
+}
+
+impl ProviderError {
+    /// The provider's non-2xx answer `raw`, with `status`, described by
+    /// `message`.
+    pub fn answered(status: StatusCode, raw: &str, message: String) -> Self {
+        Self {
+            message,
+            failure: llm_router::CandidateFailure::answered_text(status.as_u16(), raw),
+        }
+    }
+
+    /// Nothing was sent: the candidate cannot take the request.
+    pub fn not_sent(message: String) -> Self {
+        Self {
+            message,
+            failure: llm_router::CandidateFailure::NotSent,
+        }
+    }
+}
+
+impl From<String> for ProviderError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            failure: llm_router::CandidateFailure::NoAnswer { ambiguous: true },
+        }
+    }
+}
+
+impl From<&str> for ProviderError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_string())
+    }
+}
+
+impl std::fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl llm_router::CandidateError for ProviderError {
+    fn failure(&self) -> llm_router::CandidateFailure {
+        self.failure
+    }
+}
+
+/// What [`send_media`] leaves the route.
+pub struct MediaSend<T, E> {
+    /// The serving model's answer, or the failure the caller is answered
+    /// with.
+    pub result: Result<T, E>,
+    /// The model `result` is from.
+    pub model: LlmModel,
+    /// The serving fallback's admission hold, kept until the response is
+    /// done (its admission settles with the call).
+    pub fallback_hold: Option<crate::services::cache::usage_state::HoldGuard>,
+}
+
+/// Send a media call to the requested model and, if it fails in a way that
+/// may fall over, its `fallback_models` (`llm_router::send_with_model_fallbacks`):
+/// the walk's rules, and the call's books kept straight:
+///
+/// * the requested model's dispatch guard (`gate_guard`) is closed by how
+///   it failed (a failure for a health failure, abandoned for a refusal);
+/// * a fallback that served becomes `gate_guard` (closed by the outcome
+///   row), the model the records name (`served_model`), and its admission
+///   is settled with the call (`fallback_admission`);
+/// * when nothing served, `gate_guard` is left empty: every guard was
+///   closed by the walk.
+pub async fn send_media<T, E, F, Fut>(
+    state: &SharedState,
+    pre: &mut MultimodalPreflight,
+    api: crate::services::providers::ProviderApi,
+    gate_guard: &mut Option<DispatchGuard>,
+    send: F,
+) -> MediaSend<T, E>
+where
+    F: FnMut(LlmModel) -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+    E: llm_router::CandidateError,
+{
+    let sent = llm_router::send_with_model_fallbacks(
+        state,
+        &pre.model,
+        api,
+        pre.target_group.as_ref(),
+        pre.auth_ctx.admission_hold.as_deref(),
+        send,
+    )
+    .await;
+    if let Some((failure, detail)) = sent.primary_failure
+        && let Some(guard) = gate_guard.take()
+    {
+        if failure.is_health_signal() {
+            guard.record_failure(detail);
+        } else {
+            guard.abandon();
+        }
+    }
+    let mut fallback_hold = None;
+    if sent.result.is_ok() && sent.used_fallback {
+        *gate_guard = sent.fallback_guard;
+        pre.served_model = Some(sent.model.clone());
+        if let Some(hold) = sent.fallback_hold {
+            let (admission, guard) = hold.served();
+            pre.auth_ctx.fallback_admission = Some(admission);
+            fallback_hold = Some(guard);
+        }
+    }
+    MediaSend {
+        result: sent.result,
+        model: sent.model,
+        fallback_hold,
+    }
+}
+
 /// Abandon a gate guard on an early-return path that ISN'T an
 /// upstream failure (caller-side input-validation rejection: file
 /// format whitelist, media-governance policy, unsupported provider,
@@ -980,11 +1109,12 @@ pub fn record_multimodal_outcome(
             tenant_id: &pre.auth_ctx.tenant_id,
             hold_id: pre.auth_ctx.admission_hold.as_deref(),
             group_id: pre.target_group.as_ref().map(|g| g.id.as_str()),
-            model_id: &pre.model.id,
+            model_id: &used.id,
             prompt_tokens: Some(0),
             completion_tokens: Some(0),
             estimated_cost: Some(outcome.cost_usd),
             status_code: outcome.status_code,
+            fallback: pre.auth_ctx.fallback_admission.as_ref(),
         },
     );
 

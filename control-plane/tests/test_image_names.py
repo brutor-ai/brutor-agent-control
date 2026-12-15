@@ -344,7 +344,8 @@ def test_the_community_dockerfile_carries_the_labels_of_its_edition():
 
 
 def test_no_workflow_derives_a_name_from_the_repository_it_runs_in():
-    found = workflows.workflow_files()
+    assert len(workflows.workflow_files()) >= 2
+    found = workflows.own_workflow_files()
     assert len(found) >= 2
     for path in found:
         assert (path.name, derived_names(path.read_text(encoding="utf-8"))) == (path.name, [])

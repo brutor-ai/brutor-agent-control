@@ -696,7 +696,7 @@ describe('LifecyclePanel — a level nobody can present', () => {
             },
         ],
         agents_unable_total: 3,
-        docs_url: 'https://docs.brutor.ai/build-an-agent/identity/production/#a-level-nobody-can-present',
+        docs_url: 'https://docs.brutor.ai/build-demo-system-agent/identity/production/#a-level-nobody-can-present',
     };
     const unmet = {
         ...req('workload_identity_enforced', 'Machine callers authenticate with workload identity', false, 'In active this system requires workload_pop, and it cannot be presented'),

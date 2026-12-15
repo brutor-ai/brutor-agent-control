@@ -15,6 +15,7 @@
  */
 
 import noHardcodedColor from './no-hardcoded-color.js';
+import noStyleElement from './no-style-element.js';
 import preferLayoutPrimitives from './prefer-layout-primitives.js';
 
 const plugin = {
@@ -22,6 +23,7 @@ const plugin = {
     rules: {
         'prefer-layout-primitives': preferLayoutPrimitives,
         'no-hardcoded-color': noHardcodedColor,
+        'no-style-element': noStyleElement,
     },
 };
 

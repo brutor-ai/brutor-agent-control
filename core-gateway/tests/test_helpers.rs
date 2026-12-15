@@ -181,7 +181,15 @@ pub async fn create_test_state_with(
 
     let http_client = reqwest::Client::new();
 
-    let state = AppState::new(config, db_pool, None, http_client, telemetry);
+    let state = AppState::new(
+        config,
+        db_pool,
+        None,
+        http_client,
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
+        telemetry,
+    );
     session_keys::install(state.credential_verifiers.session_keys());
     compose(state, extensions)
 }

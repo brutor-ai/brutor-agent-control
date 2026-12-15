@@ -66,7 +66,8 @@ pub struct PreflightResult {
     /// until the RESPONSE BODY is done — the whole stream — via
     /// `run_end::keep_alive_with_response`). Dropping it ends the hold: a
     /// release when the provider never answered 2xx, kept as spent when it
-    /// did (`run_end::record_upstream_response` at every send site).
+    /// did (`run_end::record_upstream_response`, called by the final send,
+    /// `upstream_send::send`, on every response).
     pub hold: Option<PreflightHold>,
     /// The most output this call may produce: what every token and spend cap
     /// still has room for. `Some` = the surface MUST send it upstream as the
@@ -1339,6 +1340,19 @@ pub async fn run_preflight(
                         // back to another model settles onto that model's
                         // scopes instead.
                         state.usage_state.set_hold_meta(hold_id.as_str(), &model.id);
+                        // And for what: a fallback candidate of this call
+                        // is admitted against the same request, at its own
+                        // price (`usage::admit_fallback_candidate`). The
+                        // output it may produce is what this admission
+                        // granted (a squeezed call asks for no more).
+                        state.usage_state.set_hold_shape(
+                            hold_id.as_str(),
+                            crate::services::cache::usage_state::Shape {
+                                out_tokens: out,
+                                min_out: out,
+                                ..shape
+                            },
+                        );
                         hold = admitted.hold.map(|h| state.usage_state.adopt_hold(h));
                         admission_hold = Some(hold_id.into_string());
                         if squeezes && options.output_tokens {
@@ -3781,7 +3795,8 @@ pub async fn enforce_actor_planes(
     // Entra ID row signs in here (or reuses its cached token). A sign-in
     // Entra refuses or does not answer is a failure of the provider's side
     // (502); a configuration it cannot use was refused above.
-    if let Err(refusal) = crate::services::providers::authorize(&state.http_client, model).await {
+    if let Err(refusal) = crate::services::providers::authorize(&state.provider_client, model).await
+    {
         tracing::warn!(
             tenant_id = %tenant_id,
             model = %model.model_name,

@@ -6,6 +6,7 @@
 import { RuleTester } from 'eslint';
 
 import noHardcodedColor from '../src/eslint/no-hardcoded-color.js';
+import noStyleElement from '../src/eslint/no-style-element.js';
 import preferLayoutPrimitives from '../src/eslint/prefer-layout-primitives.js';
 
 const tester = new RuleTester({
@@ -93,4 +94,20 @@ tester.run('no-hardcoded-color', noHardcodedColor, {
                     errors: [{ messageId: 'inClass' }],
                 },
             ],
+});
+
+tester.run('no-style-element', noStyleElement, {
+    valid: [
+        { code: '<div style={{ width: 4 }} className="style" />' },
+        { code: "document.createElement('div')" },
+        { code: '<p>style</p>' },
+        { code: "const css = '<style>'" },
+    ],
+    invalid: [
+        { code: '<style>{`.x{}`}</style>', errors: [{ messageId: 'jsx' }] },
+        { code: '<svg><defs><style>{`.y{}`}</style></defs></svg>', errors: [{ messageId: 'jsx' }] },
+        { code: "React.createElement('style', null, '.x{}')", errors: [{ messageId: 'create' }] },
+        { code: "document.createElement('style')", errors: [{ messageId: 'create' }] },
+        { code: "document.createElementNS('http://www.w3.org/2000/svg', `style`)", errors: [{ messageId: 'create' }] },
+    ],
 });

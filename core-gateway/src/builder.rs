@@ -161,6 +161,15 @@ pub trait Extension: Send + Sync + 'static {
         &[]
     }
 
+    /// The guardrail surfaces of this extension, judged in the output
+    /// direction, whose text is third-party text a model reads next (a tool's
+    /// result), not a model's generation: prompt injection and jailbreak run
+    /// there where their lists name them. Each must be a surface of the
+    /// shared vocabulary; another refuses the start. Registered at assembly.
+    fn third_party_output_surfaces(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// What is wrong with the values of this extension's variables in `env`
     /// that the kind of a variable does not say (a number out of range).
     /// Asked once, when the builder has read the environment, with the
@@ -660,38 +669,26 @@ impl GatewayBuilder {
             }
         };
 
-        // HTTP client for outbound proxy requests — shared connection pool.
-        // `connect_timeout` bounds the TCP/TLS connect phase (so an
-        // unreachable upstream LLM host fails in ~10s); `timeout` bounds the
-        // whole request. Per-request `.timeout(..)` overrides exist on the
-        // LLM call builders in `services::llm_router`, but `connect_timeout`
-        // is client-level only and is enforced here for every outbound call.
-        //
-        // Force IPv4 for all outbound calls. Some upstreams (notably
-        // `api.anthropic.com`) publish AAAA records, but many container/VPC
-        // networks have no IPv6 egress. When the client picks the AAAA and
-        // there is no v6 route, the connect silently blackholes until the 10s
-        // `connect_timeout` fires — surfacing as an intermittent ~10s hang and
-        // 503 (OpenAI, which is IPv4-only, was unaffected, which is why this
-        // looked Anthropic-specific). Binding the source to the unspecified
-        // IPv4 address pins the socket family to v4, so DNS only uses A records
-        // and never attempts a dead v6 path. `connect_timeout` (10s) is kept.
+        // HTTP client for outbound requests: one shared connection pool, the
+        // gateway's connection settings (IPv4 only, connect and request
+        // timeouts: `outbound_policy::with_gateway_settings`).
         //
         // Built through the outbound policy: hostnames are resolved by a
         // resolver that drops link-local/metadata addresses and the private
         // ranges BRUTOR_OUTBOUND_ALLOW_HOSTS does not allow, because every
-        // upstream this client reaches — MCP servers, LLM endpoints, A2A
-        // agents, IdPs — is configured by a tenant. See outbound_policy.rs.
-        let http_client = services::outbound_policy::client_builder()
-            .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
-            .pool_max_idle_per_host(20)
-            .pool_idle_timeout(std::time::Duration::from_secs(90))
-            .timeout(std::time::Duration::from_secs(120))
-            .connect_timeout(std::time::Duration::from_secs(10))
-            // No `.redirect(…)` here: the builder's policy checks every hop
-            //  and refuses cross-origin hops; setting one would
-            // replace it.
-            .build()?;
+        // upstream this client reaches — MCP servers, A2A agents, IdPs — is
+        // configured by a tenant. See outbound_policy.rs.
+        let http_client = services::outbound_policy::with_gateway_settings(
+            services::outbound_policy::client_builder(),
+        )
+        // No `.redirect(…)` here: the builder's policy checks every hop
+        // and refuses cross-origin hops; setting one would replace it.
+        .build()?;
+        // The client of every send to an LLM provider
+        // (`services::upstream_send`): the same settings and policy, and it
+        // follows no redirect, since every such request carries a
+        // credential. One that cannot be built refuses the start.
+        let provider_client = services::upstream_send::ProviderClient::under_process_policy()?;
         // The process-wide clients with destination checks and timeouts of
         // their own: one that cannot be built refuses the start, never a
         // default client in its place.
@@ -712,6 +709,7 @@ impl GatewayBuilder {
             db_pool,
             Some(redis_pool),
             http_client,
+            provider_client,
             telemetry,
         );
         app_state.instance_lease = instance_lease;
@@ -1238,6 +1236,13 @@ impl GatewayBuilder {
                     extension: ext.name().to_string(),
                     reason: e.to_string(),
                 })?;
+            crate::services::guardrails::register_third_party_output_surfaces(
+                ext.third_party_output_surfaces(),
+            )
+            .map_err(|reason| AssemblyError::Preflight {
+                extension: ext.name().to_string(),
+                reason,
+            })?;
         }
         Ok(names)
     }
