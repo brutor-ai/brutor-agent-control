@@ -10,10 +10,12 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect } from 'vitest';
+
+import { writeNginxStandIn } from './nginxStandIn';
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const SCRIPT = path.join(ROOT, 'docker-entrypoint.sh');
@@ -55,8 +57,7 @@ export function startContainer(env: Record<string, string>): ContainerRun {
     writeFileSync(path.join(nginxDir, 'security-headers.conf.template'), readFileSync(TEMPLATE, 'utf8'));
     // The script ends by starting nginx: a stand-in that says it was started.
     const started = path.join(dir, 'nginx-started');
-    writeFileSync(path.join(bin, 'nginx'), `#!/bin/sh\ntouch "${started}"\nexit 0\n`);
-    chmodSync(path.join(bin, 'nginx'), 0o755);
+    writeNginxStandIn(bin, `touch "${started}"\nexit 0\n`);
     // The same script, writing into a directory of this test's.
     const script = path.join(dir, 'entrypoint.sh');
     const source = readFileSync(SCRIPT, 'utf8');

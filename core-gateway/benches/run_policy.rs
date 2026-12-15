@@ -18,7 +18,13 @@
 //! * `durable_append`, `durable_complete`: one synchronous commit each;
 //! * `backfill_100k`, `rebuild_100k`: a clause backfill and a cold rebuild
 //!   of a 100 000-event run whose steps answered; `rebuild_100k_pending`:
-//!   the same run with every event still pending (all hot; no budget).
+//!   the same run with every event still pending (all hot; no budget);
+//! * `backtest/window_2000x25`: one backtest job over a full window (C-23's
+//!   2 000 runs) of 25 transfers each, from its start to its result, as the
+//!   backtest route starts it (`run_policy::backtest::start_job`), the
+//!   fixture's `sum_at_most` candidate. Its reads are pinned by the
+//!   integration test `a_full_window_is_backtested_within_its_bound`; its
+//!   time is measured here.
 //!
 //! The datastore groups run only when their variable is set; each says so
 //! on stderr when it is not.
@@ -488,5 +494,198 @@ fn datastores(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, pure, datastores);
+const FIXTURE: &str = include_str!("../tests/fixtures/run_policy_complete_cases.json");
+
+/// A tenant of its own with its AI System (`<tenant>-sys`) and the fixture's
+/// fact extractors, and a full window of `runs` runs of `steps` transfers,
+/// each with its retained body: the integration test's window.
+async fn seed_window(
+    pool: &sqlx::PgPool,
+    fixture: &Value,
+    runs: i32,
+    steps: i32,
+) -> (String, String) {
+    let t = format!("bench-bt-{}", uuid::Uuid::new_v4().simple());
+    let sys = format!("{t}-sys");
+    sqlx::query(
+        "INSERT INTO tenants (id, name, display_name, primary_contact_email, \
+         is_active, is_default, is_trial, suspended, features, settings) \
+         VALUES ($1, $1, $1, 'admin@bench.local', true, false, false, false, '{}'::json, '{}'::json)",
+    )
+    .bind(&t)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, inherit_from_parent, name, \
+         is_active, is_system) VALUES ($1, $2, 0, false, $1, true, false)",
+    )
+    .bind(&sys)
+    .bind(&t)
+    .execute(pool)
+    .await
+    .unwrap();
+    for (i, e) in fixture["kind_cases"][0]["extractors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        sqlx::query(
+            "INSERT INTO run_fact_extractors (id, tenant_id, group_id, name, action, phase, facts) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(format!("rfx_{t}_{i}"))
+        .bind(&t)
+        .bind(&sys)
+        .bind(format!("extractor-{i}"))
+        .bind(e["action"].as_str().unwrap())
+        .bind(e["phase"].as_str().unwrap())
+        .bind(&e["facts"])
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO ai_system_runs \
+            (id, tenant_id, root_task_id, ai_system_id, started_at, ended_at, terminal_state, \
+             finalized_by, chain_integrity, action_count, llm_call_count, tool_call_count, \
+             skill_call_count, a2a_call_count, turn_count, total_cost_usd) \
+         SELECT 'run-' || $1 || '-' || g, $1, $1 || '-root-' || g, $2, \
+                NOW() - interval '2 hours' - g * interval '1 second', NOW(), 'completed', \
+                'explicit', 'intact', 0, 0, 0, 0, 0, 0, 0 \
+           FROM generate_series(1, $3) g",
+    )
+    .bind(&t)
+    .bind(&sys)
+    .bind(runs)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO run_event_facts \
+            (tenant_id, root_task_id, seq, proxy_log_id, decided_at, durability, ai_system_id, \
+             action, decision, phase, provenance, occurred_at, inputs, facts, facts_state) \
+         SELECT $1, $1 || '-root-' || g, s, $1 || '-' || g || '-' || s, \
+                NOW() - interval '2 hours' + s * interval '1 second', 'sync', $2, \
+                'mcp:payments/transfer_funds', 'allowed', 'request', 'gateway_observed', \
+                NOW() - interval '2 hours' + s * interval '1 second' + interval '300 milliseconds', \
+                jsonb_build_object('/account_id', 'ACC-' || (s % 3), '/amount', 1000 + (s % 7) * 1500), \
+                NULL, 'none' \
+           FROM generate_series(1, $3) g, generate_series(1, $4) s",
+    )
+    .bind(&t)
+    .bind(&sys)
+    .bind(runs)
+    .bind(steps)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO proxy_logs \
+         (id, tenant_id, timestamp, proxy_type, request_id, root_task_id, server_id, mcp_method, \
+          mcp_capability_name, success, guardrail_blocked, argument_policy_denied, \
+          end_user_session_id, http_method, endpoint, request_body_preview, request_content_hash) \
+         SELECT id, $1, NOW(), 'mcp', id, root, 'payments', 'tools/call', 'transfer_funds', true, \
+                false, false, 'sess-1', 'POST', '/v1/proxy/mcp', body, \
+                encode(sha256(convert_to(body, 'UTF8')), 'hex') \
+           FROM (SELECT $1 || '-' || g || '-' || s AS id, $1 || '-root-' || g AS root, \
+                        '{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"transfer_funds\",' || \
+                        '\"arguments\":{\"account_id\":\"ACC-' || (s % 3) || '\",\"amount\":' || \
+                        (1000 + (s % 7) * 1500) || '}}}' AS body \
+                   FROM generate_series(1, $2) g, generate_series(1, $3) s) b",
+    )
+    .bind(&t)
+    .bind(runs)
+    .bind(steps)
+    .execute(pool)
+    .await
+    .unwrap();
+    (t, sys)
+}
+
+fn backtest_window(c: &mut Criterion) {
+    use brutor_gateway_core::services::encryption::EncryptionService;
+    use brutor_gateway_core::services::run_facts;
+    use brutor_gateway_core::services::run_policy::backtest::{self, JobSpec, JobStore};
+
+    let rt = runtime();
+    let (Some(conn), Some(pool)) = (rt.block_on(redis()), rt.block_on(postgres())) else {
+        eprintln!("SKIPPED: backtest/window_2000x25 (set BENCH_REDIS_URL and BENCH_DATABASE_URL)");
+        return;
+    };
+    let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
+    let definition = fixture["backtest_cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "sum_at_most_counterfactual_refused_step_does_not_count")
+        .unwrap()["candidate"]
+        .clone();
+    let (runs, steps) = (2000, 25);
+    let (tenant, sys) = rt.block_on(seed_window(&pool, &fixture, runs, steps));
+    let encryption = EncryptionService::new("bench-backtest-master-key-of-32-chars!!");
+    let keys = run_facts::facts_keys(&encryption, &tenant).unwrap();
+    let provenances = run_policy::Provenances::community();
+    let (extractors, cards) = rt
+        .block_on(backtest::system_terms(
+            &pool,
+            &tenant,
+            &sys,
+            provenances.as_slice(),
+        ))
+        .unwrap();
+    let candidate = backtest::candidate(
+        &definition,
+        &extractors,
+        provenances.as_slice(),
+        &sys,
+        &keys,
+        &cards,
+    )
+    .unwrap();
+    let store = JobStore::new(
+        brutor_gateway_core::services::cache::usage_state::store::StoreConn::standalone(conn),
+    );
+
+    let mut group = c.benchmark_group("backtest");
+    group.sample_size(10);
+    group.measurement_time(Duration::from_secs(120));
+    group.bench_function("window_2000x25", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                let spec = JobSpec {
+                    tenant_id: tenant.clone(),
+                    job_id: backtest::new_job_id(),
+                    ai_system_id: sys.clone(),
+                    window_days: 1,
+                    candidate: candidate.clone(),
+                    keys: keys.clone(),
+                    encryption: encryption.clone(),
+                };
+                let id = spec.job_id.clone();
+                backtest::start_job(&store, &pool, spec)
+                    .await
+                    .expect("the job starts");
+                // The job runs on its own task; its end is in the store.
+                let mut tick = tokio::time::interval(Duration::from_millis(20));
+                loop {
+                    tick.tick().await;
+                    let job = store.get(&tenant, &id).await.unwrap().expect("the job");
+                    match job["state"].as_str() {
+                        Some("queued" | "running") => continue,
+                        Some("succeeded") => {
+                            assert_eq!(job["result"]["evaluated_steps"], runs * steps);
+                            return;
+                        }
+                        other => panic!("the job ended {other:?}: {job}"),
+                    }
+                }
+            })
+        })
+    });
+    group.finish();
+}
+
+criterion_group!(benches, pure, datastores, backtest_window);
 criterion_main!(benches);

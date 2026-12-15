@@ -220,6 +220,33 @@ export const LLM_TEXT_OUTPUT_MODE_SURFACES: CheckSurface[] = [
     'batch_output',
 ];
 
+/**
+ * The surfaces prompt injection and jailbreak never judge: each carries a
+ * model's own generation. The two checks judge what a model reads next (the
+ * input surfaces, a tool's or a skill's answer, a peer agent's reply); the
+ * Control Plane refuses these names in their lists and overrides
+ * (`INJECTION_CHECK_UNJUDGED_SURFACES` there).
+ */
+export const INJECTION_CHECK_UNJUDGED_SURFACES: readonly CheckSurface[] = [
+    'chat_output',
+    'image_gen_output',
+    'audio_tts_output',
+    'audio_stt_output',
+    'video_gen_output',
+    'batch_output',
+];
+
+/** A prompt-injection or jailbreak surface list without the surfaces those checks never judge. */
+export function withoutUnjudged<T extends string>(surfaces: readonly T[]): T[] {
+    return surfaces.filter((s) => !(INJECTION_CHECK_UNJUDGED_SURFACES as readonly string[]).includes(s));
+}
+
+/** A prompt-injection or jailbreak override map without the surfaces those checks never judge. */
+export function overridesWithoutUnjudged<V>(map: Record<string, V> | null): Record<string, V> | null {
+    if (map === null) return null;
+    return Object.fromEntries(withoutUnjudged(Object.keys(map)).map((k) => [k, map[k]]));
+}
+
 export const ALL_CHECK_SURFACES: CheckSurface[] = [
     'chat_input', 'chat_output',
     'embeddings_input',

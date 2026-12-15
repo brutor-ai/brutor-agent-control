@@ -13,7 +13,13 @@ semantic policies.
   only; configuration as code looks policies up by name, so the database
   holds it too.
 
-No data is migrated: an installation starts from scratch.
+An installation of 0.11.33 that holds data is upgraded with it (by a
+package's `./docker-start.sh --upgrade-from`). This revision was released
+(0.11.34) saying "No data is migrated"; as released it could only succeed on
+a tenant whose semantic policies had distinct names, so it is changed in
+place rather than followed by another: no installation can have applied it
+to rows it would now treat differently. A name two semantic policies shared
+is made unique (upgrade_backfill).
 
 Revision ID: cfg1_config_ownership
 Revises: aud1_audit_attribution
@@ -24,6 +30,8 @@ from typing import Sequence, Union
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
+
+from app.database.upgrade_backfill import rename_duplicates
 
 revision: str = "cfg1_config_ownership"
 down_revision: Union[str, None] = "aud1_audit_attribution"
@@ -66,6 +74,8 @@ def upgrade() -> None:
         comment="Which stack of configuration as code owns each resource it applied",
     )
     op.create_index("ix_config_ownership_tenant_stack", "config_ownership", ["tenant_id", "stack"])
+    # A name an earlier release let two policies share (upgrade_backfill).
+    rename_duplicates(op.get_bind(), "semantic_policies", ["tenant_id"])
     op.create_unique_constraint("uq_semantic_policies_tenant_name", "semantic_policies", ["tenant_id", "name"])
 
 

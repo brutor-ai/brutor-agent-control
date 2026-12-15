@@ -221,21 +221,6 @@ class KbConnector(Base):
 
     enabled = Column(Boolean, nullable=False, default=True, server_default=text("true"))
 
-    # Derivation of identity mappings from a sign-in's email.
-    # Nothing reads or writes this column in this release (there is no
-    # single sign-on to derive from); it stays in the schema until the
-    # migrations are squashed.
-    auto_derive_from_oidc = Column(
-        Boolean,
-        nullable=False,
-        server_default="false",
-        default=False,
-        comment=(
-            "Opt in this connector to OIDC-claim auto-derive. Only enable "
-            "when the connector stamps email-keyed ACLs (today: Google Drive)."
-        ),
-    )
-
     next_run_at = Column(DateTime(timezone=True), nullable=True)
     last_run_started_at = Column(DateTime(timezone=True), nullable=True)
     last_run_finished_at = Column(DateTime(timezone=True), nullable=True)

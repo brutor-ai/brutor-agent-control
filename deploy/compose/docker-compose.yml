@@ -27,9 +27,26 @@
 
 name: brutor-agent-control
 
+# The installation every volume belongs to, as labels Docker keeps with the
+# volume from its creation on: the installation's id, the edition and release
+# it was first started with, and a fingerprint of the two secrets its data
+# cannot be opened without (a SHA-256 of DB_PASSWORD and ENCRYPTION_KEY, from
+# which neither can be recovered). ./docker-start.sh reads them before it
+# starts anything and stops when the data on this machine is another
+# installation's (README, "Data from another installation"). Every value is
+# a line of .env that never changes for the installation's life: Compose
+# offers to recreate a volume, deleting its data, when its declaration
+# differs from the one it was made with.
+x-installation-labels: &installation-labels
+  ai.brutor.installation: ${BRUTOR_DEPLOYMENT_ID:?BRUTOR_DEPLOYMENT_ID is empty in .env. Run ./docker-start.sh once, or set it}
+  ai.brutor.edition: ${INSTALLATION_EDITION:?INSTALLATION_EDITION is empty in .env. Run ./docker-start.sh once, or set it}
+  ai.brutor.version: ${INSTALLATION_VERSION:?INSTALLATION_VERSION is empty in .env. Run ./docker-start.sh once, or set it}
+  ai.brutor.secrets-fingerprint: ${INSTALLATION_SECRETS_FINGERPRINT:?INSTALLATION_SECRETS_FINGERPRINT is empty in .env. Run ./docker-start.sh once, or set it}
+
 # One connection string for the control plane and the core gateway. Inside
-# the Compose network the database is always postgres:5432; DB_PORT only
-# moves the port published on this host.
+# the Compose network the database is always postgres:5432. It is not
+# published on this host unless docker-compose.postgres-port.yml is added
+# (then on 127.0.0.1, at DB_PORT).
 x-database-url: &database-url postgresql://${DB_USER:-brutor}:${DB_PASSWORD:?DB_PASSWORD is empty in .env. Run ./docker-start.sh once, or set it}@postgres:5432/${DB_NAME:-brutor}
 
 services:
@@ -52,9 +69,10 @@ services:
       POSTGRES_INITDB_ARGS: "--encoding=UTF8 --lc-collate=en_US.UTF-8 --lc-ctype=en_US.UTF-8 --auth-local=scram-sha-256 --auth-host=scram-sha-256"
       PGPASSWORD: ${DB_PASSWORD:?DB_PASSWORD is empty in .env. Run ./docker-start.sh once, or set it}
     command: postgres -c max_connections=200
-    ports:
-      # Loopback only, for psql and backups from this host.
-      - "127.0.0.1:${DB_PORT:-5432}:5432"
+    # Not published on this host: the services reach it inside the Compose
+    # network, and backups run in this container (`docker compose exec
+    # postgres pg_dump`). For a database tool on this host, add the overlay
+    # docker-compose.postgres-port.yml (loopback only, at DB_PORT).
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -62,7 +80,8 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 10s
+      start_period: 60s
+      start_interval: 1s  # until the first success: a dependent starts within a second (Engine 25; older ones use interval)
     networks:
       - brutor-network
 
@@ -87,7 +106,7 @@ services:
   # Plane's own crypto, on a host that may have no openssl.
   # ---------------------------------------------------------------------------
   install-ca:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.35}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.36}
     restart: "no"
     user: "0"
     entrypoint:
@@ -177,6 +196,8 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+      start_period: 60s
+      start_interval: 1s  # until the first success: a dependent starts within a second (Engine 25; older ones use interval)
     networks:
       - brutor-network
 
@@ -185,7 +206,7 @@ services:
   # and seeds the default tenant and its administrator on the first start.
   # ---------------------------------------------------------------------------
   control-plane:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.35}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.36}
     restart: unless-stopped
     # The egress proxy's username:password (.env), when it has one.
     secrets:
@@ -225,7 +246,7 @@ services:
       # Forwarded headers are trusted from no one (no proxy in this package);
       # behind a reverse proxy, set BRUTOR_TRUSTED_PROXIES in .env.
       BRUTOR_TRUSTED_PROXIES: ${BRUTOR_TRUSTED_PROXIES:-}
-      BRUTOR_VERSION: ${BRUTOR_VERSION:-0.11.35}
+      BRUTOR_VERSION: ${BRUTOR_VERSION:-0.11.36}
       # The same entries of .env as the core gateway's below (spire-oidc and
       # spire-server are added to the allow-list for both: see the spire
       # profile).
@@ -268,6 +289,7 @@ services:
       timeout: 5s
       retries: 30
       start_period: 240s
+      start_interval: 1s  # until the first success: a dependent starts within a second (Engine 25; older ones use interval)
     networks:
       - brutor-network
     deploy:
@@ -285,7 +307,7 @@ services:
   # is off unless BRUTOR_METRICS_ENABLED=true. It is not published here.
   # ---------------------------------------------------------------------------
   core:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.35}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.36}
     restart: unless-stopped
     # The egress proxy's username:password (.env), when it has one.
     secrets:
@@ -399,7 +421,8 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 10s
+      start_period: 60s
+      start_interval: 1s  # until the first success: a dependent starts within a second (Engine 25; older ones use interval)
     networks:
       - brutor-network
       - skill-runner-net
@@ -432,7 +455,7 @@ services:
   # proxy, the trust file), so it goes out the way the gateway does.
   # ---------------------------------------------------------------------------
   cloud-ip-ranges:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.35}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.36}
     profiles:
       - cloud-ip-ranges
     restart: "no"
@@ -484,7 +507,7 @@ services:
   # https://docs.brutor.ai/agent-skills/sandbox/#internet-access.
   # ---------------------------------------------------------------------------
   skill-runner:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-skill-runner:${BRUTOR_VERSION:-0.11.35}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-skill-runner:${BRUTOR_VERSION:-0.11.36}
     restart: unless-stopped
     environment:
       BRUTOR_SKILL_RUNNER_LISTEN_ADDR: 0.0.0.0:8210
@@ -531,7 +554,8 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 5s
+      start_period: 60s
+      start_interval: 1s  # until the first success: a dependent starts within a second (Engine 25; older ones use interval)
     networks:
       - skill-runner-net
     deploy:
@@ -554,7 +578,7 @@ services:
   # control plane pinned.
   # ---------------------------------------------------------------------------
   witness:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-witness:${BRUTOR_VERSION:-0.11.35}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-witness:${BRUTOR_VERSION:-0.11.36}
     restart: unless-stopped
     environment:
       CAPSULE_ANCHOR_SIGNING_KEY: ${BRUTOR_WITNESS_SIGNING_KEY:?BRUTOR_WITNESS_SIGNING_KEY is empty in .env. Run ./docker-start.sh once, or set it (openssl rand -hex 32)}
@@ -576,7 +600,8 @@ services:
       interval: 15s
       timeout: 5s
       retries: 5
-      start_period: 20s
+      start_period: 60s
+      start_interval: 1s  # until the first success: a dependent starts within a second (Engine 25; older ones use interval)
     networks:
       - brutor-network
     deploy:
@@ -590,7 +615,7 @@ services:
   # URLs below are the ones your browser uses, not Compose service names.
   # ---------------------------------------------------------------------------
   admin-console:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-admin-console:${BRUTOR_VERSION:-0.11.35}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-admin-console:${BRUTOR_VERSION:-0.11.36}
     restart: unless-stopped
     environment:
       # The control plane: every call the console makes goes there. It
@@ -611,7 +636,8 @@ services:
       interval: 30s
       timeout: 3s
       retries: 3
-      start_period: 10s
+      start_period: 60s
+      start_interval: 1s  # until the first success: a dependent starts within a second (Engine 25; older ones use interval)
     networks:
       - brutor-network
 
@@ -668,6 +694,8 @@ services:
       interval: 5s
       timeout: 5s
       retries: 24
+      start_period: 60s
+      start_interval: 1s  # until the first success: a dependent starts within a second (Engine 25; older ones use interval)
     networks:
       - brutor-network
 
@@ -722,6 +750,8 @@ services:
       interval: 5s
       timeout: 5s
       retries: 24
+      start_period: 60s
+      start_interval: 1s  # until the first success: a dependent starts within a second (Engine 25; older ones use interval)
     networks:
       - brutor-network
 
@@ -808,42 +838,58 @@ networks:
 volumes:
   postgres_data:
     name: brutor-postgres-data
+    labels: *installation-labels
   redis_data:
     name: brutor-redis-data
+    labels: *installation-labels
   # The installation's CA (the install-ca job): the CA and its key, Valkey's
   # certificate and key, the SPIRE OIDC Discovery Provider's and the SPIRE
   # Server bundle endpoint's (made with or without the spire profile), the
   # trust file for the clients.
   install_ca:
     name: brutor-install-ca
+    labels: *installation-labels
   valkey_tls:
     name: brutor-valkey-tls
+    labels: *installation-labels
   spire-oidc-tls:
     name: brutor-spire-oidc-tls
+    labels: *installation-labels
   spire-server-tls:
     name: brutor-spire-server-tls
+    labels: *installation-labels
   ca_trust:
     name: brutor-ca-trust
+    labels: *installation-labels
   # Your own CA certificates (docker compose cp into install-ca:/tls/extra).
   extra_trust:
     name: brutor-extra-trust
+    labels: *installation-labels
   control_plane_logs:
     name: brutor-control-plane-logs
+    labels: *installation-labels
   control_plane_data:
     name: brutor-control-plane-data
+    labels: *installation-labels
   # The core gateway's media store (BRUTOR_MEDIA_FILESYSTEM_DIR).
   media:
     name: brutor-media
+    labels: *installation-labels
   # The core gateway's audit spill (BRUTOR_AUDIT_WAL_DIR).
   audit_wal:
     name: brutor-audit-wal
+    labels: *installation-labels
   # The spire profile: the server's datastore and keys, the agent's identity,
   # and the two API sockets.
   spire-server-data:
     name: brutor-spire-server-data
+    labels: *installation-labels
   spire-server-socket:
     name: brutor-spire-server-socket
+    labels: *installation-labels
   spire-agent-data:
     name: brutor-spire-agent-data
+    labels: *installation-labels
   spire-agent-socket:
     name: brutor-spire-agent-socket
+    labels: *installation-labels

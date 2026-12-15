@@ -21,7 +21,8 @@
 //! * replay re-decides the contract's run policies deterministically, says
 //!   when a run had no history and fails a case whose history is gone;
 //! * every new statement prepares against the schema;
-//! * the wall time of a full window (2 000 runs) is measured.
+//! * a full window (2 000 runs) is read in a bounded number of batched
+//!   reads (its time is the benchmark `backtest/window_2000x25`).
 
 use std::time::{Duration, Instant};
 
@@ -79,6 +80,8 @@ async fn state(pool: &PgPool) -> SharedState {
         pool.clone(),
         Some(redis().await),
         reqwest::Client::new(),
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         brutor_gateway_core::services::telemetry::TelemetryState {
             prometheus_handle: None,
         },
@@ -608,20 +611,31 @@ async fn a_full_window_is_backtested_within_its_bound(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
-    let began = Instant::now();
     let job = start(&app, &key, &t, &c["candidate"], 1).await;
-    let done = finished(&app, &key, &t, job["job_id"].as_str().unwrap()).await;
-    let wall = began.elapsed();
-    eprintln!("BACKTEST WALL TIME: {runs} runs x {steps} steps in {wall:?}");
+    let id = job["job_id"].as_str().unwrap();
+    let done = finished(&app, &key, &t, id).await;
     assert_eq!(done["state"], "succeeded", "{done}");
     let r = &done["result"];
     assert_eq!(r["evaluated_runs"], runs);
     assert_eq!(r["evaluated_steps"], runs * steps);
     assert_eq!(r["unreadable_steps"], 0);
     assert!(r["would_refuse"]["steps"].as_u64().unwrap() > 0);
-    assert!(
-        wall < Duration::from_secs(120),
-        "a full window took {wall:?}"
+    // The bound is on the work, not on the time a machine takes (C-23 bounds
+    // the window and the concurrency): one read of the window, one of each
+    // run's history, and each run's bodies in one batch of its steps, never
+    // a read per step. The time is the `backtest/window_2000x25` benchmark
+    // (`benches/run_policy.rs`).
+    let (runs, steps) = (runs as u64, steps as u64);
+    assert_eq!(
+        backtest::reads_of(id),
+        Some(backtest::WindowReads {
+            window: 1,
+            histories: runs,
+            body_batches: runs,
+            largest_body_batch: steps,
+            bodies: runs * steps,
+        }),
+        "the reads of a full window"
     );
 }
 
@@ -682,7 +696,13 @@ async fn the_tenant_and_process_bounds_answer_429_and_a_dead_job_goes_stale(pool
         assert_eq!(j["error"]["code"], "backtest_failed");
         assert!(j["finished_at"].is_string() && j["result"].is_null());
     }
-    // Every key the jobs wrote has a TTL.
+    // Every key the jobs wrote has a TTL. The job just accepted runs here
+    // and, when it finishes, removes its own keys (the last member of
+    // `active` takes the set with it): it is waited for, so the keys read
+    // are the keys that stay, not ones it may delete between KEYS and TTL.
+    let accepted = job["job_id"].as_str().expect("a job id");
+    let done = finished(&app, &key, &t, accepted).await;
+    assert_eq!(done["state"], "succeeded", "{done}");
     let keys: Vec<String> = redis::cmd("KEYS")
         .arg(format!("brutor:rpbacktest:{{{t}}}:*"))
         .query_async(&mut conn)

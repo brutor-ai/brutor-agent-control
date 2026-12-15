@@ -2830,6 +2830,7 @@ fn anonymous_auth(tenant_id: &str) -> crate::models::auth::AuthContext {
         session_token_type: None,
         agent_impl: crate::services::agent_impl::request_carriers(),
         admission_hold: None,
+        fallback_admission: None,
     }
 }
 
@@ -4682,6 +4683,8 @@ mod tests {
                 pool,
                 None,
                 reqwest::Client::new(),
+                crate::services::upstream_send::ProviderClient::for_local_upstreams()
+                    .expect("a provider client"),
                 TelemetryState {
                     prometheus_handle: None,
                 },

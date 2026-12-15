@@ -50,17 +50,6 @@ impl AwsCredentials {
         }
     }
 
-    /// `(access key id, secret access key, session token)`, for a client
-    /// of another AWS service that signs with the row's credential (the S3
-    /// staging of a batch job).
-    pub(crate) fn parts(&self) -> (&str, &str, Option<&str>) {
-        (
-            &self.access_key_id,
-            &self.secret_access_key,
-            self.session_token.as_deref(),
-        )
-    }
-
     pub(crate) fn from_model(model: &LlmModel) -> Option<Self> {
         let creds = serde_json::from_str::<crate::services::cloud_auth::ProviderCredentials>(
             model.provider_config.as_deref()?,
@@ -154,20 +143,68 @@ pub(crate) fn sigv4_headers_for_method(
         creds,
         region,
         service,
-        (method, &host, &canonical_uri),
+        (method, &host, &canonical_uri, ""),
+        Some("application/json"),
         body,
         now,
     ))
 }
 
-/// The SigV4 computation: `path` is the canonical URI, `host` the value of
-/// the `host` header.
-/// `(method, host, path)`: what the request is.
+/// SigV4 headers for an Amazon S3 request of `method` to `url` (service
+/// `s3`). S3's canonical URI is the path as it is sent, encoded once (every
+/// other service's is encoded again): the caller builds `url` with each key
+/// segment already [`uri_encode`]d. The query is signed, its parameters
+/// sorted and encoded. `content_type`, when given, is signed and must be
+/// sent; a request with no body is signed without one. `None` for a URL that
+/// is not one, or has a fragment.
+pub(crate) fn sigv4_headers_s3(
+    creds: &AwsCredentials,
+    region: &str,
+    method: &str,
+    url: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+    now: UtcDateTime,
+) -> Option<Vec<(String, String)>> {
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.fragment().is_some() {
+        return None;
+    }
+    let host = match (parsed.host_str()?, parsed.port()) {
+        (h, Some(port)) => format!("{h}:{port}"),
+        (h, None) => h.to_string(),
+    };
+    let mut query: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (uri_encode(&k), uri_encode(&v)))
+        .collect();
+    query.sort();
+    let query = query
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    Some(sigv4_sign(
+        creds,
+        region,
+        "s3",
+        (method, &host, parsed.path(), &query),
+        content_type,
+        body,
+        now,
+    ))
+}
+
+/// The SigV4 computation: `path` is the canonical URI, `query` the
+/// canonical query string, `host` the value of the `host` header.
+/// `(method, host, path, query)`: what the request is. `content_type`, when
+/// given, is a signed header the request carries.
 fn sigv4_sign(
     creds: &AwsCredentials,
     region: &str,
     service: &str,
-    (method, host, path): (&str, &str, &str),
+    (method, host, path, query): (&str, &str, &str, &str),
+    content_type: Option<&str>,
     body: &[u8],
     now: UtcDateTime,
 ) -> Vec<(String, String)> {
@@ -177,10 +214,14 @@ fn sigv4_sign(
     let payload_hash = sha256_hex(body);
 
     // Canonical headers (sorted by lowercase key)
-    let mut canonical_headers = format!(
-        "content-type:application/json\nhost:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
-    );
-    let mut signed_headers = "content-type;host;x-amz-content-sha256;x-amz-date".to_string();
+    let (mut canonical_headers, mut signed_headers) = match content_type {
+        Some(ct) => (format!("content-type:{ct}\n"), "content-type;".to_string()),
+        None => (String::new(), String::new()),
+    };
+    canonical_headers.push_str(&format!(
+        "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
+    ));
+    signed_headers.push_str("host;x-amz-content-sha256;x-amz-date");
 
     if creds.session_token.is_some() {
         let token = creds.session_token.as_deref().unwrap();
@@ -190,7 +231,7 @@ fn sigv4_sign(
 
     // Canonical request
     let canonical_request =
-        format!("{method}\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+        format!("{method}\n{path}\n{query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
 
     let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
     let string_to_sign = format!(
@@ -735,13 +776,6 @@ impl BackendAdapter for BedrockBackend {
         None
     }
 
-    fn auth_headers(&self, _model: &LlmModel) -> Vec<(String, String)> {
-        // SigV4 covers the body: the request is signed once, when the body
-        // is final ([`sign_request`]). Signing an empty body here as well
-        // put two `Authorization` headers on the request.
-        vec![]
-    }
-
     fn filter_beta_headers(&self, beta_value: &str) -> Option<String> {
         BetaFilter::strip_all().filter(beta_value)
     }
@@ -1168,5 +1202,74 @@ mod tests {
         model.api_url = None;
 
         assert_eq!(BedrockBackend::region(&model), None, "no default region");
+    }
+
+    /// The S3 signer against the examples of AWS's S3 reference
+    /// ("Signature Calculations for the Authorization Header: Transferring
+    /// Payload in a Single Chunk"): GET Bucket Lifecycle and GET Bucket
+    /// (List Objects), whose signatures the reference prints.
+    #[test]
+    fn the_s3_signer_reproduces_the_aws_reference_examples() {
+        let creds = AwsCredentials::new(
+            "AKIAIOSFODNN7EXAMPLE".into(),
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            None,
+        );
+        let now = UtcDateTime::from_unix(1_369_353_600, 0).unwrap(); // 2013-05-24T00:00:00Z
+        for (url, signature) in [
+            (
+                "https://examplebucket.s3.amazonaws.com/?lifecycle",
+                "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543",
+            ),
+            (
+                "https://examplebucket.s3.amazonaws.com/?max-keys=2&prefix=J",
+                "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7",
+            ),
+        ] {
+            let headers =
+                sigv4_headers_s3(&creds, "us-east-1", "GET", url, None, b"", now).unwrap();
+            let auth = &headers
+                .iter()
+                .find(|(k, _)| k == "Authorization")
+                .unwrap()
+                .1;
+            assert_eq!(
+                auth,
+                &format!(
+                    "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, \
+                     SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={signature}"
+                ),
+                "{url}"
+            );
+        }
+    }
+
+    /// A content type given is signed, and a session token goes with the
+    /// request, signed.
+    #[test]
+    fn an_s3_requests_content_type_and_session_token_are_signed() {
+        let creds = AwsCredentials::new("AKIA".into(), "secret".into(), Some("tok".into()));
+        let now = UtcDateTime::from_unix(1_369_353_600, 0).unwrap();
+        let once = sigv4_headers_s3(
+            &creds,
+            "eu-west-1",
+            "PUT",
+            "https://b.s3.eu-west-1.amazonaws.com/jobs/a%3Ab/input.jsonl",
+            Some("application/jsonl"),
+            b"{}",
+            now,
+        )
+        .unwrap();
+        let auth = &once.iter().find(|(k, _)| k == "Authorization").unwrap().1;
+        assert!(
+            auth.contains(
+                "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+            ),
+            "{auth}"
+        );
+        assert!(
+            once.iter()
+                .any(|(k, v)| k == "x-amz-security-token" && v == "tok")
+        );
     }
 }

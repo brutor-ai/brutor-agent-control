@@ -1114,37 +1114,127 @@ fn a_ledger_fact_past_the_value_cap_is_absent_and_the_check_errors() {
     assert!(evaluate(&s, &huge).is_err());
 }
 
-#[test]
-fn a_ledger_expression_at_its_cost_cap_evaluates_within_its_time() {
-    // The static bound is the run-time bound: at the published limits, the
-    // costliest expressions this profile accepts over the largest facts it
-    // presents finish within the cap's worth of time (one unit ~ 50 ns,
-    // with a 20x margin for a debug build on a loaded machine).
+/// The costliest expressions the ledger profile accepts, over the largest
+/// facts it presents (every list at [`LEDGER_MAX_RANGE`], the string at
+/// [`LEDGER_MAX_VALUE_BYTES`]), with no element that ends a comprehension
+/// early. What one evaluation costs in time is the `cel_profile` bench's
+/// `ledger/at_cap/*` (and its ns per unit), not a test's.
+const LEDGER_AT_CAP: [&str; 5] = [
+    "run.tools.exists(t, t.matches(\"^zz\"))",
+    "run.tools.exists(t, run.agent_impl_name.contains(\"b\"))",
+    "size(run.tools.map(t, t + t)) == 0",
+    "size(run.tools.filter(t, true)) == 0",
+    "run.tools.exists(t, t in run.models && false)",
+];
+
+fn ledger_facts_at_cap() -> Value {
     let n = LEDGER_MAX_RANGE as usize;
     let long = "a".repeat(LEDGER_MAX_VALUE_BYTES - 2);
     let tools: Vec<Value> = (0..n).map(|i| json!(format!("{i:03}"))).collect();
-    let facts = json!({"tools": tools, "models": tools, "agent_impl_name": long});
-    for src in [
-        "run.tools.exists(t, t.matches(\"^zz\"))",
-        "run.tools.exists(t, run.agent_impl_name.contains(\"b\"))",
-        "size(run.tools.map(t, t + t)) == 0",
-        "size(run.tools.filter(t, true)) == 0",
-        "run.tools.exists(t, t in run.models && false)",
-    ] {
+    json!({"tools": tools, "models": tools, "agent_impl_name": long})
+}
+
+/// Counts every read of `run` the evaluator makes: the root context consults
+/// it before its variables, and a comprehension's scope holds only its own
+/// variables, so each evaluation of `run.<fact>` reaches it once.
+struct CountingRun {
+    run: CelValue,
+    reads: std::sync::atomic::AtomicU64,
+}
+
+impl cel::context::VariableResolver for CountingRun {
+    fn resolve(&self, variable: &str) -> Option<CelValue> {
+        (variable == "run").then(|| {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.run.clone()
+        })
+    }
+}
+
+/// The reads of `run` the cost estimate charges for: one per `run` node,
+/// a comprehension's loop body once per element of the longest range the
+/// estimate assumes ([`size_bound`] under [`LEDGER_COSTS`]).
+fn estimated_run_reads(expr: &IdedExpr) -> u64 {
+    match &expr.expr {
+        Expr::Ident(name) if name == "run" => 1,
+        Expr::Comprehension(c) => {
+            let range = size_bound(&LEDGER_COSTS, &c.iter_range, &Vec::new());
+            estimated_run_reads(&c.iter_range)
+                + estimated_run_reads(&c.accu_init)
+                + range * (estimated_run_reads(&c.loop_cond) + estimated_run_reads(&c.loop_step))
+                + estimated_run_reads(&c.result)
+        }
+        _ => {
+            let mut n = 0;
+            for_each_child(expr, &mut |ch| n += estimated_run_reads(ch));
+            n
+        }
+    }
+}
+
+#[test]
+fn a_ledger_expression_at_its_cost_cap_does_the_work_its_estimate_counts() {
+    // The static bound is the run-time bound, counted, not timed: at the
+    // published limits every fact is presented (none is absent), each list
+    // the evaluator iterates is no longer than the range the estimate
+    // multiplies by, and the evaluator reads the facts exactly as often as
+    // the estimate charges for (a comprehension's body once per element,
+    // never more). The time one cost unit takes is the bench's.
+    let facts = ledger_facts(&ledger_facts_at_cap()).unwrap();
+    assert!(facts.absent.is_empty(), "absent: {:?}", facts.absent);
+    for src in LEDGER_AT_CAP {
         let c = compile(&LEDGER, src).unwrap();
+        assert!(c.cost <= LEDGER_MAX_COST, "{src}: {} units", c.cost);
+        let counting = CountingRun {
+            run: facts.run.clone(),
+            reads: Default::default(),
+        };
+        let mut ctx = base_context();
+        ctx.set_variable_resolver(&counting);
         assert!(
-            evaluate(&c, &facts).is_ok(),
+            ctx.resolve(&c.expr).is_ok(),
             "{src}: every fact is presented"
         );
-        let t = std::time::Instant::now();
-        let _ = evaluate(&c, &facts);
-        let ns = t.elapsed().as_nanos() as u64;
-        assert!(
-            ns < c.cost.max(1) * 50 * 20,
-            "{src}: {ns} ns for {} units",
-            c.cost
+        let reads = counting.reads.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            reads,
+            estimated_run_reads(&c.expr),
+            "{src}: the evaluator's reads of the run facts"
+        );
+        // The same evaluation through the profile's own entry point.
+        assert_eq!(
+            evaluate_ledger(&c, &facts),
+            ctx.resolve(&c.expr)
+                .unwrap()
+                .json()
+                .map_err(|e| e.to_string()),
+            "{src}"
         );
     }
+}
+
+#[test]
+fn the_read_count_sees_an_iteration_the_estimate_does_not_charge_for() {
+    // The counter is the evaluator's: a list longer than the range the
+    // estimate assumes (here a literal of 300, which the profile would never
+    // present as a fact) makes it read more often than the estimate says.
+    let c = compile(
+        &LEDGER,
+        "run.tools.exists(t, run.agent_impl_name.contains(\"b\"))",
+    )
+    .unwrap();
+    let long: Vec<Value> = (0..300).map(|i| json!(i.to_string())).collect();
+    let counting = CountingRun {
+        run: json_to_cel(&json!({"tools": long, "agent_impl_name": "a"})),
+        reads: Default::default(),
+    };
+    let mut ctx = base_context();
+    ctx.set_variable_resolver(&counting);
+    assert_eq!(ctx.resolve(&c.expr).unwrap().json().unwrap(), json!(false));
+    let reads = counting.reads.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(reads, 301);
+    assert!(reads > estimated_run_reads(&c.expr));
 }
 
 #[test]

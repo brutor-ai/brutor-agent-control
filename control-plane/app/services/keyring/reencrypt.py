@@ -30,6 +30,8 @@ it (the database is unreachable) does nothing either.
 from __future__ import annotations
 
 import json
+import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -45,6 +47,10 @@ LOCK = "brutor.keyring.reencrypt"
 PAGE_SIZE = 200
 #: The most values of one pass reported one by one; the rest are counted.
 MAX_VALUE_EVENTS = 20
+#: The logger of a run's summary line (one per run of `run_all`).
+SUMMARY_LOGGER = "brutor.keyring"
+
+_summary_log = logging.getLogger(SUMMARY_LOGGER)
 
 
 @dataclass
@@ -349,7 +355,9 @@ def _record_status(engine, report: PassReport) -> None:
 def run_all(engine, service, columns: Sequence[SealedColumn] = SEALED_COLUMNS,
             page_size: int = PAGE_SIZE) -> List[Tuple[SealedColumn, Optional[PassReport], Optional[str]]]:
     """A pass over each column, each recorded in `keyring_reencryption_status`.
-    A column whose pass fails is reported with the error; the others run."""
+    A column whose pass fails is reported with the error; the others run.
+    Ends with one summary line (`log_summary`)."""
+    started = time.monotonic()
     results = []
     for column in columns:
         try:
@@ -358,7 +366,25 @@ def run_all(engine, service, columns: Sequence[SealedColumn] = SEALED_COLUMNS,
             results.append((column, report, None))
         except Exception as e:  # noqa: BLE001 - one column's failure stops only its pass
             results.append((column, None, str(e)))
+    log_summary(results, time.monotonic() - started)
     return results
+
+
+def log_summary(results: Sequence[Tuple[SealedColumn, Optional[PassReport], Optional[str]]],
+                seconds: float) -> None:
+    """One line for a run over every column: at info, at warning when a
+    column's pass stopped (each also has its own warning). A column's own
+    line (`reencryption_pass`) is at debug unless it did or left something."""
+    reports = [r for _c, r, _e in results if r is not None]
+    stopped = sum(1 for _c, _r, e in results if e is not None)
+    _summary_log.log(
+        logging.WARNING if stopped else logging.INFO,
+        "keyring: re-encryption pass: %d stores, %d values scanned, %d rewrapped, %d failed, %d conflicts, "
+        "%d remaining, %d stopped, %d ms",
+        len(results), sum(r.scanned for r in reports), sum(r.rewrapped for r in reports),
+        sum(r.failed for r in reports), sum(r.conflicts for r in reports),
+        sum(r.remaining_total() for r in reports), stopped, round(seconds * 1000),
+    )
 
 
 def run_locked(engine, service, columns: Sequence[SealedColumn] = SEALED_COLUMNS,

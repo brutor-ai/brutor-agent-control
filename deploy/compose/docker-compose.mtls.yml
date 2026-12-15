@@ -68,7 +68,8 @@ services:
       interval: 5s
       timeout: 5s
       retries: 60
-      start_period: 5s
+      start_period: 60s
+      start_interval: 1s  # until the first success: a dependent starts within a second (Engine 25; older ones use interval)
 
   core:
     environment:
@@ -111,3 +112,10 @@ volumes:
   # The gateway's X.509-SVID, its key and the trust bundle, as spire-tls-helper
   # writes them. Nothing to back up: SPIRE issues them again.
   brutor-mtls-server:
+    # The installation labels of docker-compose.yml (an anchor does not reach
+    # into another file): the same four, from the same lines of .env.
+    labels:
+      ai.brutor.installation: ${BRUTOR_DEPLOYMENT_ID:?BRUTOR_DEPLOYMENT_ID is empty in .env. Run ./docker-start.sh once, or set it}
+      ai.brutor.edition: ${INSTALLATION_EDITION:?INSTALLATION_EDITION is empty in .env. Run ./docker-start.sh once, or set it}
+      ai.brutor.version: ${INSTALLATION_VERSION:?INSTALLATION_VERSION is empty in .env. Run ./docker-start.sh once, or set it}
+      ai.brutor.secrets-fingerprint: ${INSTALLATION_SECRETS_FINGERPRINT:?INSTALLATION_SECRETS_FINGERPRINT is empty in .env. Run ./docker-start.sh once, or set it}

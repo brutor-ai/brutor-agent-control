@@ -40,12 +40,19 @@
 //!
 //! No time function reads a clock: time comes from the `time` variable, so
 //! a decision replays to the same verdict.
+//!
+//! `+` takes no map, as the CEL specification defines it: the crate's list
+//! `+` accepts any iterable on its right, so `[1] + m` would append the
+//! map's keys in its hash order, which differs from one evaluation to the
+//! next. A map literal beside `+` is refused at compile time and any other
+//! map at evaluation, both as `no_matching_overload` ([`add_of`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::{Arc, LazyLock};
 
-use cel::common::ast::{EntryExpr, Expr, LiteralValue};
+use cel::common::ast::{EntryExpr, Expr, LiteralValue, operators};
+use cel::common::types::Kind;
 use cel::extractors::This;
 use cel::{ExecutionError, FunctionContext, IdedExpr, Value as CelValue};
 use serde::Serialize;
@@ -376,8 +383,8 @@ pub struct Compiled {
     pub program: cel::Program,
     /// What every profile evaluates: the program with every literal-pattern
     /// `matches` routed to the cached engine (the same regex crate and
-    /// semantics, each pattern compiled once), and `size`, `int` and `uint`
-    /// to the profile's own ([`ROUTED`]).
+    /// semantics, each pattern compiled once), `size`, `int` and `uint`
+    /// to the profile's own ([`ROUTED`]), and `+` to [`add_of`].
     pub expr: IdedExpr,
     pub refs: References,
     pub source_sha256: String,
@@ -865,10 +872,11 @@ fn compile_on_this_stack(
             format!("the expression nests deeper than {limit} levels"),
         )]);
     }
-    let (refs, errors) = match profile.rules {
+    let (refs, mut errors) = match profile.rules {
         Rules::Ledger => check_ledger(profile, &program),
         Rules::RunPolicy => check_run_policy(profile, &program, input),
     };
+    errors.extend(map_addends(program.expression()));
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -908,6 +916,24 @@ fn compile_on_this_stack(
         source_sha256: source_sha256(source),
         cost,
     })
+}
+
+/// A map literal beside `+`: CEL has no `+` that takes a map, so the
+/// expression can only fail. Every other map is refused when it is
+/// evaluated ([`add_of`]). Walked without recursion.
+fn map_addends(expr: &IdedExpr) -> Option<ProfileError> {
+    let mut stack = vec![expr];
+    while let Some(e) = stack.pop() {
+        if let Expr::Call(c) = &e.expr
+            && c.func_name == operators::ADD
+            && c.target.is_none()
+            && c.args.iter().any(|a| matches!(a.expr, Expr::Map(_)))
+        {
+            return Some(ProfileError::new(NO_MATCHING_OVERLOAD, NO_MAP_ADDEND));
+        }
+        for_each_child(e, &mut |c| stack.push(c));
+    }
+    None
 }
 
 /// The ledger rules, exactly as the assurance checks have always applied
@@ -1815,15 +1841,34 @@ const ROUTED: &[(&str, &str)] = &[
     ("uint", "__brutor_uint"),
 ];
 
-/// Route every call the profile defines itself ([`ROUTED`]), and every
-/// `s.matches("<literal>")` (and `matches(s, "<literal>")`) to the cached
-/// engine. The profile has already required the pattern to be a literal
-/// that compiles; the depth is bounded, so the walk is too.
+/// What `+` is routed to ([`add_of`]). A name no source can use.
+const ROUTED_ADD: &str = "__brutor_add";
+
+/// The code of a `+` over a map, at compile time and in the evaluation's
+/// error: the CEL specification's.
+const NO_MATCHING_OVERLOAD: &str = "no_matching_overload";
+
+/// Why `+` refuses a map.
+const NO_MAP_ADDEND: &str = "`+` takes no map: a map's keys have no fixed order, so a list built      from them would not replay (join lists: `list + [value]`)";
+
+/// Route every call the profile defines itself ([`ROUTED`]), `+` to
+/// [`add_of`], and every `s.matches("<literal>")` (and
+/// `matches(s, "<literal>")`) to the cached engine. The profile has already
+/// required the pattern to be a literal that compiles; the depth is
+/// bounded, so the walk is too. A routed call has the arguments the call
+/// had, so the evaluator's depth is the source's.
 fn route_calls(expr: &mut IdedExpr) {
     if let Expr::Call(c) = &mut expr.expr
         && let Some((_, routed)) = ROUTED.iter().find(|(name, _)| c.func_name == *name)
     {
         c.func_name = (*routed).to_string();
+    }
+    if let Expr::Call(c) = &mut expr.expr
+        && c.func_name == operators::ADD
+        && c.target.is_none()
+        && c.args.len() == 2
+    {
+        c.func_name = ROUTED_ADD.to_string();
     }
     if let Expr::Call(c) = &mut expr.expr
         && c.func_name == "matches"
@@ -1912,6 +1957,34 @@ fn register_functions(ctx: &mut cel::Context<'_>) {
     ctx.add_function("__brutor_size", size_of);
     ctx.add_function("__brutor_int", int_of);
     ctx.add_function("__brutor_uint", uint_of);
+    ctx.add_function(ROUTED_ADD, add_of);
+}
+
+/// `+`: the crate's own (the interpreter's `_+_`: the left operand's adder
+/// applied to the right), except that neither operand may be a map. CEL
+/// has no `+` over a map; the crate's list `+` takes any iterable on its
+/// right and would append a map's keys in its hash order.
+fn add_of(ftx: &FunctionContext) -> FnResult {
+    let [left, right] = ftx.args.as_slice() else {
+        return Err(ftx.error(NO_MAP_ADDEND));
+    };
+    if [left, right]
+        .iter()
+        .any(|v| v.get_type().kind() == Kind::Map)
+    {
+        return Err(ftx.error(NO_MAP_ADDEND));
+    }
+    let sum = left
+        .as_adder()
+        .ok_or_else(|| {
+            ExecutionError::UnsupportedBinaryOperator(
+                "add",
+                left.as_ref().try_into().unwrap_or(CelValue::Null),
+                right.as_ref().try_into().unwrap_or(CelValue::Null),
+            )
+        })?
+        .add(right.as_ref())?;
+    sum.as_ref().try_into()
 }
 
 /// `size`: a string's code points, a bytes value's bytes, a list's or a
@@ -2031,8 +2104,9 @@ pub fn evaluate_ledger(c: &Compiled, facts: &LedgerFacts) -> Result<Value, Strin
     let mut ctx = base_context();
     ctx.add_variable_from_value(LEDGER.variables[0], facts.run.clone());
     let out = ctx.resolve(&c.expr).map_err(|e| {
+        let e = execution_error_text(&e);
         if facts.absent.is_empty() {
-            e.to_string()
+            e
         } else {
             format!(
                 "{e} (absent from this run's context, larger than the profile presents: {})",
@@ -2085,6 +2159,18 @@ impl LedgerBudget {
     }
 }
 
+/// The text of an evaluation error. A `+` over a map is the CEL
+/// specification's `no_matching_overload` ([`add_of`]), never the name of
+/// the function `+` is routed to.
+fn execution_error_text(e: &ExecutionError) -> String {
+    match e {
+        ExecutionError::FunctionError { function, message } if function == ROUTED_ADD => {
+            format!("{NO_MATCHING_OVERLOAD}: {message}")
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Why a condition did not give a boolean.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvalError {
@@ -2100,7 +2186,7 @@ pub fn evaluate_bool(c: &Compiled, ctx: &cel::Context<'_>) -> Result<bool, EvalE
     match ctx.resolve(&c.expr) {
         Ok(CelValue::Bool(b)) => Ok(b),
         Ok(other) => Err(EvalError::NotBoolean(format!("{:?}", other.type_of()))),
-        Err(e) => Err(EvalError::Error(e.to_string())),
+        Err(e) => Err(EvalError::Error(execution_error_text(&e))),
     }
 }
 
@@ -2857,3 +2943,6 @@ pub fn schema() -> Value {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod conformance;

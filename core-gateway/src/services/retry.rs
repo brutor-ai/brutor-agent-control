@@ -822,7 +822,7 @@ mod budget_and_jitter_tests {
     /// The client's own timeout, as reqwest reports it.
     async fn client_timeout(client: &reqwest::Client) -> reqwest::Error {
         client
-            .get("http://upstream.invalid/")
+            .get("https://upstream.invalid/")
             .timeout(Duration::from_millis(5))
             .send()
             .await

@@ -33,7 +33,7 @@ brutor audit list [OPTIONS]
 | `--limit` | `<N>` (integer) | At most N items per page (the server's maximum when larger). |
 | `--cursor` | `<CURSOR>` | The page after a previous document's `next`. |
 | `--all` |   | Every page, as one document (`next` is null). |
-| `--channel` | `console`, `cli`, `api_token`, `service_account`, `system` | Only rows of this channel (repeatable; verified by the server). May be given more than once. |
+| `--channel` | `console`, `cli`, `api_token`, `service_account`, `system`, `unrecorded` | Only rows of this channel (repeatable; verified by the server). May be given more than once. |
 | `--client` | `<LABEL>` | Only rows of this client label, exactly (repeatable; self-reported: `brutor-cli/0.12.0; agent=claude-code`). May be given more than once. |
 | `--admin` | `<ADMIN>` | Only rows of this administrator's id (repeatable). May be given more than once. |
 | `--action` | `<ACTION>` | Only rows of this action, exactly (repeatable). May be given more than once. |
@@ -69,7 +69,7 @@ brutor audit export [OPTIONS]
 |---|---|---|
 | `--format` | `csv`, `jsonl` | The file's format. Default: `jsonl`. |
 | `-o`, `--output-file` | `<FILE>` | Write the file to FILE (`-`: stdout, the file alone). Required. |
-| `--channel` | `console`, `cli`, `api_token`, `service_account`, `system` | Only rows of this channel (repeatable; verified by the server). May be given more than once. |
+| `--channel` | `console`, `cli`, `api_token`, `service_account`, `system`, `unrecorded` | Only rows of this channel (repeatable; verified by the server). May be given more than once. |
 | `--client` | `<LABEL>` | Only rows of this client label, exactly (repeatable; self-reported: `brutor-cli/0.12.0; agent=claude-code`). May be given more than once. |
 | `--admin` | `<ADMIN>` | Only rows of this administrator's id (repeatable). May be given more than once. |
 | `--action` | `<ACTION>` | Only rows of this action, exactly (repeatable). May be given more than once. |
@@ -105,7 +105,7 @@ brutor audit facets [OPTIONS]
 |---|---|---|
 | `--field` | `admin_id`, `action`, `resource_type`, `success`, `ip_address`, `request_method`, `channel`, `client` | Only this column (repeatable; default: every one). May be given more than once. |
 | `--top` | `<N>` (integer) | At most N values per column (default: the server's, 50). |
-| `--channel` | `console`, `cli`, `api_token`, `service_account`, `system` | Only rows of this channel (repeatable; verified by the server). May be given more than once. |
+| `--channel` | `console`, `cli`, `api_token`, `service_account`, `system`, `unrecorded` | Only rows of this channel (repeatable; verified by the server). May be given more than once. |
 | `--client` | `<LABEL>` | Only rows of this client label, exactly (repeatable; self-reported: `brutor-cli/0.12.0; agent=claude-code`). May be given more than once. |
 | `--admin` | `<ADMIN>` | Only rows of this administrator's id (repeatable). May be given more than once. |
 | `--action` | `<ACTION>` | Only rows of this action, exactly (repeatable). May be given more than once. |

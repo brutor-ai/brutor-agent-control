@@ -100,6 +100,17 @@ INVALIDATION_RUN_POLICY = "run_policy"
 #: registry.
 INVALIDATION_ISSUER_SIGNING_KEY = "issuer_signing_key"
 
+#: An administrator's standing changed: deactivated or reactivated,
+#: deleted, given another role, its password set by another administrator,
+#: or one or more of its sessions ended. Every gateway replica drops the
+#: session answers it keeps for that administrator (`id`, the administrator's
+#: id; `tenant_id`, its tenant, empty for a system administrator), so its
+#: next request there is decided on the database as it is now. A message
+#: that is lost is closed within 30 seconds (the answers' lifetime) or at the
+#: listener's next reconnect. Wire contract with the core's invalidation
+#: registry (`administrator` handler).
+INVALIDATION_ADMINISTRATOR = "administrator"
+
 # Per-attempt bounds for the publisher's Redis client. Publishes run on the
 # admin request path and the pool reconnects lazily inside them, so every
 # attempt must fail fast when Redis is away. One retry (no backoff) lets a

@@ -548,6 +548,7 @@ fn the_probe_header_counts_only_on_the_platform_key() {
         session_token_type: None,
         agent_impl: Default::default(),
         admission_hold: None,
+        fallback_admission: None,
     };
     assert!(
         !is_health_probe_request(&headers, &auth),

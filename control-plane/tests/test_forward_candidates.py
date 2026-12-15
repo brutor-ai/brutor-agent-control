@@ -176,7 +176,7 @@ def test_a_chain_is_checked_on_create(h):
 
 # --- a group's lists ----------------------------------------------------------
 
-LISTS = ("fallback_models", "context_window_fallbacks", "content_policy_fallbacks", "default_fallbacks")
+LISTS = ("fallback_models", "context_window_fallbacks", "default_fallbacks")
 
 
 @pytest.mark.parametrize("field", LISTS)
@@ -239,18 +239,25 @@ def test_the_candidates_are_sent_where_the_gateway_sends_them():
     router = core_source("services", "llm_router.rs").read_text(encoding="utf-8")
     # A member and a chat fallback: the chat forwarder's check.
     assert router.count("providers::dispatch_refusal(model, providers::ProviderApi::ChatForward)") >= 2, read
-    walk = router[router.index("async fn try_fallback_list("):router.index("// Model-level fallback for NON-chat modes")]
-    assert walk.count("forward_chat_completion(client, &fb") == 2, "try_fallback_list changed" + read
+    # Every fallback candidate, of every list and route (chat, streamed or
+    # not, embeddings, images, speech, transcription), is resolved and
+    # checked by one walk.
+    walk = router[router.index("pub struct FallbackWalk<'a> {"):router.index("pub struct Attempt {")]
+    # The dispatch check on every candidate, on the API the walk sends on:
+    # the chat forwarder's unless a non-chat route sets its own.
+    assert "api: providers::ProviderApi::ChatForward," in walk, "the walk's default API changed" + read
+    assert "providers::dispatch_refusal(model, self.api)" in walk, read
     # An entry: a routing group by id or name, then a model by name or id.
     assert '"SELECT * FROM llm_routing_group WHERE (id = $1 OR name = $1) AND tenant_id = $2 AND enabled = true"' in walk, read
     # The model must also be one the gateway serves (enabled, not retired,
     # its provider enabled): the gateway's own availability predicate.
     assert "WHERE (model_name = $1 OR id = $1) AND tenant_id = $2 AND \"," in walk, read
     assert 'crate::model_available_sql!("")' in walk, read
-    chain = router[router.index("pub async fn resolve_fallback_chain("):router.index("pub async fn send_first_success<F>(")]
-    assert "Ok(m) => match providers::dispatch_refusal(&m, api) {" in chain, read
+    # A non-chat model's chain is walked on the route's API.
+    nonchat = router[router.index("pub async fn send_with_model_fallbacks<"):router.index("async fn classified(")]
+    assert "walk.api = api;" in nonchat, read
     llm = core_source("routes", "llm.rs").read_text(encoding="utf-8")
-    call = llm[llm.index("resolve_fallback_chain("):][:600]
+    call = llm[llm.index("llm_router::send_with_model_fallbacks("):][:600]
     assert "providers::ProviderApi::Embeddings," in call, "the embeddings chain is walked on another API" + read
 
 

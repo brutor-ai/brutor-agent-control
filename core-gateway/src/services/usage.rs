@@ -3290,6 +3290,10 @@ pub struct LlmCallUsage<'a> {
     pub completion_tokens: Option<i32>,
     pub estimated_cost: Option<f64>,
     pub status_code: u16,
+    /// The admission of the fallback candidate that served the call, when
+    /// one did ([`admit_fallback_candidate`]): settled with the call's
+    /// usage, and the call's own hold books nothing it already holds.
+    pub fallback: Option<&'a FallbackAdmission>,
 }
 
 pub fn settle_llm_call(usage_state: &Arc<UsageState>, call: &LlmCallUsage<'_>) {
@@ -3302,6 +3306,7 @@ pub fn settle_llm_call(usage_state: &Arc<UsageState>, call: &LlmCallUsage<'_>) {
         completion_tokens,
         estimated_cost,
         status_code,
+        fallback: served_by,
     } = *call;
     // A call that held nothing settles against an identity of its own that
     // has no record, which is what books `fallback`.
@@ -3358,6 +3363,11 @@ pub fn settle_llm_call(usage_state: &Arc<UsageState>, call: &LlmCallUsage<'_>) {
                 }
                 keys.push((format!("req:{scope}"), w, 1));
             }
+            // The served candidate's own admission books its scopes; the
+            // call's hold books only what that admission does not hold.
+            if let Some(f) = served_by {
+                keys.retain(|(k, w, _)| !f.keys.contains(&UsageState::usage_key(k, *w)));
+            }
             crate::services::cache::usage_state::Redirect {
                 zero_matching: Some(format!(":mdl:{admitted}")),
                 deltas: deltas(keys),
@@ -3365,6 +3375,25 @@ pub fn settle_llm_call(usage_state: &Arc<UsageState>, call: &LlmCallUsage<'_>) {
         }
         _ => crate::services::cache::usage_state::Redirect::default(),
     };
+    // The served candidate's admission settles with the same figures.
+    if let Some(f) = served_by {
+        usage_state.forget_live_hold(&f.hold_id);
+        let us = usage_state.clone();
+        let id = f.hold_id.clone();
+        tokio::spawn(async move {
+            if let Err(e) = us
+                .finish_hold_with(
+                    &id,
+                    how,
+                    &[],
+                    &crate::services::cache::usage_state::Redirect::default(),
+                )
+                .await
+            {
+                tracing::error!(hold_id = %id, error = %e, "LLM fallback admission could not be settled; the reaper will keep its worst case");
+            }
+        });
+    }
     // Out of the registry synchronously, so the call's guard — dropped when
     // the response completes — does not also end the hold.
     usage_state.forget_live_hold(hold_id);
@@ -3375,6 +3404,161 @@ pub fn settle_llm_call(usage_state: &Arc<UsageState>, call: &LlmCallUsage<'_>) {
             tracing::error!(hold_id = %id, error = %e, "LLM call could not be settled; the reaper will keep its worst case");
         }
     });
+}
+
+/// A fallback candidate's own admission: the limits
+/// of the candidate that the call's admission does not already hold — its
+/// per-model quotas, its own and its routing group's per-minute caps —
+/// reserved against the same request at the candidate's price, under a hold
+/// of its own. What the route keeps once the candidate served.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FallbackAdmission {
+    pub hold_id: String,
+    /// The keys the admission holds, so the call's own settlement books none
+    /// of them again.
+    pub keys: Vec<String>,
+}
+
+/// A candidate's admission while its attempt runs. Settled exactly once:
+/// [`FallbackHold::not_served`] when the candidate did not serve, or with
+/// the call's usage (`settle_llm_call`) when it did; dropped unsettled, the
+/// guard releases it (or keeps its worst case once the provider answered).
+pub struct FallbackHold {
+    pub admission: FallbackAdmission,
+    guard: crate::services::cache::usage_state::HoldGuard,
+}
+
+impl FallbackHold {
+    /// The candidate did not serve. An attempt whose outcome is unknown (the
+    /// request left and no answer came back) keeps its worst case; any other
+    /// is settled to nothing used.
+    pub fn not_served(self, usage_state: &Arc<UsageState>, ambiguous: bool) {
+        let how = if ambiguous {
+            Finish::Abandon
+        } else {
+            Finish::Settle(Actual {
+                in_tokens: 0,
+                out_tokens: 0,
+                cost_micros: 0,
+            })
+        };
+        let id = self.admission.hold_id.clone();
+        usage_state.forget_live_hold(&id);
+        drop(self.guard);
+        let us = usage_state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = us
+                .finish_hold_with(
+                    &id,
+                    how,
+                    &[],
+                    &crate::services::cache::usage_state::Redirect::default(),
+                )
+                .await
+            {
+                tracing::error!(hold_id = %id, error = %e, "LLM fallback admission could not be settled; the reaper will keep its worst case");
+            }
+        });
+    }
+
+    /// The candidate served: the admission goes to the call's settlement and
+    /// the guard stays with the call until it ends.
+    pub fn served(
+        self,
+    ) -> (
+        FallbackAdmission,
+        crate::services::cache::usage_state::HoldGuard,
+    ) {
+        (self.admission, self.guard)
+    }
+}
+
+/// What [`admit_fallback_candidate`] decided.
+pub enum CandidateAdmission {
+    /// Admitted; `None` when the candidate has no limit the call's admission
+    /// does not already hold.
+    Admitted(Option<FallbackHold>),
+    /// Refused (a limit of the candidate is reached), or not decidable (the
+    /// limits or the counters cannot be read, the call's admission is not
+    /// known here): the candidate is not sent (fail closed).
+    Refused(String),
+}
+
+/// Every limit dimension of a call of `model` in `group`, as the call's own
+/// admission builds them (`llm_preflight`), without the run's and session's,
+/// which belong to the request, not to the model.
+async fn model_call_dims(
+    db: &PgPool,
+    tenant_id: &str,
+    group: &ResourceGroup,
+    model: &crate::models::db::LlmModel,
+) -> Result<Vec<limits::LimitDim>, sqlx::Error> {
+    let mut dims = llm_rate_dims(db, group, &model.id).await?;
+    dims.extend(llm_quota_dims(db, tenant_id, group, Some(&model.id)).await?);
+    dims.extend(crate::services::llm_router::routing_limit_dims(db, tenant_id, model).await?);
+    Ok(dims)
+}
+
+/// Admit fallback `candidate` of the call admitted under `hold_id` for
+/// `admitted` (a fallback passes the admission the
+/// primary passed). The dimensions the call's admission already holds (the
+/// group's, the tenant's) are not taken again; the candidate's own are
+/// reserved in one step, against the call's admitted shape at the
+/// candidate's price, never squeezed.
+pub async fn admit_fallback_candidate(
+    usage_state: &Arc<UsageState>,
+    db: &PgPool,
+    group: &ResourceGroup,
+    hold_id: &str,
+    admitted: &crate::models::db::LlmModel,
+    candidate: &crate::models::db::LlmModel,
+) -> CandidateAdmission {
+    let tenant_id = &group.tenant_id;
+    let (held, own) = match tokio::try_join!(
+        model_call_dims(db, tenant_id, group, admitted),
+        model_call_dims(db, tenant_id, group, candidate),
+    ) {
+        Ok(v) => v,
+        Err(e) => return CandidateAdmission::Refused(format!("limits cannot be read: {e}")),
+    };
+    let held: std::collections::HashSet<String> =
+        held.iter().map(|d| d.dim.kind.key().to_string()).collect();
+    let dims: Vec<limits::LimitDim> = own
+        .into_iter()
+        .filter(|d| !held.contains(d.dim.kind.key()))
+        .collect();
+    if dims.is_empty() {
+        return CandidateAdmission::Admitted(None);
+    }
+    let Some(shape) = usage_state.hold_shape(hold_id) else {
+        return CandidateAdmission::Refused(
+            "the call's admission is not known on this replica".into(),
+        );
+    };
+    let shape = Shape {
+        in_micros_per_token: candidate.cost_per_input_token.unwrap_or(0.0).max(0.0),
+        out_micros_per_token: candidate.cost_per_output_token.unwrap_or(0.0).max(0.0),
+        ..shape
+    };
+    let keys: Vec<String> = dims.iter().map(|d| d.dim.kind.key().to_string()).collect();
+    let fb_id = limits::HoldId::new(tenant_id, "llm-fb");
+    match limits::admit(usage_state, Some(&fb_id), dims, shape).await {
+        Ok(Ok(admitted)) => match admitted.hold {
+            Some(h) => {
+                usage_state.set_hold_meta(fb_id.as_str(), &candidate.id);
+                CandidateAdmission::Admitted(Some(FallbackHold {
+                    admission: FallbackAdmission {
+                        hold_id: fb_id.into_string(),
+                        keys,
+                    },
+                    guard: usage_state.adopt_hold(h),
+                }))
+            }
+            None => CandidateAdmission::Refused("admitted without a hold".into()),
+        },
+        Ok(Err(refused)) => CandidateAdmission::Refused(format!("{:?}", refused.refusal)),
+        Err(e) => CandidateAdmission::Refused(format!("counters unreachable: {e}")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6610,6 +6794,7 @@ pub fn write_llm_usage_log(
             completion_tokens,
             estimated_cost,
             status_code,
+            fallback: auth.fallback_admission.as_ref(),
         },
     );
 
@@ -6806,6 +6991,7 @@ pub fn write_embedding_usage_log(
             completion_tokens: Some(0),
             estimated_cost,
             status_code,
+            fallback: auth.fallback_admission.as_ref(),
         },
     );
     let _ = db;

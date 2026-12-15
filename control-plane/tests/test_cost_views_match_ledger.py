@@ -63,13 +63,22 @@ OLD = TODAY - timedelta(days=4)
 D = Decimal
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _the_present():
+def _twenty_past_midnight() -> datetime:
+    """Today at 00:20 UTC: the first hour of a day, in which the hour just
+    past began yesterday."""
+    today = datetime.now(timezone.utc).date()
+    return datetime(today.year, today.month, today.day, 0, 20, tzinfo=timezone.utc)
+
+
+# Every test of this module runs at the present, and again at 00:20 UTC of
+# the same day: the open day is then twenty minutes old.
+@pytest.fixture(scope="module", autouse=True, params=["now", "twenty past midnight"])
+def _the_present(request):
     import sys
 
     module = sys.modules[__name__]
     saved = (module.NOW, module.TODAY, module.OLD)
-    module.NOW = datetime.now(timezone.utc)
+    module.NOW = datetime.now(timezone.utc) if request.param == "now" else _twenty_past_midnight()
     module.TODAY = module.NOW.date()
     module.OLD = module.TODAY - timedelta(days=4)
     yield
@@ -77,9 +86,13 @@ def _the_present():
 
 
 def _at(day: date, hour: int, minute: int = 0) -> datetime:
-    # Today's rows sit in the hour just past, so they are never in the future.
+    # Today's rows sit in the hour just past, so they are never in the future,
+    # and never before the day began: in a day's first hour they are spread
+    # over the part of it that has passed (the open day's view reads from the
+    # day's start to NOW; a row of yesterday is not today's).
     if day == TODAY:
-        return NOW - timedelta(minutes=60 - minute)
+        span = min(NOW - cost_rollup.day_start(TODAY), timedelta(minutes=60))
+        return NOW - span * (60 - minute) / 60
     return datetime(day.year, day.month, day.day, hour, minute, tzinfo=timezone.utc)
 
 

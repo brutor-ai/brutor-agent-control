@@ -430,16 +430,19 @@ fn community_authentication_names_no_system_administrator() {
         "CredentialVerifiers::community registers tenant administrators and no other kind:\n\
          {community}"
     );
-    // The session check takes its table from the verifier that calls it.
+    // The session check takes its tables (the sessions, and the
+    // administrators whose standing it also reads) from the verifier that
+    // calls it.
     let auth = fs::read_to_string(root().join("src/services/auth.rs")).expect("auth");
-    assert!(production(&auth).contains("table: &'static str,"));
+    assert!(production(&auth).contains("sessions: &'static str,"));
+    assert!(production(&auth).contains("admins: &'static str,"));
     if here("enterprise/src/system_admin.rs") {
         let enterprise =
             fs::read_to_string(root().join("enterprise/src/system_admin.rs")).expect("ext");
         assert_eq!(
             enterprise
                 .matches(
-                    "auth::verify_admin_session_in(db, \"system_admin_sessions\", claims).await"
+                    "auth::verify_admin_session_in(db, \"system_admin_sessions\", \"system_admins\", claims).await"
                 )
                 .count(),
             1

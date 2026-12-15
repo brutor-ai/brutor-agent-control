@@ -177,7 +177,8 @@ def _used_by_enterprise(engine, second_tenant: bool = True) -> None:
             insert_tenant(conn, "acme", features=dict(ALL_ON))
             _community_rows(conn, "acme")
             _value_rows(conn, "acme")
-            insert_row(conn, "idp_servers", id="idp-saml-acme", tenant_id="acme", protocol="saml")
+            insert_row(conn, "idp_servers", id="idp-aws-acme", tenant_id="acme", protocol="aws_iam",
+                       workload_kind="aws_iam", aws_server_id="srv-acme")
             insert_row(conn, "policy_bundles", tenant_id="acme")
             insert_row(
                 conn,

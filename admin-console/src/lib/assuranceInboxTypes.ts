@@ -68,7 +68,9 @@ export type InboxCategory =
   | 'run_policy'
   // A knowledge source whose permissions are read incompletely: a read the
   // source refused for a missing OAuth scope or permission.
-  | 'source_access';
+  | 'source_access'
+  // A model's provider refused its credential when the health check asked (401, 403).
+  | 'provider_credential';
 
 export const INBOX_CATEGORIES: InboxCategory[] = [
   'guardrail_block',
@@ -97,6 +99,7 @@ export const INBOX_CATEGORIES: InboxCategory[] = [
   'run_policy',
   'cost_rollup',
   'source_access',
+  'provider_credential',
   'agent',
 ];
 
@@ -132,6 +135,7 @@ export const INBOX_CATEGORY_LABELS: Record<InboxCategory, string> = {
   integration: 'Integration',
   run_policy: 'Run policy',
   source_access: 'Source access',
+  provider_credential: 'Provider credential',
 };
 
 /** Runs one item links to: enough to reach the evidence, few enough to read. */
@@ -240,7 +244,7 @@ export function agentInboxLinks(
 }
 
 /** The guide an identity finding points to: moving an AI System to workload identity. */
-export const WORKLOAD_IDENTITY_GUIDE_URL = 'https://docs.brutor.ai/build-an-agent/identity/production/';
+export const WORKLOAD_IDENTITY_GUIDE_URL = 'https://docs.brutor.ai/build-demo-system-agent/identity/production/';
 
 /** What the identity category holds, in the list (the category chip). */
 export const IDENTITY_CATEGORY_MEANING =

@@ -2419,7 +2419,6 @@ CREATE TABLE IF NOT EXISTS end_users (
     totp_enabled boolean,
     totp_verified_at timestamp with time zone,
     sessions_valid_after timestamp with time zone,
-    idp_last_login timestamp with time zone,
     source character varying(16) DEFAULT 'manual'::character varying,
     source_external_id character varying(255),
     totp_last_step bigint
@@ -2775,23 +2774,8 @@ CREATE TABLE IF NOT EXISTS idp_servers (
     verified boolean,
     description text,
     logo_url character varying(500),
-    protocol character varying(20),
-    saml_metadata_url text,
-    saml_metadata_xml text,
-    saml_idp_entity_id text,
-    saml_idp_sso_url text,
-    saml_idp_certificate text,
-    saml_sp_entity_id text,
-    saml_attribute_mapping json,
-    saml_group_attribute character varying(255),
-    saml_group_to_role_mapping json,
-    saml_force_authn boolean,
-    saml_want_assertions_signed boolean,
-    trust_saml_email_unverified boolean DEFAULT false,
-    saml_last_metadata_refresh timestamp with time zone,
+    protocol character varying(20) DEFAULT 'oidc'::character varying,
     workload_audiences json,
-    target_user_type character varying(20),
-    saml_group_to_end_user_group_mapping json,
     created_at timestamp with time zone DEFAULT now(),
     updated_at timestamp with time zone DEFAULT now(),
     workload_kind character varying(32),
@@ -2810,6 +2794,7 @@ CREATE TABLE IF NOT EXISTS idp_servers (
     CONSTRAINT ck_idp_servers_certificate_revocation_mode CHECK (((certificate_revocation_mode)::text = ANY ((ARRAY['if_published'::character varying, 'require'::character varying])::text[]))),
     CONSTRAINT ck_idp_servers_dcr_mode CHECK (((dcr_mode)::text = ANY ((ARRAY['disabled'::character varying, 'initial_access_token'::character varying, 'open'::character varying])::text[]))),
     CONSTRAINT ck_idp_servers_max_token_lifetime CHECK (((max_token_lifetime_s IS NULL) OR (((workload_kind)::text IS DISTINCT FROM 'aws_iam'::text) AND (((max_token_lifetime_s >= 60) AND (max_token_lifetime_s <= 3600)) OR (((workload_kind)::text = 'entra'::text) AND ((max_token_lifetime_s >= 60) AND (max_token_lifetime_s <= 86400))))))),
+    CONSTRAINT ck_idp_servers_protocol CHECK (((protocol)::text = ANY ((ARRAY['oidc'::character varying, 'aws_iam'::character varying])::text[]))),
     CONSTRAINT ck_idp_servers_spiffe_trust_domain CHECK (((COALESCE(((workload_kind)::text = 'spiffe'::text), false) = (spiffe_trust_domain IS NOT NULL)) AND ((spiffe_trust_domain IS NULL) OR ((spiffe_trust_domain)::text ~ '^[a-z0-9._-]{1,255}$'::text)))),
     CONSTRAINT ck_idp_servers_trust_bundle_distrust CHECK ((((trust_bundle_distrusted_at IS NULL) AND (trust_bundle_distrusted_by IS NULL) AND (trust_bundle_distrust_reason IS NULL)) OR ((trust_bundle_distrusted_at IS NOT NULL) AND (trust_bundle_distrusted_by IS NOT NULL) AND (trust_bundle_distrust_reason IS NOT NULL) AND ((char_length((trust_bundle_distrust_reason)::text) >= 1) AND (char_length((trust_bundle_distrust_reason)::text) <= 500))))),
     CONSTRAINT ck_idp_servers_trust_bundle_grace CHECK (((trust_bundle_grace_s >= 0) AND (trust_bundle_grace_s <= 86400))),
@@ -3053,7 +3038,7 @@ CREATE TABLE IF NOT EXISTS kb_connector_identity_mappings (
     updated_at timestamp with time zone DEFAULT now(),
     created_by character varying(255),
     CONSTRAINT ck_kb_identity_connector_type CHECK (((connector_type)::text = ANY ((ARRAY['confluence'::character varying, 'notion'::character varying, 'google_drive'::character varying, 'slack'::character varying, 'github'::character varying, 'web_crawler'::character varying, 'jira'::character varying, 'sharepoint'::character varying])::text[]))),
-    CONSTRAINT ck_kb_identity_mapping_source CHECK (((mapping_source)::text = ANY ((ARRAY['scim'::character varying, 'oidc_claim'::character varying, 'manual'::character varying, 'self_link'::character varying])::text[])))
+    CONSTRAINT ck_kb_identity_mapping_source CHECK (((mapping_source)::text = ANY ((ARRAY['manual'::character varying, 'self_link'::character varying])::text[])))
 );
 
 CREATE TABLE IF NOT EXISTS kb_connector_run_logs (
@@ -3081,7 +3066,6 @@ CREATE TABLE IF NOT EXISTS kb_connectors (
     collection_id character varying(255),
     schedule_cron character varying(128),
     enabled boolean DEFAULT true,
-    auto_derive_from_oidc boolean DEFAULT false,
     next_run_at timestamp with time zone,
     last_run_started_at timestamp with time zone,
     last_run_finished_at timestamp with time zone,
@@ -3499,27 +3483,16 @@ CREATE TABLE IF NOT EXISTS llm_routing_group (
     disable_cooldowns boolean,
     fallback_models json,
     context_window_fallbacks json,
-    content_policy_fallbacks json,
     default_fallbacks json,
     required_capabilities json,
     num_retries integer,
     retry_after integer,
     stream_timeout double precision,
-    retry_policy json,
-    allowed_fails_policy json,
     max_fallbacks integer,
     routing_strategy_args json,
-    alerting_enabled boolean,
-    alerting_threshold integer,
-    alerting_webhook_url character varying(500),
-    alerting_config json,
-    routing_max_retries integer,
-    routing_retry_delay double precision,
-    ttl_for_blocked_models integer,
     max_parallel_requests integer,
     rpm_limit integer,
     tpm_limit integer,
-    router_settings json,
     enabled boolean,
     custom_metadata json,
     created_at timestamp with time zone DEFAULT now(),
@@ -4639,20 +4612,6 @@ CREATE TABLE IF NOT EXISTS schema_version (
     app_started_at timestamp with time zone DEFAULT now()
 );
 
-CREATE TABLE IF NOT EXISTS scim_tokens (
-    id character varying(64),
-    tenant_id character varying(255),
-    name character varying(255),
-    token_hash character varying(128),
-    token_prefix character varying(16),
-    idp_server_id character varying(255),
-    expires_at timestamp with time zone,
-    last_used_at timestamp with time zone,
-    revoked_at timestamp with time zone,
-    created_at timestamp with time zone DEFAULT now(),
-    created_by character varying(64)
-);
-
 CREATE TABLE IF NOT EXISTS search_provider_configs (
     id integer GENERATED BY DEFAULT AS IDENTITY,
     tenant_id character varying(255),
@@ -4848,7 +4807,7 @@ CREATE TABLE IF NOT EXISTS system_admin_audit_logs (
     "timestamp" timestamp with time zone DEFAULT now(),
     channel character varying(20),
     client character varying(128),
-    CONSTRAINT ck_system_admin_audit_logs_channel CHECK (((channel)::text = ANY ((ARRAY['api_token'::character varying, 'cli'::character varying, 'console'::character varying, 'service_account'::character varying, 'system'::character varying])::text[]))),
+    CONSTRAINT ck_system_admin_audit_logs_channel CHECK (((channel)::text = ANY ((ARRAY['api_token'::character varying, 'cli'::character varying, 'console'::character varying, 'service_account'::character varying, 'system'::character varying, 'unrecorded'::character varying])::text[]))),
     CONSTRAINT ck_system_admin_audit_logs_client CHECK (((client)::text ~ '^[A-Za-z0-9._:/;=()+,-]+( [A-Za-z0-9._:/;=()+,-]+)*$'::text))
 );
 
@@ -4959,7 +4918,7 @@ CREATE TABLE IF NOT EXISTS tenant_admin_audit_logs (
     "timestamp" timestamp with time zone DEFAULT now(),
     channel character varying(20),
     client character varying(128),
-    CONSTRAINT ck_tenant_admin_audit_logs_channel CHECK (((channel)::text = ANY ((ARRAY['api_token'::character varying, 'cli'::character varying, 'console'::character varying, 'service_account'::character varying, 'system'::character varying])::text[]))),
+    CONSTRAINT ck_tenant_admin_audit_logs_channel CHECK (((channel)::text = ANY ((ARRAY['api_token'::character varying, 'cli'::character varying, 'console'::character varying, 'service_account'::character varying, 'system'::character varying, 'unrecorded'::character varying])::text[]))),
     CONSTRAINT ck_tenant_admin_audit_logs_client CHECK (((client)::text ~ '^[A-Za-z0-9._:/;=()+,-]+( [A-Za-z0-9._:/;=()+,-]+)*$'::text))
 );
 
@@ -5009,7 +4968,6 @@ CREATE TABLE IF NOT EXISTS tenant_admins (
     password_change_required boolean DEFAULT false,
     idp_server_id character varying(255),
     idp_subject character varying(512),
-    idp_last_login timestamp with time zone,
     totp_last_step bigint
 );
 
@@ -5081,7 +5039,6 @@ CREATE TABLE IF NOT EXISTS tenants (
     theme_favicon_url character varying(500),
     theme_company_name character varying(255),
     theme_variants jsonb,
-    kb_oidc_auto_derive_enabled boolean DEFAULT true,
     maintenance_mode character varying(16) DEFAULT 'off'::character varying,
     maintenance_mode_at timestamp with time zone,
     maintenance_mode_by character varying(255),
@@ -5783,8 +5740,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS saved_log_views_pk_ix ON saved_log_views (id);
 CREATE UNIQUE INDEX IF NOT EXISTS scheduler_runtime_state_pk_ix ON scheduler_runtime_state (scheduler_name);
 
 CREATE UNIQUE INDEX IF NOT EXISTS schema_version_pk_ix ON schema_version (id);
-
-CREATE UNIQUE INDEX IF NOT EXISTS scim_tokens_pk_ix ON scim_tokens (id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS search_provider_configs_pk_ix ON search_provider_configs (id);
 

@@ -292,7 +292,7 @@ class TestReadAndStatus:
             )
             assert log.tenant_id == "t1"
             details = log.details if isinstance(log.details, dict) else json.loads(log.details)
-            assert (details["old_status"], details["new_status"]) == (True, False)
+            assert details["changes"]["is_active"] == {"before": True, "after": False}
         finally:
             s.close()
 
@@ -362,7 +362,7 @@ class TestDelete:
             )
             assert log.tenant_id == "t1"
             details = log.details if isinstance(log.details, dict) else json.loads(log.details)
-            assert details["username"] == "deleted_person"
+            assert details["before"]["username"] == "deleted_person"
         finally:
             s.close()
 
@@ -592,8 +592,8 @@ class TestPhotos:
 
 
 class TestServiceLayer:
-    """Direct calls for what the routes cannot reach: the False answer on a
-    wrong tenant, and a storage failure turned into False, not a traceback."""
+    """Direct calls for what the routes cannot reach: no user on a wrong
+    tenant, and a storage failure raised, never turned into an answer."""
 
     def _call(self, h, coro_fn, **kw):
         import asyncio
@@ -608,12 +608,25 @@ class TestServiceLayer:
 
     def test_status_change_refuses_another_tenant(self, h):
         target = _user(h, "t2")
-        assert self._call(h, auth.update_gateway_user_status, user_id=target, tenant_id="t1", is_active=False) is False
+        assert self._call(h, auth.update_gateway_user_status, user_id=target, tenant_id="t1", is_active=False) is None
         assert _row(h, target).is_active is True
+
+    def test_status_change_answers_the_changed_user(self, h):
+        import asyncio
+
+        target = _user(h)
+        s = h.Factory()
+        try:
+            changed = asyncio.run(auth.update_gateway_user_status(user_id=target, tenant_id="t1", is_active=False, db=s))
+            assert changed is not None and (changed.id, changed.is_active) == (target, False)
+            s.commit()
+        finally:
+            s.close()
+        assert _row(h, target).is_active is False
 
     def test_delete_refuses_another_tenant(self, h):
         target = _user(h, "t2")
-        assert self._call(h, auth.delete_gateway_user_account, user_id=target, tenant_id="t1") is False
+        assert self._call(h, auth.delete_gateway_user_account, user_id=target, tenant_id="t1") is None
         assert _row(h, target) is not None
 
     def test_get_refuses_another_tenant(self, h):
@@ -622,7 +635,9 @@ class TestServiceLayer:
         assert self._call(h, auth.get_gateway_user, user_id=target, tenant_id="t2")["id"] == str(target)
 
     @pytest.mark.parametrize("method", ["update_gateway_user_status", "delete_gateway_user_account"])
-    def test_a_storage_failure_is_false_not_an_exception(self, method):
+    def test_a_storage_failure_is_raised_not_an_answer(self, method):
+        """It was swallowed and turned into False, which the route never
+        read: a failed deactivation answered 200 "updated successfully"."""
         import asyncio
 
         class Broken:
@@ -630,8 +645,120 @@ class TestServiceLayer:
                 raise RuntimeError("db gone")
 
         kw = {"is_active": True} if method == "update_gateway_user_status" else {}
-        assert asyncio.run(getattr(auth, method)(user_id=1, tenant_id="t1", db=Broken(), **kw)) is False
+        with pytest.raises(RuntimeError, match="db gone"):
+            asyncio.run(getattr(auth, method)(user_id=1, tenant_id="t1", db=Broken(), **kw))
 
+
+class TestAFailedChangeIsNotReportedDone:
+    """A deactivation, reactivation or deletion that fails is answered as a
+    failure (500; 503 when the database is unreachable), leaves nothing of
+    itself behind (one transaction, rolled back), and is audited as a failed
+    attempt; no record says it succeeded."""
+
+    @staticmethod
+    def _break(monkeypatch, attribute: str, error: Exception, *, half: bool = False):
+        """Make `EndUser.<attribute>` fail with `error`; with `half`, after
+        it has changed the row (the change must still not stand)."""
+        real = getattr(EndUser, attribute)
+
+        def broken(self, *a, **k):
+            if half:
+                real(self, *a, **k)
+            raise error
+
+        monkeypatch.setattr(EndUser, attribute, broken)
+
+    @staticmethod
+    def _operational():
+        from sqlalchemy.exc import OperationalError
+
+        return OperationalError("UPDATE end_users", {}, Exception("server closed the connection"))
+
+    @pytest.mark.parametrize(
+        "error,status",
+        [(RuntimeError("boom"), 500), ("operational", 503)],
+        ids=["a failure", "the database unreachable"],
+    )
+    def test_a_failed_deactivation(self, h, monkeypatch, error, status):
+        error = self._operational() if error == "operational" else error
+        target = _user(h)
+        self._break(monkeypatch, "deactivate", error, half=True)
+        r = h.client.patch(f"{BASE}/{target}/status", json={"is_active": False}, headers=h.headers("t1"))
+        assert r.status_code == status, r.text
+        assert "nothing was changed" in r.json()["detail"]
+        assert "boom" not in r.text and "server closed" not in r.text
+        row = _row(h, target)
+        assert row.is_active is True and row.sessions_valid_after is None, "the half-made change stood"
+        rows = _audit_rows(h, "end_user_status_update", target)
+        assert [(t, ok, d["outcome"]) for t, ok, d in rows] == [("t1", False, "failed")]
+        details = rows[0][2]
+        assert details["requested"] == {"is_active": False}
+        assert details["error"] == type(error).__name__
+        assert details["changes"] == {} and details["before"]["is_active"] is True
+
+    def test_a_failed_reactivation(self, h, monkeypatch):
+        target = _user(h, is_active=False)
+        self._break(monkeypatch, "activate", RuntimeError("boom"), half=True)
+        r = h.client.patch(f"{BASE}/{target}/status", json={"is_active": True}, headers=h.headers("t1"))
+        assert r.status_code == 500, r.text
+        assert _row(h, target).is_active is False
+        assert [ok for _t, ok, _d in _audit_rows(h, "end_user_status_update", target)] == [False]
+
+    def test_a_failed_commit(self, h, monkeypatch):
+        """The change flushed, its commit failed: still a failure, nothing
+        stands, and the record of its success is not written."""
+        from sqlalchemy import event
+        from sqlalchemy.orm import Session as OrmSession
+
+        target = _user(h)
+
+        def refuse(session):
+            if session.info.pop("r36_wrote", False):
+                raise RuntimeError("commit refused")
+
+        def note(session, _ctx):
+            if any(isinstance(o, EndUser) for o in session.dirty):
+                session.info["r36_wrote"] = True
+
+        event.listen(OrmSession, "after_flush", note)
+        event.listen(OrmSession, "before_commit", refuse)
+        try:
+            r = h.client.patch(f"{BASE}/{target}/status", json={"is_active": False}, headers=h.headers("t1"))
+        finally:
+            event.remove(OrmSession, "before_commit", refuse)
+            event.remove(OrmSession, "after_flush", note)
+        assert r.status_code == 500, r.text
+        assert _row(h, target).is_active is True
+        assert [ok for _t, ok, _d in _audit_rows(h, "end_user_status_update", target)] == [False]
+
+    def test_a_failed_deletion(self, h, monkeypatch):
+        from sqlalchemy.orm import Session as OrmSession
+
+        target = _user(h)
+        real = OrmSession.delete
+
+        def broken(self, obj):
+            if isinstance(obj, EndUser):
+                raise RuntimeError("boom")
+            return real(self, obj)
+
+        monkeypatch.setattr(OrmSession, "delete", broken)
+        r = h.client.delete(f"{BASE}/{target}", headers=h.headers("t1"))
+        assert r.status_code == 500, r.text
+        assert "nothing was changed" in r.json()["detail"]
+        assert _row(h, target) is not None
+        rows = _audit_rows(h, "end_user_delete", target)
+        assert [(t, ok, d["outcome"]) for t, ok, d in rows] == [("t1", False, "failed")]
+        assert rows[0][2]["error"] == "RuntimeError"
+
+    def test_a_success_is_reported_with_the_user_as_it_now_is(self, h):
+        target = _user(h)
+        r = h.client.patch(f"{BASE}/{target}/status", json={"is_active": False}, headers=h.headers("t1"))
+        assert r.status_code == 200, r.text
+        assert r.json()["user"]["id"] == str(target) and r.json()["user"]["is_active"] is False
+        rows = _audit_rows(h, "end_user_status_update", target)
+        assert [(t, ok, d["outcome"]) for t, ok, d in rows] == [("t1", True, "succeeded")]
+        assert rows[0][2]["changes"]["is_active"] == {"before": True, "after": False}
 
 class TestNoSessionToken:
     def test_the_control_plane_signs_no_end_user_in(self):

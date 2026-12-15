@@ -165,7 +165,7 @@ The gateway's default for `BRUTOR_SKILL_RUNNER_URL` is `http://skill-runner:8210
 the address inside the packages' Docker network, so from source it has to be
 set. Starting the gateway and the rest of the stack is in
 `core-gateway/README.md`. Then create a skill and call it as
-<https://docs.brutor.ai/build-an-agent/skill/> describes; the script runs
+<https://docs.brutor.ai/build-demo-system-agent/skill/> describes; the script runs
 here, and the runner logs each request.
 
 ## 5. Check your change

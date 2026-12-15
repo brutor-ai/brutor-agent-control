@@ -75,7 +75,6 @@ from app.database.models.mcp_server import MCPServer
 from app.database.models.mcp_capability_snapshot import MCPCapabilitySnapshot
 from app.database.models.virtual_server import VirtualServer
 from app.database.models.idp_server import IdPServer
-from app.database.models.scim_token import ScimToken
 from app.database.models.oauth_app_client import OAuthAppClient
 from app.database.models.server_config import ServerConfig
 from app.database.models.proxy_log import ProxyLog
@@ -207,8 +206,6 @@ from app.database.models.kb_connector_identity import (
     ALLOWED_MAPPING_SOURCES,
     KbConnectorIdentityMapping,
     MAPPING_SOURCE_MANUAL,
-    MAPPING_SOURCE_OIDC_CLAIM,
-    MAPPING_SOURCE_SCIM,
     MAPPING_SOURCE_SELF_LINK,
 )
 from app.database.models.kb_embedding_space import KbEmbeddingSpace, KbReembedItem
@@ -684,7 +681,6 @@ __all__ = [
 
     # OAuth/Identity provider
     'IdPServer',
-    'ScimToken',
     'OAuthAppClient',
     'ServerConfig',
     'OAuthToken',
@@ -773,8 +769,6 @@ __all__ = [
     'ALLOWED_IDENTITY_CONNECTOR_TYPES',
     'ALLOWED_MAPPING_SOURCES',
     'MAPPING_SOURCE_MANUAL',
-    'MAPPING_SOURCE_OIDC_CLAIM',
-    'MAPPING_SOURCE_SCIM',
     'MAPPING_SOURCE_SELF_LINK',
 
     # Media files (multimodal Files API)

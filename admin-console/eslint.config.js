@@ -41,6 +41,8 @@ import brutorHtml from './scripts/eslint/no-raw-html.js';
 export const CONSOLE_FAILURE_KIND = 'console/failure-kind';
 /** The block that refuses `dangerouslySetInnerHTML` in the console's source. */
 export const NO_RAW_HTML = 'html/no-raw-html';
+/** The block that refuses `<style>` elements, which the Content-Security-Policy refuses. */
+export const NO_STYLE_ELEMENT = 'html/no-style-element';
 
 /** The name of the one block the Enterprise package does not take (see the block). */
 export const COMMUNITY_ONLY_BOUNDARY = 'community/no-enterprise-imports';
@@ -327,6 +329,23 @@ export default tseslint.config(
     plugins: { 'brutor-html': brutorHtml },
     rules: {
       'brutor-html/no-raw-html': 'error',
+    },
+  },
+
+  // Styles come from the console's stylesheet: the Content-Security-Policy
+  // (`style-src 'self' 'nonce-…'`) refuses a `<style>` element React
+  // renders, and every rule in it is lost without an error. The rule is
+  // no-style-element of @brutor/ui-style/eslint;
+  // `src/lib/__tests__/noStyleElement.lint.test.ts` runs it on text and on
+  // the clean tree. The rule is the shared style system's, which the portal
+  // takes too.
+  {
+    name: NO_STYLE_ELEMENT,
+    files: ['src/**/*.{ts,tsx,js,jsx}'],
+    ignores: ['**/*.{test,spec}.{ts,tsx}', '**/__tests__/**'],
+    plugins: { 'brutor-style': brutorStyle },
+    rules: {
+      'brutor-style/no-style-element': 'error',
     },
   },
 

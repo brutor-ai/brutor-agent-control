@@ -91,7 +91,7 @@ describe('the preset picker', () => {
         const r = render(<IdPServerForm onCancel={() => {}} />);
         pick(r, 'gcp');
         expect(screen.getByTestId('trade-off-gcp')).toHaveAttribute('data-selected', 'true');
-        expect(screen.getByRole('link', { name: /Set up Google Cloud/ })).toHaveAttribute('href', 'https://docs.brutor.ai/build-an-agent/identity/google-cloud/');
+        expect(screen.getByRole('link', { name: /Set up Google Cloud/ })).toHaveAttribute('href', 'https://docs.brutor.ai/build-demo-system-agent/identity/google-cloud/');
     });
 });
 

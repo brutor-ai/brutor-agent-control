@@ -715,7 +715,23 @@ describe('stamped closure', () => {
         // concatenating them would print every surface twice.
         expect(within(limitsBox).getAllByText('LLM')).toHaveLength(1);
         expect(within(body).getByTestId('closure-autonomy')).toHaveTextContent('autonomous');
-        expect(within(body).getByTestId('closure-autonomy')).toHaveTextContent('3 group(s)');
+        // The chain lists the system itself first: two of the three are parents.
+        expect(within(body).getByTestId('closure-autonomy')).toHaveTextContent(
+            'the strictest across this AI System and its 2 parent groups',
+        );
+    });
+
+    it('says a top-level AI System resolved its autonomy itself, not through a group', async () => {
+        // A chain of one is the system alone (`inheritance_chain` always
+        // starts with the system): "inherited through 1 group(s)" counted
+        // the system as a group it inherited from.
+        mockVersion.mockResolvedValue(contract({
+            resolved_closure: { ...CLOSURE, inheritance_chain: ['sys-1'] },
+        }));
+        const body = await openClosure();
+        const autonomy = within(body).getByTestId('closure-autonomy');
+        expect(autonomy).toHaveTextContent('autonomous · resolved on this AI System: no parent group in its chain');
+        expect(autonomy).not.toHaveTextContent(/inherited|group\(s\)/);
     });
 
     it('shows ownership and purpose as sealed, beside the autonomy level', async () => {

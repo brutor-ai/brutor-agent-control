@@ -22,6 +22,11 @@ sys.path.insert(0, str(PACKAGING))
 import package as pkg  # noqa: E402
 
 WORKFLOWS = PACKAGING.parent.parent / ".github" / "workflows"
+# The Enterprise CLI (cli/enterprise) and its publish workflow are not exported: in the Community
+# tree its cases are skipped; wherever cli/enterprise is present, its workflow must be too.
+ENTERPRISE_CLI = PACKAGING.parent / "enterprise"
+enterprise_cli = pytest.mark.skipif(not ENTERPRISE_CLI.is_dir(),
+                                    reason="the Community tree has no Enterprise CLI (cli/enterprise)")
 ALL_NAMES = [n for _, names in pkg.PLATFORM_SIGNING.values() for n in names] + [
     n for names in pkg.CHANNELS.values() for n in names]
 
@@ -132,7 +137,9 @@ def test_the_build_decides_each_platform_once_and_signs_only_when_it_says_so():
     assert "macos_signing:" in text and "windows_signing:" in text
 
 
-@pytest.mark.parametrize("workflow, edition", [("cli-publish.yml", "community"), ("cli-enterprise-publish.yml", "enterprise")])
+@pytest.mark.parametrize("workflow, edition", [
+    ("cli-publish.yml", "community"),
+    pytest.param("cli-enterprise-publish.yml", "enterprise", marks=enterprise_cli)])
 def test_each_release_writes_the_platform_signing_section_of_its_notes(workflow, edition):
     text = (WORKFLOWS / workflow).read_text()
     assert "needs.build.outputs.macos_signing" in text and "needs.build.outputs.windows_signing" in text
@@ -198,4 +205,8 @@ def test_each_channel_job_runs_on_the_one_decision_and_the_notes_carry_it():
         assert "if: needs.channels.outputs.%s == 'true'" % name in head
         assert "::error::the release environment has no %s" % secret not in text
     assert '--homebrew "$HOMEBREW_PUBLISH" --winget "$WINGET_PUBLISH"' in text
+
+
+@enterprise_cli
+def test_the_enterprise_release_publishes_to_no_package_channel():
     assert "homebrew" not in (WORKFLOWS / "cli-enterprise-publish.yml").read_text().split("\njobs:")[1]

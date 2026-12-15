@@ -16,6 +16,7 @@ export const AUTH = { subject: 'CN=SPIRE CA', sha256: 'ab'.repeat(32), not_after
 export const SPIRE_IDP = {
     id: 'spire',
     name: 'SPIRE',
+    protocol: 'oidc',
     workload_kind: 'spiffe',
     spiffe_trust_domain: 'example.org',
     trust_bundle_grace_s: 5400,

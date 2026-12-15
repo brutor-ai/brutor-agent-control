@@ -187,7 +187,10 @@ fn the_dockerfile_carries_the_labels_of_the_list() {
 #[test]
 fn the_workflows_name_the_image_as_the_list_does() {
     let found = workflows::find(&root(), DIRECTORY, "docker-build.yml");
-    for path in &found.all {
+    // This component's own workflows: the public repository's root also holds
+    // workflows of its own (a contribution's fork check compares
+    // github.repository and names no image), which are no component's.
+    for path in &found.mine {
         let text = fs::read_to_string(path).expect("a workflow");
         let derived = derived_names(&text);
         assert!(

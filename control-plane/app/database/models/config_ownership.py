@@ -46,7 +46,9 @@ KIND_MAX_LEN = 64
 DIGEST_LEN = 71  # "sha256:" + 64 hex
 GENERATED_BY_MAX_LEN = 128
 
-_CHANNELS = ", ".join(f"'{c}'" for c in sorted(audit_attribution.CHANNELS))
+# The channel of an apply: one the server decides (never `unrecorded`, which
+# only an upgraded installation's earlier audit rows hold).
+_CHANNELS = ", ".join(f"'{c}'" for c in sorted(audit_attribution.RECORDED_CHANNELS))
 
 
 class ConfigOwnership(Base):

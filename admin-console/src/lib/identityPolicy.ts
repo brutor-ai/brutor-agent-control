@@ -158,7 +158,7 @@ export const RANGES_UNKNOWN_WARNING =
 // ---------------------------------------------------------------------------
 
 /** The docs guide that compares the ways an agent can authenticate. */
-export const CHOOSING_IDENTITY_PATH = '/build-an-agent/identity/choosing/';
+export const CHOOSING_IDENTITY_PATH = '/build-demo-system-agent/identity/choosing/';
 export const CHOOSING_IDENTITY_URL = `https://docs.brutor.ai${CHOOSING_IDENTITY_PATH}`;
 
 /** One option an administrator chooses between: what it proves, and what a copy of the credential can do. */

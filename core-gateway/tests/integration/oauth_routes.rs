@@ -58,6 +58,8 @@ pub(crate) fn state_with_redis(pool: &PgPool, redis: redis::aio::ConnectionManag
         pool.clone(),
         Some(redis),
         reqwest::Client::new(),
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         TelemetryState {
             prometheus_handle: None,
         },
@@ -129,6 +131,8 @@ pub(crate) async fn world(pool: &PgPool) -> World {
         pool.clone(),
         Some(redis().await),
         reqwest::Client::new(),
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         TelemetryState {
             prometheus_handle: None,
         },
@@ -579,19 +583,28 @@ async fn a_disabled_server_or_idp_is_not_found(pool: PgPool) {
     assert_eq!(s, StatusCode::NOT_FOUND, "a disabled server");
 }
 
-/// SAML is not served by this release: an identity provider stored with the
-/// SAML protocol is no identity provider of the OAuth proxy, even with the
-/// id the request names.
+/// Only an OpenID Connect provider is an identity provider of the OAuth
+/// proxy: the schema holds no SAML one (`ck_idp_servers_protocol`),
+/// and an AWS IAM issuer is not found, even with the id the request names.
 #[sqlx::test(migrations = "./tests/migrations")]
-async fn a_saml_identity_provider_is_not_found(pool: PgPool) {
+async fn a_non_oidc_identity_provider_is_not_found(pool: PgPool) {
     let w = world(&pool).await;
     sqlx::query("UPDATE idp_servers SET protocol = 'saml' WHERE id = $1")
         .bind(IDP)
         .execute(&pool)
         .await
-        .unwrap();
+        .expect_err("the schema holds no SAML identity provider");
+    sqlx::query(
+        "UPDATE idp_servers SET protocol = 'aws_iam', workload_kind = 'aws_iam', \
+         spiffe_trust_domain = NULL, max_token_lifetime_s = NULL, aws_server_id = 'srv-oauth' \
+         WHERE id = $1",
+    )
+    .bind(IDP)
+    .execute(&pool)
+    .await
+    .unwrap();
     let (s, _, _) = send(&w.app, token_req(&code_form(&unique_code().await))).await;
-    assert_eq!(s, StatusCode::NOT_FOUND, "a SAML identity provider");
+    assert_eq!(s, StatusCode::NOT_FOUND, "an AWS IAM identity provider");
 }
 
 /// The proxy POSTs to the IdP and the MCP server; a tenant-configured
@@ -1776,6 +1789,8 @@ async fn a_configured_public_url_beats_forwarded_headers(pool: PgPool) {
         pool.clone(),
         None,
         reqwest::Client::new(),
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         TelemetryState {
             prometheus_handle: None,
         },
@@ -3172,7 +3187,7 @@ async fn user_info_parses_each_identity_shape_and_refuses_the_rest(pool: PgPool)
 
     // A denied destination never gets the token.
     assert!(
-        m.get_user_info("tok", "http://169.254.169.254/ui")
+        m.get_user_info("tok", "https://169.254.169.254/ui")
             .await
             .is_err()
     );
@@ -4802,6 +4817,8 @@ async fn a_grant_read_from_the_body_classifies_the_calls_intent(pool: PgPool) {
         pool.clone(),
         Some(redis().await),
         reqwest::Client::new(),
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         TelemetryState {
             prometheus_handle: None,
         },

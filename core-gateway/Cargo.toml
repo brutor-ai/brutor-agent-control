@@ -1,6 +1,6 @@
 [package]
 name = "brutor-gateway-core"
-version = "0.11.35"
+version = "0.11.36"
 edition = "2024"
 description = "Brutor Agent Control Core Gateway: high-performance proxy layer in Rust"
 license = "Apache-2.0"
@@ -483,6 +483,18 @@ path = "src/bin/run_backfill.rs"
 # nobody is setting breakpoints anyway.
 [profile.test]
 debug = "line-tables-only"
+
+# What `cargo bench --no-run --profile bench-compile` builds: every bench,
+# unoptimised, to prove it compiles (the CI job "Benchmarks compile" and
+# scripts/ci-community-alone.sh). Optimising the whole dependency tree proves
+# nothing more about compiling and is most of that build's time. It inherits
+# the `bench` profile (so the same `cfg`s, no debug assertions) and changes
+# only the optimisation; a benchmark that is run (`cargo bench`) still uses
+# `bench`, optimised as `release` is.
+[profile.bench-compile]
+inherits = "bench"
+opt-level = 0
+codegen-units = 256
 
 # The gateway package's lints. Its production targets also forbid `unsafe`
 # by crate attribute (src/lib.rs, src/main.rs, src/bin/*); the manifest

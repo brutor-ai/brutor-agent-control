@@ -446,6 +446,57 @@ impl JobStore {
     }
 }
 
+/// The database reads a job made for its window: the work it did, which
+/// the window's bound (C-23: at most [`super::RUN_POLICY_BACKTEST_MAX_RUNS`]
+/// runs) bounds, whatever the time it took. Each read is one statement: the
+/// window's runs once, each run's history once, and each run's retained
+/// bodies in at most one batch, never a read per step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WindowReads {
+    /// Statements that read the window's runs.
+    pub window: u64,
+    /// Statements that read a run's history.
+    pub histories: u64,
+    /// Statements that read retained bodies.
+    pub body_batches: u64,
+    /// The most bodies one of those statements asked for.
+    pub largest_body_batch: u64,
+    /// The bodies they asked for in all.
+    pub bodies: u64,
+}
+
+impl WindowReads {
+    fn body_batch(&mut self, n: usize) {
+        if n == 0 {
+            // `bodies` sends no statement for an empty set.
+            return;
+        }
+        self.body_batches += 1;
+        self.largest_body_batch = self.largest_body_batch.max(n as u64);
+        self.bodies += n as u64;
+    }
+}
+
+/// The reads of the jobs this process finished, by job id: what a test reads
+/// to bound a window's work. Not compiled into the gateway.
+#[cfg(any(test, feature = "db-tests"))]
+fn finished_reads() -> &'static std::sync::Mutex<HashMap<String, WindowReads>> {
+    static READS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, WindowReads>>> =
+        std::sync::OnceLock::new();
+    READS.get_or_init(Default::default)
+}
+
+/// The reads of job `job_id`, once it has run to its end in this process.
+/// Not compiled into the gateway.
+#[cfg(any(test, feature = "db-tests"))]
+pub fn reads_of(job_id: &str) -> Option<WindowReads> {
+    finished_reads()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(job_id)
+        .copied()
+}
+
 /// What a job judges.
 pub struct JobSpec {
     pub tenant_id: String,
@@ -539,8 +590,25 @@ async fn run_job(store: &JobStore, db: &sqlx::PgPool, spec: &JobSpec) {
     let Ok(_slot) = super::slots().runs.clone().acquire_owned().await else {
         return;
     };
-    let outcome = execute(store, db, spec).await;
+    let mut reads = WindowReads::default();
+    let outcome = execute(store, db, spec, &mut reads).await;
     drop(beat);
+    tracing::debug!(
+        job_id = %spec.job_id,
+        window_reads = reads.window,
+        history_reads = reads.histories,
+        body_batches = reads.body_batches,
+        largest_body_batch = reads.largest_body_batch,
+        bodies = reads.bodies,
+        "backtest job read its window"
+    );
+    // Recorded before the job's end is, so a test that sees the end sees
+    // them.
+    #[cfg(any(test, feature = "db-tests"))]
+    finished_reads()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(spec.job_id.clone(), reads);
     let (state_, result, error) = match outcome {
         Ok(Executed::Done(result)) => (state::SUCCEEDED, result.to_string(), String::new()),
         Ok(Executed::Stopped) => return,
@@ -591,12 +659,14 @@ async fn execute(
     store: &JobStore,
     db: &sqlx::PgPool,
     spec: &JobSpec,
+    reads: &mut WindowReads,
 ) -> Result<Executed, ExecError> {
     let (tenant, id) = (spec.tenant_id.as_str(), spec.job_id.as_str());
     let live = |s: &str| s == state::RUNNING;
     if !live(&store.progress(tenant, id, None, None, true, &[]).await?) {
         return Ok(Executed::Stopped);
     }
+    reads.window += 1;
     let (runs, truncated) = super::window_runs(
         db,
         tenant,
@@ -625,10 +695,12 @@ async fn execute(
     let mut tally = Tally::new(&spec.candidate.id, spec.window_days, truncated);
     for (i, (root, _)) in runs.iter().enumerate() {
         let mut fresh: Vec<String> = Vec::new();
+        reads.histories += 1;
         match super::read_run(db, tenant, root).await? {
             RunRead::Unreadable => tally.add_unreadable(),
             RunRead::Events(events) => {
                 let needed = super::needed_bodies(&j, &spec.ai_system_id, &events);
+                reads.body_batch(needed.len());
                 let found: BTreeMap<String, Body> = super::bodies(db, tenant, &needed).await?;
                 let mut body = |e: &crate::services::run_history::RunEvent| {
                     found

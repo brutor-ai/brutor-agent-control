@@ -20,6 +20,7 @@ mod differential_oracle;
 #[cfg(test)]
 mod differential_tests;
 pub mod flags;
+pub mod injection_views;
 pub mod jailbreak;
 pub mod orchestrator;
 pub mod per_surface;
@@ -964,6 +965,49 @@ const MODERATION_INPUT_BYPASSED_CHECKS: &[&str] =
 /// re-enable recursion by ticking a box.
 pub(crate) fn check_bypassed_for_surface(surface_token: &str, check_name: &str) -> bool {
     surface_token == "moderation_input" && MODERATION_INPUT_BYPASSED_CHECKS.contains(&check_name)
+}
+
+/// The output surfaces of extensions whose text is third-party text a model
+/// reads next, registered at assembly
+/// ([`crate::builder::Extension::third_party_output_surfaces`]).
+static EXTENSION_THIRD_PARTY_OUTPUTS: std::sync::RwLock<Vec<&'static str>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Register an extension's third-party output surfaces. Each must be a
+/// surface of the shared vocabulary an extension registered
+/// ([`per_surface::extension_surface`]); the first that is not is the error.
+/// Registering one again changes nothing.
+pub fn register_third_party_output_surfaces(tokens: &[&'static str]) -> Result<(), String> {
+    if let Some(unknown) = tokens
+        .iter()
+        .find(|t| per_surface::extension_surface(t).is_none())
+    {
+        return Err(format!(
+            "{unknown:?} is not a guardrail surface of the shared vocabulary"
+        ));
+    }
+    // A poisoned lock still holds a whole list: every write is one push.
+    let mut held = EXTENSION_THIRD_PARTY_OUTPUTS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for token in tokens {
+        if !held.contains(token) {
+            held.push(token);
+        }
+    }
+    Ok(())
+}
+
+/// Whether text judged in the output direction on `token` is third-party
+/// text a model reads next: one of the Community's
+/// (`orchestrator::THIRD_PARTY_OUTPUT_SURFACES`) or one an extension
+/// registered. Prompt injection and jailbreak run there.
+pub(crate) fn is_third_party_output(token: &str) -> bool {
+    orchestrator::THIRD_PARTY_OUTPUT_SURFACES.contains(&token)
+        || EXTENSION_THIRD_PARTY_OUTPUTS
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&token)
 }
 
 /// Default surface sets used when a guardrail config's per-check

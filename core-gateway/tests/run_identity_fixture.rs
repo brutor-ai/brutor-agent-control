@@ -44,7 +44,7 @@ const FIXTURE: &str = include_str!("fixtures/run_identity_cases.json");
 
 /// The recorded hash of the shared file: a copy that drifted from the
 /// normative one fails here.
-const FIXTURE_SHA256: &str = "f0d5f3ba7cb993e2fae13e199f537af8d3e7dc5139480b8ecba5b78dc25a1dea";
+const FIXTURE_SHA256: &str = "6bfe9662c28533019152b8ad2f27ca92ab7315f50afa8950823043dfa58432e4";
 
 /// Every section, with its number of cases.
 const SECTIONS: &[(&str, usize)] = &[

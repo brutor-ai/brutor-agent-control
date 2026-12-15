@@ -1127,7 +1127,7 @@ Usage: `brutor audit list [FLAGS]`
 | `--limit N` | At most N items per page (the server's maximum when larger) |
 | `--cursor CURSOR` | The page after a previous document's `next` |
 | `--all` | Every page, as one document (`next` is null) |
-| `--channel CHANNEL` | Only rows of this channel (repeatable; verified by the server) (one of: console, cli, api_token, service_account, system) (repeatable) |
+| `--channel CHANNEL` | Only rows of this channel (repeatable; verified by the server) (one of: console, cli, api_token, service_account, system, unrecorded) (repeatable) |
 | `--client LABEL` | Only rows of this client label, exactly (repeatable; self-reported: `brutor-cli/0.12.0; agent=claude-code`) (repeatable) |
 | `--admin ADMIN` | Only rows of this administrator's id (repeatable) (repeatable) |
 | `--action ACTION` | Only rows of this action, exactly (repeatable) (repeatable) |
@@ -1154,7 +1154,7 @@ Usage: `brutor audit export [FLAGS]`
 |---|---|
 | `--format FORMAT` | The file's format (one of: csv, jsonl) |
 | `-o, --output-file FILE` | Write the file to FILE (`-`: stdout, the file alone) (required) |
-| `--channel CHANNEL` | Only rows of this channel (repeatable; verified by the server) (one of: console, cli, api_token, service_account, system) (repeatable) |
+| `--channel CHANNEL` | Only rows of this channel (repeatable; verified by the server) (one of: console, cli, api_token, service_account, system, unrecorded) (repeatable) |
 | `--client LABEL` | Only rows of this client label, exactly (repeatable; self-reported: `brutor-cli/0.12.0; agent=claude-code`) (repeatable) |
 | `--admin ADMIN` | Only rows of this administrator's id (repeatable) (repeatable) |
 | `--action ACTION` | Only rows of this action, exactly (repeatable) (repeatable) |
@@ -1181,7 +1181,7 @@ Usage: `brutor audit facets [FLAGS]`
 |---|---|
 | `--field COLUMN` | Only this column (repeatable; default: every one) (one of: admin_id, action, resource_type, success, ip_address, request_method, channel, client) (repeatable) |
 | `--top N` | At most N values per column (default: the server's, 50) |
-| `--channel CHANNEL` | Only rows of this channel (repeatable; verified by the server) (one of: console, cli, api_token, service_account, system) (repeatable) |
+| `--channel CHANNEL` | Only rows of this channel (repeatable; verified by the server) (one of: console, cli, api_token, service_account, system, unrecorded) (repeatable) |
 | `--client LABEL` | Only rows of this client label, exactly (repeatable; self-reported: `brutor-cli/0.12.0; agent=claude-code`) (repeatable) |
 | `--admin ADMIN` | Only rows of this administrator's id (repeatable) (repeatable) |
 | `--action ACTION` | Only rows of this action, exactly (repeatable) (repeatable) |

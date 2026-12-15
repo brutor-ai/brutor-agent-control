@@ -105,6 +105,12 @@ pub struct AuthContext {
     /// under a hold.
     pub admission_hold: Option<String>,
 
+    /// The admission of the fallback candidate that served this call, when
+    /// one did (a candidate is admitted against its own
+    /// limits before it is sent). Set by the route from the router's answer;
+    /// `usage::settle_llm_call` settles it with the call's usage.
+    pub fallback_admission: Option<crate::services::usage::FallbackAdmission>,
+
     /// How the caller authenticated, computed once by the authentication
     /// that made this context ([`Credential`]). One of
     /// `auth_type.credential_kinds()`.
@@ -636,7 +642,7 @@ impl PresentedForm {
 
 /// The documentation anchor of a credential binding refusal.
 pub const CREDENTIAL_BINDING_DOCS_PATH: &str =
-    "/build-an-agent/identity/errors/#credential_binding_required";
+    "/build-demo-system-agent/identity/errors/#credential_binding_required";
 
 /// A governed request refused because the agent's credential binding does
 /// not admit the form it presented (403 `CREDENTIAL_BINDING_REQUIRED`).
@@ -761,6 +767,7 @@ pub(crate) fn make_auth_context(auth_type: AuthType, tenant_id: &str) -> AuthCon
         session_token_type: None,
         agent_impl: crate::services::agent_impl::request_carriers(),
         admission_hold: None,
+        fallback_admission: None,
     }
 }
 

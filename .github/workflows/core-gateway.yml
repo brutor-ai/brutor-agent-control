@@ -166,8 +166,10 @@ jobs:
           path: core-gateway/target/nextest/ci/junit.xml
           if-no-files-found: warn
 
-  # The benchmarks compiled in the release profile: a job of its own, so the
-  # release build runs beside the test suite instead of after it.
+  # The benchmarks compiled, not run: a job of its own, beside the test suite.
+  # Unoptimised (the `bench-compile` profile of core-gateway/Cargo.toml: the
+  # `bench` profile at opt-level 0): compiling is what the job proves, and
+  # optimisation was most of its time. A bench that is run is optimised.
   benches:
     timeout-minutes: 60
     name: Benchmarks compile
@@ -199,7 +201,7 @@ jobs:
           workspaces: core-gateway
 
       - name: Compile benchmarks
-        run: cargo bench --locked --no-run
+        run: cargo bench --locked --no-run --profile bench-compile
 
   # The two cross-implementation proofs, against implementations that share
   # no code with this workspace: the Capsule IDs of the AAC mapping against

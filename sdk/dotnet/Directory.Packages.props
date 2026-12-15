@@ -12,5 +12,9 @@
     <PackageVersion Include="xunit.v3" Version="[4.0.3]" />
     <PackageVersion Include="Microsoft.Extensions.TimeProvider.Testing" Version="[11.0.1]" />
     <PackageVersion Include="Microsoft.Testing.Extensions.CodeCoverage" Version="[18.12.0]" />
+    <!-- Transitive (Microsoft.Testing.Extensions.CodeCoverage, Microsoft.Extensions.DependencyModel), pinned
+         here by CentralPackageTransitivePinningEnabled: 10.0.10 is in the range of GHSA-jhxf-6qff-p2jg and
+         GHSA-mr7c-36pq-2g89 (high; >= 10.0.0, <= 10.0.15); 10.0.16 is the first patched version of both. -->
+    <PackageVersion Include="System.Text.Json" Version="[10.0.16]" />
   </ItemGroup>
 </Project>

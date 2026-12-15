@@ -74,6 +74,22 @@ def pytest_configure(config):
 
 import pytest as _pytest  # noqa: E402
 
+from tests import utc_clock as _utc_clock  # noqa: E402
+
+# The UTC day the product reads (`availability._today()`) is the suite's own,
+# not the calendar's (tests/utc_clock.py SUITE_DAY): installed once, before
+# any fixture seeds anything.
+_utc_clock.pin_the_suite_day()
+
+
+@_pytest.fixture(autouse=True)
+def _the_live_day_only_where_a_test_asks_for_it(request):
+    """A test marked `live_api`, `live_e2e` or `wall_clock_day` reads the
+    calendar's UTC day; every other one reads `utc_clock.SUITE_DAY`."""
+    _utc_clock.live_day(any(request.node.get_closest_marker(m) for m in _utc_clock.LIVE_DAY_MARKERS))
+    yield
+    _utc_clock.live_day(False)
+
 
 @_pytest.fixture(autouse=True, scope="module")
 def _a_community_run_stays_community():

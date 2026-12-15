@@ -70,6 +70,7 @@ use crate::services::llm_preflight::PreflightOptions;
 use crate::services::proxy_logger::{
     self, body_preview, extract_user_agent, populate_llm_request_fields,
 };
+use crate::services::upstream_send::{self, ProviderAuth, UpstreamRequest};
 use crate::services::url_params::Path;
 use crate::services::{SharedState, llm_preflight, proxy_metrics, usage};
 
@@ -447,7 +448,7 @@ pub(crate) async fn generate_content(
     //   * AI Studio  → `generativelanguage.googleapis.com` + `x-goog-api-key`
     //   * Vertex AI  → `{region}-aiplatform.googleapis.com/.../{model}:action`
     //                  + `Authorization: Bearer {the row's Google access token}`
-    let (upstream_url, auth_header) =
+    let (upstream_url, auth) =
         match resolve_gemini_endpoint(&model, GeminiAction::GenerateContent).await {
             Ok(v) => v,
             Err(resp) => return resp.into(),
@@ -493,34 +494,28 @@ pub(crate) async fn generate_content(
 
     let request_body_str = serde_json::to_string(&body).unwrap_or_default();
     let timeout_secs = model.timeout.map(|t| t as u64).unwrap_or(120);
-    let mut req = state
-        .http_client
-        .post(&upstream_url)
-        .header("Content-Type", "application/json")
-        .header(auth_header.0.as_str(), auth_header.1.as_str())
+    let req = UpstreamRequest::post(&upstream_url, &model, auth.provider_auth())
+        .json(&body)
         .timeout(std::time::Duration::from_secs(timeout_secs));
-    // Chain headers on Gemini upstream.
-    for (k, v) in chain_key
+    // Chain headers on Gemini upstream: the final send attaches them.
+    let chain_headers = chain_key
         .as_ref()
         .map(|key| {
             call_chain.to_header_pairs(key, &crate::services::a2a_delegation::Issue::unbound())
         })
-        .unwrap_or_default()
-    {
-        req = req.header(k, v);
-    }
-    let result = req.json(&body).send().await;
+        .unwrap_or_default();
+    let result = crate::services::call_chain::OUTBOUND_CHAIN_HEADERS
+        .scope(
+            chain_headers,
+            upstream_send::send(&state.provider_client, req),
+        )
+        .await;
     state.router_state.end_request(&model.id);
 
     let upstream_resp = match result {
-        Ok(r) => {
-            // Capture the vendor's request id where one is offered.
-            // Gemini does not currently send `x-request-id`/`request-id`, so
-            // this is a no-op today; wiring it anyway means the surface is not
-            // structurally incapable of carrying the handle if Google adds one.
-            crate::middleware::run_end::record_upstream_response(r.status().as_u16(), r.headers());
-            r
-        }
+        // The final send recorded the vendor's request id, where one is
+        // offered (Gemini sends none today).
+        Ok(r) => r,
         Err(e) => {
             return finalise_error(
                 &state,
@@ -1197,7 +1192,7 @@ pub async fn forward_via_openai_surface(
     } else {
         GeminiAction::GenerateContent
     };
-    let (upstream_url, auth_header) = match resolve_gemini_endpoint(model, action).await {
+    let (upstream_url, auth) = match resolve_gemini_endpoint(model, action).await {
         Ok(v) => v,
         Err(resp) => return resp.into(),
     };
@@ -1236,30 +1231,22 @@ pub async fn forward_via_openai_surface(
     state.router_state.begin_request(&model.id);
 
     let timeout_secs = model.timeout.map(|t| t as u64).unwrap_or(120);
-    let mut req = state
-        .http_client
-        .post(&upstream_url)
-        .header("Content-Type", "application/json")
-        .header(auth_header.0.as_str(), auth_header.1.as_str())
+    let mut req = UpstreamRequest::post(&upstream_url, model, auth.provider_auth())
+        .json(&body)
         .timeout(std::time::Duration::from_secs(timeout_secs));
     if wants_stream {
-        req = req.header("Accept", "text/event-stream");
+        req = req.header("accept", "text/event-stream");
     }
-    let result = req.json(&body).send().await;
+    let result = upstream_send::send(&state.provider_client, req).await;
 
     if !wants_stream {
         state.router_state.end_request(&model.id);
     }
 
     let upstream_resp = match result {
-        Ok(r) => {
-            // Capture the vendor's request id where one is offered.
-            // Gemini does not currently send `x-request-id`/`request-id`, so
-            // this is a no-op today; wiring it anyway means the surface is not
-            // structurally incapable of carrying the handle if Google adds one.
-            crate::middleware::run_end::record_upstream_response(r.status().as_u16(), r.headers());
-            r
-        }
+        // The final send recorded the vendor's request id, where one is
+        // offered (Gemini sends none today).
+        Ok(r) => r,
         Err(e) => {
             if wants_stream {
                 state.router_state.end_request(&model.id);
@@ -2155,7 +2142,7 @@ pub(crate) async fn stream_generate_content(
         crate::services::prompt_caching::record_decision(&decision);
     }
 
-    let (upstream_url, auth_header) =
+    let (upstream_url, auth) =
         match resolve_gemini_endpoint(&model, GeminiAction::StreamGenerateContent).await {
             Ok(v) => v,
             Err(resp) => return resp.into(),
@@ -2170,34 +2157,28 @@ pub(crate) async fn stream_generate_content(
 
     let request_body_str = serde_json::to_string(&body).unwrap_or_default();
     let timeout_secs = model.timeout.map(|t| t as u64).unwrap_or(120);
-    let mut req = state
-        .http_client
-        .post(&upstream_url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream")
-        .header(auth_header.0.as_str(), auth_header.1.as_str())
+    let req = UpstreamRequest::post(&upstream_url, &model, auth.provider_auth())
+        .header("accept", "text/event-stream")
+        .json(&body)
         .timeout(std::time::Duration::from_secs(timeout_secs));
-    // Chain headers on Gemini streaming.
-    for (k, v) in chain_key
+    // Chain headers on Gemini streaming: the final send attaches them.
+    let chain_headers = chain_key
         .as_ref()
         .map(|key| {
             call_chain.to_header_pairs(key, &crate::services::a2a_delegation::Issue::unbound())
         })
-        .unwrap_or_default()
-    {
-        req = req.header(k, v);
-    }
-    let result = req.json(&body).send().await;
+        .unwrap_or_default();
+    let result = crate::services::call_chain::OUTBOUND_CHAIN_HEADERS
+        .scope(
+            chain_headers,
+            upstream_send::send(&state.provider_client, req),
+        )
+        .await;
 
     let upstream_resp = match result {
-        Ok(r) => {
-            // Capture the vendor's request id where one is offered.
-            // Gemini does not currently send `x-request-id`/`request-id`, so
-            // this is a no-op today; wiring it anyway means the surface is not
-            // structurally incapable of carrying the handle if Google adds one.
-            crate::middleware::run_end::record_upstream_response(r.status().as_u16(), r.headers());
-            r
-        }
+        // The final send recorded the vendor's request id, where one is
+        // offered (Gemini sends none today).
+        Ok(r) => r,
         Err(e) => {
             state.router_state.end_request(&model.id);
             return finalise_error(
@@ -3105,7 +3086,7 @@ impl GeminiAction {
 async fn resolve_gemini_endpoint(
     model: &crate::models::db::LlmModel,
     action: GeminiAction,
-) -> Result<(String, (String, String)), ErrResponse> {
+) -> Result<(String, GeminiAuth), ErrResponse> {
     let suffix = action.suffix();
     let bare_model = model
         .model_name
@@ -3128,7 +3109,7 @@ async fn resolve_gemini_endpoint(
                 )
                 .into());
             };
-            Ok((url, ("x-goog-api-key".to_string(), api_key)))
+            Ok((url, GeminiAuth::ApiKey(api_key)))
         }
         "vertex_ai" | "vertex" => {
             // Vertex requires `{region}` + `{project}` to build the
@@ -3146,10 +3127,7 @@ async fn resolve_gemini_endpoint(
             // backend obtains it: one cache per service account.
             match crate::services::anthropic_adapter::backend::vertex::get_access_token(model).await
             {
-                Ok(token) => Ok((
-                    url,
-                    ("Authorization".to_string(), format!("Bearer {token}")),
-                )),
+                Ok(token) => Ok((url, GeminiAuth::Bearer(token))),
                 // A row with no service account of its own is refused at
                 // dispatch; this is the backstop, the same answer.
                 Err(e) if e.starts_with("provider_credential_missing") => {
@@ -3170,6 +3148,26 @@ async fn resolve_gemini_endpoint(
             ),
         )
         .into()),
+    }
+}
+
+/// How a Gemini-family row authenticates: AI Studio's API key, or the
+/// Vertex row's service-account token. The final send attaches it.
+#[derive(Debug, PartialEq, Eq)]
+enum GeminiAuth {
+    ApiKey(String),
+    Bearer(String),
+}
+
+impl GeminiAuth {
+    fn provider_auth(&self) -> ProviderAuth<'_> {
+        match self {
+            GeminiAuth::ApiKey(key) => ProviderAuth::KeyHeader {
+                name: "x-goog-api-key",
+                key,
+            },
+            GeminiAuth::Bearer(token) => ProviderAuth::Bearer(token),
+        }
     }
 }
 
@@ -3469,15 +3467,13 @@ mod tests {
     async fn ai_studio_endpoint_builds_url_with_api_key_header() {
         let mut model = crate::services::llm_adapter::make_test_model("gemini", "gemini-2.5-flash");
         model.api_key = Some("AIza-test-key".into());
-        let (url, (header_name, header_value)) =
-            resolve_gemini_endpoint(&model, GeminiAction::GenerateContent)
-                .await
-                .expect("AI Studio path should succeed");
+        let (url, auth) = resolve_gemini_endpoint(&model, GeminiAction::GenerateContent)
+            .await
+            .expect("AI Studio path should succeed");
         assert!(url.contains("generativelanguage.googleapis.com"));
         assert!(url.ends_with(":generateContent"));
         assert!(url.contains("/models/gemini-2.5-flash"));
-        assert_eq!(header_name, "x-goog-api-key");
-        assert_eq!(header_value, "AIza-test-key");
+        assert_eq!(auth, GeminiAuth::ApiKey("AIza-test-key".into()));
     }
 
     #[tokio::test]

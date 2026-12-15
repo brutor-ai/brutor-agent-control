@@ -8,7 +8,11 @@ never carries key material, a plaintext or a ciphertext: key ids, states,
 backend names and key references, counts and reasons.
 
 Events go to the structured log as one line each on the logger
-`brutor.key_audit` (warning for a failure, info otherwise). A change made
+`brutor.key_audit` (`level`: warning for a failure, info otherwise, and
+debug for a re-encryption pass that had nothing to report: the job passes
+over every sealed column every few minutes, and the run's summary line says
+so at info, `reencrypt.run_all`), then to every added sink, which receives
+every event whatever its level. Nothing here is stored. A change made
 through the rotation API or the command line is also an admin audit event
 (`app/services/keyring/service.py`), with the actor.
 """
@@ -41,12 +45,30 @@ _sinks: List[Sink] = []
 _lock = threading.Lock()
 
 
+#: The counts of a re-encryption pass that report something done or left.
+PASS_COUNTS = ("rewrapped", "conflicts", "failed", "remaining")
+
+
+def level(event: str, fields: Dict[str, Any]) -> int:
+    """The level of an event's log line: warning for a failure (a pass
+    included, when a value failed), debug for a re-encryption pass that
+    re-encrypted nothing and left nothing, info otherwise."""
+    if event in FAILURES:
+        return logging.WARNING
+    if event == "reencryption_pass":
+        if fields.get("failed"):
+            return logging.WARNING
+        if not any(fields.get(count) for count in PASS_COUNTS):
+            return logging.DEBUG
+    return logging.INFO
+
+
 def record(event: str, **fields: Any) -> None:
     """Record a key event: the log line, then every added sink."""
     if event not in EVENTS:
         raise ValueError(f"unknown key event {event}")
     detail = json.dumps({"event": event, **fields}, sort_keys=True, default=str)
-    (_log.warning if event in FAILURES else _log.info)("key operation %s %s", event, detail)
+    _log.log(level(event, fields), "key operation %s %s", event, detail)
     with _lock:
         sinks = list(_sinks)
     for sink in sinks:

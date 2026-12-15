@@ -46,6 +46,8 @@ pub(crate) fn community_state(pool: PgPool) -> AppState {
         pool,
         None,
         reqwest::Client::new(),
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         TelemetryState {
             prometheus_handle: None,
         },
@@ -91,12 +93,6 @@ pub(crate) async fn seed_community_data(pool: &PgPool) {
     .await
     .expect("features");
     insert_rows(pool, "idp_servers", 2, &[("protocol", "'oidc'")]).await;
-    sqlx::query(
-        "UPDATE idp_servers SET protocol = NULL WHERE id = (SELECT min(id) FROM idp_servers)",
-    )
-    .execute(pool)
-    .await
-    .expect("a NULL protocol is OIDC");
     insert_rows(pool, "tenant_admins", 1, &[("idp_subject", "NULL")]).await;
 }
 

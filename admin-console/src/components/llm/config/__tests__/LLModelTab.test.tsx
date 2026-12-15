@@ -472,6 +472,27 @@ describe('LLModelTab', () => {
             );
         });
 
+        it('says the provider refused the credential, and that the model is not marked, when the check is answered so', async () => {
+            setModels(llm('a'));
+            client.updateLLM.mockResolvedValue({});
+            client.testLLMConnection.mockResolvedValue({
+                status: 'credential_refused',
+                error_message: "The provider refused the model's credential (HTTP 401)",
+            });
+            await loadTab();
+            click('edit A');
+            formStub.payload = {};
+            click('form save');
+            await postSaveCheckDone();
+            await waitFor(() =>
+                expect(toastMock.error).toHaveBeenCalledWith(
+                    "Health check: A — The provider refused the model's credential: the model is not marked " +
+                        'unhealthy and its calls do not fall over. Renew or correct its key (Mission Control → Inbox).',
+                    { id: 'toast-id', duration: 9000 },
+                )
+            );
+        });
+
         it('says what to fix when the check after a save is refused by the gateway', async () => {
             const raw = proxyReturned(GATEWAY_MESSAGES.provider_api_url_missing);
             setModels(llm('a'));

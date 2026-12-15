@@ -329,7 +329,6 @@ def test_create_saves_every_field_it_accepts(h):
     """A field the create body accepts is stored, as the update stores it."""
     other = _group(h)
     sent = {
-        "content_policy_fallbacks": [other],
         "default_fallbacks": [other],
         "max_fallbacks": 4,
         "complexity_floor_tier": "medium",

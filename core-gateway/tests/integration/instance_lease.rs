@@ -54,6 +54,45 @@ pub fn lease(ttl: u64, renew_every: u64, start_wait: u64, start_retry: u64) -> L
     }
 }
 
+/// The lease's remaining lifetime in milliseconds (Redis `PTTL`: -2 when
+/// there is no lease, -1 when it never lapses).
+pub async fn remaining_ms(key: &str) -> i64 {
+    let mut redis = redis().await;
+    redis::cmd("PTTL")
+        .arg(key)
+        .query_async(&mut redis)
+        .await
+        .expect("PTTL the lease")
+}
+
+/// Give the lease this many milliseconds more to live, from now: the time a
+/// killed process's lease has left, set by the test rather than by how long
+/// the test has taken so far. Zero lapses it now.
+pub async fn lapse_in(key: &str, ms: u64) {
+    let mut redis = redis().await;
+    let set: i64 = redis::cmd("PEXPIRE")
+        .arg(key)
+        .arg(ms)
+        .query_async(&mut redis)
+        .await
+        .expect("PEXPIRE the lease");
+    assert_eq!(set, 1, "there is a lease to lapse");
+}
+
+/// Wait until `check` holds: an event the test is not told about, observed
+/// where it lands. No deadline of its own: a test that waits forever is
+/// killed and named by nextest (`.config/nextest.toml`), so a slow machine
+/// is never a failure and a missing event still is.
+pub async fn until<F, Fut>(mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    while !check().await {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 pub async fn holder(key: &str) -> Option<String> {
     let mut redis = redis().await;
     redis::cmd("GET")
@@ -112,8 +151,9 @@ pub async fn health(gateway: &Gateway) -> StatusCode {
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_second_instance_is_refused_and_told_about_the_enterprise_edition(pool: PgPool) {
     // A start waits a little (not the design's 20 s) for a lease that does
-    // not lapse in that time.
-    let settings = lease(15_000, 5_000, 1_200, 200);
+    // not lapse in that time, however slow the machine: nothing renews it
+    // here, so it lives far longer than the test does.
+    let settings = lease(600_000, 5_000, 1_200, 200);
     let before_first = Instant::now();
     let first = build(&pool, &settings).await.expect("the first instance");
     let first_id = id_of(&first);
@@ -175,8 +215,10 @@ async fn a_second_instance_is_refused_and_told_about_the_enterprise_edition(pool
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_restart_inside_the_lease_lifetime_starts_once_the_old_lease_lapses(pool: PgPool) {
-    // The design's ratio: a start waits longer than a lease lives.
-    let settings = lease(4_000, 1_000, 8_000, 100);
+    // The design's ratio: a start waits longer than a lease lives. Nothing
+    // renews the restarted instance's lease here, so it lives far longer
+    // than the test does; the old one's last moments are set below.
+    let settings = lease(600_000, 1_000, 1_200_000, 100);
     // The process before the restart. It is killed: nothing is released
     // and nothing renews.
     let before = InstanceLease::take(redis().await, settings.clone())
@@ -185,15 +227,22 @@ async fn a_restart_inside_the_lease_lifetime_starts_once_the_old_lease_lapses(po
     let before_id = before.id().to_string();
     drop(before);
     assert_eq!(holder(&settings.key).await.as_deref(), Some(&*before_id));
+    // It was killed with 1.5 s of its lease left.
+    lapse_in(&settings.key, 1_500).await;
+    let left = remaining_ms(&settings.key).await;
+    assert!((1..=1_500).contains(&left), "{left} ms left");
 
     let started = Instant::now();
     let restarted = build(&pool, &settings)
         .await
         .expect("a restart inside the lease's lifetime starts");
     let waited = started.elapsed();
+    // Redis lapses a key at its time, never before: the restart could not
+    // take the lease before the old one's last `left` ms had passed (less
+    // the difference between the client's clock and the Redis host's).
     assert!(
-        waited >= Duration::from_millis(3_000),
-        "it waited for the old lease to lapse: {waited:?}"
+        waited + Duration::from_millis(100) >= Duration::from_millis(left as u64),
+        "it waited for the old lease to lapse ({left} ms left): {waited:?}"
     );
     let restarted_id = id_of(&restarted);
     assert_ne!(
@@ -211,15 +260,16 @@ async fn a_restart_inside_the_lease_lifetime_starts_once_the_old_lease_lapses(po
         .release()
         .await;
     assert_eq!(holder(&settings.key).await, None);
-    let started = Instant::now();
-    let again = InstanceLease::take(redis().await, settings.clone())
-        .await
-        .expect("a start after a stop");
-    assert!(
-        started.elapsed() < Duration::from_millis(1_500),
-        "nothing to wait for: {:?}",
-        started.elapsed()
-    );
+    // Nothing to wait for: a start that may not wait at all takes it.
+    let again = InstanceLease::take(
+        redis().await,
+        LeaseSettings {
+            start_wait: Duration::ZERO,
+            ..settings.clone()
+        },
+    )
+    .await
+    .expect("a start after a stop");
     assert_eq!(holder(&settings.key).await.as_deref(), Some(again.id()));
     // Releasing a lease that is no longer this instance's deletes nothing.
     restarted
@@ -235,7 +285,8 @@ async fn a_restart_inside_the_lease_lifetime_starts_once_the_old_lease_lapses(po
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn after_the_lease_expires_another_instance_may_start(pool: PgPool) {
     // No waiting at start at all: only a lapsed lease lets the second in.
-    let settings = lease(2_500, 300, 0, 50);
+    // The lease lives far longer than the test; the test lapses it.
+    let settings = lease(600_000, 300, 0, 50);
     let first = InstanceLease::take(redis().await, settings.clone())
         .await
         .expect("the first instance");
@@ -250,8 +301,15 @@ async fn after_the_lease_expires_another_instance_may_start(pool: PgPool) {
             "{e}"
         ),
     }
-    // The first stops renewing (it never did) and its lease lapses.
-    tokio::time::sleep(settings.ttl + Duration::from_millis(300)).await;
+    // The lease lapses unless it is renewed: it was set with the lease's
+    // lifetime. The first stops renewing (it never did) and the lifetime
+    // runs out (the test runs it out now).
+    let left = remaining_ms(&settings.key).await;
+    assert!(
+        (1..=settings.ttl.as_millis() as i64).contains(&left),
+        "the lease lives the lease's lifetime: {left} ms left"
+    );
+    lapse_in(&settings.key, 0).await;
     assert_eq!(holder(&settings.key).await, None);
     let second = build(&pool, &settings)
         .await
@@ -274,27 +332,42 @@ async fn after_the_lease_expires_another_instance_may_start(pool: PgPool) {
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn the_lease_is_renewed_for_as_long_as_the_gateway_runs(pool: PgPool) {
-    let settings = lease(1_200, 300, 0, 50);
+    let settings = lease(600_000, 300, 0, 50);
     let gateway = build(&pool, &settings).await.expect("the instance");
     let id = id_of(&gateway);
+    // The lease has run down to half its lifetime; the renewal, started as
+    // the binary starts it, gives it its whole lifetime again, every time.
+    let half = settings.ttl.as_millis() as u64 / 2;
+    lapse_in(&settings.key, half).await;
     start_renewal(&gateway);
-
-    // Three lifetimes later the lease is still this instance's, and a
-    // second instance is still refused.
-    tokio::time::sleep(settings.ttl * 3).await;
-    assert_eq!(holder(&settings.key).await.as_deref(), Some(&*id));
+    for _ in 0..3 {
+        until(|| async { remaining_ms(&settings.key).await > half as i64 }).await;
+        assert_eq!(holder(&settings.key).await.as_deref(), Some(&*id));
+        lapse_in(&settings.key, half).await;
+    }
+    // A second instance is still refused.
     assert!(build(&pool, &settings).await.is_err());
     assert_eq!(health(&gateway).await, StatusCode::OK);
 
-    // The gateway stops: the renewal stops with it and the lease lapses.
+    // The gateway stops: the renewal stops with it. The registry's task is
+    // `InstanceLease::spawn_renewal` on the gateway's shutdown token
+    // (`tasks.rs`); its handle shows it ending when the token is cancelled.
+    let lease = gateway.state.instance_lease.clone().expect("lease");
+    let renewal =
+        InstanceLease::spawn_renewal(lease, pool.clone(), gateway.state.shutdown_token.clone());
     gateway.state.shutdown_token.cancel();
-    tokio::time::sleep(settings.ttl + Duration::from_millis(400)).await;
-    assert_eq!(holder(&settings.key).await, None);
+    renewal.await.expect("the renewal ends with the gateway");
+    // What is left lapses: no more than the lease's lifetime.
+    let left = remaining_ms(&settings.key).await;
+    assert!(
+        (1..=settings.ttl.as_millis() as i64).contains(&left),
+        "{left} ms left"
+    );
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_lost_lease_keeps_the_gateway_serving_and_raises_the_alert(pool: PgPool) {
-    let settings = lease(2_000, 200, 0, 50);
+    let settings = lease(600_000, 200, 0, 50);
     let gateway = build(&pool, &settings).await.expect("the instance");
     let id = id_of(&gateway);
     start_renewal(&gateway);
@@ -312,22 +385,19 @@ async fn a_lost_lease_keeps_the_gateway_serving_and_raises_the_alert(pool: PgPoo
         .await
         .expect("the other instance's lease");
 
-    let mut alert: Option<(String, String, String, String, i32)> = None;
-    for _ in 0..100 {
-        alert = sqlx::query_as(
+    let alert = || async {
+        sqlx::query_as::<_, (String, String, String, String, i32)>(
             "SELECT severity, category, title, message, occurrence_count FROM system_alerts \
              WHERE source = $1 AND status = 'active'",
         )
         .bind(ALERT_SOURCE)
         .fetch_optional(&pool)
         .await
-        .expect("system_alerts");
-        if alert.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let (severity, category, title, message, _) = alert.expect("a system alert for the lost lease");
+        .expect("system_alerts")
+    };
+    until(|| async { alert().await.is_some() }).await;
+    let (severity, category, title, message, _) =
+        alert().await.expect("a system alert for the lost lease");
     assert_eq!(severity, "high");
     assert_eq!(category, "infrastructure_threshold");
     assert_eq!(title, "A second gateway instance is running");
@@ -362,13 +432,7 @@ async fn a_lost_lease_keeps_the_gateway_serving_and_raises_the_alert(pool: PgPoo
         .query_async(&mut redis)
         .await
         .expect("the other instance stops");
-    for _ in 0..100 {
-        if holder(&settings.key).await.as_deref() == Some(&*id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(holder(&settings.key).await.as_deref(), Some(&*id));
+    until(|| async { holder(&settings.key).await.as_deref() == Some(&*id) }).await;
     assert!(!lease.is_lost());
     gateway.state.shutdown_token.cancel();
 }
@@ -406,7 +470,9 @@ impl Extension for Plain {
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_composition_that_allows_several_instances_takes_no_lease(pool: PgPool) {
-    let settings = lease(15_000, 5_000, 0, 50);
+    // Nothing renews the one instance's lease below: it lives far longer
+    // than the test does.
+    let settings = lease(600_000, 5_000, 0, 50);
     let mut gateways = Vec::new();
     for _ in 0..2 {
         let gateway = GatewayBuilder::new(connectable_config(&pool))

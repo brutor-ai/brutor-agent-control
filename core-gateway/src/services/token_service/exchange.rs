@@ -765,6 +765,7 @@ fn row_auth(caller: &Caller<'_>, established: &Established) -> crate::models::au
         actor_agent_id: established.agent_id.clone(),
         agent_impl: crate::services::agent_impl::request_carriers(),
         admission_hold: None,
+        fallback_admission: None,
     }
 }
 

@@ -5181,7 +5181,7 @@ export interface paths {
         post?: never;
         /**
          * Delete end user
-         * @description Delete an end user and cleanup associated data (API keys, OAuth tokens)
+         * @description Delete an end user and what the database removes with it: the rows that refer to the person and are deleted with it (API keys, group memberships, identity provider links, recovery codes, knowledge-base connector identities, ...) and the rows that are kept with the reference cleared (the owner of an agent identity, usage records, ...). The audit record names who deleted whom, when, the person as it was, and what was removed and cleared, with counts. The deletion and its record are one transaction: the answer is 200 only once both are committed. A failure answers 500 (503 when the database is unreachable), deletes nothing, and is audited.
          */
         delete: operations["delete_end_user_v1_admin_end_users__user_id__delete"];
         options?: never;
@@ -5313,7 +5313,7 @@ export interface paths {
         head?: never;
         /**
          * Update end user status
-         * @description Activate or deactivate an end user account
+         * @description Activate or deactivate an end user account. Deactivation ends every session and credential issued to the person so far. The change and its audit record are one transaction: the answer is 200 only once both are committed. A failure answers 500 (503 when the database is unreachable), changes nothing, and is audited.
          */
         patch: operations["update_end_user_status_v1_admin_end_users__user_id__status_patch"];
         trace?: never;
@@ -6858,7 +6858,7 @@ export interface paths {
          *             - Automatic failover and cooldown
          *             - Cost optimization and budget tracking
          *             - Performance-based routing strategies
-         *             - Caching and alerting
+         *             - Capability requirements for members
          *
          *             Query Parameters:
          *             - enabled_only: Filter to only enabled groups (default: false)
@@ -6878,7 +6878,7 @@ export interface paths {
          *             Optional configuration:
          *             - routing_strategy: Load balancing strategy (default: usage-based-routing-v2)
          *             - cooldown_time: Cooldown duration in seconds (default: 60)
-         *             - alerting_enabled: Enable alerts (default: false)
+         *             - required_capabilities: streaming, function_calling, vision (members must declare all)
          *             - rpm_limit / tpm_limit: Per-routing-group rate caps
          *
          *             Spend caps and response caching live elsewhere — configure
@@ -6945,7 +6945,7 @@ export interface paths {
          *             - Change routing_strategy for different load balancing
          *             - Update cooldown_time and num_retries for failure handling
          *             - Tune rpm_limit / tpm_limit for rate caps
-         *             - Enable/disable alerting
+         *             - Set required_capabilities
          *
          *             Spend caps now live on the resource group's
          *             `usage_limits` rows; response caching is configured per-
@@ -21384,7 +21384,7 @@ export interface components {
          * @description The channel of an admin audit row (the `channel` column).
          * @enum {string}
          */
-        Channel: "console" | "cli" | "api_token" | "service_account" | "system";
+        Channel: "console" | "cli" | "api_token" | "service_account" | "system" | "unrecorded";
         /**
          * ChannelConfigInput
          * @description Accepts either kind's fields; validated per kind at the endpoint.
@@ -34517,12 +34517,12 @@ export interface components {
             provider_id?: string | null;
             /**
              * Rate Limit Rpm
-             * @description Requests per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is not counted against this limit in this release.
+             * @description Requests per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is counted too: the fallback is admitted against this limit before it is sent, and skipped when it is reached.
              */
             rate_limit_rpm?: number | null;
             /**
              * Rate Limit Tpm
-             * @description Tokens per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is not counted against this limit in this release.
+             * @description Tokens per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is counted too: the fallback is admitted against this limit before it is sent, and skipped when it is reached.
              */
             rate_limit_tpm?: number | null;
             /**
@@ -35552,12 +35552,12 @@ export interface components {
             provider_id?: string | null;
             /**
              * Rate Limit Rpm
-             * @description Requests per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is not counted against this limit in this release.
+             * @description Requests per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is counted too: the fallback is admitted against this limit before it is sent, and skipped when it is reached.
              */
             rate_limit_rpm?: number | null;
             /**
              * Rate Limit Tpm
-             * @description Tokens per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is not counted against this limit in this release.
+             * @description Tokens per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is counted too: the fallback is admitted against this limit before it is sent, and skipped when it is reached.
              */
             rate_limit_tpm?: number | null;
             /** Response Format */
@@ -44425,39 +44425,12 @@ export interface components {
          */
         RoutingGroupCreate: {
             /**
-             * Alerting Config
-             * @description Not available in this release: a value is refused (the gateway does not read it).
-             */
-            alerting_config?: {
-                [key: string]: unknown;
-            } | null;
-            /**
-             * Alerting Enabled
-             * @description Not available in this release: a value is refused (the gateway does not read it). `false` is accepted.
-             */
-            alerting_enabled?: boolean | null;
-            /**
-             * Alerting Threshold
-             * @description Not available in this release: a value is refused (the gateway does not read it).
-             */
-            alerting_threshold?: number | null;
-            /**
-             * Alerting Webhook Url
-             * @description Not available in this release: a value is refused (the gateway does not read it).
-             */
-            alerting_webhook_url?: string | null;
-            /**
              * Complexity Config
              * @description Optional scorer overrides (boundaries, weights, keyword lists). Omit for the shipped defaults.
              */
             complexity_config?: components["schemas"]["ComplexityConfigDocument"] | null;
             /** @description Never route below this tier, whatever the prompt scores. */
             complexity_floor_tier?: components["schemas"]["ComplexityTier"] | null;
-            /**
-             * Content Policy Fallbacks
-             * @description Fallbacks (routing groups and models, as fallback_models) for content policy violations
-             */
-            content_policy_fallbacks?: string[] | null;
             /**
              * Context Window Fallbacks
              * @description Fallbacks (routing groups and models, as fallback_models) for context window exceeded
@@ -44524,7 +44497,7 @@ export interface components {
             num_retries?: number;
             /**
              * Required Capabilities
-             * @description Not available in this release: a value is refused (the gateway does not read it).
+             * @description Capabilities every member of the group must declare: `streaming`, `function_calling`, `vision` (a model's supports_streaming, supports_function_calling, supports_vision). A member that lacks one is never picked. The group refuses a list a current member does not satisfy, and refuses a member that does not.
              */
             required_capabilities?: string[] | null;
             /**
@@ -44533,23 +44506,6 @@ export interface components {
              * @default 5
              */
             retry_after?: number;
-            /**
-             * Router Settings
-             * @description Not available in this release: a value is refused (the gateway does not read it).
-             */
-            router_settings?: {
-                [key: string]: unknown;
-            } | null;
-            /**
-             * Routing Max Retries
-             * @description Not available in this release: a value is refused (the gateway does not read it).
-             */
-            routing_max_retries?: number | null;
-            /**
-             * Routing Retry Delay
-             * @description Not available in this release: a value is refused (the gateway does not read it).
-             */
-            routing_retry_delay?: number | null;
             /**
              * @description Routing strategy for load balancing
              * @default usage-based-routing-v2
@@ -44570,11 +44526,6 @@ export interface components {
              * @description Tokens per minute limit
              */
             tpm_limit?: number | null;
-            /**
-             * Ttl For Blocked Models
-             * @description Not available in this release: a value is refused (the gateway does not read it).
-             */
-            ttl_for_blocked_models?: number | null;
             /**
              * Version
              * @description Operator-authored version label (defaults to '1.0'). A handle for humans — change history lives in the audit log, not here.
@@ -44599,8 +44550,6 @@ export interface components {
          * @description Routing group info for list view — includes configuration indicators
          */
         RoutingGroupListItem: {
-            /** Content Policy Fallbacks */
-            content_policy_fallbacks?: string[] | null;
             /** Context Window Fallbacks */
             context_window_fallbacks?: string[] | null;
             /**
@@ -44722,8 +44671,6 @@ export interface components {
             } | null;
             /** Complexity Floor Tier */
             complexity_floor_tier?: string | null;
-            /** Content Policy Fallbacks */
-            content_policy_fallbacks?: string[] | null;
             /** Context Window Fallbacks */
             context_window_fallbacks: string[] | null;
             /** Cooldown Time */
@@ -44768,6 +44715,11 @@ export interface components {
             num_models?: number;
             /** Num Retries */
             num_retries: number;
+            /**
+             * Required Capabilities
+             * @description Capabilities every member of the group must declare: `streaming`, `function_calling`, `vision` (a model's supports_streaming, supports_function_calling, supports_vision). A member that lacks one is never picked. The group refuses a list a current member does not satisfy, and refuses a member that does not.
+             */
+            required_capabilities?: string[] | null;
             /** Retry After */
             retry_after: number;
             /** Routing Strategy */
@@ -44928,33 +44880,9 @@ export interface components {
          *     PUT /v1/admin/llm-router/routing-groups/{group_id}
          */
         RoutingGroupUpdate: {
-            /**
-             * Alerting Config
-             * @description Not available in this release: a value is refused (the gateway does not read it).
-             */
-            alerting_config?: {
-                [key: string]: unknown;
-            } | null;
-            /**
-             * Alerting Enabled
-             * @description Not available in this release: a value is refused (the gateway does not read it). `false` is accepted.
-             */
-            alerting_enabled?: boolean | null;
-            /**
-             * Alerting Threshold
-             * @description Not available in this release: a value is refused (the gateway does not read it).
-             */
-            alerting_threshold?: number | null;
-            /**
-             * Alerting Webhook Url
-             * @description Not available in this release: a value is refused (the gateway does not read it).
-             */
-            alerting_webhook_url?: string | null;
             /** Complexity Config */
             complexity_config?: components["schemas"]["ComplexityConfigDocument"] | null;
             complexity_floor_tier?: components["schemas"]["ComplexityTier"] | null;
-            /** Content Policy Fallbacks */
-            content_policy_fallbacks?: string[] | null;
             /** Context Window Fallbacks */
             context_window_fallbacks?: string[] | null;
             /** Cooldown Time */
@@ -44983,28 +44911,11 @@ export interface components {
             num_retries?: number | null;
             /**
              * Required Capabilities
-             * @description Not available in this release: a value is refused (the gateway does not read it).
+             * @description Capabilities every member of the group must declare: `streaming`, `function_calling`, `vision` (a model's supports_streaming, supports_function_calling, supports_vision). A member that lacks one is never picked. The group refuses a list a current member does not satisfy, and refuses a member that does not.
              */
             required_capabilities?: string[] | null;
             /** Retry After */
             retry_after?: number | null;
-            /**
-             * Router Settings
-             * @description Not available in this release: a value is refused (the gateway does not read it).
-             */
-            router_settings?: {
-                [key: string]: unknown;
-            } | null;
-            /**
-             * Routing Max Retries
-             * @description Not available in this release: a value is refused (the gateway does not read it).
-             */
-            routing_max_retries?: number | null;
-            /**
-             * Routing Retry Delay
-             * @description Not available in this release: a value is refused (the gateway does not read it).
-             */
-            routing_retry_delay?: number | null;
             routing_strategy?: components["schemas"]["RoutingStrategy"] | null;
             /** Rpm Limit */
             rpm_limit?: number | null;
@@ -45015,11 +44926,6 @@ export interface components {
             stream_timeout?: number | null;
             /** Tpm Limit */
             tpm_limit?: number | null;
-            /**
-             * Ttl For Blocked Models
-             * @description Not available in this release: a value is refused (the gateway does not read it).
-             */
-            ttl_for_blocked_models?: number | null;
             /**
              * Version
              * @description Operator-authored version label (defaults to '1.0'). A handle for humans — change history lives in the audit log, not here.
@@ -67720,6 +67626,13 @@ export interface operations {
                     "application/json": unknown;
                 };
             };
+            /** @description No such end user in the tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -67728,6 +67641,20 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+            /** @description The deletion failed; nothing was deleted */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The database is unreachable; nothing was deleted */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -68033,6 +67960,13 @@ export interface operations {
                     "application/json": unknown;
                 };
             };
+            /** @description No such end user in the tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -68041,6 +67975,20 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+            /** @description The change failed; nothing was changed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The database is unreachable; nothing was changed */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

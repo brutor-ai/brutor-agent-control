@@ -1,6 +1,6 @@
 [project]
 name = "brutor-agent-control-plane"
-version = "0.11.35"
+version = "0.11.36"
 description = "Brutor Agent Control: the control plane (Community Edition)"
 license = "Apache-2.0"
 readme = "README.md"
@@ -259,5 +259,7 @@ markers = [
     # and a server loses. Takes reason="...".
     "refusal_keeps_write: the test declares a write that the shared SQLite connection keeps and a server would lose",
     "builds_malformed_refusal: the test builds a refusal of another shape on purpose (the guard's own tests)",
+    # tests/utc_clock.py: every other test reads the suite's pinned UTC day.
+    "wall_clock_day: the test reads the calendar's UTC day (availability._today), not the suite's",
 ]
 

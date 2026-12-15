@@ -40,6 +40,9 @@ import type {
     PerSurfaceOverride,
 } from '../../lib/guardrailTypes';
 import {
+    INJECTION_CHECK_UNJUDGED_SURFACES,
+    overridesWithoutUnjudged,
+    withoutUnjudged,
     GUARDRAIL_ACTIONS,
     PII_CATEGORIES,
     TOXIC_CATEGORIES,
@@ -105,13 +108,17 @@ const CheckSurfacePicker: React.FC<{
      * off), which is the only way to deviate from the defaults.
      */
     defaults?: readonly StoredCheckSurface[];
-}> = ({ label, selected, onChange, configSurfaces, defaults }) => {
+    /** Surfaces this check never runs on: not offered (prompt injection and jailbreak on a model's generation). */
+    exclude?: readonly StoredCheckSurface[];
+}> = ({ label, selected, onChange, configSurfaces, defaults, exclude = [] }) => {
     // The rows are the surfaces a save may add, as the Control Plane
-    // answers them; a surface the check names that is not among them (an
-    // extension's) is shown below them and kept as it is.
-    const { selectable } = useContext(CheckSurfaceVocabularyContext);
+    // answers them, less the ones this check never runs on; a surface the
+    // check names that is not among them (an extension's) is shown below
+    // them and kept as it is.
+    const { selectable: answered } = useContext(CheckSurfaceVocabularyContext);
+    const selectable = answered.filter(s => !exclude.includes(s));
     const rows = selectable.map(surfaceRow);
-    const kept = selected.filter(s => !selectable.includes(s));
+    const kept = selected.filter(s => !answered.includes(s));
     const set = new Set(selected);
     const usingDefaults = set.size === 0 && (defaults?.length ?? 0) > 0;
     const defaultSet = new Set<string>(defaults ?? []);
@@ -1728,10 +1735,10 @@ const GuardrailForm: React.FC<GuardrailFormProps> = ({ config, providers, checkS
         config?.builtin.pii.surfaces ?? DEFAULT_ALL
     );
     const [injSurfaces, setInjSurfaces] = useState<StoredCheckSurface[]>(
-        config?.builtin.prompt_injection.surfaces ?? DEFAULT_INPUT_ONLY
+        withoutUnjudged(config?.builtin.prompt_injection.surfaces ?? DEFAULT_INPUT_ONLY)
     );
     const [jailSurfaces, setJailSurfaces] = useState<StoredCheckSurface[]>(
-        config?.builtin.jailbreak.surfaces ?? DEFAULT_INPUT_ONLY
+        withoutUnjudged(config?.builtin.jailbreak.surfaces ?? DEFAULT_INPUT_ONLY)
     );
     const [toxicSurfaces, setToxicSurfaces] = useState<StoredCheckSurface[]>(
         config?.builtin.toxic_content.surfaces ?? DEFAULT_ALL
@@ -1763,10 +1770,10 @@ const GuardrailForm: React.FC<GuardrailFormProps> = ({ config, providers, checkS
         config?.builtin.pii.per_surface ?? null
     );
     const [injPerSurface, setInjPerSurface] = useState<PerSurfaceOverride | null>(
-        config?.builtin.prompt_injection.per_surface ?? null
+        overridesWithoutUnjudged(config?.builtin.prompt_injection.per_surface ?? null)
     );
     const [jailPerSurface, setJailPerSurface] = useState<PerSurfaceOverride | null>(
-        config?.builtin.jailbreak.per_surface ?? null
+        overridesWithoutUnjudged(config?.builtin.jailbreak.per_surface ?? null)
     );
     const [toxicPerSurface, setToxicPerSurface] = useState<PerSurfaceOverride | null>(
         config?.builtin.toxic_content.per_surface ?? null
@@ -2771,6 +2778,7 @@ const GuardrailForm: React.FC<GuardrailFormProps> = ({ config, providers, checkS
                                                     selected={injSurfaces}
                                                     onChange={setInjSurfaces}
                                                     configSurfaces={allSurfaceFlags}
+                                                    exclude={INJECTION_CHECK_UNJUDGED_SURFACES}
                                                 />
                                                 <PerSurfaceOverridesEditor
                                                     fields={['enabled', 'action', 'provider']}
@@ -2861,6 +2869,7 @@ const GuardrailForm: React.FC<GuardrailFormProps> = ({ config, providers, checkS
                                                     selected={jailSurfaces}
                                                     onChange={setJailSurfaces}
                                                     configSurfaces={allSurfaceFlags}
+                                                    exclude={INJECTION_CHECK_UNJUDGED_SURFACES}
                                                 />
                                                 <PerSurfaceOverridesEditor
                                                     fields={['enabled', 'action', 'provider']}

@@ -924,8 +924,12 @@ if os.path.exists(f"{_CPR}/{pk['enterprise']['dockerignore']}") and "enterprise/
     bad.append(("control packaging: the Enterprise build context leaves enterprise/ out",))
 _cdf=open(f"{_CPR}/{pk['community']['dockerfile']}").read()
 _cdf_code="\n".join(l for l in _cdf.splitlines() if not l.strip().startswith("#"))
-for word in ("enterprise","compileall","CLOUD_CLIS"):
+for word in ("enterprise","CLOUD_CLIS"):
     if word in _cdf_code: bad.append(("control packaging: the Community Dockerfile mentions",word))
+# The Community image ships its sources: bytecode beside them is allowed (compiled at build, so a
+# start does not compile them), a bytecode-only step (`compileall -b`, sources deleted) is not.
+if re.search(r"compileall[^\n]*\s-b\b",_cdf_code) or re.search(r'-name\s+"?\*\.py"?[^\n]*-delete',_cdf_code):
+    bad.append(("control packaging: the Community Dockerfile has a bytecode-only step",))
 if ENT:
     # The Enterprise bake file publishes the control plane's Enterprise image (monorepo layout only:
     # the public repository builds and publishes Community images only).

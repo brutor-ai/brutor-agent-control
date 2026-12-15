@@ -27,6 +27,17 @@
 #   .\docker-start.ps1 -WithSpire -PrintBundle
 #                                         prints SPIRE's current trust bundle
 #                                         (PEM, for curl) and starts nothing
+#   .\docker-start.ps1 -UpgradeFrom <folder>
+#                                         upgrades the installation started from
+#                                         that package's folder to this release,
+#                                         with its data: checks, a backup in that
+#                                         folder, its .env's secrets carried here
+#   .\docker-start.ps1 -RestoreFrom <backup>
+#                                         the way back from such an upgrade: the
+#                                         data and .env as they were; starts nothing
+# Before it starts anything it checks that the data on this machine is this
+# installation's (scripts\installation.ps1): data another installation left
+# stops it, with the choices.
 # README.md says more about each. .\docker-cleanup.ps1 removes the installation.
 $ErrorActionPreference = 'Stop'
 # Where a relative -AzureFile is read from: the folder the script was started in.
@@ -59,6 +70,13 @@ $PreflightDiskGbMin = 5
 $PreflightDiskGbWant = 20
 $PreflightCompose = @()
 . (Join-Path $PSScriptRoot 'scripts\preflight.ps1')
+# Which installation the data on this machine is, the upgrade and the way
+# back: the same file in the Enterprise package.
+$InstallationScript = '.\docker-start.ps1'
+$InstallationThisEdition = 'community'
+. (Join-Path $PSScriptRoot 'scripts\installation.ps1')
+$UpgradeFrom = ''
+$RestoreFrom = ''
 
 $WithSpire = $false
 $WithMtls = $false
@@ -75,14 +93,27 @@ for ($i = 0; $i -lt $args.Count; $i++) {
         $i++
         $CloudRangesAzureFile = "$($args[$i])"
     }
+    elseif ($argument -eq '-UpgradeFrom') {
+        if ($i + 1 -ge $args.Count -or -not "$($args[$i + 1])") { Fail '-UpgradeFrom needs the folder of the package the installation was started from' }
+        $i++
+        $UpgradeFrom = "$($args[$i])"
+    }
+    elseif ($argument -eq '-RestoreFrom') {
+        if ($i + 1 -ge $args.Count -or -not "$($args[$i + 1])") { Fail '-RestoreFrom needs a backup folder (<old folder>\upgrade-backups\<time>)' }
+        $i++
+        $RestoreFrom = "$($args[$i])"
+    }
     elseif ($argument -eq '-Help') {
         # The comment at the top of this file, from its title to its last line.
         $lines = @(Get-Content -Path $PSCommandPath)
         for ($j = 3; $j -lt $lines.Count -and $lines[$j] -match '^#'; $j++) { Write-Host ($lines[$j] -replace '^# ?', '') }
         exit 0
     }
-    else { Fail "unknown option '$argument': the options are -NoCloudRanges, -AzureFile <path>, -RefreshCloudRanges, -WithSpire, -WithMtls and -PrintBundle (.\docker-start.ps1 -Help)" }
+    else { Fail "unknown option '$argument': the options are -NoCloudRanges, -AzureFile <path>, -RefreshCloudRanges, -WithSpire, -WithMtls, -PrintBundle, -UpgradeFrom <folder> and -RestoreFrom <backup> (.\docker-start.ps1 -Help)" }
 }
+if ($UpgradeFrom -and $RestoreFrom) { Fail '-UpgradeFrom and -RestoreFrom exclude each other' }
+if ($CloudRangesRefreshOnly -and ($UpgradeFrom -or $RestoreFrom)) { Fail '-RefreshCloudRanges cannot be combined with -UpgradeFrom or -RestoreFrom: the refresh starts nothing' }
+if ($RestoreFrom -and $WithSpire) { Fail '-RestoreFrom and -WithSpire cannot be combined: the way back starts nothing' }
 Test-CloudRangesOptions
 # The mTLS override needs SPIRE (scripts\spire.ps1); with it, Compose reads
 # it after COMPOSE_FILE's files.
@@ -101,6 +132,13 @@ if (-not (Test-PreflightDocker)) {
 # -PrintBundle prints the running SPIRE Server's bundle and starts nothing.
 Invoke-SpirePrintBundle
 
+# -RestoreFrom puts back the installation an upgrade started from and starts
+# nothing.
+if ($RestoreFrom) {
+    Restore-Installation $RestoreFrom
+    exit 0
+}
+
 function RandHex([int]$bytes) {
     $buffer = New-Object byte[] $bytes
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
@@ -113,6 +151,7 @@ function RandHex([int]$bytes) {
 $script:lines = [System.Collections.Generic.List[string]](Get-Content -Path $EnvFile)
 $script:changed = $false
 function Mint([string]$key, [string]$value) {
+    $script:InstallationGenerated.Add($key)
     for ($i = 0; $i -lt $script:lines.Count; $i++) {
         if ($script:lines[$i] -match "^$key=\s*$") {
             $script:lines[$i] = "$key=$value"
@@ -140,6 +179,16 @@ if ($script:changed) {
     # a BOM as part of the first variable's name.
     [System.IO.File]::WriteAllText($EnvFile, (($script:lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding $false))
 }
+Invoke-InstallationFill
+
+# -UpgradeFrom: the installation in that folder, checked and backed up there,
+# and its .env's generated values and data settings carried into this one
+# (scripts\installation.ps1).
+if ($UpgradeFrom) {
+    Invoke-InstallationUpgradePrepare $UpgradeFrom
+    Invoke-InstallationUpgradeCarry
+}
+$script:lines = [System.Collections.Generic.List[string]](Get-Content -Path $EnvFile)
 
 function ValueOf([string]$key, [string]$default) {
     foreach ($line in $script:lines) {
@@ -190,6 +239,17 @@ if ($script:badValues -gt 0) {
     Write-Host '  - on an installation that has already run, put back the value it was'
     Write-Host '    started with: a new secret does not open data stored under the old one.'
     exit 1
+}
+# The data on this machine must be this installation's (an upgrade first
+# gives the volumes from before the labels theirs); then the fingerprint line
+# follows the secrets in .env. Not for -RefreshCloudRanges, which starts
+# nothing.
+if ($UpgradeFrom) { Invoke-InstallationUpgradeRelabel }
+if (-not $CloudRangesRefreshOnly) {
+    Test-Installation
+    Write-InstallationRecord
+    $script:lines = [System.Collections.Generic.List[string]](Get-Content -Path $EnvFile)
+    Write-InstallationWayBack
 }
 
 # What Compose substitutes for ${NAME:-default} in docker-compose.yml: the
@@ -264,4 +324,6 @@ $signIn = @(
     "    User name: $adminUser"
     '    Password:  BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD in .env'
 )
+# -UpgradeFrom: the old folder retired, and what was done.
+if ($UpgradeFrom) { Complete-InstallationUpgrade }
 Write-StackSummary -Title 'Brutor Agent Control Community Edition' -Access $access -SignIn $signIn -Sections $null -DbUser $dbUser -DbName $dbName

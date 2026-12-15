@@ -30,7 +30,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const FIXTURE: &str = include_str!("fixtures/x509_svid_cases.json");
-const SHA256: &str = "2d0a7a3113859933f6efd06db84f578a8250297c1bdd60a0c9cd8a5006775481";
+const SHA256: &str = "3eb5e56a98841596a6dfa3d20c81e8a527d0a64a2a1e7d5215e7d48f2801c925";
 
 fn fixture() -> Value {
     let fixture: Value = serde_json::from_str(FIXTURE).expect("the fixture is JSON");

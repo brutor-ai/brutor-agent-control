@@ -152,11 +152,6 @@ class EndUser(Base):
 
     # The person's federation links (the identity provider subjects they
     # are) are rows of `end_user_idp_links`: `federation_links` below.
-    idp_last_login = Column(
-        DateTime(timezone=True),
-        nullable=True,
-        comment="Most recent SSO completion (distinct from last_login)",
-    )
 
     # Provenance. 'manual' (default, made by an administrator) | 'import'
     # (discovered from a vendor usage-import, not a login) | 'portal_signup'
@@ -167,7 +162,7 @@ class EndUser(Base):
         server_default="manual",
         default="manual",
         nullable=False,
-        comment="manual | saml | scim | import | portal_signup",
+        comment="manual | import | portal_signup",
     )
     source_external_id = Column(
         String(255),

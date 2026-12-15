@@ -51,7 +51,7 @@ from app.core import account_lock
 from app.core.admin_user import browser_session, cli_sessions, lockout
 from app.core.admin_user.dependencies import get_audit_logger, get_current_admin
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
-from app.core.admin_user.services.session_revocation import deactivate_admin_sessions
+from app.core.admin_user.services.session_revocation import announce_administrator_change, deactivate_admin_sessions
 from app.services import admin_audit, issuer_keys
 from app.services.mfa.policy import requires_2fa_for_admins, tenant_mfa_policy
 from app.services.mfa import notify, recovery_codes
@@ -611,6 +611,7 @@ def create_me_router() -> APIRouter:
             db, row, "password_changed",
             keep_session_id=getattr(request.state, "admin_session_id", None),
         )
+        announce_administrator_change(request, row.id, getattr(row, "tenant_id", None))
         db.commit()
 
         # Audit the password rotation — never the old/new password.

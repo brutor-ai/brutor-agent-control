@@ -45,6 +45,9 @@ use crate::signing::{self, KeyCreator, KeySigner, NewSigningKey, PublicKey, Sign
 pub const API_VERSION: &str = "7.4";
 /// The wrap algorithm.
 pub const ALGORITHM: &str = "RSA-OAEP-256";
+/// The instance metadata service's token endpoint. Plain HTTP by design:
+/// Azure serves IMDS only over HTTP, on the link-local address, from inside the
+/// host (the request never leaves it); it has no HTTPS endpoint.
 const IMDS_URL: &str = "http://169.254.169.254/metadata/identity/oauth2/token";
 
 /// The value `wrapKey` wraps for `plaintext` bound to `aad`.

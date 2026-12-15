@@ -418,7 +418,7 @@ fn video_pipeline(ctx: &TaskContext<'_>) {
     let state = ctx.state;
     let video_pipeline_db = state.db.clone();
     let video_pipeline_storage = state.media_storage.clone();
-    let video_pipeline_http = state.http_client.clone();
+    let video_pipeline_http = state.provider_client.clone();
     let video_pipeline_enc = state.encryption.clone();
     services::video_pipeline::spawn_loop(
         video_pipeline_db,

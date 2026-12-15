@@ -459,23 +459,6 @@ class Tenant(Base):
     theme_variants = Column(JSONB, nullable=True)
 
     # ---------------------------------------------------------------------
-    # KB connector identity: derivation from a sign-in's email.
-    # Nothing reads or writes this column in this release (there is no
-    # single sign-on to derive from); it stays in the schema until the
-    # migrations are squashed.
-    # ---------------------------------------------------------------------
-    kb_oidc_auto_derive_enabled = Column(
-        Boolean,
-        nullable=False,
-        server_default="true",
-        default=True,
-        comment=(
-            "Tenant-wide kill switch for OIDC/SAML claim-driven auto-creation "
-            "of kb_connector_identity_mappings rows."
-        ),
-    )
-
-    # ---------------------------------------------------------------------
     # Operator-controlled traffic gate
     # ---------------------------------------------------------------------
     # Read by gateway-core + gateway-control request middleware on

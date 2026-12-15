@@ -39,7 +39,7 @@ import {
 } from '../../lib/identityPolicy';
 
 /** The docs page on bound keys and this setting. */
-export const BOUND_KEYS_URL = 'https://docs.brutor.ai/build-an-agent/identity/bound-keys/';
+export const BOUND_KEYS_URL = 'https://docs.brutor.ai/build-demo-system-agent/identity/bound-keys/';
 
 interface Props {
     /** The tenant record as the Control Plane answered it. */

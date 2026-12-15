@@ -52,6 +52,8 @@ async fn replica(pool: &PgPool) -> SharedState {
         pool.clone(),
         Some(redis_conn().await),
         reqwest::Client::new(),
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         brutor_gateway_core::services::telemetry::TelemetryState {
             prometheus_handle: None,
         },

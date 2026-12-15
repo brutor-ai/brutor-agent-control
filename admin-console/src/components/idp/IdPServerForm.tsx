@@ -133,8 +133,8 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
         return () => { current = false; };
     }, [gatewayClient]);
 
-    // A stored provider of another protocol (SAML) cannot be edited: shown
-    // as OIDC, a save would turn it into an OIDC provider.
+    // A stored provider of another protocol (SAML), or of none stated, cannot
+    // be edited: shown as OIDC, a save would turn it into an OIDC provider.
     const unsupportedProtocol = unavailableProtocol(idp);
     const [errors, setErrors] = useState<Record<string, string>>({});
 

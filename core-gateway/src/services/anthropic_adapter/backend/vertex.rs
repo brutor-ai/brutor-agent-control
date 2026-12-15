@@ -496,16 +496,6 @@ impl BackendAdapter for VertexBackend {
         None
     }
 
-    fn auth_headers(&self, _model: &LlmModel) -> Vec<(String, String)> {
-        // Auth headers are computed asynchronously via get_access_token().
-        // The orchestrator calls get_access_token() and adds the Bearer header.
-        // We can't do async work in a sync trait method, so return empty here.
-        //
-        // The orchestrator must check if provider == "vertex_ai" and call
-        // get_access_token() to add the Authorization header.
-        vec![]
-    }
-
     fn filter_beta_headers(&self, beta_value: &str) -> Option<String> {
         BetaFilter::strip_all().filter(beta_value)
     }

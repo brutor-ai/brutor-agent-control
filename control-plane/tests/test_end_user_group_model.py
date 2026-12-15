@@ -25,8 +25,8 @@ Coverage:
   7. ON DELETE SET NULL — deleting the IdPServer leaves the group
      row alive with `idp_server_id` flipped to NULL (orphan manual
      group).
-  8. IdPServer.to_dict shows none of the SAML columns (SAML single
-     sign-on is not in this release).
+  8. IdPServer has no SAML column (they were dropped), and to_dict
+     shows none.
 """
 
 from __future__ import annotations
@@ -138,8 +138,8 @@ def _seed_rg(db, *, group_id="rg-1", tenant_id="t1", name="Engineering"):
 def _seed_idp(db, *, idp_id="idp-okta", tenant_id="t1"):
     idp = IdPServer(
         id=idp_id, tenant_id=tenant_id, name="Okta",
-        issuer="https://acme.okta.com", type="generic_saml",
-        protocol="saml", enabled=True,
+        issuer="https://acme.okta.com", type="oidc_discoverable",
+        protocol="oidc", enabled=True,
     )
     db.add(idp)
     db.flush()
@@ -340,15 +340,14 @@ class TestDeleteCascades:
 
 
 # ---------------------------------------------------------------------------
-# 7. IdPServer end-user-group columns
+# 7. IdPServer: no SAML column
 # ---------------------------------------------------------------------------
 
 
 class TestIdpServerColumns:
-    def test_to_dict_shows_no_saml_column(self, db):
+    def test_the_model_and_to_dict_have_no_saml_column(self, db):
+        columns = set(IdPServer.__table__.c.keys())
+        assert sorted(c for c in columns if "saml" in c or c == "target_user_type") == []
         idp = _seed_idp(db, idp_id="idp-admin")
-        idp.target_user_type = "tenant_admin"
-        idp.saml_group_to_end_user_group_mapping = {"okta-engineers": "engineering-team"}
-        db.commit()
         shown = idp.to_dict()
         assert sorted(k for k in shown if "saml" in k or k == "target_user_type") == []

@@ -23,7 +23,6 @@ use brutor_gateway_core::middleware;
 use brutor_gateway_core::models::auth::GatewayJwtClaims;
 use brutor_gateway_core::routes;
 use brutor_gateway_core::services::SharedState;
-use brutor_gateway_core::services::auth::clear_admin_session_cache;
 
 use super::common::{self, build_test_state, seed_end_user, seed_resource_group, seed_tenant};
 
@@ -212,7 +211,6 @@ fn compile_body() -> serde_json::Value {
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn audit_routes_refuse_anonymous_and_header_only_callers(pool: PgPool) {
-    clear_admin_session_cache();
     seed_tenant(&pool, TENANT).await;
     let state = build_test_state(pool.clone());
     let app = build_app(state.clone());
@@ -239,7 +237,6 @@ async fn audit_routes_refuse_anonymous_and_header_only_callers(pool: PgPool) {
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn audit_routes_refuse_tenant_scoped_keys_and_end_users(pool: PgPool) {
-    clear_admin_session_cache();
     seed_tenant(&pool, TENANT).await;
     seed_resource_group(&pool, "svc-auth-rg", TENANT).await;
     seed_end_user(&pool, 9101, TENANT).await;
@@ -310,7 +307,6 @@ async fn audit_routes_refuse_tenant_scoped_keys_and_end_users(pool: PgPool) {
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn audit_routes_admit_the_service_key_and_a_system_admin(pool: PgPool) {
-    clear_admin_session_cache();
     seed_tenant(&pool, TENANT).await;
     seed_resource_group(&pool, "svc-auth-rg", TENANT).await;
     // The platform service key, as the control plane seeds it.
@@ -358,7 +354,6 @@ async fn audit_routes_admit_the_service_key_and_a_system_admin(pool: PgPool) {
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_logged_out_admin_session_is_refused_at_the_proxy(pool: PgPool) {
-    clear_admin_session_cache();
     seed_tenant(&pool, TENANT).await;
     let state = build_test_state(pool.clone());
     let app = build_app(state.clone());
@@ -371,7 +366,7 @@ async fn a_logged_out_admin_session_is_refused_at_the_proxy(pool: PgPool) {
     );
 
     // And a live session that is deactivated afterwards is refused once the
-    // 30 s answer cache is cleared (what logout/revoke does through time).
+    // answers are dropped (what the control plane's message does).
     let live = seed_system_admin_session(&pool, &state, true).await;
     assert_eq!(
         call(&app, "GET", "/v1/audit/chains", Some(&live), None, None).await,
@@ -381,7 +376,8 @@ async fn a_logged_out_admin_session_is_refused_at_the_proxy(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    clear_admin_session_cache();
+    // What the control plane's `administrator` message does on every replica.
+    state.credential_verifiers.forget_admin_sessions();
     assert_eq!(
         call(&app, "GET", "/v1/audit/chains", Some(&live), None, None).await,
         StatusCode::UNAUTHORIZED
@@ -390,7 +386,6 @@ async fn a_logged_out_admin_session_is_refused_at_the_proxy(pool: PgPool) {
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn assurance_routes_require_a_service_principal_for_the_named_tenant(pool: PgPool) {
-    clear_admin_session_cache();
     seed_tenant(&pool, TENANT).await;
     seed_tenant(&pool, OTHER_TENANT).await;
     seed_resource_group(&pool, "svc-auth-rg", TENANT).await;
@@ -485,7 +480,6 @@ async fn assurance_routes_require_a_service_principal_for_the_named_tenant(pool:
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_2fa_challenge_token_is_not_a_credential_anywhere(pool: PgPool) {
-    clear_admin_session_cache();
     seed_tenant(&pool, TENANT).await;
     let state = build_test_state(pool.clone());
     let app = build_app(state.clone());
@@ -559,7 +553,6 @@ fn admin_path(action: &str) -> String {
 }
 
 async fn seed_admin_routes_world(pool: &PgPool) -> SharedState {
-    clear_admin_session_cache();
     seed_tenant(pool, TENANT).await;
     seed_tenant(pool, OTHER_TENANT).await;
     seed_resource_group(pool, "svc-auth-rg", TENANT).await;
@@ -751,7 +744,6 @@ async fn the_llm_admin_routes_serve_the_platform_service_key(pool: PgPool) {
 /// password is changed, the same session is admitted.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_tenant_admin_who_must_change_the_password_is_refused_until_it_is_changed(pool: PgPool) {
-    clear_admin_session_cache();
     seed_tenant(&pool, TENANT).await;
     let state = build_test_state(pool.clone());
     let app = build_app(state.clone());
@@ -781,7 +773,8 @@ async fn a_tenant_admin_who_must_change_the_password_is_refused_until_it_is_chan
         .execute(&pool)
         .await
         .unwrap();
-    clear_admin_session_cache();
+    // What the control plane's `administrator` message does on every replica.
+    state.credential_verifiers.forget_admin_sessions();
     assert_eq!(
         call(
             &app,

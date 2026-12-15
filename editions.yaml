@@ -1001,9 +1001,9 @@ docs:
       features: [portal]
     - page: getting-started/observability-tour
       features: [response_cache, traffic_import]
-    - page: build-an-agent/human-oversight
+    - page: build-demo-system-agent/human-oversight
       features: [portal]
-    - page: build-an-agent/reference/surfaces
+    - page: build-demo-system-agent/reference/surfaces
       features: [portal, batch_jobs]
     - page: observability/alerts
       features: [portal]

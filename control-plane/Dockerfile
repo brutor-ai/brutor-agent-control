@@ -9,7 +9,8 @@
 # The build context (`.dockerignore`) has no `enterprise/` directory: this
 # image cannot contain Enterprise code. It installs the Community package's
 # dependencies only (`pyproject.toml`), ships the sources as they are
-# (no bytecode-only step), installs no cloud CLI, and runs
+# with their bytecode beside them (no bytecode-only step), installs no
+# cloud CLI, and runs
 # the Community application factory. It needs no licence key.
 #
 # The Enterprise Edition's image is `enterprise/Dockerfile`.
@@ -131,6 +132,13 @@ COPY --from=builder /build/THIRD_PARTY_LICENSES /app/THIRD_PARTY_LICENSES
 # builder installed from the hashed lock, never an isolated build environment
 # that would fetch its own.
 RUN pip install --no-cache-dir --no-deps --no-build-isolation -e .
+
+# The application's bytecode, beside its sources (which stay as they are):
+# the container runs with PYTHONDONTWRITEBYTECODE, so without this every start
+# compiled the whole application and its migrations again before it could
+# answer, and the core, which waits for the Control Plane's health, waited
+# too. The dependencies' bytecode came from the builder's pip install.
+RUN python -m compileall -q -j 0 /app/app /app/alembic /app/main.py /app/gunicorn.conf.py
 
 RUN mkdir -p /app/logs /app/data && \
     chown -R brutor:brutor /app

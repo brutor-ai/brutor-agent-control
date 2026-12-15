@@ -1005,6 +1005,30 @@ pub fn client_builder() -> reqwest::ClientBuilder {
     client_builder_with(policy().clone())
 }
 
+/// The connection settings of the gateway's request clients: the shared
+/// client (`AppState::http_client`) and the provider client
+/// (`upstream_send::ProviderClient`) have the same ones.
+///
+/// - IPv4 only. Some upstreams (`api.anthropic.com`) publish AAAA records,
+///   but many container and VPC networks have no IPv6 egress: a client that
+///   picked the AAAA silently blackholed until `connect_timeout` fired (an
+///   intermittent ~10 s hang and a 503). Binding the source to the
+///   unspecified IPv4 address pins the socket family to v4, so DNS only uses
+///   A records.
+/// - `connect_timeout` (10 s) bounds the TCP/TLS connect phase, so an
+///   unreachable host fails in ~10 s; it is client-level only. `timeout`
+///   (120 s) bounds the whole request; the LLM calls set their own per
+///   request.
+/// - A pool of up to 20 idle connections per host, kept 90 s.
+pub fn with_gateway_settings(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    builder
+        .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        .pool_max_idle_per_host(20)
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .timeout(std::time::Duration::from_secs(120))
+        .connect_timeout(std::time::Duration::from_secs(10))
+}
+
 /// [`client_builder_with`], except that redirects may change origin. Only
 /// for [`public_fetch_client`].
 pub fn public_fetch_builder_with(policy: OutboundPolicy) -> reqwest::ClientBuilder {

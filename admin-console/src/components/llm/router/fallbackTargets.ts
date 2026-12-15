@@ -26,7 +26,6 @@ export interface FallbackOption {
 export const FALLBACK_FIELD_LABELS: Record<string, string> = {
     fallback_models: 'General Fallbacks',
     context_window_fallbacks: 'Context Window Fallbacks',
-    content_policy_fallbacks: 'Content Policy Fallbacks',
     default_fallbacks: 'Default Fallbacks',
 };
 

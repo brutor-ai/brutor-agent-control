@@ -10,6 +10,11 @@
 //! * `rule/matches` against `rule/startsWith`: `matches` on a literal
 //!   pattern beside a comparison of the same strength without a regex.
 //! * a comprehension over the ledger profile's longest list fact.
+//! * `ledger/at_cap/<n>`: the costliest ledger expressions over the largest
+//!   facts the profile presents (the five of `cel_profile`'s test
+//!   `a_ledger_expression_at_its_cost_cap_does_the_work_its_estimate_counts`,
+//!   which counts their work; their time is measured here, with the ns per
+//!   cost unit against the unit's nominal 50 ns).
 //! * `matcher/1024_cheap`: one decision-time matcher over 1,024 candidate
 //!   events of which none matches (the whole budget's walk).
 //!
@@ -93,6 +98,24 @@ fn candidates(fs: &[serde_json::Map<String, Value>]) -> Vec<EventInput<'_>> {
         .collect()
 }
 
+/// The costliest ledger expressions, over [`ledger_at_cap`].
+const LEDGER_AT_CAP: [&str; 5] = [
+    "run.tools.exists(t, t.matches(\"^zz\"))",
+    "run.tools.exists(t, run.agent_impl_name.contains(\"b\"))",
+    "size(run.tools.map(t, t + t)) == 0",
+    "size(run.tools.filter(t, true)) == 0",
+    "run.tools.exists(t, t in run.models && false)",
+];
+
+/// The largest facts the ledger profile presents: every list at its longest,
+/// the string at its largest.
+fn ledger_at_cap() -> Value {
+    let n = cel_profile::LEDGER_MAX_RANGE as usize;
+    let long = "a".repeat(cel_profile::LEDGER_MAX_VALUE_BYTES - 2);
+    let tools: Vec<Value> = (0..n).map(|i| json!(format!("{i:03}"))).collect();
+    json!({"tools": tools, "models": tools, "agent_impl_name": long})
+}
+
 const SIMPLE: &str = "has(action.args.amount) && action.args.amount > 10000";
 const MATCHES: &str = "action.args.name.matches(\"^transfer-to-[a-z]+-[0-9]{4}$\")";
 const STARTS: &str = "action.args.name.startsWith(\"transfer-to-\")";
@@ -127,6 +150,13 @@ fn bench(c: &mut Criterion) {
         let scope = StepScope::new(&step(&a), &c1.refs);
         c.bench_function(name, |b| {
             b.iter(|| black_box(cel_profile::evaluate_bool(&c1, scope.context())))
+        });
+    }
+    let at_cap = cel_profile::ledger_facts(&ledger_at_cap()).expect("facts");
+    for (i, src) in LEDGER_AT_CAP.iter().enumerate() {
+        let c1 = cel_profile::compile(&cel_profile::LEDGER, src).expect("compiles");
+        c.bench_function(&format!("ledger/at_cap/{i}"), |b| {
+            b.iter(|| black_box(cel_profile::evaluate_ledger(&c1, &at_cap).is_ok()))
         });
     }
     let ev = event(CHEAP_EVENT);
@@ -183,6 +213,26 @@ fn calibration() {
             cel_profile::LEDGER_MAX_RANGE,
             c.cost,
             t.elapsed().as_nanos() as f64 / 2_000.0
+        );
+    }
+    let at_cap = cel_profile::ledger_facts(&ledger_at_cap()).expect("facts");
+    for (i, src) in LEDGER_AT_CAP.iter().enumerate() {
+        let c = cel_profile::compile(&cel_profile::LEDGER, src).expect("compiles");
+        let mut runs: Vec<f64> = (0..21)
+            .map(|_| {
+                let t = Instant::now();
+                for _ in 0..50 {
+                    black_box(cel_profile::evaluate_ledger(&c, &at_cap).ok());
+                }
+                t.elapsed().as_nanos() as f64 / 50.0
+            })
+            .collect();
+        runs.sort_by(f64::total_cmp);
+        let ns = runs[10];
+        println!(
+            "ledger/at_cap/{i} {src} | {} | {ns:.0} | {:.2} (nominal 50)",
+            c.cost,
+            ns / c.cost as f64
         );
     }
     for src in [SIMPLE, MATCHES, STARTS] {

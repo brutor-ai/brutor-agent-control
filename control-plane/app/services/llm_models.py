@@ -41,6 +41,11 @@ from app.services.llm.model.llm_access_service import DEFAULT_GROUP_SENTINEL, LL
 from app.services.tenant.tenant_service import TenantService
 
 
+#: The `supports_*` flags a routing group's `required_capabilities` read, with
+#: the value a model has when a create does not say.
+_CAPABILITY_FLAG_DEFAULTS = {"supports_streaming": True, "supports_function_calling": False, "supports_vision": False}
+
+
 def find(db: Session, tenant_id: str, model_id: str) -> Optional[LLModel]:
     return db.query(LLModel).filter(LLModel.id == model_id, LLModel.tenant_id == tenant_id).first()
 
@@ -459,6 +464,11 @@ def create(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: st
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    from app.services import routing_groups
+
+    routing_groups.require_member_capabilities(
+        db, tenant_id, model_fields.get("routing_group_id"), model_fields.get("name") or "",
+        {f: model_fields.get(f, default) for f, default in _CAPABILITY_FLAG_DEFAULTS.items()})
 
     # A cloud row: no `api_key`, and its own credential if it is
     # enabled. Before anything is encrypted or stored.
@@ -791,6 +801,15 @@ def update(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: st
             "new": resolved_provider_id,
         }
         model.provider_id = resolved_provider_id
+
+    # A member keeps the capabilities its group requires: joining a group,
+    # or turning a flag off while in one, is refused (`required_capabilities`).
+    if "routing_group_id" in update_data or any(f in update_data for f in _CAPABILITY_FLAG_DEFAULTS):
+        from app.services import routing_groups
+
+        routing_groups.require_member_capabilities(
+            db, tenant_id, final("routing_group_id"), final("name"),
+            {f: final(f) for f in _CAPABILITY_FLAG_DEFAULTS})
 
     # Mode-consistency gate for routing-group membership.
     # Only fires when the patch actually touches `mode` or

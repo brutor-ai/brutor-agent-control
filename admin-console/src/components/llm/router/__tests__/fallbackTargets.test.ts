@@ -52,8 +52,8 @@ describe('fallbackRefusalText', () => {
             .toMatch(/Default Fallbacks.*Group A.*twice/);
         expect(fallbackRefusalText(refused("context_window_fallbacks: 'zz' names no routing group and no model of the tenant")))
             .toMatch(/Context Window Fallbacks.*zz.*no routing group and no model/);
-        expect(fallbackRefusalText(refused("content_policy_fallbacks: 'rg-g-a' is the virtual model of routing group g-a: name the group")))
-            .toMatch(/Content Policy Fallbacks.*virtual model.*g-a/);
+        expect(fallbackRefusalText(refused("fallback_models: 'rg-g-a' is the virtual model of routing group g-a: name the group")))
+            .toMatch(/General Fallbacks.*virtual model.*g-a/);
     });
 
     it('says nothing a fallback list did not say', () => {
@@ -64,7 +64,7 @@ describe('fallbackRefusalText', () => {
 
     it('labels every list', () => {
         expect(Object.keys(FALLBACK_FIELD_LABELS).sort()).toEqual([
-            'content_policy_fallbacks', 'context_window_fallbacks', 'default_fallbacks', 'fallback_models',
+            'context_window_fallbacks', 'default_fallbacks', 'fallback_models',
         ]);
     });
 });

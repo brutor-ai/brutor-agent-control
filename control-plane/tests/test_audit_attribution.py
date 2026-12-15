@@ -38,9 +38,15 @@ from tests.core_repo import core_repo_path
 
 
 class TestVocabulary:
-    def test_the_five_channels(self):
-        assert {c.value for c in aa.Channel} == {"console", "cli", "api_token", "service_account", "system"}
-        assert aa.CHANNELS == frozenset(c.value for c in aa.Channel)
+    def test_the_five_channels_and_unrecorded(self):
+        assert aa.RECORDED_CHANNELS == {"console", "cli", "api_token", "service_account", "system"}
+        assert aa.CHANNELS == frozenset(c.value for c in aa.Channel) == aa.RECORDED_CHANNELS | {"unrecorded"}
+
+    def test_no_new_row_is_unrecorded(self):
+        """`unrecorded` is an earlier release's row (the revision aud1 marks it);
+        the server never decides it."""
+        with pytest.raises(ValueError):
+            aa._channel(aa.Channel.UNRECORDED)
 
     def test_the_header_and_the_bounds(self):
         assert aa.CLIENT_HEADER == "X-Brutor-Client"

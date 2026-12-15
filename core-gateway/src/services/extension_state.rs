@@ -191,6 +191,8 @@ mod tests {
             pool,
             None,
             reqwest::Client::new(),
+            crate::services::upstream_send::ProviderClient::for_local_upstreams()
+                .expect("a provider client"),
             TelemetryState {
                 prometheus_handle: None,
             },

@@ -12,7 +12,13 @@
   tenant (groups and configuration documents name it), in place of the
   plain lookup index.
 
-No data is migrated: an installation starts from scratch.
+An installation of 0.11.33 that holds data is upgraded with it (by a
+package's `./docker-start.sh --upgrade-from`). This revision was released
+(0.11.34) saying "No data is migrated"; as released it could only succeed on
+a tenant whose virtual servers had distinct names, so it is changed in place
+rather than followed by another: no installation can have applied it to rows
+it would now treat differently. A name two virtual servers shared is made
+unique (`upgrade_backfill`).
 
 Revision ID: cfg5_group_bindings
 Revises: pc1_prompt_cache_binding_keys
@@ -23,6 +29,8 @@ from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
+
+from app.database.upgrade_backfill import rename_duplicates
 
 revision: str = "cfg5_group_bindings"
 down_revision: Union[str, None] = "pc1_prompt_cache_binding_keys"
@@ -49,6 +57,7 @@ def upgrade() -> None:
     op.create_index("ix_rg_llm_models_bound_via", TABLE, [COLUMN], unique=False)
 
     op.drop_index("ix_virtual_servers_tenant_name", table_name="virtual_servers")
+    rename_duplicates(op.get_bind(), "virtual_servers", ["tenant_id"])
     op.create_index("uq_virtual_servers_tenant_name", "virtual_servers", ["tenant_id", "name"], unique=True)
 
 

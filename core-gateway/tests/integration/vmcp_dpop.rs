@@ -228,6 +228,8 @@ pub(super) async fn world_with(
         pool.clone(),
         Some(redis),
         reqwest::Client::new(),
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         brutor_gateway_core::services::telemetry::TelemetryState {
             prometheus_handle: None,
         },

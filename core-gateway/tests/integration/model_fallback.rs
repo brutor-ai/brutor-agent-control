@@ -586,3 +586,126 @@ async fn a_group_without_a_stream_timeout_waits_for_its_member(pool: PgPool) {
     assert_eq!(fast.received_requests().await.unwrap_or_default().len(), 0);
     assert_eq!(slow.received_requests().await.unwrap_or_default().len(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// A routing group's `required_capabilities`: a member that lacks one is never
+// picked
+// ---------------------------------------------------------------------------
+
+/// Group `rgc` with two members, `cap-plain` (at `plain`) and `cap-vision` (at
+/// `vision`, the only one that declares vision); returns the caller's key.
+async fn seed_capability_topology(
+    pool: &PgPool,
+    plain: &str,
+    vision: &str,
+    required: Value,
+) -> String {
+    let key = seed_topology(pool).await;
+    common::seed_routing_group(pool, "rgc", "t1", "prov-openai", "chat").await;
+    common::bind_llm_model_to_rg(pool, "rg-rgc", "rg1").await;
+    common::seed_llm_model_with_api_url(pool, "cap-plain", "t1", "prov-openai", "gpt-plain", plain)
+        .await;
+    common::seed_llm_model_with_api_url(
+        pool,
+        "cap-vision",
+        "t1",
+        "prov-openai",
+        "gpt-vision",
+        vision,
+    )
+    .await;
+    sqlx::query("UPDATE llm_model SET routing_group_id = 'rgc', supports_vision = (id = 'cap-vision') WHERE id IN ('cap-plain', 'cap-vision')")
+        .execute(pool)
+        .await
+        .expect("members of the routing group");
+    common::bind_llm_model_to_rg(pool, "cap-plain", "rg1").await;
+    common::bind_llm_model_to_rg(pool, "cap-vision", "rg1").await;
+    sqlx::query("UPDATE llm_routing_group SET required_capabilities = $1 WHERE id = 'rgc'")
+        .bind(required)
+        .execute(pool)
+        .await
+        .expect("required_capabilities");
+    key
+}
+
+async fn call_the_capability_group(pool: PgPool, key: &str) -> (StatusCode, Value) {
+    let app = common::build_llm_app(common::build_test_state(pool));
+    let req = common::build_post_request(
+        "/v1/proxy/llm/chat/completions",
+        json!({"model_id": "rg-rgc", "messages": [{"role": "user", "content": "hi"}]}),
+        Some(key),
+        Some("t1"),
+    );
+    let resp = app.oneshot(req).await.expect("router call");
+    let status = resp.status();
+    (status, body_to_json(resp.into_body()).await)
+}
+
+async fn answering_upstream(content: &str) -> MockServer {
+    let up = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(wm_path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_fixture(content)))
+        .mount(&up)
+        .await;
+    up
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_member_without_a_required_capability_is_never_picked(pool: PgPool) {
+    let plain = answering_upstream("plain").await;
+    let vision = answering_upstream("vision").await;
+    let key = seed_capability_topology(&pool, &plain.uri(), &vision.uri(), json!(["vision"])).await;
+    for _ in 0..6 {
+        let (status, body) = call_the_capability_group(pool.clone(), &key).await;
+        assert_eq!(status, StatusCode::OK, "body={body}");
+    }
+    assert_eq!(plain.received_requests().await.unwrap_or_default().len(), 0);
+    assert_eq!(
+        vision.received_requests().await.unwrap_or_default().len(),
+        6
+    );
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_group_whose_members_all_lack_a_capability_serves_nothing(pool: PgPool) {
+    let plain = answering_upstream("plain").await;
+    let vision = answering_upstream("vision").await;
+    let key = seed_capability_topology(
+        &pool,
+        &plain.uri(),
+        &vision.uri(),
+        json!(["vision", "function_calling"]),
+    )
+    .await;
+    let (status, body) = call_the_capability_group(pool, &key).await;
+    assert!(!status.is_success(), "served: {status} {body}");
+    assert!(
+        body.to_string().contains("capabilities"),
+        "the refusal names the cause: {body}"
+    );
+    assert_eq!(plain.received_requests().await.unwrap_or_default().len(), 0);
+    assert_eq!(
+        vision.received_requests().await.unwrap_or_default().len(),
+        0
+    );
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn an_unknown_required_capability_fails_closed(pool: PgPool) {
+    let plain = answering_upstream("plain").await;
+    let vision = answering_upstream("vision").await;
+    let key =
+        seed_capability_topology(&pool, &plain.uri(), &vision.uri(), json!(["telepathy"])).await;
+    let (status, body) = call_the_capability_group(pool, &key).await;
+    assert!(!status.is_success());
+    assert!(
+        body.to_string().contains("capabilities"),
+        "the refusal names the cause: {body}"
+    );
+    assert_eq!(plain.received_requests().await.unwrap_or_default().len(), 0);
+    assert_eq!(
+        vision.received_requests().await.unwrap_or_default().len(),
+        0
+    );
+}

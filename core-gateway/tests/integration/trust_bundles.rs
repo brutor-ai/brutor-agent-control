@@ -712,26 +712,16 @@ async fn the_status_route_answers_this_replicas_view_of_the_tenants_own_provider
     let pki = Pki::new();
     let (_endpoint, _root) = one_source(&pool, &pki, 14_400).await;
     seed_idp(&pool, "idp-b", "tenant-b", TD, 14_400, 1).await;
-    // A stored provider of the tenant's that is not OpenID Connect (a SAML
-    // row with a spiffe source): never loaded, and the route knows it not.
-    seed_idp(&pool, "idp-saml", "tenant-a", "saml.example", 14_400, 1).await;
-    let saml_root = rig::Ca::root("saml.example root", rig::P256, 30);
-    seed_source(
-        &pool,
-        "tbsrc-saml",
-        "idp-saml",
-        "tenant-a",
-        "pem",
-        None,
-        None,
-        None,
-        Some(&saml_root.pem()),
+    // A stored provider of the tenant's that is not OpenID Connect (an AWS
+    // IAM issuer; the schema holds no other protocol): the route knows it not.
+    seed_idp(&pool, "idp-aws", "tenant-a", "aws.example", 14_400, 1).await;
+    sqlx::query(
+        "UPDATE idp_servers SET protocol = 'aws_iam', workload_kind = 'aws_iam', \
+         spiffe_trust_domain = NULL, aws_server_id = 'srv-tenant-a' WHERE id = 'idp-aws'",
     )
-    .await;
-    sqlx::query("UPDATE idp_servers SET protocol = 'saml' WHERE id = 'idp-saml'")
-        .execute(&pool)
-        .await
-        .expect("a SAML provider");
+    .execute(&pool)
+    .await
+    .expect("an AWS IAM provider");
     let state = super::common::build_test_state(pool.clone());
     state
         .pop
@@ -760,15 +750,9 @@ async fn the_status_route_answers_this_replicas_view_of_the_tenants_own_provider
     let (host, random) = instance.rsplit_once('/').expect("<host>/<random>");
     assert!(!host.is_empty() && random.len() == 12, "{instance}");
     assert_eq!(instance, state.pop.bundles().instance_id());
-    assert!(
-        replica
-            .bundles
-            .identity_provider("tenant-a", "saml.example")
-            .is_none()
-    );
     // Another tenant's provider, one that is not OpenID Connect, and none at
     // all: 404 alike.
-    for idp in ["idp-b", "idp-saml", "idp-none"] {
+    for idp in ["idp-b", "idp-aws", "idp-none"] {
         assert_eq!(
             status_route(&state, "tenant-a", &key, idp).await.0,
             StatusCode::NOT_FOUND,

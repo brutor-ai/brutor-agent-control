@@ -575,6 +575,25 @@ describe('AISystemRunsTab', () => {
         expect(screen.queryByTestId('response-policy-panel')).not.toBeInTheDocument();
     });
 
+    it('a missing envelope on the Assurance tab opens Contract → Operating envelope', async () => {
+        stableGateway.fetchAssuranceReport.mockResolvedValueOnce({
+            not_covered: [],
+            contract_compliance: { under_signature: false, config_drifted: false },
+            assurance_summary: {
+                conclusion: 'x',
+                what_we_know: 'w',
+                what_prevents_full_assurance: ['the active contract carries no operating envelope'],
+                level: { level: 1, label: 'Observable', means: 'm' },
+                dimensions: { contract_assurance: { status: 'missing', detail: 'd' } },
+            },
+        });
+        render(<AISystemRunsTab aiSystemId="sys-1" initialSection="assurance" />);
+        const blockers = await screen.findByTestId('assurance-blockers');
+        fireEvent.click(within(blockers).getByTestId('open-operating-envelope'));
+        const subtabs = await screen.findByTestId('contract-subtabs');
+        expect(within(subtabs).getByRole('tab', { name: 'Operating envelope' })).toHaveAttribute('aria-selected', 'true');
+    });
+
     it('initialSection opens the tab directly on that section (findings deep-link)', async () => {
         render(<AISystemRunsTab aiSystemId="sys-1" initialSection="drift" />);
         // The Mission Control findings badge lands here — the Drift panel

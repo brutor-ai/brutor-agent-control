@@ -74,6 +74,7 @@ fn key_context() -> AuthContext {
         session_token_type: None,
         agent_impl: Default::default(),
         admission_hold: None,
+        fallback_admission: None,
     }
 }
 
@@ -323,7 +324,7 @@ fn a_refusal_states_its_requirement() {
             "refused_classes": ["cloud", "other"],
             "presented_class": "cloud",
             "reason": REASON_REFUSED,
-            "docs_url": "https://docs.brutor.ai/build-an-agent/identity/errors/#api_key_network_class_refused",
+            "docs_url": "https://docs.brutor.ai/build-demo-system-agent/identity/errors/#api_key_network_class_refused",
         })
     );
 
@@ -343,7 +344,7 @@ fn a_refusal_states_its_requirement() {
     assert_eq!(body["reason"], REASON_UNVERIFIED);
     assert_eq!(
         body["docs_url"],
-        "https://docs.brutor.ai/build-an-agent/identity/errors/#api_key_network_class_unverified"
+        "https://docs.brutor.ai/build-demo-system-agent/identity/errors/#api_key_network_class_unverified"
     );
 
     // An address that does not parse is not one: unverified, never a class.

@@ -19,7 +19,7 @@ import { presetGuideUrl, WORKLOAD_KINDS, WORKLOAD_PRESETS } from '../../../lib/w
 
 describe('the choosing guide', () => {
     it('is the docs page that compares the options', () => {
-        expect(CHOOSING_IDENTITY_URL).toBe('https://docs.brutor.ai/build-an-agent/identity/choosing/');
+        expect(CHOOSING_IDENTITY_URL).toBe('https://docs.brutor.ai/build-demo-system-agent/identity/choosing/');
     });
 });
 

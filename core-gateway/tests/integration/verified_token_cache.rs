@@ -118,8 +118,13 @@ async fn a_hit_skips_verification_until_the_tenant_is_invalidated(pool: PgPool) 
 async fn a_hit_ends_when_the_agent_identity_expires(pool: PgPool) {
     let jwks = mock_jwks("kid-vtc").await;
     let state = world(&pool, &format!("{}/jwks", jwks.uri())).await;
+    // The identity expires 45 s from now: inside the cache's own 60 s
+    // lifetime, so the entry ends at the expiry, and far enough ahead that
+    // the verification lands before it however loaded the machine (2 s
+    // ahead, a verification on a loaded machine landed after it and was not
+    // cached at all).
     sqlx::query(
-        "UPDATE agent_identities SET expires_at = now() + interval '2 seconds' \
+        "UPDATE agent_identities SET expires_at = now() + interval '45 seconds' \
           WHERE id = 'agent-vtc'",
     )
     .execute(&pool)
@@ -130,7 +135,16 @@ async fn a_hit_ends_when_the_agent_identity_expires(pool: PgPool) {
         .await
         .expect("verified, the identity stands");
     assert!(verified_token_cache::get(T, &token, Purpose::Governed).is_some());
-    tokio::time::sleep(std::time::Duration::from_millis(3_100)).await;
+    // The 45 s pass, on the cache's clock and on the database's (which
+    // judges the identity): the entry ends there, before its own lifetime.
+    verified_token_cache::advance_clock_for_tests(46);
+    sqlx::query(
+        "UPDATE agent_identities SET expires_at = now() - interval '1 second' \
+          WHERE id = 'agent-vtc'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     assert!(verified_token_cache::get(T, &token, Purpose::Governed).is_none());
     assert!(matches!(
         authenticate(&state, &token).await,

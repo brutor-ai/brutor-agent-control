@@ -31,7 +31,11 @@ os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from app.api.v1.models.admin import guardrail as schema
-from app.constants.guardrail_surfaces import GUARDRAIL_CHECK_SURFACES
+from app.constants.guardrail_surfaces import (
+    GUARDRAIL_CHECK_SURFACES,
+    INJECTION_CHECK_UNJUDGED_SURFACES,
+    INJECTION_CHECKS,
+)
 from app.database.models import guardrail_config as model
 from app.services.guardrails import per_surface
 from tests.core_repo import core_revision, core_source
@@ -226,8 +230,14 @@ def test_a_name_the_gateway_does_not_ask_for_is_refused_at_save(field, name):
 
 @pytest.mark.parametrize("field", SURFACE_COLUMNS)
 def test_every_name_the_gateway_asks_for_is_accepted(field):
-    built = schema.GuardrailBuiltinConfig(**{field: list(GUARDRAIL_CHECK_SURFACES)})
-    assert getattr(built, field) == list(GUARDRAIL_CHECK_SURFACES)
+    # Prompt injection and jailbreak are never judged on a model's own
+    # generation; those names are refused for them
+    # (`tests/test_guardrail_injection_surfaces.py`). Every other name is
+    # accepted for every check.
+    unjudged = INJECTION_CHECK_UNJUDGED_SURFACES if field.removesuffix("_surfaces") in INJECTION_CHECKS else ()
+    names = [s for s in GUARDRAIL_CHECK_SURFACES if s not in unjudged]
+    built = schema.GuardrailBuiltinConfig(**{field: names})
+    assert getattr(built, field) == names
 
 
 @pytest.mark.parametrize("name", ["llm_input", "mcp_registration", "bogus"])

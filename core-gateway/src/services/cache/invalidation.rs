@@ -257,6 +257,13 @@ pub const BUILTIN_INVALIDATION_HANDLERS: &[InvalidationHandler] = &[
         handle: integration_credential,
         flush: Some(forget_every_integration_credential),
     },
+    InvalidationHandler {
+        name: "administrator",
+        resource_types: &["administrator"],
+        feature: None,
+        handle: administrator,
+        flush: Some(forget_every_admin_session),
+    },
 ];
 
 fn model_or_routing_group<'a>(
@@ -539,6 +546,33 @@ fn forget_every_integration_credential<'a>(inv: &'a CacheInvalidator) -> Handler
     Box::pin(async move {
         if let Some(state) = &inv.state {
             state.integration_forward.forget_all();
+        }
+    })
+}
+
+/// An administrator changed (deactivated, reactivated, deleted, a new role,
+/// a password set by another, sessions ended; `id` is the administrator's,
+/// `tenant_id` its tenant, empty for an administrator of no tenant): this
+/// gateway's answers for its sessions go, so its next request here is
+/// decided on the database. A message that never arrives is closed by the
+/// answers' lifetime (`credential_verifier::ADMIN_SESSION_ANSWER_TTL`) and
+/// by the reconnect flush.
+fn administrator<'a>(inv: &'a CacheInvalidator, msg: &'a InvalidationMessage) -> HandlerFuture<'a> {
+    Box::pin(async move {
+        if let Some(state) = &inv.state {
+            state
+                .credential_verifiers
+                .forget_administrator(&msg.tenant_id, &msg.id);
+        }
+    })
+}
+
+/// The reconnect flush of `administrator`: every administrator's session
+/// answer goes.
+fn forget_every_admin_session<'a>(inv: &'a CacheInvalidator) -> HandlerFuture<'a> {
+    Box::pin(async move {
+        if let Some(state) = &inv.state {
+            state.credential_verifiers.forget_admin_sessions();
         }
     })
 }

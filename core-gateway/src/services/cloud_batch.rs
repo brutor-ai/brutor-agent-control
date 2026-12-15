@@ -31,10 +31,6 @@ use crate::models::db::LlmModel;
 use crate::services::anthropic_adapter::backend::{bedrock, vertex};
 use crate::services::cloud_auth::ProviderCredentials;
 
-/// The S3 SDK the staging client is of, for the Enterprise batch adapters
-/// (which have no dependency of their own on it).
-pub use aws_sdk_s3;
-
 /// The error type of a cloud row that cannot run batch jobs as configured.
 pub const BATCH_CONFIG_MISSING: &str = "provider_batch_config_missing";
 
@@ -305,33 +301,218 @@ pub fn sign_bedrock(
     .ok_or_else(|| "the Bedrock URL cannot be signed".to_string())
 }
 
-/// An S3 client with the row's own credential, in its region.
-pub async fn s3_client(model: &LlmModel, region: &str) -> Result<aws_sdk_s3::Client, String> {
-    use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+// ---------------------------------------------------------------------------
+// Amazon S3: the staging of a Bedrock batch job
+// ---------------------------------------------------------------------------
+
+/// One Amazon S3 operation on the staging of a Bedrock batch job.
+pub enum S3Op<'a> {
+    /// `PutObject` of the job's input (JSON Lines).
+    Put { key: &'a str, body: Vec<u8> },
+    /// `GetObject`.
+    Get { key: &'a str },
+    /// `DeleteObject`.
+    Delete { key: &'a str },
+    /// `ListObjectsV2` of the keys under `prefix`, from `continuation`.
+    List {
+        prefix: &'a str,
+        continuation: Option<&'a str>,
+    },
+}
+
+/// `key` as an S3 path: each segment [`bedrock::uri_encode`]d, the `/`
+/// between them kept. S3 signs the path as it is sent.
+fn s3_key_path(key: &str) -> String {
+    key.split('/')
+        .map(bedrock::uri_encode)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The request of `op` on `bucket`, in the row's region, signed with the
+/// row's own credential (SigV4, service `s3`), for the final send
+/// (`upstream_send::send`): the staging of a batch job is a send with the
+/// model's credential like any other, on the provider client (no redirect
+/// followed) and reported to the run. The bucket is addressed on its own
+/// host when it can be, in the path otherwise (and always on a test
+/// endpoint); the URL is checked by the outbound policy.
+pub fn s3_request(
+    model: &LlmModel,
+    region: &str,
+    bucket: &str,
+    op: S3Op<'_>,
+) -> Result<crate::services::upstream_send::UpstreamRequest, String> {
+    use crate::services::upstream_send::{ProviderAuth, UpstreamRequest};
     let creds = bedrock::AwsCredentials::from_model(model)
         .ok_or_else(|| bedrock::missing_credential(model))?;
-    let (id, secret, token) = creds.parts();
-    let mut config = aws_sdk_s3::config::Builder::new()
-        .behavior_version(BehaviorVersion::latest())
-        .region(Region::new(region.to_string()))
-        .http_client(crate::services::extra_ca::aws_http_client())
-        .credentials_provider(Credentials::new(
-            id,
-            secret,
-            token.map(str::to_string),
+    let (origin, bucket_in_path) = match endpoints().s3 {
+        Some(endpoint) => (endpoint.trim_end_matches('/').to_string(), true),
+        None => crate::services::cloud_hosts::aws_s3_bucket_base(bucket, region)?,
+    };
+    let base = if bucket_in_path {
+        format!("{origin}/{}", bedrock::uri_encode(bucket))
+    } else {
+        origin
+    };
+    let (method, url, content_type, body) = match op {
+        S3Op::Put { key, body } => (
+            reqwest::Method::PUT,
+            format!("{base}/{}", s3_key_path(key)),
+            Some("application/jsonl"),
+            body,
+        ),
+        S3Op::Get { key } => (
+            reqwest::Method::GET,
+            format!("{base}/{}", s3_key_path(key)),
             None,
-            "brutor-model-row",
-        ));
-    match endpoints().s3 {
-        Some(endpoint) => {
-            config = config.endpoint_url(endpoint).force_path_style(true);
+            Vec::new(),
+        ),
+        S3Op::Delete { key } => (
+            reqwest::Method::DELETE,
+            format!("{base}/{}", s3_key_path(key)),
+            None,
+            Vec::new(),
+        ),
+        S3Op::List {
+            prefix,
+            continuation,
+        } => {
+            let mut query = Vec::new();
+            if let Some(token) = continuation {
+                query.push(format!("continuation-token={}", bedrock::uri_encode(token)));
+            }
+            query.push("list-type=2".to_string());
+            query.push(format!("prefix={}", bedrock::uri_encode(prefix)));
+            let path = if bucket_in_path { "" } else { "/" };
+            (
+                reqwest::Method::GET,
+                format!("{base}{path}?{}", query.join("&")),
+                None,
+                Vec::new(),
+            )
         }
-        None => {
-            let host = crate::services::cloud_hosts::aws_service_base("s3", region)?;
-            crate::services::outbound_policy::check_url(&host).map_err(|d| d.to_string())?;
-        }
+    };
+    crate::services::outbound_policy::check_url(&url).map_err(|d| d.to_string())?;
+    let headers = bedrock::sigv4_headers_s3(
+        &creds,
+        region,
+        method.as_str(),
+        &url,
+        content_type,
+        &body,
+        brutor_time::UtcDateTime::now(),
+    )
+    .ok_or_else(|| "the Amazon S3 URL cannot be signed".to_string())?;
+    let mut request = UpstreamRequest::new(method, url, model, ProviderAuth::Signed(&headers));
+    if let Some(ct) = content_type {
+        request = request.header("content-type", ct);
     }
-    Ok(aws_sdk_s3::Client::from_conf(config.build()))
+    if !body.is_empty() {
+        request = request.body(body);
+    }
+    Ok(request)
+}
+
+/// One page of a `ListObjectsV2` answer: its keys, and the token of the next
+/// page when the listing is truncated.
+#[derive(Debug, PartialEq, Eq)]
+pub struct S3ListPage {
+    pub keys: Vec<String>,
+    pub next: Option<String>,
+}
+
+/// The `ListObjectsV2` answer `xml`: every `<Key>` (only an object's
+/// `<Contents>` holds one), and `<NextContinuationToken>` when
+/// `<IsTruncated>` is `true`. XML's escapes are undone; an answer that is
+/// truncated but names no next page, or holds an escape that is not one, is
+/// refused rather than read short.
+pub fn s3_list_page(xml: &str) -> Result<S3ListPage, String> {
+    fn elements<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
+        let (open, close) = (format!("<{name}>"), format!("</{name}>"));
+        let mut out = Vec::new();
+        let mut rest = xml;
+        while let Some(start) = rest.find(&open) {
+            let after = &rest[start + open.len()..];
+            let Some(end) = after.find(&close) else { break };
+            out.push(&after[..end]);
+            rest = &after[end + close.len()..];
+        }
+        out
+    }
+    let keys = elements(xml, "Key")
+        .into_iter()
+        .map(xml_unescape)
+        .collect::<Result<Vec<_>, _>>()?;
+    let truncated = elements(xml, "IsTruncated").first().map(|v| v.trim()) == Some("true");
+    let next = if truncated {
+        let token = elements(xml, "NextContinuationToken")
+            .first()
+            .map(|t| xml_unescape(t))
+            .transpose()?
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                "Amazon S3 answered a truncated listing with no next page".to_string()
+            })?;
+        Some(token)
+    } else {
+        None
+    };
+    Ok(S3ListPage { keys, next })
+}
+
+/// The `<Code>` and `<Message>` of an S3 error answer, for the error the
+/// caller sees (the body itself otherwise, shortened).
+pub fn s3_error_text(xml: &str) -> String {
+    let field = |name: &str| {
+        let (open, close) = (format!("<{name}>"), format!("</{name}>"));
+        let start = xml.find(&open)? + open.len();
+        let end = xml[start..].find(&close)? + start;
+        xml_unescape(&xml[start..end]).ok()
+    };
+    match (field("Code"), field("Message")) {
+        (Some(code), Some(message)) => format!("{code}: {message}"),
+        (Some(code), None) => code,
+        _ => xml.chars().take(300).collect(),
+    }
+}
+
+/// XML's five named escapes and its character references undone.
+fn xml_unescape(text: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let end = after
+            .find(';')
+            .ok_or_else(|| "an XML escape with no end".to_string())?;
+        let entity = &after[..end];
+        let c = match entity {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                let code = if let Some(hex) = entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                {
+                    u32::from_str_radix(hex, 16).ok()
+                } else if let Some(dec) = entity.strip_prefix('#') {
+                    dec.parse::<u32>().ok()
+                } else {
+                    None
+                };
+                code.and_then(char::from_u32)
+                    .ok_or_else(|| format!("'&{entity};' is not an XML escape"))?
+            }
+        };
+        out.push(c);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -709,5 +890,144 @@ mod tests {
         assert_eq!(line["custom_id"], "r0000000002");
         assert_eq!(line["request"]["anthropic_version"], "vertex-2023-10-16");
         assert_eq!(line["request"]["max_tokens"], 9);
+    }
+
+    /// A bucket is addressed on its own host when its name is a DNS label,
+    /// in the path otherwise; a key is encoded once per segment, a listing
+    /// carries its query in signing order.
+    #[test]
+    fn an_s3_request_is_addressed_as_the_bucket_name_allows() {
+        let row = bedrock_row("m", bedrock_batch_config());
+        let url = |bucket: &str, op: S3Op<'_>| {
+            s3_request(&row, "eu-west-1", bucket, op)
+                .unwrap()
+                .url()
+                .to_string()
+        };
+        assert_eq!(
+            url(
+                "brutor-in",
+                S3Op::Put {
+                    key: "jobs/brutor-batch/btj 1/input.jsonl",
+                    body: b"{}".to_vec()
+                }
+            ),
+            "https://brutor-in.s3.eu-west-1.amazonaws.com/jobs/brutor-batch/btj%201/input.jsonl"
+        );
+        assert_eq!(
+            url("my.bucket", S3Op::Get { key: "a:b" }),
+            "https://s3.eu-west-1.amazonaws.com/my.bucket/a%3Ab"
+        );
+        assert_eq!(
+            url(
+                "brutor-out",
+                S3Op::List {
+                    prefix: "brutor-batch/btj-1/",
+                    continuation: Some("1x+/=")
+                }
+            ),
+            "https://brutor-out.s3.eu-west-1.amazonaws.com/?continuation-token=1x%2B%2F%3D&list-type=2&prefix=brutor-batch%2Fbtj-1%2F"
+        );
+        assert!(s3_request(&row, "eu-west-1/../x", "brutor-in", S3Op::Get { key: "k" }).is_err());
+        let mut keyless = row.clone();
+        keyless.provider_config = None;
+        assert!(s3_request(&keyless, "eu-west-1", "brutor-in", S3Op::Get { key: "k" }).is_err());
+        for bucket in ["my_bucket", "-ab", "ab-", "ab"] {
+            assert!(
+                url(bucket, S3Op::Get { key: "k" })
+                    .starts_with("https://s3.eu-west-1.amazonaws.com/"),
+                "{bucket}"
+            );
+        }
+    }
+
+    /// The staging request goes through the final send, signed for S3 over
+    /// the exact bytes it carries, with the row's credential.
+    #[tokio::test]
+    async fn an_s3_request_is_signed_for_s3_and_sent_by_the_final_send() {
+        use sha2::Digest;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/brutor-in/jobs/input.jsonl"))
+            .and(header("content-type", "application/jsonl"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        set_endpoints_for_tests(Endpoints {
+            s3: Some(server.uri()),
+            ..Default::default()
+        });
+        let row = bedrock_row("m", bedrock_batch_config());
+        let body = b"{\"recordId\":\"R0000000000\"}\n".to_vec();
+        let request = s3_request(
+            &row,
+            "eu-west-1",
+            "brutor-in",
+            S3Op::Put {
+                key: "jobs/input.jsonl",
+                body: body.clone(),
+            },
+        )
+        .unwrap();
+        let client = crate::services::upstream_send::ProviderClient::for_local_upstreams().unwrap();
+        let answer = crate::services::upstream_send::send(&client, request)
+            .await
+            .unwrap();
+        set_endpoints_for_tests(Endpoints::default());
+        assert_eq!(answer.status(), 200);
+        let seen = &server.received_requests().await.unwrap()[0];
+        let auth = seen.headers.get("authorization").unwrap().to_str().unwrap();
+        assert!(
+            auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIATEST/")
+                && auth.contains("/eu-west-1/s3/aws4_request"),
+            "{auth}"
+        );
+        assert_eq!(
+            seen.headers
+                .get("x-amz-content-sha256")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            hex::encode(sha2::Sha256::digest(&body))
+        );
+        assert_eq!(seen.body, body);
+    }
+
+    /// A listing's keys, escapes undone, and its next page; a truncated
+    /// listing with no next page, or an escape that is not one, is refused.
+    #[test]
+    fn an_s3_listing_is_read_whole_or_refused() {
+        let page = s3_list_page(
+            "<?xml version=\"1.0\"?><ListBucketResult><Name>b</Name><IsTruncated>true</IsTruncated>\
+             <Contents><Key>a/x&amp;y.out</Key></Contents><Contents><Key>a/m&#x20;n&#47;.out</Key></Contents>\
+             <NextContinuationToken>tok&lt;1</NextContinuationToken></ListBucketResult>",
+        )
+        .unwrap();
+        assert_eq!(page.keys, ["a/x&y.out", "a/m n/.out"]);
+        assert_eq!(page.next.as_deref(), Some("tok<1"));
+        let last = s3_list_page(
+            "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>k</Key></Contents></ListBucketResult>",
+        )
+        .unwrap();
+        assert_eq!((last.keys, last.next), (vec!["k".to_string()], None));
+        assert!(
+            s3_list_page("<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>")
+                .is_err()
+        );
+        assert!(
+            s3_list_page(
+                "<ListBucketResult><Contents><Key>a&bogus;</Key></Contents></ListBucketResult>"
+            )
+            .is_err()
+        );
+        assert_eq!(
+            s3_error_text(
+                "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"
+            ),
+            "AccessDenied: Access Denied"
+        );
     }
 }

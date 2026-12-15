@@ -11,7 +11,7 @@
 # anything is started) and each warning (the start goes on), with what to do.
 #
 #   Docker        installed, running; Docker Engine 23.0.0 or later; the
-#                 Compose v2 plugin (`docker compose`) 2.7.0 or later.
+#                 Compose v2 plugin (`docker compose`) 2.24.0 or later.
 #   Resources     the CPUs and the memory Docker has, against the limits of
 #                 the package's services (read from `docker compose config`);
 #                 the free disk Docker writes to.
@@ -32,9 +32,14 @@
 #     skill runner's seccomp profile (skill-runner-seccomp.json) answers
 #     clone3 with ENOSYS (errnoRet 38) so that glibc falls back to clone; an
 #     older engine ignores errnoRet and every thread start in the runner fails.
-#   Compose 2.7.0: "add support of environment secret during build step"
-#     (docker/compose#9615), which the build files use; the package's own
-#     features are older: secrets from an environment variable and
+#   Compose 2.24.0: "add support for start_interval" (docker/compose#10939,
+#     first released in 2.24.0): every health check of the package probes
+#     every second until its first success, so a service that waits for
+#     another starts a second after it is ready, not up to an `interval`
+#     later (an engine older than 25.0 ignores it and probes at `interval`:
+#     slower, never wrong). Older: "add support of environment secret during
+#     build step" (2.7.0, docker/compose#9615), which the build files use;
+#     the package's own other features are older still: secrets from an environment variable and
 #     deploy.resources.limits.pids (2.6.1, #9553 and #9552), build secrets
 #     (2.5.0, #9386), `config --images` (2.2.0, #8955), `up --wait` (2.1.1,
 #     #8777), the service `runtime` (2.1.0, #8783)
@@ -47,7 +52,7 @@
 #   PREFLIGHT_DISK_GB_WANT free GB below which it warns (images, data, media)
 
 PREFLIGHT_ENGINE_MIN=23.0.0
-PREFLIGHT_COMPOSE_MIN=2.7.0
+PREFLIGHT_COMPOSE_MIN=2.24.0
 # How long the throwaway skill runner may take to answer its /health.
 PREFLIGHT_SANDBOX_SECONDS=120
 
@@ -135,6 +140,7 @@ preflight_needs() {
 
 preflight_resources() {
   local cpus mem needs need_cpu need_mem max_mem
+  echo "  checking the CPUs and memory Docker has..."
   cpus=$(docker info --format '{{.NCPU}}' 2>/dev/null || echo 0)
   mem=$(docker info --format '{{.MemTotal}}' 2>/dev/null || echo 0)
   needs=$(preflight_needs)
@@ -193,6 +199,7 @@ pf_listening() {
 }
 
 preflight_ports() {
+  echo "  checking the ports the package publishes..."
   if [ -n "$(pf_compose ps -q 2>/dev/null)" ]; then
     preflight_ok "Ports: this installation is running, and its ports are its own"
     return

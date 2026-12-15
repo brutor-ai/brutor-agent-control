@@ -16,7 +16,7 @@ import React from 'react';
 import {
     LineChart, Line, AreaChart, Area, BarChart, Bar,
     PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid,
-    Tooltip, Legend, ResponsiveContainer, PieLabelRenderProps
+    Tooltip, Legend, ResponsiveContainer
 } from 'recharts';
 import {
     Brain, Cpu, DollarSign, Hash, Wrench
@@ -33,6 +33,7 @@ import {
 import { PRICE_KINDS, formatChargedUsd, priceKindLabel } from '../../lib/declaredPrices';
 import { TABLE_TH_TYPE, TABLE_THEAD, TABLE_TBODY } from '../ui/tableStyles';
 import { bucketDaily } from '../../lib/timeBuckets';
+import { AXIS_TICK, GRID_STROKE, pieSliceLabel } from './chartTheme';
 
 
 // ============================================================================
@@ -178,9 +179,9 @@ export const RequestVolumeChart: React.FC<{ data: TimeSeriesData[] }> = React.me
                             <stop offset="95%" stopColor={COLORS.error} stopOpacity={0.02} />
                         </linearGradient>
                     </defs>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#f3f4f6" />
-                    <XAxis dataKey="time" tick={{ fontSize: 11 }} tickFormatter={fmtTick} />
-                    <YAxis tick={{ fontSize: 11 }} />
+                    <CartesianGrid strokeDasharray="3 3" stroke={GRID_STROKE} />
+                    <XAxis dataKey="time" tick={AXIS_TICK} tickFormatter={fmtTick} />
+                    <YAxis tick={AXIS_TICK} />
                     <Tooltip
                         contentStyle={tooltipStyle}
                         itemStyle={tooltipItemStyle}
@@ -235,10 +236,10 @@ export const LatencyPercentilesChart: React.FC<{ data: TimeSeriesData[] }> = Rea
             <h4 className="text-sm font-semibold text-default mb-3">Response Time Percentiles</h4>
             <ResponsiveContainer width="100%" height={250}>
                 <LineChart data={data}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#f3f4f6" />
-                    <XAxis dataKey="time" tick={{ fontSize: 11 }} tickFormatter={makeTimeFormatter(data)} />
+                    <CartesianGrid strokeDasharray="3 3" stroke={GRID_STROKE} />
+                    <XAxis dataKey="time" tick={AXIS_TICK} tickFormatter={makeTimeFormatter(data)} />
                     <YAxis
-                        tick={{ fontSize: 11 }}
+                        tick={AXIS_TICK}
                         label={{ value: 'ms', angle: -90, position: 'insideLeft', style: { fontSize: 10 } }}
                     />
                     <Tooltip
@@ -287,9 +288,9 @@ export const ErrorRateChart: React.FC<{ data: TimeSeriesData[] }> = React.memo((
                             <stop offset="95%" stopColor={COLORS.error} stopOpacity={0.02} />
                         </linearGradient>
                     </defs>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#f3f4f6" />
-                    <XAxis dataKey="time" tick={{ fontSize: 11 }} tickFormatter={makeTimeFormatter(data)} />
-                    <YAxis tick={{ fontSize: 11 }} unit="%" />
+                    <CartesianGrid strokeDasharray="3 3" stroke={GRID_STROKE} />
+                    <XAxis dataKey="time" tick={AXIS_TICK} tickFormatter={makeTimeFormatter(data)} />
+                    <YAxis tick={AXIS_TICK} unit="%" />
                     <Tooltip
                         contentStyle={tooltipStyle}
                         itemStyle={tooltipItemStyle}
@@ -328,7 +329,7 @@ export const SuccessRateGauge: React.FC<{ rate: number }> = React.memo(({ rate }
                 <div className="text-center">
                     <div className="relative w-28 h-28 mx-auto">
                         <svg viewBox="0 0 100 100" className="w-full h-full -rotate-90">
-                            <circle cx="50" cy="50" r="42" fill="none" stroke="#f3f4f6" strokeWidth="8" />
+                            <circle cx="50" cy="50" r="42" fill="none" stroke={GRID_STROKE} strokeWidth="8" />
                             <circle
                                 cx="50" cy="50" r="42" fill="none"
                                 stroke={color}
@@ -363,15 +364,6 @@ export const ErrorDistributionChart: React.FC<{ data: Array<[string, number]> }>
         value,
     }));
 
-    const renderLabel = (props: PieLabelRenderProps) => {
-        const { name } = props;
-        const pct = Number(props.percent) || 0;
-        if (pct < 0.05) return null;
-        return <text x={props.x} y={props.y} textAnchor={props.textAnchor} fill="#374151" fontSize={10}>
-            {name} ({(pct * 100).toFixed(0)}%)
-        </text>;
-    };
-
     return (
         <div className="bg-surface p-5 rounded-lg border">
             <h4 className="text-sm font-semibold text-default mb-3">Error Distribution</h4>
@@ -384,7 +376,7 @@ export const ErrorDistributionChart: React.FC<{ data: Array<[string, number]> }>
                         outerRadius={80}
                         innerRadius={40}
                         dataKey="value"
-                        label={renderLabel}
+                        label={pieSliceLabel}
                         labelLine={{ strokeWidth: 1 }}
                     >
                         {chartData.map((_, index) => (
@@ -736,9 +728,9 @@ export const MonthlyUnitCostChart: React.FC<{ data: MonthlyCostPoint[] }> =
             <h4 className="text-sm font-semibold text-default mb-3">LLM Cost per 1,000 Requests</h4>
             <ResponsiveContainer width="100%" height={220}>
                 <LineChart data={data}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#f3f4f6" />
-                    <XAxis dataKey="month" tick={{ fontSize: 11 }} tickFormatter={fmtMonth} />
-                    <YAxis tick={{ fontSize: 11 }} tickFormatter={v => `$${v}`} />
+                    <CartesianGrid strokeDasharray="3 3" stroke={GRID_STROKE} />
+                    <XAxis dataKey="month" tick={AXIS_TICK} tickFormatter={fmtMonth} />
+                    <YAxis tick={AXIS_TICK} tickFormatter={v => `$${v}`} />
                     <Tooltip
                         contentStyle={tooltipStyle}
                         itemStyle={tooltipItemStyle}
@@ -780,9 +772,9 @@ export const MonthlyRequestsChart: React.FC<{ data: MonthlyCostPoint[] }> =
             <h4 className="text-sm font-semibold text-default mb-3">LLM Requests per Month</h4>
             <ResponsiveContainer width="100%" height={220}>
                 <BarChart data={data}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#f3f4f6" />
-                    <XAxis dataKey="month" tick={{ fontSize: 11 }} tickFormatter={fmtMonth} />
-                    <YAxis tick={{ fontSize: 11 }} tickFormatter={v => v >= 1000 ? `${(v / 1000).toFixed(0)}k` : `${v}`} />
+                    <CartesianGrid strokeDasharray="3 3" stroke={GRID_STROKE} />
+                    <XAxis dataKey="month" tick={AXIS_TICK} tickFormatter={fmtMonth} />
+                    <YAxis tick={AXIS_TICK} tickFormatter={v => v >= 1000 ? `${(v / 1000).toFixed(0)}k` : `${v}`} />
                     <Tooltip
                         contentStyle={tooltipStyle}
                         itemStyle={tooltipItemStyle}
@@ -975,9 +967,9 @@ export const CostCompositionChart: React.FC<{
             </div>
             <ResponsiveContainer width="100%" height={240}>
                 <AreaChart data={flat.rows}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#f3f4f6" />
-                    <XAxis dataKey="date" tick={{ fontSize: 11 }} tickFormatter={fmtBucket} />
-                    <YAxis tick={{ fontSize: 11 }} tickFormatter={v => `$${v}`} />
+                    <CartesianGrid strokeDasharray="3 3" stroke={GRID_STROKE} />
+                    <XAxis dataKey="date" tick={AXIS_TICK} tickFormatter={fmtBucket} />
+                    <YAxis tick={AXIS_TICK} tickFormatter={v => `$${v}`} />
                     <Tooltip
                         contentStyle={tooltipStyle}
                         itemStyle={tooltipItemStyle}

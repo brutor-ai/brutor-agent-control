@@ -632,6 +632,7 @@ mod tests {
             actor_agent_id: None,
             agent_impl: crate::services::agent_impl::request_carriers(),
             admission_hold: None,
+            fallback_admission: None,
         }
     }
 

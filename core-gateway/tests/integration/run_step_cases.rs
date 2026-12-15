@@ -72,6 +72,8 @@ async fn state_for(pool: &PgPool, seam: &Value, asked: Arc<AtomicBool>) -> Share
         pool.clone(),
         Some(redis_conn().await),
         reqwest::Client::new(),
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         brutor_gateway_core::services::telemetry::TelemetryState {
             prometheus_handle: None,
         },

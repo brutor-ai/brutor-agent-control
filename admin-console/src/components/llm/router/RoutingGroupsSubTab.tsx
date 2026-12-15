@@ -725,9 +725,6 @@ const RoutingGroupsSubTab: React.FC<RoutingGroupsPanelProps> = ({ onRefresh, onF
                                                                         {group.context_window_fallbacks?.map(id => (
                                                                             <code key={`cw-${id}`} className="px-1.5 py-0.5 bg-blue-50 border border-blue-200 rounded text-[11px] text-blue-800" title="Context window fallback">{id}</code>
                                                                         ))}
-                                                                        {group.content_policy_fallbacks?.map(id => (
-                                                                            <code key={`cp-${id}`} className="px-1.5 py-0.5 bg-orange-50 border border-orange-200 rounded text-[11px] text-orange-800" title="Content policy fallback">{id}</code>
-                                                                        ))}
                                                                         {group.default_fallbacks?.map(id => (
                                                                             <code key={`df-${id}`} className="px-1.5 py-0.5 bg-surface-raised border border-default rounded text-[11px] text-secondary" title="Default fallback">{id}</code>
                                                                         ))}

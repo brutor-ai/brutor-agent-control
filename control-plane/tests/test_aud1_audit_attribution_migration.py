@@ -5,7 +5,9 @@
 audit trails.
 
 * It follows `rcv1_received_partner_card` (the release's head, which the CLI chain follows).
-* `channel` is NOT NULL and the database accepts the five channels only.
+* `channel` is NOT NULL and the database accepts the five channels and
+  `unrecorded`; the rows an earlier release wrote (an installation of
+  0.11.33 upgraded with its data) get `unrecorded`.
 * `client` is at most 128 characters of a product token and its comment.
 * Both are indexed for the trail's filters and facets.
 * Its downgrade removes both, and the upgrade runs again.
@@ -44,10 +46,12 @@ def test_it_follows_the_releases_head_revision():
 
 
 def test_its_channels_are_the_codes():
-    from app.core.audit_attribution import CHANNELS, CLIENT_PATTERN, MAX_CLIENT_LEN
+    from app.core.audit_attribution import CHANNELS, CLIENT_PATTERN, MAX_CLIENT_LEN, RECORDED_CHANNELS, Channel
 
     module = _revision()
-    assert set(module.CHANNELS) == CHANNELS
+    assert set(module.CHANNELS) == RECORDED_CHANNELS
+    assert module.UNRECORDED == Channel.UNRECORDED.value
+    assert {*module.CHANNELS, module.UNRECORDED} == CHANNELS
     assert module.MAX_CLIENT_LEN == MAX_CLIENT_LEN
     assert module.CLIENT_PATTERN == CLIENT_PATTERN
 
@@ -77,6 +81,14 @@ def engine():
                 "INSERT INTO tenants (id, name, display_name, primary_contact_email, is_active, is_default, "
                 "is_trial, suspended, features, settings) VALUES ('t1','t1','T1','a@t1.example',true,false,"
                 "false,false,'{}','{}')"))
+            # Rows of the release before: the trails as an installation of
+            # 0.11.33 holds them, without the two columns.
+            for table in TABLES:
+                tenant = ", tenant_id" if table == "tenant_admin_audit_logs" else ""
+                value = ", 't1'" if table == "tenant_admin_audit_logs" else ""
+                c.execute(text(
+                    f"INSERT INTO {table} (id{tenant}, action, success, timestamp) "
+                    f"VALUES ('before-{table}'{value}, 'probe', true, now())"))
         alembic("upgrade", REVISION)
         yield engine, alembic
         engine.dispose()
@@ -127,12 +139,22 @@ class TestOnPostgres:
         assert INDEXES[table] <= indexes
 
     @pytest.mark.parametrize("table", TABLES)
+    def test_the_rows_written_before_are_unrecorded(self, engine, table):
+        from sqlalchemy import text
+
+        e, _ = engine
+        with e.connect() as c:
+            channel = c.execute(text(f"SELECT channel, client FROM {table} WHERE id = :id"),
+                                {"id": f"before-{table}"}).one()
+        assert tuple(channel) == ("unrecorded", None)
+
+    @pytest.mark.parametrize("table", TABLES)
     def test_the_database_accepts_the_channels_only(self, engine, table):
         from sqlalchemy.exc import IntegrityError
 
         e, _ = engine
         with _rolled_back(e) as c:
-            for channel in ("console", "cli", "api_token", "service_account", "system"):
+            for channel in ("console", "cli", "api_token", "service_account", "system", "unrecorded"):
                 _insert(c, table, channel, "brutor/0.12.0")
         for bad in ("root", "", "Console"):
             with pytest.raises(IntegrityError):

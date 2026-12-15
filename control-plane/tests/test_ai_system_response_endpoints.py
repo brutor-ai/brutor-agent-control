@@ -2007,6 +2007,42 @@ class TestAssuranceStatusVocabulary:
         assert summary["status"]["code"] in ("assured", "assured_with_exceptions")
         assert "conditionally" not in summary["status"]["label"].lower()
 
+    def test_an_active_contract_without_an_envelope_is_not_called_unapproved(self, harness):
+        # The envelope is one part of a contract. A version minted, approved
+        # and promoted without one is approved and in force: the report
+        # names the missing envelope, never an unapproved contract, and
+        # recommends declaring the envelope rather than minting a contract.
+        def s(db):
+            add_system(db, "sys")
+            add_run(db, "r1")
+        seed(harness, s)
+        h = harness.login("t1")
+        r = harness.client.post("/v1/admin/ai-systems/sys/contracts", headers=h)
+        assert r.status_code == 200, r.text
+        cid = r.json()["contract"]["id"]
+        second = harness.login("t1", "second")
+        assert harness.client.post(
+            f"/v1/admin/contracts/{cid}/approve", headers=second, json={}
+        ).status_code == 200
+        assert harness.client.post(
+            f"/v1/admin/contracts/{cid}/promote", headers=second
+        ).status_code == 200
+        report = harness.client.get(
+            "/v1/admin/ai-systems/sys/assurance", headers=h
+        ).json()
+        summary = report["assurance_summary"]
+        assert report["contract_compliance"]["under_signature"] is False
+        caveats = summary["what_prevents_full_assurance"]
+        assert "the active contract carries no operating envelope" in caveats
+        assert not any("not approved" in c for c in caveats)
+        assert "operating contract is not approved" not in summary["conclusion"]
+        contract = summary["dimensions"]["contract_assurance"]
+        assert contract["status"] == "missing"
+        assert contract["detail"].startswith("The active contract carries no operating envelope")
+        controls = [c["control"] for c in report["recommended_controls"]]
+        assert "declare_envelope" in controls
+        assert "mint_contract" not in controls
+
     def test_the_executive_block_has_all_three_rows(self, harness):
         def s(db):
             add_system(db, "sys")

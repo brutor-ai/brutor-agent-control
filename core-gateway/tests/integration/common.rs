@@ -178,6 +178,8 @@ pub fn new_state(pool: PgPool) -> AppState {
         pool,
         None,
         reqwest::Client::new(),
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         TelemetryState {
             prometheus_handle: None,
         },
@@ -255,6 +257,8 @@ pub async fn new_state_with_redis_at(pool: PgPool, url: &str) -> AppState {
         pool,
         Some(redis),
         reqwest::Client::new(),
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         TelemetryState {
             prometheus_handle: None,
         },

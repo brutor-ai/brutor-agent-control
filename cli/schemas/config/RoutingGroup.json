@@ -447,6 +447,22 @@
           "description": "Maximum fallback attempts",
           "title": "Maxfallbacks"
         },
+        "requiredCapabilities": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Capabilities every member of the group must declare: `streaming`, `function_calling`, `vision` (a model's supports_streaming, supports_function_calling, supports_vision). A member that lacks one is never picked. The group refuses a list a current member does not satisfy, and refuses a member that does not.",
+          "title": "Requiredcapabilities"
+        },
         "numRetries": {
           "default": 3,
           "description": "Number of retries",
@@ -573,14 +589,6 @@
             "$ref": "#/$defs/RoutingGroupFallback"
           },
           "title": "Contextwindowfallbacks",
-          "type": "array"
-        },
-        "contentPolicyFallbacks": {
-          "description": "Routing groups and models tried when a provider refuses on content policy; in order",
-          "items": {
-            "$ref": "#/$defs/RoutingGroupFallback"
-          },
-          "title": "Contentpolicyfallbacks",
           "type": "array"
         },
         "defaultFallbacks": {

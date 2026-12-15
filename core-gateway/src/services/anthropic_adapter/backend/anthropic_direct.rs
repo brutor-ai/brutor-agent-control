@@ -46,14 +46,6 @@ impl BackendAdapter for AnthropicDirectBackend {
         Some(format!("{}/messages/count_tokens", Self::base_url(model)))
     }
 
-    fn auth_headers(&self, model: &LlmModel) -> Vec<(String, String)> {
-        let mut headers = Vec::new();
-        if let Some(ref key) = model.api_key {
-            headers.push(("x-api-key".into(), key.clone()));
-        }
-        headers
-    }
-
     fn filter_beta_headers(&self, beta_value: &str) -> Option<String> {
         // Anthropic Direct: pass ALL beta headers through
         BetaFilter::allow_all().filter(beta_value)
@@ -115,14 +107,6 @@ mod tests {
             AnthropicDirectBackend.count_tokens_url(&model).unwrap(),
             "https://api.anthropic.com/v1/messages/count_tokens"
         );
-    }
-
-    #[test]
-    fn auth_headers_with_key() {
-        let model = test_model(None);
-        let headers = AnthropicDirectBackend.auth_headers(&model);
-        assert_eq!(headers.len(), 1);
-        assert_eq!(headers[0].0, "x-api-key");
     }
 
     #[test]

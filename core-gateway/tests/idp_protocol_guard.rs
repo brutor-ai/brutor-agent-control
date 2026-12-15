@@ -3,14 +3,14 @@
 
 //! Guard: every read of `idp_servers` takes OpenID Connect providers only.
 //!
-//! An identity provider row carries a `protocol` (`oidc`, `saml` or `aws_iam`). This
-//! release serves no SAML: a query that selects a provider by id or by
-//! issuer and ignores the protocol picks a stored SAML row and treats it as
-//! an OAuth / OIDC provider (its key set verifies workload tokens, its
-//! endpoints receive codes and refresh tokens). Every `FROM idp_servers` and
-//! `JOIN idp_servers` in production code of both workspaces must state
-//! `protocol = 'oidc'` in its statement. The exceptions state their own
-//! protocol instead: the Enterprise data check counts the SAML rows, and the
+//! An identity provider row carries a `protocol`, `oidc` or `aws_iam` (the
+//! schema's `ck_idp_servers_protocol`). A query that selects a
+//! provider by id or by issuer and ignores the protocol picks an AWS IAM row
+//! (or one of a protocol a later schema adds) and treats it as an OAuth / OIDC
+//! provider (its key set verifies workload tokens, its endpoints receive
+//! codes and refresh tokens). Every `FROM idp_servers` and `JOIN idp_servers`
+//! in production code of both workspaces must state `protocol = 'oidc'` in
+//! its statement. The one exception states its own protocol instead: the
 //! token exchange reads the AWS IAM issuers (`protocol = 'aws_iam'`).
 //!
 //! Proven against the shape it forbids
@@ -29,7 +29,6 @@ const OIDC_ONLY: &str = "protocol = 'oidc'";
 /// `(file, condition)`: a file whose read of the table is about another
 /// protocol, and the condition it states instead.
 const OTHER_PROTOCOL: &[(&str, &str)] = &[
-    ("src/services/edition_guard.rs", "protocol = 'saml'"),
     // The token exchange reads the AWS IAM issuers, which are not OpenID
     // Connect providers: they verify a signed STS request, not a JWT.
     (
@@ -113,7 +112,7 @@ fn every_read_of_identity_providers_takes_oidc_only() {
     );
     assert!(
         found.is_empty(),
-        "these read identity providers without `{OIDC_ONLY}`: a stored SAML provider would be \
+        "these read identity providers without `{OIDC_ONLY}`: a stored AWS IAM provider would be \
          used as an OpenID Connect one:\n{}",
         found.join("\n")
     );

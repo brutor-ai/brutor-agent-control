@@ -18,8 +18,10 @@
 //! 3. **No swallowed limit or governance configuration.** A limit or a
 //!    governance policy whose row cannot be read must refuse, not read as
 //!    "no limit" / "no policy".
-//! 4. **Every LLM send site reports its response.** An unreported 2xx makes
-//!    a hung-up stream look unbilled, and its reservation is handed back.
+//! 4. **Every LLM send reports its response.** An unreported 2xx makes a
+//!    hung-up stream look unbilled, and its reservation is handed back. The
+//!    final send (`upstream_send::send`) reports every response; no call
+//!    site reports one itself.
 //! 5. **The proxy refuses to start without Redis.**
 //! 6. **No hold is named from a correlation id.** The caller chooses the
 //!    correlation id and may repeat it, across requests and across tenants;
@@ -458,87 +460,86 @@ fn the_config_rule_catches_the_governance_shapes_that_shipped() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Every LLM send site reports its response
+// 4. Every LLM send reports its response: through the final send
 // ---------------------------------------------------------------------------
 
-/// Files whose `.send()` calls dispatch an LLM call to a provider, with the
-/// sends that do not (and why).
-const LLM_SEND_FILES: [&str; 6] = [
-    "src/services/bedrock_runtime/embeddings.rs",
-    "src/routes/llm.rs",
-    "src/routes/gemini.rs",
-    "src/routes/anthropic.rs",
-    "src/services/llm_router.rs",
-    "src/services/anthropic_adapter/mod.rs",
-];
+/// The one function that reports a provider's answer to the run, and the
+/// function that defines it.
+const REPORTERS: [&str; 2] = ["src/services/upstream_send.rs", "src/middleware/run_end.rs"];
 
-/// A send that is not an LLM completion, recognised by its context.
-const NOT_A_COMPLETION: [&str; 4] = [
-    // Anthropic `count_tokens`: unbilled.
-    "count_tokens",
-    "count_url",
-    // The MCP/tool retry helper's timeout probe.
-    "192.0.2.0",
-    // An SSE channel, not an HTTP send.
-    "tx.send(",
-];
-
-/// `line` of each completion `.send()` with no `record_upstream_response`
-/// within the next 25 lines.
-fn unreported_sends(src: &str) -> Vec<usize> {
-    let lines: Vec<&str> = production(src).lines().collect();
-    let mut out = Vec::new();
-    for (i, l) in lines.iter().enumerate() {
-        if !(l.contains(".send().await") || l.trim_end().ends_with(".send()")) {
-            continue;
-        }
-        if l.trim_start().starts_with("//") {
-            continue;
-        }
-        let ctx_start = i.saturating_sub(12);
-        let ctx = lines[ctx_start..(i + 1).min(lines.len())].join("\n");
-        if NOT_A_COMPLETION.iter().any(|n| ctx.contains(n)) {
-            continue;
-        }
-        let end = (i + 25).min(lines.len());
-        if !lines[i..end]
-            .iter()
-            .any(|w| w.contains("record_upstream_response"))
-        {
-            out.push(i + 1);
-        }
-    }
-    out
+/// `line` of each call of `record_upstream_response` in `src` (production
+/// text), comments excluded.
+fn report_calls(src: &str) -> Vec<usize> {
+    production(src)
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| {
+            let code = l.split("//").next().unwrap_or("");
+            code.contains("record_upstream_response(")
+                && !code.contains("fn record_upstream_response(")
+        })
+        .map(|(i, _)| i + 1)
+        .collect()
 }
 
+/// The body of the final send, `upstream_send::send`.
+fn final_send_body(src: &str) -> Option<&str> {
+    let start = src.find("pub async fn send(")?;
+    let body = &src[start..];
+    Some(&body[..body.find("\n}\n")?])
+}
+
+/// Every send with a model's credential is `upstream_send::send`
+/// (`tests/upstream_send_guard.rs` enumerates them), and it reports every
+/// response it gets to the run. No call site reports on its own: a second
+/// report of one answer is noise, and a site that reports instead of
+/// sending through the final send is a send that bypasses it.
 #[test]
 fn every_llm_send_site_reports_the_providers_answer() {
+    let send = fs::read_to_string("src/services/upstream_send.rs").unwrap();
+    let body = final_send_body(production(&send)).expect("upstream_send::send is there");
+    assert!(
+        body.contains("crate::middleware::run_end::record_upstream_response("),
+        "the final send no longer reports the provider's answer. Without it a 2xx is \
+         invisible to the call's hold, and a client that hangs up mid-stream gets its \
+         reservation handed back — spend that was never counted."
+    );
     let mut offenders = Vec::new();
-    for f in LLM_SEND_FILES {
-        let src = fs::read_to_string(f).unwrap();
-        for line in unreported_sends(&src) {
-            offenders.push(format!("{f}:{line}"));
+    for f in src_files() {
+        let path = f.to_string_lossy().replace('\\', "/");
+        if REPORTERS.iter().any(|r| path.ends_with(r)) {
+            continue;
+        }
+        let src = fs::read_to_string(&f).unwrap();
+        for line in report_calls(&src) {
+            offenders.push(format!("{path}:{line}"));
         }
     }
     assert!(
         offenders.is_empty(),
-        "an LLM send site never calls `run_end::record_upstream_response`: {offenders:?}. \
-         Without it a 2xx is invisible to the call's hold, and a client that hangs up \
-         mid-stream gets its reservation handed back — spend that was never counted."
+        "a send site reports the provider's answer itself: {offenders:?}. A request with a \
+         model's credential is sent by `upstream_send::send`, which reports every response."
     );
 }
 
 #[test]
 fn the_send_rule_catches_the_shape_that_shipped() {
+    // A site that sent and reported on its own.
     let before = r#"
     match req.json(&body).send().await {
         Ok(resp) => {
             let status = resp.status().as_u16();
-            let duration = start.elapsed().as_millis() as f64;
+            crate::middleware::run_end::record_upstream_response(status, resp.headers());
         }
     }
     "#;
-    assert_eq!(unreported_sends(before), vec![2]);
+    assert_eq!(report_calls(before), vec![5]);
+    // A final send that stopped reporting.
+    let silent = "pub async fn send(\n    client: &ProviderClient,\n) {\n    let r = builder.send().await;\n    Ok(r)\n}\n";
+    let body = final_send_body(silent).unwrap();
+    assert!(!body.contains("record_upstream_response("));
+    // The definition is not a call.
+    assert!(report_calls("pub fn record_upstream_response(status: u16) {}\n").is_empty());
 }
 
 // ---------------------------------------------------------------------------

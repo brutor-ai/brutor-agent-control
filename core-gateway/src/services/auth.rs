@@ -238,6 +238,7 @@ fn key_network_refusal(key: &ApiKey, client_ip: Option<&str>) -> AuthError {
         actor_agent_id: key.agent_id.clone(),
         agent_impl: crate::services::agent_impl::request_carriers(),
         admission_hold: None,
+        fallback_admission: None,
     };
     let (route, label, method) = crate::services::refused_agent_credential::current_request()
         .unwrap_or_else(|| {
@@ -1021,6 +1022,7 @@ async fn authenticate(
                     actor_agent_id: key.agent_id,
                     agent_impl: crate::services::agent_impl::request_carriers(),
                     admission_hold: None,
+                    fallback_admission: None,
                 };
                 if let Some(binding) = agent_binding {
                     require_binding(
@@ -1259,6 +1261,7 @@ async fn authenticate(
         actor_agent_id: None,
         agent_impl: crate::services::agent_impl::request_carriers(),
         admission_hold: None,
+        fallback_admission: None,
     })
 }
 
@@ -1433,6 +1436,7 @@ async fn workload_token_context(
         agent_impl: crate::services::agent_impl::request_carriers()
             .with_verified_token(resolved.software),
         admission_hold: None,
+        fallback_admission: None,
     };
     require_binding(&auth, &resolved.name, resolved.credential_binding, form)?;
     Ok(auth)
@@ -1550,6 +1554,7 @@ pub(crate) fn x509_auth_context(
         actor_agent_id: Some(agent_id),
         agent_impl: crate::services::agent_impl::request_carriers(),
         admission_hold: None,
+        fallback_admission: None,
     }
 }
 
@@ -1904,6 +1909,7 @@ async fn mcp_access_token_context(
         actor_agent_id: None,
         agent_impl: crate::services::agent_impl::request_carriers(),
         admission_hold: None,
+        fallback_admission: None,
     })
 }
 
@@ -2199,6 +2205,7 @@ async fn brutor_token_context(
         actor_agent_id: Some(verified.agent_id),
         agent_impl: crate::services::agent_impl::request_carriers(),
         admission_hold: None,
+        fallback_admission: None,
     };
     require_binding(&auth, &standing.name, standing.credential_binding, form)?;
     Ok(auth)
@@ -2342,6 +2349,7 @@ async fn gateway_session(
         actor_agent_id: None,
         agent_impl: crate::services::agent_impl::request_carriers(),
         admission_hold: None,
+        fallback_admission: None,
     })
 }
 
@@ -2468,29 +2476,6 @@ pub async fn global_key_allowed_targets(db: &PgPool) -> Option<Vec<String>> {
 /// (`skill_runner_client`).
 const JWT_EXP_LEEWAY_SECS: u64 = 60;
 
-/// How long a "session is active" answer is reused before the session
-/// table is consulted again. Bounds the lag between an admin logging out
-/// (or being revoked) in the control plane and the proxy refusing the
-/// token. Negative answers are cached for the same window; a revoked
-/// session never comes back.
-const ADMIN_SESSION_CACHE_TTL_SECS: u64 = 30;
-
-fn admin_session_cache() -> &'static moka::sync::Cache<String, bool> {
-    static CACHE: std::sync::OnceLock<moka::sync::Cache<String, bool>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        moka::sync::Cache::builder()
-            .max_capacity(50_000)
-            .time_to_live(std::time::Duration::from_secs(ADMIN_SESSION_CACHE_TTL_SECS))
-            .build()
-    })
-}
-
-/// Test hook: forget every cached session answer so a test that revokes a
-/// session sees the refusal without waiting out the TTL.
-pub fn clear_admin_session_cache() {
-    admin_session_cache().invalidate_all();
-}
-
 /// Honour control-plane session revocation at the proxy.
 ///
 /// Admin tokens (`admin_type` claim) are backed by a session row keyed by
@@ -2500,24 +2485,41 @@ pub fn clear_admin_session_cache() {
 /// token kept working here until `exp`. Both planes share the database, so
 /// the proxy can ask the same question.
 ///
-/// Which table that is, is the caller's: the verifier registered for the
-/// token's `admin_type` (`credential_verifier::CredentialVerifiers`).
-/// This module names none. `table` is a constant of
-/// the verifier's, never a value from a request.
+/// The session stands only for a live ADMINISTRATOR: the row of the
+/// administrator in `admins` must be active, and must be the one the token
+/// names (`user_id`). Deactivating an administrator used to leave its
+/// sessions live and was never read here, so its token kept working until
+/// the session expired (up to 8 hours).
 ///
-/// Fails CLOSED: an admin token without a `jti`, whose session is
-/// missing/inactive/expired, or whose lookup errors, is refused.
+/// Which tables these are, is the caller's: the verifier registered for the
+/// token's `admin_type` (`credential_verifier::CredentialVerifiers`).
+/// This module names none. `sessions` and `admins` are constants of the
+/// verifier's, never values from a request.
+///
+/// The answer is not cached here: the registry keeps each answer for at most
+/// `credential_verifier::ADMIN_SESSION_ANSWER_TTL` and drops an
+/// administrator's answers when the control plane says it changed.
+///
+/// Fails CLOSED: an admin token without a `jti` or a `user_id`, whose
+/// session is missing/inactive/expired, whose administrator is missing,
+/// inactive or another, or whose lookup errors, is refused.
 pub async fn verify_admin_session_in(
     db: &PgPool,
-    table: &'static str,
+    sessions: &'static str,
+    admins: &'static str,
     claims: &GatewayJwtClaims,
 ) -> Result<(), AuthError> {
-    let sql = format!("SELECT is_active AND expires_at > NOW() FROM {table} WHERE id = $1");
-    verify_admin_session_by(db, table, &sql, claims, None).await
+    let sql = format!(
+        "SELECT s.is_active AND s.expires_at > NOW() AND a.is_active \
+         FROM {sessions} s JOIN {admins} a ON a.id = s.admin_id \
+         WHERE s.id = $1 AND s.admin_id = $2"
+    );
+    verify_admin_session_by(db, &sql, claims, None).await
 }
 
 /// [`verify_admin_session_in`] for a tenant administrator: the session must
-/// be live, be a session OF THE TENANT THE TOKEN NAMES, AND its
+/// be live, be a session OF THE TENANT THE TOKEN NAMES, of an ACTIVE
+/// administrator that is the one the token names, AND its
 /// administrator must not owe a password change. An
 /// administrator whose password was generated for it
 /// (`tenant_admins.password_change_required`) may only change it, on the
@@ -2530,24 +2532,23 @@ pub async fn verify_tenant_admin_session(
     claims: &GatewayJwtClaims,
 ) -> Result<(), AuthError> {
     const SQL: &str = "SELECT s.is_active AND s.expires_at > NOW() \
-                       AND NOT a.password_change_required \
+                       AND a.is_active AND NOT a.password_change_required \
                        FROM tenant_admin_sessions s \
                        JOIN tenant_admins a ON a.id = s.admin_id AND a.tenant_id = s.tenant_id \
-                       WHERE s.id = $1 AND s.tenant_id = $2";
+                       WHERE s.id = $1 AND s.admin_id = $2 AND s.tenant_id = $3";
     let Some(tenant) = claims.tenant_id.as_deref().filter(|t| !t.is_empty()) else {
         return Err(AuthError::InvalidJwt(
             "a tenant administrator's token names no tenant".into(),
         ));
     };
-    verify_admin_session_by(db, "tenant_admin_sessions", SQL, claims, Some(tenant)).await
+    verify_admin_session_by(db, SQL, claims, Some(tenant)).await
 }
 
-/// The session answer for `claims`' `jti`, from `sql` (one boolean column,
-/// `$1` the session id, `$2` the tenant when `tenant` is given), cached
-/// under `table` (and the tenant). Missing row = not active.
+/// The session answer for `claims`' `jti` and `user_id`, from `sql` (one
+/// boolean column; `$1` the session id, `$2` the administrator id, `$3` the
+/// tenant when `tenant` is given). Missing row = not active.
 async fn verify_admin_session_by(
     db: &PgPool,
-    table: &'static str,
     sql: &str,
     claims: &GatewayJwtClaims,
     tenant: Option<&str>,
@@ -2557,37 +2558,33 @@ async fn verify_admin_session_by(
             "admin token has no session id (jti)".into(),
         ));
     };
-
-    let cache_key = match tenant {
-        Some(tenant) => format!("{table}:{tenant}:{jti}"),
-        None => format!("{table}:{jti}"),
-    };
-    let active = match admin_session_cache().get(&cache_key) {
-        Some(active) => active,
-        None => {
-            // `sql` is built from constants only; every value is bound.
-            let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(jti);
-            if let Some(tenant) = tenant {
-                query = query.bind(tenant);
-            }
-            let row: Option<(bool,)> = query
-                .fetch_optional(db)
-                .await
-                .map_err(|e| AuthError::Internal(format!("admin session lookup failed: {e}")))?;
-            let active = row.map(|(a,)| a).unwrap_or(false);
-            admin_session_cache().insert(cache_key, active);
-            active
-        }
+    let Some(admin) = claims.user_id.as_deref().filter(|u| !u.is_empty()) else {
+        return Err(AuthError::InvalidJwt(
+            "admin token names no administrator (user_id)".into(),
+        ));
     };
 
-    if active {
+    // `sql` is built from constants only; every value is bound.
+    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(jti)
+        .bind(admin);
+    if let Some(tenant) = tenant {
+        query = query.bind(tenant);
+    }
+    let row: Option<(bool,)> = query
+        .fetch_optional(db)
+        .await
+        .map_err(|e| AuthError::Internal(format!("admin session lookup failed: {e}")))?;
+    if row.map(|(a,)| a).unwrap_or(false) {
         Ok(())
     } else {
-        Err(AuthError::InvalidJwt(
-            "admin session is not active (logged out, revoked or expired)".into(),
-        ))
+        Err(AuthError::InvalidJwt(ADMIN_SESSION_NOT_ACTIVE.into()))
     }
 }
+
+/// The refusal of an administrator's session that does not stand.
+pub const ADMIN_SESSION_NOT_ACTIVE: &str = "admin session is not active (logged out, revoked or \
+     expired, or its administrator deactivated or deleted)";
 
 /// Refuse a request that was not authenticated with a session token of
 /// `token_type`.
@@ -3921,6 +3918,7 @@ mod tests {
             actor_agent_id: None,
             agent_impl: crate::services::agent_impl::request_carriers(),
             admission_hold: None,
+            fallback_admission: None,
         }
     }
 
@@ -4133,6 +4131,7 @@ mod tests {
             session_token_type: None,
             agent_impl: crate::services::agent_impl::request_carriers(),
             admission_hold: None,
+            fallback_admission: None,
         };
         // api_key_user_id takes priority
         assert_eq!(ctx.guardrail_user_id(), Some("42".to_string()));
@@ -4168,6 +4167,7 @@ mod tests {
             session_token_type: None,
             agent_impl: crate::services::agent_impl::request_carriers(),
             admission_hold: None,
+            fallback_admission: None,
         };
         // No api_key_user_id, no group_id → returns gateway_user_id
         assert_eq!(ctx.guardrail_user_id(), Some("user-789".to_string()));
@@ -4203,6 +4203,7 @@ mod tests {
             session_token_type: None,
             agent_impl: crate::services::agent_impl::request_carriers(),
             admission_hold: None,
+            fallback_admission: None,
         };
         // Group-scoped key with no api_key_user_id → returns None
         assert!(ctx.guardrail_user_id().is_none());

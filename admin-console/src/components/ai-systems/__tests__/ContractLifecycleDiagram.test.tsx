@@ -48,6 +48,18 @@ describe('StageDiagram', () => {
         expect(screen.getByText('no recent runs')).toBeInTheDocument();
     });
 
+    it('says, in words, that going back is always allowed', () => {
+        render(<StageDiagram />);
+        expect(screen.getByTestId('stage-diagram')).toHaveTextContent('Going back is always allowed — that is how you correct a mistake.');
+    });
+
+    it('marks the current stage in words under its box, and draws it as text, not as an SVG', () => {
+        const { container } = render(<StageDiagram currentStage="approved" />);
+        expect(screen.getByTestId('stage-approved')).toHaveTextContent('▲ this system');
+        expect(screen.getByTestId('stage-proposed')).not.toHaveTextContent('▲ this system');
+        expect(container.querySelector('svg text, style')).toBeNull();
+    });
+
     it('lists workload identity at the gate into production', () => {
         render(<StageDiagram />);
         expect(screen.getByText('workload identity')).toBeInTheDocument();
@@ -142,9 +154,10 @@ describe('ContractStatesDiagram', () => {
         for (const t of ['draft', 'active', 'superseded', 'rejected']) {
             expect(screen.getByText(t)).toBeInTheDocument();
         }
-        expect(screen.getByText(/new version — freeze the live config/)).toBeInTheDocument();
-        expect(screen.getByText(/approve — record who signed it/)).toBeInTheDocument();
-        expect(screen.getByText(/promote — make it the governing version/)).toBeInTheDocument();
+        const key = screen.getByTestId('contract-states-rail');
+        expect(key).toHaveTextContent(/new version — freeze the live config/);
+        expect(key).toHaveTextContent(/approve — record who signed it/);
+        expect(key).toHaveTextContent(/promote — make it the governing version/);
     });
 
     it('collapses and expands', () => {

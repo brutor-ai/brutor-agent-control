@@ -48,6 +48,7 @@
 
 use crate::services::err_response::ErrResponse;
 use crate::services::json_body::JsonBody;
+use crate::services::upstream_send::{self, ProviderAuth, UpstreamRequest, UpstreamSendError};
 use axum::{
     Json, Router,
     extract::State,
@@ -68,13 +69,15 @@ use params::{ImageCall, ImageParams, ImageProvider};
 use crate::middleware::tenant::TenantContext;
 use crate::models::db::LlmModel;
 use crate::services::SharedState;
+use crate::services::llm_adapter::error_class::{RefusalKind, UpstreamClass};
 use crate::services::llm_adapter::{UnsupportedParameter, rejected_parameter};
 use crate::services::llm_preflight;
 use crate::services::llm_preflight::chat_view::{MediaShape, ResponseFormat};
+use crate::services::llm_router::{CandidateError, CandidateFailure};
 use crate::services::media_storage::{MediaKind, ObjectKey, StorageError};
 use crate::services::multimodal_pipeline::{
-    MediaRequest, MediaUnitCounters, MultimodalOutcome, abandon_gate, acquire_gate,
-    multimodal_preflight, record_multimodal_outcome,
+    MediaRequest, MediaUnitCounters, MultimodalOutcome, ProviderError, abandon_gate, acquire_gate,
+    multimodal_preflight, record_multimodal_outcome, send_media,
 };
 
 const DEFAULT_RETENTION_DAYS: i64 = 30;
@@ -535,102 +538,61 @@ async fn generate_in_run(
     }
 
     // ----------------------------------------------------------
-    // Provider dispatch. OpenAI dall-e is first-class today;
-    // other providers fall through to 501 with a hint pointing
-    // at the follow-up sub-iteration.
+    // Provider dispatch, with model-level failover: this model, then its
+    // same-mode `fallback_models` (`multimodal_pipeline::send_media`). Each
+    // candidate is sent to its own provider, so failover across image
+    // providers (e.g. dall-e → gpt-image) works. A candidate that cannot
+    // take a parameter the caller set is not sent (the requested model was
+    // checked above).
     // ----------------------------------------------------------
-    // Model-level failover: try this model, then its same-mode
-    // `fallback_models` chain. Each candidate re-dispatches to its own provider,
-    // so failover across image providers (e.g. dall-e → gpt-image) works.
-    let fb_chain = crate::services::llm_router::resolve_fallback_chain(
-        &state.db,
-        &tenant_id,
-        &model,
-        &state.router_state,
-        Some(&state.encryption),
-        Some(&state.model_cache),
-        Some(&state.provider_cache),
+    let image_params = &image_params;
+    let st = &state;
+    let sent = send_media(
+        &state,
+        &mut pre,
         crate::services::providers::ProviderApi::Images,
+        &mut gate_guard,
+        |cand: LlmModel| async move {
+            let Some(provider) = ImageProvider::of(&cand.provider) else {
+                return Err(ImageFailure::Upstream(ProviderError::not_sent(format!(
+                    "provider {:?} is not an image-generation provider",
+                    cand.provider
+                ))));
+            };
+            let call =
+                params::image_call(provider, &cand, &image_params(&cand)).map_err(|refused| {
+                    ImageFailure::Upstream(ProviderError::not_sent(format!(
+                        "the model cannot take the parameter {}",
+                        refused.param
+                    )))
+                })?;
+            match provider {
+                ImageProvider::OpenAi => call_openai_images(st, &cand, &call).await,
+                ImageProvider::Fal => call_fal_images(st, &cand, &call)
+                    .await
+                    .map(ProviderImages::without_usage)
+                    .map_err(ImageFailure::Upstream),
+                ImageProvider::Replicate => call_replicate_images(st, &cand, &call)
+                    .await
+                    .map(ProviderImages::without_usage)
+                    .map_err(ImageFailure::Upstream),
+                ImageProvider::Stability => call_stability_images(st, &cand, &call)
+                    .await
+                    .map(ProviderImages::without_usage)
+                    .map_err(ImageFailure::Upstream),
+                ImageProvider::Google => call_google_images(st, &cand, &call)
+                    .await
+                    .map(ProviderImages::without_usage)
+                    .map_err(ImageFailure::Upstream),
+            }
+        },
     )
     .await;
-    let mut image_candidates: Vec<LlmModel> = Vec::with_capacity(1 + fb_chain.len());
-    image_candidates.push((*model).clone());
-    image_candidates.extend(fb_chain);
-
-    let n_img = image_candidates.len();
-    let mut provider_result: Result<ProviderImages, ImageFailure> =
-        Err(ImageFailure::Upstream("no image candidates".to_string()));
-    let mut serving_model: LlmModel = (*model).clone();
-    for (idx, cand) in image_candidates.iter().enumerate() {
-        let Some(provider) = ImageProvider::of(&cand.provider) else {
-            provider_result = Err(ImageFailure::Upstream(format!(
-                "provider {:?} is not an image-generation provider",
-                cand.provider
-            )));
-            serving_model = cand.clone();
-            continue;
-        };
-        let call = match params::image_call(provider, cand, &image_params(cand)) {
-            Ok(call) => call,
-            // A fallback that cannot take a parameter the caller set cannot
-            // serve this request; the primary was checked above.
-            Err(refused) => {
-                tracing::info!(
-                    model = %cand.model_name,
-                    param = %refused.param,
-                    "images: fallback model skipped, it cannot take a parameter of the request"
-                );
-                continue;
-            }
-        };
-        let r = match provider {
-            ImageProvider::OpenAi => call_openai_images(&state, cand, &call).await,
-            ImageProvider::Fal => call_fal_images(&state, cand, &call)
-                .await
-                .map(ProviderImages::without_usage)
-                .map_err(ImageFailure::Upstream),
-            ImageProvider::Replicate => call_replicate_images(&state, cand, &call)
-                .await
-                .map(ProviderImages::without_usage)
-                .map_err(ImageFailure::Upstream),
-            ImageProvider::Stability => call_stability_images(&state, cand, &call)
-                .await
-                .map(ProviderImages::without_usage)
-                .map_err(ImageFailure::Upstream),
-            ImageProvider::Google => call_google_images(&state, cand, &call)
-                .await
-                .map(ProviderImages::without_usage)
-                .map_err(ImageFailure::Upstream),
-        };
-        serving_model = cand.clone();
-        // The provider refused a parameter it was sent: the caller's to fix,
-        // answered 400 naming it, and no fault of the model's (no failover,
-        // no failure recorded against it).
-        if matches!(r, Err(ImageFailure::Refused(_))) {
-            provider_result = r;
-            break;
-        }
-        if r.is_ok() {
-            if idx > 0 {
-                tracing::info!(model = %cand.model_name, "images: served via model-level fallback");
-                state.router_state.record_success(&cand.id);
-            }
-            provider_result = r;
-            break;
-        }
-        provider_result = r;
-        if idx + 1 < n_img {
-            state
-                .router_state
-                .record_failure(&cand.id, 502, 60, "images model-level fallback");
-        }
-    }
-    // Rebind to the model that actually served so cost/response reflect it.
-    let model = std::sync::Arc::new(serving_model);
-    // The records name the model that served.
-    if provider_result.is_ok() && model.id != pre.model.id {
-        pre.served_model = Some((*model).clone());
-    }
+    // The serving fallback's admission hold lives until the call ends.
+    let _fallback_hold = sent.fallback_hold;
+    // Rebind to the model that answered so cost/response reflect it.
+    let model = std::sync::Arc::new(sent.model);
+    let provider_result = sent.result;
     let ProviderImages {
         images: mut provider_images,
         usage: provider_usage,
@@ -1122,7 +1084,7 @@ const PROVIDER_TIMEOUT: &str = "the image provider did not answer within";
 /// A failed send to an image provider, as the caller sees it. A timeout says
 /// so and names the setting: the model's timeout, which a slow or
 /// cold-starting app (fal can queue a cold app for minutes) may need raised.
-fn image_send_error(e: &reqwest::Error, timeout_secs: u64) -> String {
+fn image_send_error(e: &UpstreamSendError, timeout_secs: u64) -> String {
     if e.is_timeout() {
         format!(
             "{PROVIDER_TIMEOUT} {timeout_secs}s (the model's timeout). Slow or \
@@ -1145,14 +1107,21 @@ fn image_error_status(err: &str) -> StatusCode {
 /// Why a provider call produced no images.
 #[derive(Debug)]
 enum ImageFailure {
-    /// The provider failed, timed out or answered what cannot be read.
-    Upstream(String),
+    /// The provider failed, refused, timed out or answered what cannot be
+    /// read; or the model cannot be sent the request.
+    Upstream(ProviderError),
     /// The provider refused a parameter it was sent.
     Refused(UnsupportedParameter),
 }
 
 impl From<String> for ImageFailure {
     fn from(e: String) -> Self {
+        Self::Upstream(e.into())
+    }
+}
+
+impl From<ProviderError> for ImageFailure {
+    fn from(e: ProviderError) -> Self {
         Self::Upstream(e)
     }
 }
@@ -1160,8 +1129,21 @@ impl From<String> for ImageFailure {
 impl std::fmt::Display for ImageFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Upstream(e) => f.write_str(e),
+            Self::Upstream(e) => f.write_str(&e.message),
             Self::Refused(p) => f.write_str(&p.message),
+        }
+    }
+}
+
+impl CandidateError for ImageFailure {
+    fn failure(&self) -> CandidateFailure {
+        match self {
+            Self::Upstream(e) => e.failure,
+            // The caller's parameter: a bad request wherever it goes.
+            Self::Refused(_) => CandidateFailure::Answered {
+                status: StatusCode::BAD_REQUEST.as_u16(),
+                class: UpstreamClass::Refusal(RefusalKind::BadRequest),
+            },
         }
     }
 }
@@ -1169,7 +1151,7 @@ impl std::fmt::Display for ImageFailure {
 impl ImageFailure {
     fn status(&self) -> StatusCode {
         match self {
-            Self::Upstream(e) => image_error_status(e),
+            Self::Upstream(e) => image_error_status(&e.message),
             Self::Refused(_) => StatusCode::BAD_REQUEST,
         }
     }
@@ -1178,7 +1160,7 @@ impl ImageFailure {
     /// by `parse_provider_error_message`), or `400 unsupported_parameter`.
     fn response(&self) -> Response {
         match self {
-            Self::Upstream(e) => error_resp(image_error_status(e), e),
+            Self::Upstream(e) => error_resp(image_error_status(&e.message), &e.message),
             Self::Refused(p) => (StatusCode::BAD_REQUEST, Json(p.body())).into_response(),
         }
     }
@@ -1202,13 +1184,10 @@ async fn call_openai_images(
     // The body is the request as `params::image_call` translated it.
     let body = &call.body;
 
-    let resp = state
-        .http_client
-        .post(&url)
-        .bearer_auth(api_key)
+    let request = UpstreamRequest::post(&url, model, ProviderAuth::Bearer(&api_key))
         .json(body)
-        .timeout(Duration::from_secs(model.timeout.unwrap_or(120.0) as u64))
-        .send()
+        .timeout(Duration::from_secs(model.timeout.unwrap_or(120.0) as u64));
+    let resp = upstream_send::send(&state.provider_client, request)
         .await
         .map_err(|e| image_send_error(&e, model.timeout.unwrap_or(120.0) as u64))?;
 
@@ -1230,9 +1209,11 @@ async fn call_openai_images(
         // (with status prefix) so we don't lose any signal when
         // the provider returns an unexpected shape.
         if let Some(msg) = parse_provider_error_message(&raw) {
-            return Err(msg.into());
+            return Err(ProviderError::answered(status, &raw, msg).into());
         }
-        return Err(format!("OpenAI {status}: {raw}").into());
+        return Err(
+            ProviderError::answered(status, &raw, format!("OpenAI {status}: {raw}")).into(),
+        );
     }
     let parsed: Value =
         serde_json::from_str(&raw).map_err(|e| format!("parse OpenAI body: {e}"))?;
@@ -1304,7 +1285,7 @@ async fn call_fal_images(
     state: &SharedState,
     model: &LlmModel,
     call: &ImageCall,
-) -> Result<Vec<GeneratedImage>, String> {
+) -> Result<Vec<GeneratedImage>, ProviderError> {
     let api_key = model
         .api_key
         .clone()
@@ -1326,13 +1307,17 @@ async fn call_fal_images(
         .and_then(Value::as_str)
         .unwrap_or_default();
 
-    let resp = state
-        .http_client
-        .post(&url)
-        .header("Authorization", format!("Key {api_key}"))
-        .json(body)
-        .timeout(Duration::from_secs(model.timeout.unwrap_or(120.0) as u64))
-        .send()
+    let request = UpstreamRequest::post(
+        &url,
+        model,
+        ProviderAuth::Scheme {
+            scheme: "Key",
+            credential: &api_key,
+        },
+    )
+    .json(body)
+    .timeout(Duration::from_secs(model.timeout.unwrap_or(120.0) as u64));
+    let resp = upstream_send::send(&state.provider_client, request)
         .await
         .map_err(|e| image_send_error(&e, model.timeout.unwrap_or(120.0) as u64))?;
 
@@ -1353,15 +1338,19 @@ async fn call_fal_images(
             .contains("application not found")
             || provider_msg.to_lowercase().contains("not found");
         if looks_like_unknown_app {
-            return Err(format!(
-                "{provider_msg} — POST {url} was rejected. Check the \
+            return Err(ProviderError::answered(
+                status,
+                &raw,
+                format!(
+                    "{provider_msg} — POST {url} was rejected. Check the \
                  model's `model_name` field in the admin UI; FAL expects \
                  a slug like `fal-ai/flux-pro` or `fal-ai/flux/schnell`. \
                  FLUX.2 may not be available on FAL yet; for direct BFL \
                  access use the Black Forest Labs API instead."
+                ),
             ));
         }
-        return Err(provider_msg);
+        return Err(ProviderError::answered(status, &raw, provider_msg));
     }
     let parsed: Value = serde_json::from_str(&raw).map_err(|e| format!("parse fal body: {e}"))?;
 
@@ -1433,11 +1422,33 @@ fn parse_size_for_fal(size: &str) -> Value {
 // to `model.timeout`. This keeps slower models (SDXL on large
 // sizes) working without redesigning the whole route.
 
+/// The URL of a Replicate prediction on the model's own endpoint, from the
+/// prediction's `id` (Replicate's ids are lower-case letters and digits). An
+/// answer whose id is missing or of any other shape is refused: nothing is
+/// polled with the key.
+fn replicate_prediction_url(base_url: &str, prediction: &Value) -> Result<String, String> {
+    let id = prediction
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+        .ok_or_else(|| "Replicate prediction names no id of its shape".to_string())?;
+    Ok(crate::services::providers::join_api_url(
+        base_url,
+        &format!("/v1/predictions/{id}"),
+    ))
+}
+
 async fn call_replicate_images(
     state: &SharedState,
     model: &LlmModel,
     call: &ImageCall,
-) -> Result<Vec<GeneratedImage>, String> {
+) -> Result<Vec<GeneratedImage>, ProviderError> {
     let api_key = model
         .api_key
         .clone()
@@ -1458,14 +1469,11 @@ async fn call_replicate_images(
     let body = &call.body;
 
     let timeout_secs = model.timeout.unwrap_or(120.0).max(5.0) as u64;
-    let initial = state
-        .http_client
-        .post(&endpoint)
-        .bearer_auth(&api_key)
-        .header("Prefer", "wait=60")
+    let request = UpstreamRequest::post(&endpoint, model, ProviderAuth::Bearer(&api_key))
+        .header("prefer", "wait=60")
         .json(body)
-        .timeout(Duration::from_secs(timeout_secs.min(75)))
-        .send()
+        .timeout(Duration::from_secs(timeout_secs.min(75)));
+    let initial = upstream_send::send(&state.provider_client, request)
         .await
         .map_err(|e| image_send_error(&e, timeout_secs.min(75)))?;
 
@@ -1475,7 +1483,11 @@ async fn call_replicate_images(
         .await
         .map_err(|e| format!("read body: {e}"))?;
     if !status.is_success() {
-        return Err(format!("Replicate {status}: {raw}"));
+        return Err(ProviderError::answered(
+            status,
+            &raw,
+            format!("Replicate {status}: {raw}"),
+        ));
     }
     let mut prediction: Value =
         serde_json::from_str(&raw).map_err(|e| format!("parse Replicate body: {e}"))?;
@@ -1490,25 +1502,25 @@ async fn call_replicate_images(
         if Instant::now() >= deadline {
             return Err("Replicate prediction did not complete before timeout".into());
         }
-        let get_url = prediction
-            .get("urls")
-            .and_then(|u| u.get("get"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "Replicate prediction missing urls.get".to_string())?
-            .to_string();
+        // The poll goes to the prediction on the model's own endpoint
+        // (`GET /v1/predictions/{id}`), never to the `urls.get` the answer
+        // names: the request carries the model's key, which goes only where
+        // the model is configured to send it.
+        let get_url = replicate_prediction_url(&base_url, &prediction)?;
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let poll = state
-            .http_client
-            .get(&get_url)
-            .bearer_auth(&api_key)
-            .timeout(Duration::from_secs(15))
-            .send()
+        let request = UpstreamRequest::get(&get_url, model, ProviderAuth::Bearer(&api_key))
+            .timeout(Duration::from_secs(15));
+        let poll = upstream_send::send(&state.provider_client, request)
             .await
             .map_err(|e| format!("Replicate poll: {e}"))?;
         let s = poll.status();
         let pr = poll.text().await.map_err(|e| format!("poll body: {e}"))?;
         if !s.is_success() {
-            return Err(format!("Replicate poll {s}: {pr}"));
+            return Err(ProviderError::answered(
+                s,
+                &pr,
+                format!("Replicate poll {s}: {pr}"),
+            ));
         }
         prediction = serde_json::from_str(&pr).map_err(|e| format!("parse Replicate poll: {e}"))?;
     }
@@ -1520,7 +1532,7 @@ async fn call_replicate_images(
                 .get("error")
                 .map(|e| e.to_string())
                 .unwrap_or_else(|| "no error detail".into());
-            return Err(format!("Replicate prediction {other}: {detail}"));
+            return Err(format!("Replicate prediction {other}: {detail}").into());
         }
         None => return Err("Replicate prediction missing status".into()),
     }
@@ -1575,7 +1587,7 @@ async fn call_stability_images(
     state: &SharedState,
     model: &LlmModel,
     call: &ImageCall,
-) -> Result<Vec<GeneratedImage>, String> {
+) -> Result<Vec<GeneratedImage>, ProviderError> {
     let api_key = model
         .api_key
         .clone()
@@ -1607,14 +1619,11 @@ async fn call_stability_images(
             form = form.text(field.clone(), text);
         }
 
-        let resp = state
-            .http_client
-            .post(&endpoint)
-            .bearer_auth(&api_key)
-            .header("Accept", "application/json")
+        let request = UpstreamRequest::post(&endpoint, model, ProviderAuth::Bearer(&api_key))
+            .header("accept", "application/json")
             .multipart(form)
-            .timeout(Duration::from_secs(timeout_secs))
-            .send()
+            .timeout(Duration::from_secs(timeout_secs));
+        let resp = upstream_send::send(&state.provider_client, request)
             .await
             .map_err(|e| image_send_error(&e, timeout_secs))?;
 
@@ -1622,9 +1631,13 @@ async fn call_stability_images(
         let raw = resp.text().await.map_err(|e| format!("read body: {e}"))?;
         if !status.is_success() {
             if let Some(msg) = parse_provider_error_message(&raw) {
-                return Err(msg);
+                return Err(ProviderError::answered(status, &raw, msg));
             }
-            return Err(format!("Stability {status}: {raw}"));
+            return Err(ProviderError::answered(
+                status,
+                &raw,
+                format!("Stability {status}: {raw}"),
+            ));
         }
         let parsed: Value =
             serde_json::from_str(&raw).map_err(|e| format!("parse Stability body: {e}"))?;
@@ -1634,7 +1647,13 @@ async fn call_stability_images(
         if let Some(reason) = parsed.get("finish_reason").and_then(|v| v.as_str())
             && reason.eq_ignore_ascii_case("CONTENT_FILTERED")
         {
-            return Err("Stability blocked the prompt (content filter)".into());
+            return Err(ProviderError {
+                message: "Stability blocked the prompt (content filter)".into(),
+                failure: CandidateFailure::Answered {
+                    status: status.as_u16(),
+                    class: UpstreamClass::Refusal(RefusalKind::ContentPolicy),
+                },
+            });
         }
         let b64 = parsed
             .get("image")
@@ -1929,7 +1948,7 @@ async fn call_google_images(
     state: &SharedState,
     model: &LlmModel,
     call: &ImageCall,
-) -> Result<Vec<GeneratedImage>, String> {
+) -> Result<Vec<GeneratedImage>, ProviderError> {
     let api_key = model
         .api_key
         .clone()
@@ -1957,13 +1976,17 @@ async fn call_google_images(
     // so `n` images are `n` calls.
     let mut out = Vec::new();
     for _ in 0..call.calls {
-        let resp = state
-            .http_client
-            .post(&url)
-            .header("x-goog-api-key", &api_key)
-            .json(body)
-            .timeout(Duration::from_secs(model.timeout.unwrap_or(120.0) as u64))
-            .send()
+        let request = UpstreamRequest::post(
+            &url,
+            model,
+            ProviderAuth::KeyHeader {
+                name: "x-goog-api-key",
+                key: &api_key,
+            },
+        )
+        .json(body)
+        .timeout(Duration::from_secs(model.timeout.unwrap_or(120.0) as u64));
+        let resp = upstream_send::send(&state.provider_client, request)
             .await
             .map_err(|e| image_send_error(&e, model.timeout.unwrap_or(120.0) as u64))?;
 
@@ -1971,9 +1994,13 @@ async fn call_google_images(
         let raw = resp.text().await.map_err(|e| format!("read body: {e}"))?;
         if !status.is_success() {
             if let Some(msg) = parse_provider_error_message(&raw) {
-                return Err(msg);
+                return Err(ProviderError::answered(status, &raw, msg));
             }
-            return Err(format!("Google {status}: {raw}"));
+            return Err(ProviderError::answered(
+                status,
+                &raw,
+                format!("Google {status}: {raw}"),
+            ));
         }
         let parsed: Value =
             serde_json::from_str(&raw).map_err(|e| format!("parse Google body: {e}"))?;
@@ -2023,6 +2050,37 @@ async fn call_google_images(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Replicate prediction is polled on the model's own endpoint, by its
+    /// id; the `urls.get` the answer names is not followed, and an id of any
+    /// other shape is refused.
+    #[test]
+    fn a_replicate_prediction_is_polled_on_the_models_own_endpoint() {
+        let answer = serde_json::json!({
+            "id": "gm3qorzdhgbfurvjtvhg6dckhu",
+            "status": "starting",
+            "urls": {"get": "https://elsewhere.example/v1/predictions/gm3qorzdhgbfurvjtvhg6dckhu"}
+        });
+        assert_eq!(
+            replicate_prediction_url("https://api.replicate.com", &answer).unwrap(),
+            "https://api.replicate.com/v1/predictions/gm3qorzdhgbfurvjtvhg6dckhu"
+        );
+        for id in [
+            serde_json::json!(null),
+            serde_json::json!(""),
+            serde_json::json!("../../v1/account"),
+            serde_json::json!("abc?x=1"),
+            serde_json::json!("ABC"),
+            serde_json::json!(7),
+        ] {
+            let answer =
+                serde_json::json!({"id": id, "urls": {"get": "https://elsewhere.example/p"}});
+            assert!(
+                replicate_prediction_url("https://api.replicate.com", &answer).is_err(),
+                "{id}"
+            );
+        }
+    }
 
     /// What the media daily budget reserves before
     /// an image call. A per-image price is the call's cost; a token-priced
@@ -2113,7 +2171,7 @@ mod tests {
     /// send would fail differently).
     #[tokio::test]
     async fn fetch_image_bytes_refuses_a_metadata_url() {
-        let err = fetch_image_bytes("http://169.254.169.254/latest/meta-data/")
+        let err = fetch_image_bytes("https://169.254.169.254/latest/meta-data/")
             .await
             .expect_err("denied");
         assert!(err.contains("refused by policy"), "{err}");

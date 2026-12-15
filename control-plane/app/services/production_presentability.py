@@ -71,7 +71,7 @@ INBOX_CATEGORY_IDENTITY = "identity"
 FINGERPRINT_PREFIX = "identity:level_not_presentable:"
 LEASE_NAME = "production_presentability"
 SYSTEM_ACTOR = "system:production-presentability"
-DOCS_URL = "https://docs.brutor.ai/build-an-agent/identity/production/#a-level-nobody-can-present"
+DOCS_URL = "https://docs.brutor.ai/build-demo-system-agent/identity/production/#a-level-nobody-can-present"
 
 
 def fingerprint(ai_system_id: str) -> str:

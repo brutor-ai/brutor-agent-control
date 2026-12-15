@@ -334,8 +334,9 @@ class TenantAdmin(Base):
 
     # External identity of an administrator. Nothing writes these columns
     # in this release (SAML single sign-on is not in it); every
-    # administrator signs in with a password. They stay in the schema
-    # until the migrations are squashed.
+    # administrator signs in with a password. The Core Gateway's approval
+    # separation of duties reads them (`services/agent_approval.rs`,
+    # `APPROVER_STANDING_SQL`), so they stay while that read does.
     idp_server_id = Column(
         String(255),
         ForeignKey("idp_servers.id", ondelete="SET NULL"),
@@ -349,11 +350,6 @@ class TenantAdmin(Base):
         String(512),
         nullable=True,
         comment="SAML Subject/NameID — stable identifier from the IdP.",
-    )
-    idp_last_login = Column(
-        DateTime(timezone=True),
-        nullable=True,
-        comment="When this admin last completed SAML SSO.",
     )
 
     # Relationships

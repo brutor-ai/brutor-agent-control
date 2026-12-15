@@ -148,8 +148,21 @@ def test_the_root_dockerfile_builds_the_community_image():
     assert instructions[-1] == 'CMD ["gunicorn", "app.app:create_app()", "--config", "gunicorn.conf.py"]'
     text = "\n".join(instructions)
     assert "enterprise" not in text.lower()
-    # The sources stay: no bytecode-only step.
-    assert "compileall" not in text and not re.search(r"-name\s+\"?\*\.py\"?.*-delete", text)
+    # The sources stay: no bytecode-only step (no `-b`, nothing deleted).
+    assert not re.search(r"-name\s+\"?\*\.py\"?.*-delete", text)
+    # Beside them, their bytecode, compiled at build: the image runs with
+    # PYTHONDONTWRITEBYTECODE, so without it every start compiled the
+    # application (about 1,000 modules) again before it could answer. Measured
+    # in the 0.11.35 image on Apple silicon: import and create_app 2.75 s as
+    # shipped, 2.02 s with the bytecode (-27 %).
+    compile_steps = [line for line in instructions if "compileall" in line]
+    assert len(compile_steps) == 1, compile_steps
+    step = compile_steps[0]
+    assert re.search(r"python -m compileall\b", step) and " -b" not in step
+    for tree in ("/app/app", "/app/alembic"):
+        assert tree in step, tree
+    # After the sources are copied in, so it compiles what ships.
+    assert instructions.index(step) > next(i for i, line in enumerate(instructions) if line.startswith("COPY --chown=brutor:brutor . ."))
     # No cloud CLI: they serve the Enterprise deployment feature.
     for word in ("CLOUD_CLIS", "awscli", "google-cloud", "azure-cli", "kubelogin"):
         assert word not in text, word

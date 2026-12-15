@@ -23,8 +23,9 @@ models' ``deactivate()`` (logout, admin revocation, console revocation,
 expiry all go through it) and an ORM event on ``Tenant`` updates and
 deletes. With several Gunicorn workers each holds its own copy, so a
 revocation reaches the other workers within ``TTL_SECONDS`` at worst;
-the core proxy's own session check has the same shape with a 30-second
-window.
+the core gateway keeps its own answers up to 30 seconds and drops an
+administrator's on every replica as soon as it is told the administrator
+changed (`session_revocation.announce_administrator_change`).
 """
 
 

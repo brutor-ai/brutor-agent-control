@@ -174,13 +174,32 @@ pub fn advance_clock_for_tests(seconds: i64) {
     CLOCK_OFFSET_S.fetch_add(seconds, Ordering::AcqRel);
 }
 
+// Seconds added to the clock on this thread only: a unit test's seam that
+// moves no other test's clock (the unit tests share one process).
+#[cfg(test)]
+thread_local! {
+    static THREAD_CLOCK_OFFSET_S: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+fn thread_clock_offset_s() -> i64 {
+    #[cfg(test)]
+    {
+        THREAD_CLOCK_OFFSET_S.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        0
+    }
+}
+
 fn now_s() -> Option<i64> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?;
     i64::try_from(now.as_secs())
         .ok()?
-        .checked_add(CLOCK_OFFSET_S.load(Ordering::Acquire))
+        .checked_add(CLOCK_OFFSET_S.load(Ordering::Acquire))?
+        .checked_add(thread_clock_offset_s())
 }
 
 /// What a verification may cache its result under: taken before it starts.
@@ -476,32 +495,93 @@ mod tests {
         assert!(get(&tenant, "v", Purpose::Governed).is_some());
     }
 
-    #[test]
-    fn an_entry_lives_no_longer_than_its_token() {
+    /// How long after a lifetime test reads the clock its token expires: far
+    /// enough that the second boundaries a loaded machine crosses before
+    /// `insert` reads the clock cannot make it due (at 1 s, one crossed
+    /// boundary dropped it: core-gateway/test, ci-local 20261213-164428).
+    const SOON_S: i64 = 5;
+
+    /// Move this thread's cache clock by `seconds` (no other test's).
+    fn tick_this_thread(seconds: i64) {
+        THREAD_CLOCK_OFFSET_S.with(|c| c.set(c.get() + seconds));
+    }
+
+    /// The lifetime checks, with the clock `insert` reads moved
+    /// `tick_before_insert` seconds past the one the test read: a second
+    /// boundary crossed between the two reads.
+    fn an_entry_lives_no_longer_than_its_token_with(tick_before_insert: i64) {
         let tenant = format!("t-{}", uuid::Uuid::new_v4());
+        let (past, soon, far) = (
+            format!("past-{tenant}"),
+            format!("soon-{tenant}"),
+            format!("far-{tenant}"),
+        );
         let now = now_s().unwrap();
-        insert(&ticket(&tenant), "past", Purpose::Governed, now, agent("a"));
-        assert!(get(&tenant, "past", Purpose::Governed).is_none());
+        tick_this_thread(tick_before_insert);
+        // A token already due is refused: nothing is kept.
+        insert(&ticket(&tenant), &past, Purpose::Governed, now, agent("a"));
+        assert!(
+            cache()
+                .entries
+                .get(&key(&past, Purpose::Governed))
+                .is_none()
+        );
+        assert!(get(&tenant, &past, Purpose::Governed).is_none());
+        // A token due soon is kept until its own expiry, not longer.
         insert(
             &ticket(&tenant),
-            "soon",
+            &soon,
             Purpose::Governed,
-            now + 1,
+            now + SOON_S,
             agent("a"),
         );
         let entry = cache()
             .entries
-            .get(&key("soon", Purpose::Governed))
-            .unwrap();
-        assert_eq!(entry.until, now + 1);
+            .get(&key(&soon, Purpose::Governed))
+            .expect("a token not yet due is kept");
+        assert_eq!(entry.until, now + SOON_S);
+        // A token due later is kept for MAX_TTL_S at most.
         insert(
             &ticket(&tenant),
-            "far",
+            &far,
             Purpose::Governed,
             now + 3600,
             agent("a"),
         );
-        let entry = cache().entries.get(&key("far", Purpose::Governed)).unwrap();
+        let entry = cache().entries.get(&key(&far, Purpose::Governed)).unwrap();
         assert!(entry.until <= now_s().unwrap() + MAX_TTL_S);
+        tick_this_thread(-tick_before_insert);
+    }
+
+    #[test]
+    fn an_entry_lives_no_longer_than_its_token() {
+        an_entry_lives_no_longer_than_its_token_with(0);
+    }
+
+    #[test]
+    fn an_entry_lives_no_longer_than_its_token_when_a_second_passes_before_insert() {
+        an_entry_lives_no_longer_than_its_token_with(1);
+    }
+
+    #[test]
+    fn a_token_that_falls_due_before_insert_reads_the_clock_is_refused() {
+        let tenant = format!("t-{}", uuid::Uuid::new_v4());
+        let token = format!("due-{tenant}");
+        let now = now_s().unwrap();
+        tick_this_thread(1);
+        insert(
+            &ticket(&tenant),
+            &token,
+            Purpose::Governed,
+            now + 1,
+            agent("a"),
+        );
+        assert!(
+            cache()
+                .entries
+                .get(&key(&token, Purpose::Governed))
+                .is_none()
+        );
+        tick_this_thread(-1);
     }
 }

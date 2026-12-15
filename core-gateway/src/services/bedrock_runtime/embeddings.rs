@@ -39,7 +39,7 @@ enum CallError {
     /// body for it.
     Http(u16, Value),
     /// Nothing usable came back.
-    Transport(reqwest::Error),
+    Transport(crate::services::upstream_send::UpstreamSendError),
 }
 
 /// The embeddings and the token count of one call.
@@ -176,7 +176,7 @@ fn read(family: Family, reply: &Value, sent: &[String]) -> Result<CallOutput, Ca
 }
 
 async fn invoke(
-    client: &reqwest::Client,
+    client: &crate::services::upstream_send::ProviderClient,
     model: &LlmModel,
     family: Family,
     body: Value,
@@ -188,24 +188,20 @@ async fn invoke(
             json!({"error": {"message": reason, "type": "upstream_error"}}),
         )
     })?;
-    let mut request = client
-        .post(&call.url)
-        .header("Content-Type", "application/json")
-        .timeout(Duration::from_secs(
-            model.timeout.map(|t| t as u64).unwrap_or(120),
-        ));
-    for (name, value) in &call.headers {
-        request = request.header(name.as_str(), value.as_str());
-    }
-    let response = request
-        .body(call.body)
-        .send()
+    let request = crate::services::upstream_send::UpstreamRequest::post(
+        &call.url,
+        model,
+        crate::services::upstream_send::ProviderAuth::Signed(&call.headers),
+    )
+    .header("content-type", "application/json")
+    .timeout(Duration::from_secs(
+        model.timeout.map(|t| t as u64).unwrap_or(120),
+    ))
+    // The bytes the signature covers.
+    .body(call.body);
+    let response = crate::services::upstream_send::send(client, request)
         .await
         .map_err(CallError::Transport)?;
-    crate::middleware::run_end::record_upstream_response(
-        response.status().as_u16(),
-        response.headers(),
-    );
     let status = response.status().as_u16();
     let error_type = response
         .headers()
@@ -265,12 +261,12 @@ pub type PartialUsageSink = std::sync::Arc<std::sync::Mutex<Vec<PartialUsage>>>;
 /// left in `partial`, and the error body carries it as `usage` with a
 /// sentence saying so. No embedding is returned.
 pub async fn embed(
-    client: &reqwest::Client,
+    client: &crate::services::upstream_send::ProviderClient,
     model: &LlmModel,
     input: &Value,
     dimensions: Option<i32>,
     partial: &PartialUsageSink,
-) -> Result<reqwest::Response, reqwest::Error> {
+) -> Result<reqwest::Response, crate::services::upstream_send::UpstreamSendError> {
     let Some(family) = super::family(model).filter(|f| *f != Family::ConverseChat) else {
         return Ok(synthesized(
             502,

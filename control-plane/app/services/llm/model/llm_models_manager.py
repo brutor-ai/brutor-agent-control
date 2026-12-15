@@ -21,6 +21,7 @@ from app.constants.server import ServerStatusType
 from app.database.models.llm_model import LLModel
 from app.core.logging_system import BrutorLogger
 from app.services.llm import provider_config as provider_config_rules
+from app.services import provider_credential_findings
 from app.services.oauth.encryption_service import EncryptionService
 
 
@@ -244,6 +245,14 @@ async def _attempt_catalog_probe(
         "listing_only_failure": (not success) and (
             (status_code == 200 and model_name_found is False)
             or status_code in (401, 403)
+        ),
+        # The provider refused the key on its listing (the core reports
+        # the provider's own status): a refused credential, not an
+        # unhealthy model (provider_credential_findings).
+        "credential_refused": (
+            status_code
+            if not success and status_code in provider_credential_findings.REFUSED_STATUSES
+            else None
         ),
     }
 
@@ -566,6 +575,9 @@ class LLModelsManager:
             # wire access control. The proxy only honours this header when
             # combined with a global-scope service key.
             headers["X-Brutor-Internal-Health-Check"] = "1"
+            # The probe's last response from the gateway: whether the
+            # PROVIDER refused the model's credential is read from it below.
+            resp: Optional[httpx.Response] = None
 
             # Pre-flight: if the model demands an API key but doesn't
             # have one, refuse to claim Healthy. We previously ran
@@ -1106,6 +1118,11 @@ class LLModelsManager:
                                 f"failed with {fallback_resp.status_code}: "
                                 f"{fallback_resp.text[:300]}"
                             )
+                            result["credential_refused"] = (
+                                provider_credential_findings.refused_status(
+                                    fallback_resp.headers, model.id
+                                )
+                            )
                         return result
 
                 end_time = datetime.now(timezone.utc)
@@ -1120,6 +1137,14 @@ class LLModelsManager:
                     result["tokens_used"] = usage.get("total_tokens")
                 else:
                     result["error"] = f"Proxy returned {resp.status_code}: {resp.text[:500]}"
+
+            # A failed probe the provider answered 401 or 403 for this model
+            # (the gateway's stamp says so; its own refusals carry none): the
+            # provider refused the credential.
+            if not result["success"]:
+                result["credential_refused"] = provider_credential_findings.refused_status(
+                    resp.headers if resp is not None else None, model.id
+                )
 
         except Exception as e:
             end_time = datetime.now(timezone.utc)
@@ -1317,6 +1342,10 @@ class LLModelsManager:
             is_restricted = bool(capabilities.get("restricted_tier"))
             required_tier = capabilities.get("required_tier") or "Pro"
 
+            refused = None if adapter_result["success"] else adapter_result.get("credential_refused")
+            if refused:
+                return await self._credential_refused(model, db, adapter_result, refused, timestamp)
+
             if adapter_result["success"]:
                 status = ServerStatusType.HEALTHY.value
                 error_message = None
@@ -1454,6 +1483,13 @@ class LLModelsManager:
                 probe == PROBE_CATALOG
                 and adapter_result.get("probe_type") == PROBE_CATALOG
             )
+            # A probe the provider answered (generation, or a listing the key
+            # was let read) shows the credential is accepted: an open
+            # refusal of it is resolved.
+            if adapter_result["success"] and upstream_called:
+                if provider_credential_findings.resolve_refusal(db, model=model):
+                    db.commit()
+
             if adapter_result["success"] and upstream_called and not background_catalog:
                 try:
                     await self._reset_proxy_resilience(model)
@@ -1527,6 +1563,56 @@ class LLModelsManager:
             db.flush()
 
             return result
+
+    async def _credential_refused(
+        self,
+        model: LLModel,
+        db: Session,
+        adapter_result: Dict[str, Any],
+        status_code: int,
+        timestamp: str,
+    ) -> Dict[str, Any]:
+        """The probe's provider refused the model's credential (401, 403).
+
+        The model's health is not marked (`LLModel.record_credential_refusal`)
+        and its resilience state is not touched; an Assurance Inbox item says
+        the provider refused the credential (`provider_credential_findings`).
+        The probe is counted like any other, as a failure. The result's
+        status is `credential_refused`."""
+        probe_type = adapter_result.get("probe_type")
+        self.logger.warning("Health probe: the provider refused the model's credential", context={
+            "model_id": model.id,
+            "status_code": status_code,
+            "probe_type": probe_type,
+        })
+        model.record_credential_refusal(status_code=status_code, probe_type=probe_type)
+        provider_credential_findings.raise_refusal(
+            db, model=model, status_code=status_code, probe_type=probe_type
+        )
+        # Commit before the proxy round-trip below (see test_connection).
+        db.commit()
+        try:
+            await self._record_probe_result(
+                model=model,
+                success=False,
+                status_code=status_code,
+                latency_ms=adapter_result.get("response_time_ms") or 0.0,
+                probe_type=probe_type or "synthetic",
+            )
+        except Exception as record_err:  # noqa: BLE001 — best-effort
+            self.logger.warning(
+                "Probe result recording failed (non-fatal)",
+                context={"model_id": model.id, "error": str(record_err)},
+            )
+        return {
+            "model_id": model.id,
+            "model_name": model.model_name,
+            "status": "credential_refused",
+            "response_time_ms": adapter_result.get("response_time_ms"),
+            "error_message": model.health_check_error,
+            "timestamp": timestamp,
+            "probe_type": probe_type,
+        }
 
     def to_response(
         self,

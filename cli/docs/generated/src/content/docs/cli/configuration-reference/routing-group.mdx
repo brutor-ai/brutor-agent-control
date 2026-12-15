@@ -61,6 +61,7 @@ The permission a plan needs for each change of a document of this kind:
 | `spec.complexityFloorTier` | [`ComplexityTier`](#complexitytier) or null |   | Never route below this tier, whatever the prompt scores. |
 | `spec.cooldownTime` | integer |   | Cooldown time in seconds. At least 0. Default: `60`. |
 | `spec.maxFallbacks` | integer or null |   | Maximum fallback attempts. At least 1. At most 20. |
+| `spec.requiredCapabilities` | array of string or null |   | Capabilities every member of the group must declare: `streaming`, `function_calling`, `vision` (a model's supports_streaming, supports_function_calling, supports_vision). A member that lacks one is never picked. The group refuses a list a current member does not satisfy, and refuses a member that does not. |
 | `spec.numRetries` | integer |   | Number of retries. At least 0. At most 10. Default: `3`. |
 | `spec.retryAfter` | integer |   | Seconds to wait before retrying. At least 0. Default: `5`. |
 | `spec.streamTimeout` | number or null |   | Seconds. The longest a streamed call waits for the first chunk of the member it was routed to; a member that stays silent past it is given up on and the call fails over to the next. Greater than 0 and at most 1800. Not set: only the member's own request timeout applies. At most 1800.0. More than 0. |
@@ -72,7 +73,6 @@ The permission a plan needs for each change of a document of this kind:
 | `spec.displayName` | string or null |   | The name the console shows; `metadata.name` when omitted. At least 1 characters. At most 200 characters. |
 | `spec.fallbackModels` | array of [`RoutingGroupFallback`](#routinggroupfallback) |   | Routing groups and models tried when every model of this group fails; in order. |
 | `spec.contextWindowFallbacks` | array of [`RoutingGroupFallback`](#routinggroupfallback) |   | Routing groups and models tried when a request exceeds the context window; in order. |
-| `spec.contentPolicyFallbacks` | array of [`RoutingGroupFallback`](#routinggroupfallback) |   | Routing groups and models tried when a provider refuses on content policy; in order. |
 | `spec.defaultFallbacks` | array of [`RoutingGroupFallback`](#routinggroupfallback) |   | Routing groups and models tried when no specific fallback list applies; in order. |
 | `spec.tiers` | array of [`RoutingGroupTier`](#routinggrouptier) |   | The complexity tier map (read by complexity-based-routing): each entry a member model of the group; one model at most once per tier. |
 

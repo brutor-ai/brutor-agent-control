@@ -20867,7 +20867,8 @@
           "cli",
           "api_token",
           "service_account",
-          "system"
+          "system",
+          "unrecorded"
         ],
         "title": "Channel",
         "type": "string"
@@ -52646,7 +52647,7 @@
                 "type": "null"
               }
             ],
-            "description": "Requests per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is not counted against this limit in this release.",
+            "description": "Requests per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is counted too: the fallback is admitted against this limit before it is sent, and skipped when it is reached.",
             "title": "Rate Limit Rpm"
           },
           "rate_limit_tpm": {
@@ -52659,7 +52660,7 @@
                 "type": "null"
               }
             ],
-            "description": "Tokens per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is not counted against this limit in this release.",
+            "description": "Tokens per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is counted too: the fallback is admitted against this limit before it is sent, and skipped when it is reached.",
             "title": "Rate Limit Tpm"
           },
           "response_format": {
@@ -55532,7 +55533,7 @@
                 "type": "null"
               }
             ],
-            "description": "Requests per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is not counted against this limit in this release.",
+            "description": "Requests per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is counted too: the fallback is admitted against this limit before it is sent, and skipped when it is reached.",
             "title": "Rate Limit Rpm"
           },
           "rate_limit_tpm": {
@@ -55545,7 +55546,7 @@
                 "type": "null"
               }
             ],
-            "description": "Tokens per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is not counted against this limit in this release.",
+            "description": "Tokens per minute the model takes, for the whole tenant. Applied by the gateway to a direct call and to a call routed to the model as a routing-group member. A call that reaches this model as another model's fallback is counted too: the fallback is admitted against this limit before it is sent, and skipped when it is reached.",
             "title": "Rate Limit Tpm"
           },
           "response_format": {
@@ -78385,55 +78386,6 @@
         "additionalProperties": false,
         "description": "Request model for creating a new routing group\nPOST /v1/admin/llm-router/routing-groups",
         "properties": {
-          "alerting_config": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Not available in this release: a value is refused (the gateway does not read it).",
-            "title": "Alerting Config"
-          },
-          "alerting_enabled": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Not available in this release: a value is refused (the gateway does not read it). `false` is accepted.",
-            "title": "Alerting Enabled"
-          },
-          "alerting_threshold": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Not available in this release: a value is refused (the gateway does not read it).",
-            "title": "Alerting Threshold"
-          },
-          "alerting_webhook_url": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Not available in this release: a value is refused (the gateway does not read it).",
-            "title": "Alerting Webhook Url"
-          },
           "complexity_config": {
             "anyOf": [
               {
@@ -78456,21 +78408,6 @@
               }
             ],
             "description": "Never route below this tier, whatever the prompt scores."
-          },
-          "content_policy_fallbacks": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Fallbacks (routing groups and models, as fallback_models) for content policy violations",
-            "title": "Content Policy Fallbacks"
           },
           "context_window_fallbacks": {
             "anyOf": [
@@ -78625,7 +78562,7 @@
                 "type": "null"
               }
             ],
-            "description": "Not available in this release: a value is refused (the gateway does not read it).",
+            "description": "Capabilities every member of the group must declare: `streaming`, `function_calling`, `vision` (a model's supports_streaming, supports_function_calling, supports_vision). A member that lacks one is never picked. The group refuses a list a current member does not satisfy, and refuses a member that does not.",
             "title": "Required Capabilities"
           },
           "retry_after": {
@@ -78634,43 +78571,6 @@
             "minimum": 0.0,
             "title": "Retry After",
             "type": "integer"
-          },
-          "router_settings": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Not available in this release: a value is refused (the gateway does not read it).",
-            "title": "Router Settings"
-          },
-          "routing_max_retries": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Not available in this release: a value is refused (the gateway does not read it).",
-            "title": "Routing Max Retries"
-          },
-          "routing_retry_delay": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Not available in this release: a value is refused (the gateway does not read it).",
-            "title": "Routing Retry Delay"
           },
           "routing_strategy": {
             "$ref": "#/components/schemas/RoutingStrategy",
@@ -78716,18 +78616,6 @@
             ],
             "description": "Tokens per minute limit",
             "title": "Tpm Limit"
-          },
-          "ttl_for_blocked_models": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Not available in this release: a value is refused (the gateway does not read it).",
-            "title": "Ttl For Blocked Models"
           },
           "version": {
             "anyOf": [
@@ -78778,20 +78666,6 @@
       "RoutingGroupListItem": {
         "description": "Routing group info for list view \u2014 includes configuration indicators",
         "properties": {
-          "content_policy_fallbacks": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Content Policy Fallbacks"
-          },
           "context_window_fallbacks": {
             "anyOf": [
               {
@@ -79070,20 +78944,6 @@
             ],
             "title": "Complexity Floor Tier"
           },
-          "content_policy_fallbacks": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Content Policy Fallbacks"
-          },
           "context_window_fallbacks": {
             "anyOf": [
               {
@@ -79217,6 +79077,21 @@
           "num_retries": {
             "title": "Num Retries",
             "type": "integer"
+          },
+          "required_capabilities": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Capabilities every member of the group must declare: `streaming`, `function_calling`, `vision` (a model's supports_streaming, supports_function_calling, supports_vision). A member that lacks one is never picked. The group refuses a list a current member does not satisfy, and refuses a member that does not.",
+            "title": "Required Capabilities"
           },
           "retry_after": {
             "title": "Retry After",
@@ -79511,55 +79386,6 @@
         "additionalProperties": false,
         "description": "Request model for updating a routing group\nPUT /v1/admin/llm-router/routing-groups/{group_id}",
         "properties": {
-          "alerting_config": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Not available in this release: a value is refused (the gateway does not read it).",
-            "title": "Alerting Config"
-          },
-          "alerting_enabled": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Not available in this release: a value is refused (the gateway does not read it). `false` is accepted.",
-            "title": "Alerting Enabled"
-          },
-          "alerting_threshold": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Not available in this release: a value is refused (the gateway does not read it).",
-            "title": "Alerting Threshold"
-          },
-          "alerting_webhook_url": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Not available in this release: a value is refused (the gateway does not read it).",
-            "title": "Alerting Webhook Url"
-          },
           "complexity_config": {
             "anyOf": [
               {
@@ -79580,20 +79406,6 @@
                 "type": "null"
               }
             ]
-          },
-          "content_policy_fallbacks": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Content Policy Fallbacks"
           },
           "context_window_fallbacks": {
             "anyOf": [
@@ -79763,7 +79575,7 @@
                 "type": "null"
               }
             ],
-            "description": "Not available in this release: a value is refused (the gateway does not read it).",
+            "description": "Capabilities every member of the group must declare: `streaming`, `function_calling`, `vision` (a model's supports_streaming, supports_function_calling, supports_vision). A member that lacks one is never picked. The group refuses a list a current member does not satisfy, and refuses a member that does not.",
             "title": "Required Capabilities"
           },
           "retry_after": {
@@ -79777,43 +79589,6 @@
               }
             ],
             "title": "Retry After"
-          },
-          "router_settings": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Not available in this release: a value is refused (the gateway does not read it).",
-            "title": "Router Settings"
-          },
-          "routing_max_retries": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Not available in this release: a value is refused (the gateway does not read it).",
-            "title": "Routing Max Retries"
-          },
-          "routing_retry_delay": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Not available in this release: a value is refused (the gateway does not read it).",
-            "title": "Routing Retry Delay"
           },
           "routing_strategy": {
             "anyOf": [
@@ -79862,18 +79637,6 @@
               }
             ],
             "title": "Tpm Limit"
-          },
-          "ttl_for_blocked_models": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Not available in this release: a value is refused (the gateway does not read it).",
-            "title": "Ttl For Blocked Models"
           },
           "version": {
             "anyOf": [
@@ -132077,7 +131840,7 @@
     },
     "/v1/admin/end-users/{user_id}": {
       "delete": {
-        "description": "Delete an end user and cleanup associated data (API keys, OAuth tokens)",
+        "description": "Delete an end user and what the database removes with it: the rows that refer to the person and are deleted with it (API keys, group memberships, identity provider links, recovery codes, knowledge-base connector identities, ...) and the rows that are kept with the reference cleared (the owner of an agent identity, usage records, ...). The audit record names who deleted whom, when, the person as it was, and what was removed and cleared, with counts. The deletion and its record are one transaction: the answer is 200 only once both are committed. A failure answers 500 (503 when the database is unreachable), deletes nothing, and is audited.",
         "operationId": "delete_end_user_v1_admin_end_users__user_id__delete",
         "parameters": [
           {
@@ -132099,6 +131862,9 @@
             },
             "description": "Successful Response"
           },
+          "404": {
+            "description": "No such end user in the tenant"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -132108,6 +131874,12 @@
               }
             },
             "description": "Validation Error"
+          },
+          "500": {
+            "description": "The deletion failed; nothing was deleted"
+          },
+          "503": {
+            "description": "The database is unreachable; nothing was deleted"
           }
         },
         "security": [
@@ -132681,7 +132453,7 @@
     },
     "/v1/admin/end-users/{user_id}/status": {
       "patch": {
-        "description": "Activate or deactivate an end user account",
+        "description": "Activate or deactivate an end user account. Deactivation ends every session and credential issued to the person so far. The change and its audit record are one transaction: the answer is 200 only once both are committed. A failure answers 500 (503 when the database is unreachable), changes nothing, and is audited.",
         "operationId": "update_end_user_status_v1_admin_end_users__user_id__status_patch",
         "parameters": [
           {
@@ -132713,6 +132485,9 @@
             },
             "description": "Successful Response"
           },
+          "404": {
+            "description": "No such end user in the tenant"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -132722,6 +132497,12 @@
               }
             },
             "description": "Validation Error"
+          },
+          "500": {
+            "description": "The change failed; nothing was changed"
+          },
+          "503": {
+            "description": "The database is unreachable; nothing was changed"
           }
         },
         "security": [
@@ -138887,7 +138668,7 @@
     },
     "/v1/admin/llm-router/routing-groups": {
       "get": {
-        "description": "List all routing groups for the tenant.\n        \n        Routing groups enable load balancing across multiple models with:\n        - Automatic failover and cooldown\n        - Cost optimization and budget tracking\n        - Performance-based routing strategies\n        - Caching and alerting\n        \n        Query Parameters:\n        - enabled_only: Filter to only enabled groups (default: false)\n        \n        Tenant isolation: Returns only groups for user's tenant",
+        "description": "List all routing groups for the tenant.\n        \n        Routing groups enable load balancing across multiple models with:\n        - Automatic failover and cooldown\n        - Cost optimization and budget tracking\n        - Performance-based routing strategies\n        - Capability requirements for members\n        \n        Query Parameters:\n        - enabled_only: Filter to only enabled groups (default: false)\n        \n        Tenant isolation: Returns only groups for user's tenant",
         "operationId": "list_routing_groups_v1_admin_llm_router_routing_groups_get",
         "parameters": [
           {
@@ -138945,7 +138726,7 @@
         }
       },
       "post": {
-        "description": "Create a new routing group for load balancing multiple models.\n        \n        Required fields:\n        - id: Unique identifier (used in API calls)\n        - name: Display name\n        \n        Optional configuration:\n        - routing_strategy: Load balancing strategy (default: usage-based-routing-v2)\n        - cooldown_time: Cooldown duration in seconds (default: 60)\n        - alerting_enabled: Enable alerts (default: false)\n        - rpm_limit / tpm_limit: Per-routing-group rate caps\n\n        Spend caps and response caching live elsewhere \u2014 configure\n        them via `usage_limits` on the relevant resource group and\n        `semantic_cache_configs` respectively (see the Resource\n        Groups + Semantic Cache admin tabs). Both apply across the\n        whole tenant uniformly, including routing groups.\n\n        Requires LLM_ROUTER_UPDATE permission\n        Audit logged: Yes\n        Tenant isolation: Group created for user's tenant",
+        "description": "Create a new routing group for load balancing multiple models.\n        \n        Required fields:\n        - id: Unique identifier (used in API calls)\n        - name: Display name\n        \n        Optional configuration:\n        - routing_strategy: Load balancing strategy (default: usage-based-routing-v2)\n        - cooldown_time: Cooldown duration in seconds (default: 60)\n        - required_capabilities: streaming, function_calling, vision (members must declare all)\n        - rpm_limit / tpm_limit: Per-routing-group rate caps\n\n        Spend caps and response caching live elsewhere \u2014 configure\n        them via `usage_limits` on the relevant resource group and\n        `semantic_cache_configs` respectively (see the Resource\n        Groups + Semantic Cache admin tabs). Both apply across the\n        whole tenant uniformly, including routing groups.\n\n        Requires LLM_ROUTER_UPDATE permission\n        Audit logged: Yes\n        Tenant isolation: Group created for user's tenant",
         "operationId": "create_routing_group_v1_admin_llm_router_routing_groups_post",
         "requestBody": {
           "content": {
@@ -139111,7 +138892,7 @@
         }
       },
       "patch": {
-        "description": "Update routing group configuration.\n        \n        All fields are optional - only provided fields will be updated.\n        \n        Common updates:\n        - Change routing_strategy for different load balancing\n        - Update cooldown_time and num_retries for failure handling\n        - Tune rpm_limit / tpm_limit for rate caps\n        - Enable/disable alerting\n\n        Spend caps now live on the resource group's\n        `usage_limits` rows; response caching is configured per-\n        tenant via `semantic_cache_configs`. Both surfaces apply\n        uniformly across all models, including routing groups.\n\n        Requires LLM_ROUTER_UPDATE permission\n        Audit logged: Yes\n        Tenant isolation: Only accessible if group belongs to user's tenant",
+        "description": "Update routing group configuration.\n        \n        All fields are optional - only provided fields will be updated.\n        \n        Common updates:\n        - Change routing_strategy for different load balancing\n        - Update cooldown_time and num_retries for failure handling\n        - Tune rpm_limit / tpm_limit for rate caps\n        - Set required_capabilities\n\n        Spend caps now live on the resource group's\n        `usage_limits` rows; response caching is configured per-\n        tenant via `semantic_cache_configs`. Both surfaces apply\n        uniformly across all models, including routing groups.\n\n        Requires LLM_ROUTER_UPDATE permission\n        Audit logged: Yes\n        Tenant isolation: Only accessible if group belongs to user's tenant",
         "operationId": "update_routing_group_v1_admin_llm_router_routing_groups__group_id__patch",
         "parameters": [
           {

@@ -20,6 +20,7 @@ mod cohere;
 mod databricks;
 mod deepseek;
 pub(crate) mod drop_paths;
+pub mod error_class;
 mod gemini;
 mod groq;
 mod minimax;

@@ -133,13 +133,13 @@ describe('the kinds', () => {
 
     it('link each kind to its own setup page of the docs', () => {
         expect(WORKLOAD_KINDS.map(presetGuideUrl)).toEqual([
-            'https://docs.brutor.ai/build-an-agent/identity/spire/',
-            'https://docs.brutor.ai/build-an-agent/identity/kubernetes/',
-            'https://docs.brutor.ai/build-an-agent/identity/github-actions/',
-            'https://docs.brutor.ai/build-an-agent/identity/google-cloud/',
-            'https://docs.brutor.ai/build-an-agent/identity/entra/',
-            'https://docs.brutor.ai/build-an-agent/identity/aws-iam/',
-            'https://docs.brutor.ai/build-an-agent/identity/generic-oidc/',
+            'https://docs.brutor.ai/build-demo-system-agent/identity/spire/',
+            'https://docs.brutor.ai/build-demo-system-agent/identity/kubernetes/',
+            'https://docs.brutor.ai/build-demo-system-agent/identity/github-actions/',
+            'https://docs.brutor.ai/build-demo-system-agent/identity/google-cloud/',
+            'https://docs.brutor.ai/build-demo-system-agent/identity/entra/',
+            'https://docs.brutor.ai/build-demo-system-agent/identity/aws-iam/',
+            'https://docs.brutor.ai/build-demo-system-agent/identity/generic-oidc/',
         ]);
     });
 });

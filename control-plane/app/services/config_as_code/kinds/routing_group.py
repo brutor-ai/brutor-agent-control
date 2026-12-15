@@ -65,7 +65,6 @@ from app.core import validation_errors
 from pydantic.alias_generators import to_camel
 
 from app.api.v1.models.admin.llm_routing_group import (
-    ROUTING_GROUP_UNAVAILABLE_FIELDS,
     ComplexityConfigDocument,
     ComplexityTier,
     RoutingGroupCreate,
@@ -94,10 +93,8 @@ from app.services.config_as_code.kinds.base import (
 
 #: The request fields a RoutingGroup document does not state as settings:
 #: its envelope (`id` is `metadata.name`), its display name (`displayName`),
-#: its fallback lists (references), its version label, and the fields this
-#: release refuses.
-NOT_SETTINGS = frozenset({"id", "name", "description", "version", *routing_groups.FALLBACK_FIELDS,
-                          *ROUTING_GROUP_UNAVAILABLE_FIELDS})
+#: its fallback lists (references), and its version label.
+NOT_SETTINGS = frozenset({"id", "name", "description", "version", *routing_groups.FALLBACK_FIELDS})
 SETTINGS = tuple(f for f in RoutingGroupCreate.model_fields if f not in NOT_SETTINGS)
 #: The scorer's overrides as a file writes them: the closed document the
 #: gateway reads, in camelCase.
@@ -167,8 +164,6 @@ RoutingGroupSpec = spec_from_request(
     fallback_models=_fallback_list("Routing groups and models tried when every model of this group fails"),
     context_window_fallbacks=_fallback_list("Routing groups and models tried when a request exceeds the context "
                                             "window"),
-    content_policy_fallbacks=_fallback_list("Routing groups and models tried when a provider refuses on content "
-                                            "policy"),
     default_fallbacks=_fallback_list("Routing groups and models tried when no specific fallback list applies"),
     complexity_config=(ComplexityConfigFile, Field(None)),
     tiers=(List[RoutingGroupTier], Field(
@@ -431,8 +426,7 @@ class RoutingGroupKind(KindHandler):
         data.pop("id")
         # Every setting, as the document states it (a null clears it).
         body = RoutingGroupUpdate(**{k: v for k, v in data.items() if k in RoutingGroupUpdate.model_fields})
-        sent = {k: getattr(body, k) for k in data if k in RoutingGroupUpdate.model_fields
-                and k not in ROUTING_GROUP_UNAVAILABLE_FIELDS}
+        sent = {k: getattr(body, k) for k in data if k in RoutingGroupUpdate.model_fields}
         if row.mode == sent.get("mode"):
             sent.pop("mode")
         routing_groups.update(ctx.request, ctx.db, ctx.admin, ctx.admin_type, ctx.tenant_id, row.id, sent,

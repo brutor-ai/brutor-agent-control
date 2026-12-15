@@ -108,14 +108,29 @@ describe('IdPServersTab in a composition without the row\'s protocol', () => {
         expect(await screen.findByPlaceholderText('Enter "Okta"')).toBeInTheDocument();
     });
 
-    it.each([undefined, null, 'oidc'])('treats a provider whose protocol is %s as OIDC', async (protocol) => {
-        gateway.fetchIdPConfigs.mockResolvedValue({ idps: { okta: { ...OKTA, protocol } } });
+    it('treats a provider whose protocol is oidc as OIDC', async () => {
+        gateway.fetchIdPConfigs.mockResolvedValue({ idps: { okta: { ...OKTA, protocol: 'oidc' } } });
         await open('community');
         const okta = within(rowOf('Okta'));
         expect(okta.getByText('OIDC')).toBeInTheDocument();
         expect(okta.queryByTestId('idp-protocol-unavailable')).not.toBeInTheDocument();
         expect(okta.getByTitle('Test Connection')).toBeEnabled();
         expect(okta.getByTitle('Delete')).toBeEnabled();
+    });
+
+    // Every stored provider has a protocol; one that arrives without it is
+    // never taken for OIDC.
+    it.each([undefined, null])('locks a provider whose protocol is %s', async (protocol) => {
+        gateway.fetchIdPConfigs.mockResolvedValue({ idps: { okta: { ...OKTA, protocol } } });
+        await open('community');
+        const okta = within(rowOf('Okta'));
+        expect(okta.queryByText('OIDC')).not.toBeInTheDocument();
+        expect(okta.getByText('none')).toBeInTheDocument();
+        const reason = 'This identity provider states no protocol, so nothing can be done with it here.';
+        expect(okta.getByTestId('idp-protocol-unavailable')).toHaveAttribute('title', reason);
+        expect(okta.getByTitle(`Test Connection is not available. ${reason}`)).toBeDisabled();
+        expect(okta.getByTitle(`Delete is not available. ${reason}`)).toBeDisabled();
+        sentNothing();
     });
 
     it('shows the details, with discovery unavailable and the reason beside it', async () => {

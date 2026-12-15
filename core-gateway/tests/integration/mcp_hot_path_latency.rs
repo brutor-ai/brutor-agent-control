@@ -231,6 +231,8 @@ async fn mcp_hot_path_latency(pool: PgPool) {
         pool.clone(),
         Some(redis_conn().await),
         reqwest::Client::new(),
+        brutor_gateway_core::services::upstream_send::ProviderClient::for_local_upstreams()
+            .expect("a provider client"),
         TelemetryState {
             prometheus_handle: None,
         },

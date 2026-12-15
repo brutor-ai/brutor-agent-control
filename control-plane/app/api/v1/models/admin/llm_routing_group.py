@@ -7,43 +7,37 @@ For router status, routing groups, and testing
 """
 
 from typing import Annotated, Optional, List, Dict, Any, Union
-from pydantic import (Field, StrictFloat, StrictInt, StrictStr, field_validator, model_validator,
+from pydantic import (Field, StrictFloat, StrictInt, StrictStr, field_validator,
                       ConfigDict)
 from app.core.model_base import BrutorModel
 from enum import Enum
 from app.api.v1.models.admin.resource_fields import ResourceVersionField
 from app.api.v1.models.admin.resource_fields import ResourceMetaFields
-from app.services import release_scope
+from app.database.models.llm_routing_group import ROUTING_GROUP_CAPABILITIES
 from app.api.v1.models.admin.governance_documents import _DescribedBy
 from app.services.config_as_code.kinds.operator_metadata import RoutingGroupMetadata
 
-# Fields of a routing group the gateway does not read: alerting, the
-# pre-call capability check, and the router's own retry and blocking
-# tuning. Not available in this release: a value is refused (`False` is
-# accepted for `alerting_enabled`), and no response shows them.
-ROUTING_GROUP_UNAVAILABLE_FIELDS = (
-    "alerting_enabled",
-    "alerting_threshold",
-    "alerting_webhook_url",
-    "alerting_config",
-    "required_capabilities",
-    "routing_max_retries",
-    "routing_retry_delay",
-    "ttl_for_blocked_models",
-    "router_settings",
+_REQUIRED_CAPABILITIES_DESCRIPTION = (
+    "Capabilities every member of the group must declare: `streaming`, `function_calling`, `vision` "
+    "(a model's supports_streaming, supports_function_calling, supports_vision). A member that lacks one "
+    "is never picked. The group refuses a list a current member does not satisfy, and refuses a member "
+    "that does not."
 )
-_UNAVAILABLE = "Not available in this release: a value is refused (the gateway does not read it)."
 
 
-def _refuse_unavailable_routing_fields(model):
-    for field in ROUTING_GROUP_UNAVAILABLE_FIELDS:
-        value = getattr(model, field, None)
-        if value is None or (field == "alerting_enabled" and value is False):
-            continue
+def _known_capabilities(value):
+    """`required_capabilities`: a closed vocabulary, each listed once."""
+    if value is None:
+        return value
+    unknown = [c for c in value if c not in ROUTING_GROUP_CAPABILITIES]
+    if unknown:
         raise ValueError(
-            release_scope.not_available(f"Routing group field {field}", why="the gateway does not read it")
+            f"Unknown capability {', '.join(repr(c) for c in unknown)}; "
+            f"allowed: {', '.join(ROUTING_GROUP_CAPABILITIES)}"
         )
-    return model
+    if len(set(value)) != len(value):
+        raise ValueError("A capability is listed once")
+    return value
 
 
 # =============================================================================
@@ -288,14 +282,12 @@ class RoutingGroupCreate(ResourceVersionField):
         "name); stored as ids"))
     context_window_fallbacks: Optional[List[str]] = Field(None, description=(
         "Fallbacks (routing groups and models, as fallback_models) for context window exceeded"))
-    content_policy_fallbacks: Optional[List[str]] = Field(None, description=(
-        "Fallbacks (routing groups and models, as fallback_models) for content policy violations"))
     default_fallbacks: Optional[List[str]] = Field(None, description=(
         "Default fallbacks (routing groups and models, as fallback_models)"))
     max_fallbacks: Optional[int] = Field(None, ge=1, le=20, description="Maximum fallback attempts")
 
-    # Not available in this release (ROUTING_GROUP_UNAVAILABLE_FIELDS)
-    required_capabilities: Optional[List[str]] = Field(None, description=_UNAVAILABLE)
+    required_capabilities: Optional[List[str]] = Field(None, description=_REQUIRED_CAPABILITIES_DESCRIPTION)
+    _required_capabilities = field_validator("required_capabilities")(_known_capabilities)
 
     # Retry Configuration
     num_retries: int = Field(default=3, ge=0, le=10, description="Number of retries")
@@ -311,29 +303,16 @@ class RoutingGroupCreate(ResourceVersionField):
         ),
     )
 
-    # Not available in this release (ROUTING_GROUP_UNAVAILABLE_FIELDS)
-    alerting_enabled: Optional[bool] = Field(None, description=_UNAVAILABLE + " `false` is accepted.")
-    alerting_threshold: Optional[int] = Field(None, description=_UNAVAILABLE)
-    alerting_webhook_url: Optional[str] = Field(None, description=_UNAVAILABLE)
-    alerting_config: Optional[Dict[str, Any]] = Field(None, description=_UNAVAILABLE)
-    routing_max_retries: Optional[int] = Field(None, description=_UNAVAILABLE)
-    routing_retry_delay: Optional[float] = Field(None, description=_UNAVAILABLE)
-    ttl_for_blocked_models: Optional[int] = Field(None, description=_UNAVAILABLE)
-
     # Rate Limiting
     max_parallel_requests: Optional[int] = Field(None, ge=1, description="Max parallel requests")
     rpm_limit: Optional[int] = Field(None, ge=1, description="Requests per minute limit")
     tpm_limit: Optional[int] = Field(None, ge=1, description="Tokens per minute limit")
 
-    router_settings: Optional[Dict[str, Any]] = Field(None, description=_UNAVAILABLE)
 
     # Status
     enabled: bool = Field(default=True, description="Whether routing group is enabled")
     custom_metadata: Optional[RoutingGroupMetadata] = None
 
-    @model_validator(mode="after")
-    def _in_this_release(self):
-        return _refuse_unavailable_routing_fields(self)
 
 
 class RoutingGroupUpdate(ResourceVersionField):
@@ -364,10 +343,10 @@ class RoutingGroupUpdate(ResourceVersionField):
     cooldown_time: Optional[int] = Field(None, ge=0)
     fallback_models: Optional[List[str]] = None
     context_window_fallbacks: Optional[List[str]] = None
-    content_policy_fallbacks: Optional[List[str]] = None
     default_fallbacks: Optional[List[str]] = None
     max_fallbacks: Optional[int] = Field(None, ge=1, le=20)
-    required_capabilities: Optional[List[str]] = Field(None, description=_UNAVAILABLE)
+    required_capabilities: Optional[List[str]] = Field(None, description=_REQUIRED_CAPABILITIES_DESCRIPTION)
+    _required_capabilities = field_validator("required_capabilities")(_known_capabilities)
     num_retries: Optional[int] = Field(None, ge=0, le=10)
     retry_after: Optional[int] = Field(None, ge=0)
     stream_timeout: Optional[float] = Field(
@@ -381,23 +360,12 @@ class RoutingGroupUpdate(ResourceVersionField):
             "Send null to clear it."
         ),
     )
-    alerting_enabled: Optional[bool] = Field(None, description=_UNAVAILABLE + " `false` is accepted.")
-    alerting_threshold: Optional[int] = Field(None, description=_UNAVAILABLE)
-    alerting_webhook_url: Optional[str] = Field(None, description=_UNAVAILABLE)
-    alerting_config: Optional[Dict[str, Any]] = Field(None, description=_UNAVAILABLE)
-    routing_max_retries: Optional[int] = Field(None, description=_UNAVAILABLE)
-    routing_retry_delay: Optional[float] = Field(None, description=_UNAVAILABLE)
-    ttl_for_blocked_models: Optional[int] = Field(None, description=_UNAVAILABLE)
     max_parallel_requests: Optional[int] = Field(None, ge=1)
     rpm_limit: Optional[int] = Field(None, ge=1)
     tpm_limit: Optional[int] = Field(None, ge=1)
-    router_settings: Optional[Dict[str, Any]] = Field(None, description=_UNAVAILABLE)
     enabled: Optional[bool] = None
     custom_metadata: Optional[RoutingGroupMetadata] = None
 
-    @model_validator(mode="after")
-    def _in_this_release(self):
-        return _refuse_unavailable_routing_fields(self)
 
 
 class RoutingGroupResponse(ResourceMetaFields):
@@ -427,9 +395,9 @@ class RoutingGroupResponse(ResourceMetaFields):
     cooldown_time: int
     fallback_models: Optional[List[str]]
     context_window_fallbacks: Optional[List[str]]
-    content_policy_fallbacks: Optional[List[str]] = None
     default_fallbacks: Optional[List[str]] = None
     max_fallbacks: Optional[int] = None
+    required_capabilities: Optional[List[str]] = Field(None, description=_REQUIRED_CAPABILITIES_DESCRIPTION)
 
     # Retry Configuration
     num_retries: int
@@ -491,7 +459,6 @@ class RoutingGroupListItem(BrutorModel):
     fallback_count: int = 0
     fallback_models: Optional[List[str]] = None
     context_window_fallbacks: Optional[List[str]] = None
-    content_policy_fallbacks: Optional[List[str]] = None
     default_fallbacks: Optional[List[str]] = None
 
     # Rate limits

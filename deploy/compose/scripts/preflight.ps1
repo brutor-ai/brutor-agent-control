@@ -11,7 +11,7 @@
 # anything is started) and each warning (the start goes on), with what to do.
 #
 #   Docker        installed, running; Docker Engine 23.0.0 or later; the
-#                 Compose v2 plugin (`docker compose`) 2.7.0 or later.
+#                 Compose v2 plugin (`docker compose`) 2.24.0 or later.
 #   Resources     the CPUs and the memory Docker has, against the limits of
 #                 the package's services (read from `docker compose config`);
 #                 the free disk Docker writes to.
@@ -26,7 +26,8 @@
 #
 # Where the minimum versions come from: scripts/preflight.sh says it, with
 # Docker's release notes (Engine 23.0.0: DefaultErrnoRet and ErrnoRet in
-# seccomp profiles, which the skill runner's profile needs; Compose 2.7.0:
+# seccomp profiles, which the skill runner's profile needs; Compose 2.24.0:
+# start_interval in the health checks, docker/compose#10939; before it, 2.7.0:
 # build secrets from the environment, docker/compose#9615).
 #
 # The caller sets, before Invoke-Preflight:
@@ -37,7 +38,7 @@
 #   $PreflightScript       the script's name, for the messages
 
 $PreflightEngineMin = '23.0.0'
-$PreflightComposeMin = '2.7.0'
+$PreflightComposeMin = '2.24.0'
 $PreflightSandboxSeconds = 120
 $script:PreflightBlockers = New-Object System.Collections.Generic.List[string]
 $script:PreflightWarnings = New-Object System.Collections.Generic.List[string]
@@ -130,6 +131,7 @@ function Get-PreflightNeeds {
 }
 
 function Test-PreflightResources {
+    Write-Host "  checking the CPUs and memory Docker has..."
     $cpus = [double]"$(docker info --format '{{.NCPU}}' 2>$null)".Trim()
     $mem = [double]"$(docker info --format '{{.MemTotal}}' 2>$null)".Trim()
     $needs = Get-PreflightNeeds
@@ -198,6 +200,7 @@ function Test-PreflightListening([string]$address, [int]$port) {
 }
 
 function Test-PreflightPorts {
+    Write-Host "  checking the ports the package publishes..."
     if (@(Invoke-PreflightCompose ps -q | Where-Object { $_ }).Count -gt 0) {
         Add-PreflightOk 'Ports: this installation is running, and its ports are its own'
         return

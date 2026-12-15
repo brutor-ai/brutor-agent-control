@@ -222,6 +222,7 @@ const CONTROL_LABELS: Record<string, string> = {
     add_response_policy: 'Add a response policy',
     report_run_ends: 'Report run ends from the client',
     approve_contract: 'Approve the declared envelope',
+    declare_envelope: 'Declare an operating envelope',
     mint_contract: 'Mint a contract',
     declare_or_block_client: 'Declare or block client',
     revoke_unused_grants: 'Revoke unused grants',
@@ -322,9 +323,25 @@ interface AssurancePanelProps {
     initialSubTab?: AssuranceSubTab;
     /** Navigate elsewhere in the console (the loop diagram's findings → Inbox). */
     setActiveTab?: (tab: string) => void;
+    /** Open Contract → Operating envelope: where a missing envelope is fixed. */
+    onOpenEnvelope?: () => void;
 }
 
-export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab }: AssurancePanelProps) {
+/** The link beside every sentence that says no envelope is under signature. */
+function OpenEnvelopeLink({ onOpen }: { onOpen: () => void }) {
+    return (
+        <button
+            type="button"
+            onClick={onOpen}
+            className="ml-1 underline underline-offset-2 text-default hover:no-underline"
+            data-testid="open-operating-envelope"
+        >
+            Open the operating envelope →
+        </button>
+    );
+}
+
+export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab, onOpenEnvelope }: AssurancePanelProps) {
     const [sub, setSub] = useState<AssuranceSubTab>(initialSubTab ?? 'conclusion');
     const {
         fetchSystemHealth,
@@ -431,6 +448,9 @@ export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab }: Assu
               unsigned_declaration?: string;
           }
         | undefined;
+    // No envelope under signature: each sentence that says so links to the
+    // sub-tab where one is declared (the contract may well be approved).
+    const envelopeLink = compliance && !compliance.under_signature ? onOpenEnvelope : undefined;
     const exceptions = report?.exceptions as Record<string, number> | undefined;
     const changes = report?.changes as Record<string, unknown> | undefined;
     const baselines = report?.baselines as BaselineSection | undefined;
@@ -630,7 +650,12 @@ export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab }: Assu
                                     </span>
                                     <ul className="list-disc pl-5 mt-1 text-default">
                                         {summary.what_prevents_full_assurance!.map((b, i) => (
-                                            <li key={i}>{b}</li>
+                                            <li key={i}>
+                                                {b}
+                                                {envelopeLink && /operating envelope/i.test(b) && (
+                                                    <OpenEnvelopeLink onOpen={envelopeLink} />
+                                                )}
+                                            </li>
                                         ))}
                                     </ul>
                                 </div>
@@ -680,6 +705,11 @@ export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab }: Assu
                                     <p className="text-[11px] text-muted leading-snug mt-0.5">
                                         {dim.detail}
                                     </p>
+                                    {key === 'contract_assurance' && dim.status !== 'ok' && envelopeLink && (
+                                        <p className="text-[11px] mt-1">
+                                            <OpenEnvelopeLink onOpen={envelopeLink} />
+                                        </p>
+                                    )}
                                 </div>
                             );
                         })}
@@ -773,6 +803,11 @@ export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab }: Assu
                         {!compliance.under_signature && (
                             <span className="ml-2 inline-flex px-2 py-0.5 rounded text-xs font-medium bg-slate-100 text-slate-600">
                                 no envelope under signature
+                            </span>
+                        )}
+                        {!compliance.under_signature && envelopeLink && (
+                            <span className="ml-1 text-xs font-normal">
+                                <OpenEnvelopeLink onOpen={envelopeLink} />
                             </span>
                         )}
                     </p>

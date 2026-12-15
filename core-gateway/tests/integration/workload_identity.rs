@@ -231,10 +231,11 @@ async fn workload_token_resolves_to_agent(pool: PgPool) {
     assert_eq!(resolved.idp_subject, "spiffe://acme/agent/1");
 }
 
-/// An identity provider stored with the SAML protocol verifies no workload
-/// token, even when its issuer is the token's and it has a key set.
+/// The schema holds no identity provider of the SAML protocol
+/// (`ck_idp_servers_protocol`), and one of the AWS IAM protocol verifies no
+/// workload token, even when its issuer is the token's and it has a key set.
 #[sqlx::test(migrations = "./tests/migrations")]
-async fn a_saml_identity_provider_verifies_no_workload_token(pool: PgPool) {
+async fn a_non_oidc_identity_provider_verifies_no_workload_token(pool: PgPool) {
     common::seed_tenant(&pool, "tenant-wl").await;
     let jwks = mock_jwks("kid-saml").await;
     let issuer = "https://idp.wl-saml.example/";
@@ -257,7 +258,14 @@ async fn a_saml_identity_provider_verifies_no_workload_token(pool: PgPool) {
     sqlx::query("UPDATE idp_servers SET protocol = 'saml' WHERE id = 'idp-wl-saml'")
         .execute(&pool)
         .await
-        .expect("make it SAML");
+        .expect_err("the schema holds no SAML identity provider");
+    sqlx::query(
+        "UPDATE idp_servers SET protocol = 'aws_iam', workload_kind = 'aws_iam', \
+         aws_server_id = 'srv-wl' WHERE id = 'idp-wl-saml'",
+    )
+    .execute(&pool)
+    .await
+    .expect("make it an AWS IAM issuer");
 
     let exp = (crate::common::db_now().unix_seconds() + 3600) as usize;
     let token = mint_token(issuer, "spiffe://acme/agent/saml", "kid-saml", exp);
@@ -266,7 +274,7 @@ async fn a_saml_identity_provider_verifies_no_workload_token(pool: PgPool) {
         .expect("no db error");
     assert!(
         resolved.is_none(),
-        "a SAML identity provider resolved a workload token"
+        "an AWS IAM identity provider resolved a workload token as an OIDC one"
     );
 }
 

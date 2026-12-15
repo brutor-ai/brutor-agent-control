@@ -49,7 +49,7 @@ from app.constants.identity import PRODUCTION_STAGES
 #: The Assurance Inbox item of a raised floor.
 FINGERPRINT_PREFIX = "identity:floor_raised:"
 INBOX_CATEGORY_IDENTITY = "identity"
-DOCS_URL = "https://docs.brutor.ai/build-an-agent/identity/production/#binding-agents-to-proof-of-possession"
+DOCS_URL = "https://docs.brutor.ai/build-demo-system-agent/identity/production/#binding-agents-to-proof-of-possession"
 
 
 def fingerprint(ai_system_id: str) -> str:

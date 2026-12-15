@@ -116,7 +116,7 @@ if [ "$PREPARE_TEMPLATE" = 1 ]; then
   step "prepare-template" env BRUTOR_TEST_DB_IS_DISPOSABLE=1 tests/schema/prepare-test-template.sh
 fi
 step "tests"           cargo nextest run --locked --workspace --lib --tests --features db-tests ${NEXTEST_PROFILE:+--profile "$NEXTEST_PROFILE"}
-step "benches-compile" cargo bench --no-run --locked
+step "benches-compile" cargo bench --no-run --locked --profile bench-compile
 # The run must not have conjured the directory it claims to do without.
 step "still-alone"     test ! -e enterprise
 
