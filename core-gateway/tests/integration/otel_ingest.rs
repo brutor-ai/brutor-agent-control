@@ -282,6 +282,37 @@ async fn body_json(resp: axum::response::Response) -> Value {
     serde_json::from_slice(&bytes).unwrap_or(Value::Null)
 }
 
+/// Another tenant's shared key writes no spans into this tenant, also when
+/// the operator's list for the platform service key names this tenant.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_listed_tenant_takes_no_export_from_another_tenants_shared_key(pool: PgPool) {
+    let (a, b) = ("t-otel-a", "t-otel-b");
+    for t in [a, b] {
+        common::seed_tenant(&pool, t).await;
+    }
+    seed_ai_system(&pool, "sys-otel-b", b).await;
+    common::seed_resource_group(&pool, "rg-otel-a", a).await;
+    let shared = common::seed_shared_group_api_key(&pool, a, "rg-otel-a", "otel-shared").await;
+    assert!(
+        brutor_gateway_core::services::auth::configure_global_key_allowed_targets(Some(vec![
+            b.to_string()
+        ]))
+    );
+    let trace = "d00d0000d00d0000d00d0000d00d00aa";
+    let body = export(trace).to_string().into_bytes();
+    let resp = app(pool.clone())
+        .oneshot(post(b, Some(&shared), "application/json", body))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM proxy_logs WHERE tenant_id = $1")
+        .bind(b)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn http_inlet_accepts_an_export_with_an_api_key(pool: PgPool) {
     let t = "t-otel-http";

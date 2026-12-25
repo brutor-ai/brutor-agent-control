@@ -70,7 +70,7 @@ fn control_plane() -> Server {
         Mock::given(method("GET"))
             .and(path("/v1/admin/session"))
             .respond_with(ok(
-                json!({"admin_type": "tenant", "channel": "cli", "tenant_id": "default",
+                json!({"admin_type": "tenant", "is_installation_operator": false, "channel": "cli", "tenant_id": "default",
                                    "session_kind": "cli", "scope": null, "expires_at": null}),
             )),
     );

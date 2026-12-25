@@ -796,6 +796,7 @@
     "monitoring-proxy-logs": "monitoring-proxy-logs",
     "my-profile": null,
     "platform-licence": null,
+    "platform-mcp-registry": null,
     "platform-overview": null,
     "platform-prompt-cache": null,
     "platform-settings": null,

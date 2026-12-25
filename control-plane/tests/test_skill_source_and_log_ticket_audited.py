@@ -17,6 +17,7 @@ from app.core.logging_system import BrutorLogger
 from app.database.models.admin import TenantAdminAuditLog
 from app.database.models.skill_source import SkillSource
 from tests.admin_endpoint_harness import build_admin_harness
+from tests.principal_matrix import community_principals
 
 
 @pytest.fixture()
@@ -56,7 +57,11 @@ def test_an_unknown_source_is_not_recorded(h):
 
 
 def test_issuing_a_log_tail_ticket_is_audited_without_the_ticket(h):
-    r = h.client.post("/v1/admin/system/logs/tail/ticket", headers=h.headers("t1"))
+    # The ticket is the installation operator's: here the administrator of an
+    # installation without a system administrator.
+    headers = h.headers("t1")
+    with community_principals():
+        r = h.client.post("/v1/admin/system/logs/tail/ticket", headers=headers)
     assert r.status_code == 201, r.text
     ticket = r.json()["ticket"]
     [row] = _trail(h, "system_logs_tail_ticket_issue")

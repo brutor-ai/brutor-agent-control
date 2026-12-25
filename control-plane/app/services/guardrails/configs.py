@@ -58,6 +58,7 @@ from app.database.models.guardrail_config import (
     LLM_MCP_SURFACES,
     GuardrailConfig,
 )
+from app.database.models.mcp_server import MCPServer
 from app.database.models.resource_group import ResourceGroup
 from app.middleware.trusted_proxies import client_ip
 from app.services import policy_revisions
@@ -67,6 +68,7 @@ from app.services.keyring.context import Row
 from app.services.oauth.encryption_service import EncryptionService, has_ciphertext_shape
 from app.services.policy_revisions import GUARDRAIL_CONFIG, StaleRevision
 from app.services.tenant.tenant_service import TenantService
+from app.services.tenant_references import require_in_tenant
 
 
 def stored_secret_unreadable(field: str) -> Refusal:
@@ -437,6 +439,7 @@ def create(
             status_code=409,
             detail=f"A guardrail config named '{create_data.name}' already exists"
         )
+    require_in_tenant(db, MCPServer, [create_data.scope_mcp_server_id], tenant_id, "MCP server")
 
     # If setting as default, clear other defaults
     if create_data.is_default:
@@ -644,6 +647,7 @@ def update(
     # to detect deliberate presence-of-key vs absence.
     update_payload_dict = update_data.model_dump(exclude_unset=True)
     if "scope_mcp_server_id" in update_payload_dict:
+        require_in_tenant(db, MCPServer, [update_data.scope_mcp_server_id], tenant_id, "MCP server")
         _set_if_changed(
             config, "scope_mcp_server_id",
             update_data.scope_mcp_server_id, changes,

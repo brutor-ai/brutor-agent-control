@@ -14,9 +14,9 @@ What's enforced:
      The wire shape's `Literal` is what UI clients send; runtime is
      permissive so admin curl-driven flows stay ergonomic.
 
-  3. `get_log_levels` returns ONE entry per curated module, plus any
-     ad-hoc overrides not in the curated list. The curated list is
-     stable so the UI slider grid doesn't reshuffle between calls.
+  3. `get_log_levels` returns ONE entry per listed module and no other
+     (no other logger takes a level: `test_system_area_tenant_isolation.py`).
+     The list is stable so the UI slider grid doesn't reshuffle between calls.
 
   4. The curated module list matches actual `BrutorLogger("…")`
      constructions in the codebase. A slider that points at a
@@ -63,6 +63,13 @@ class _RecordingSession:
         self.committed += 1
 
 
+@pytest.fixture(autouse=True)
+def _the_loggers_level_is_put_back():
+    level = logging.getLogger("mcp-probe").level
+    yield
+    logging.getLogger("mcp-probe").setLevel(level)
+
+
 def test_canonical_levels_constant_is_five_rungs():
     from app.services.system_ops.logs import CANONICAL_LEVELS
 
@@ -80,7 +87,7 @@ def test_set_log_level_mutates_in_memory_logger():
     from app.services.system_ops import logs as logs_mod
 
     sess = _RecordingSession()
-    target = "test-system-ops-logs-target"
+    target = "mcp-probe"
 
     # Sanity: a fresh logger inherits the root level. Force it to
     # NOTSET so the assertion below isn't a no-op.
@@ -104,7 +111,7 @@ def test_set_log_level_accepts_warning_alias_collapsed_to_warn():
     from app.services.system_ops import logs as logs_mod
 
     sess = _RecordingSession()
-    result = logs_mod.set_log_level(sess, module="alias-target", level="warning", persist=False)
+    result = logs_mod.set_log_level(sess, module="mcp-probe", level="warning", persist=False)
     assert result["level"] == "warn"
     assert result["effective_level_int"] == logging.WARNING
 
@@ -113,7 +120,7 @@ def test_set_log_level_collapses_critical_onto_error():
     from app.services.system_ops import logs as logs_mod
 
     sess = _RecordingSession()
-    result = logs_mod.set_log_level(sess, module="alias-target-2", level="critical", persist=False)
+    result = logs_mod.set_log_level(sess, module="mcp-probe", level="critical", persist=False)
     # `critical` is accepted by the alias table but the display name
     # is `error` — the slider doesn't expose a CRITICAL rung.
     assert result["level"] == "error"
@@ -124,10 +131,10 @@ def test_set_log_level_rejects_unknown_level():
 
     sess = _RecordingSession()
     with pytest.raises(ValueError):
-        logs_mod.set_log_level(sess, module="x", level="bogus")
+        logs_mod.set_log_level(sess, module="mcp-probe", level="bogus")
 
 
-def test_get_log_levels_returns_curated_plus_overrides():
+def test_get_log_levels_returns_the_listed_modules():
     from app.services.system_ops import logs as logs_mod
     from app.services.system_ops.logs import KNOWN_LOG_MODULES
 
@@ -149,5 +156,4 @@ def test_get_log_levels_returns_curated_plus_overrides():
     # Stable ordering matches KNOWN_LOG_MODULES.
     for row, expected in zip(rows, KNOWN_LOG_MODULES):
         assert row["module"] == expected
-        assert row["is_curated"] is True
         assert row["override_level"] is None

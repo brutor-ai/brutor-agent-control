@@ -19,7 +19,7 @@ from ulid import ULID
 from app.database.database_config import db_config, get_database_info
 from app.constants.tenant import TenantDefaultTheme, TenantDefaultRole
 from app.core.logging_system import BrutorLogger
-from app.env_vars import BRUTOR_GATEWAY_SERVICE_API_KEY, BRUTOR_VERSION
+from app.env_vars import BRUTOR_VERSION
 
 logger = BrutorLogger("database")
 
@@ -72,17 +72,17 @@ def _init_sentinel_path(database_url: str) -> str:
       * Sibling workers under the same master see the same path → the
         second / third / Nth worker finds the marker after the first
         completes and exits early.
-      * A container restart starts a fresh master with a new PID, so
-        the next first-worker still runs full init (apply pending
-        migrations + run idempotent seeds).
+      * A restart runs full init again (pending migrations, idempotent
+        seeds): a new master has another PID, or, in a restarted container
+        where it is process 1 again and /tmp was kept, removes the mark
+        first (`gunicorn.conf.py`, `on_starting`).
 
       * The database is part of the key (a digest of its URL, which never
         lands on disk itself): two control planes one parent process starts
         on two databases (a test harness, two `python main.py` under one
         supervisor) each initialise their own.
 
-    Lives under `/tmp` so it shares the worker filesystem and disappears
-    on container restart. Falls back to `tempfile.gettempdir()` for
+    Lives under `/tmp` so it shares the worker filesystem. Falls back to `tempfile.gettempdir()` for
     portability (CI, local dev on macOS).
     """
     import hashlib
@@ -579,70 +579,11 @@ def _seed_system_health_check_key(db: Session, tenant_id: str, logger):
     is in no group yet, and refuses every other key that has no group. Bound
     to Default, a model outside Default could not be health-checked at all.
 
-    Idempotent: an existing key keeps its secret (the deployed one) and is
-    converged to unbound + flagged.
+    Idempotent, and by the key's value: `app/services/platform_service_key.py`.
     """
-    from app.database.models.api_key import APIKey
+    from app.services.platform_service_key import register_configured_key
 
-    existing = db.query(APIKey).filter(
-        APIKey.tenant_id == tenant_id,
-        APIKey.name == "system-health-check",
-    ).first()
-
-    if existing:
-        if existing.group_id is not None or not existing.is_platform_service:
-            logger.info(
-                "System health-check key made the platform service key "
-                "(unbound, billed to the Unbound group)",
-                context={"tenant_id": tenant_id, "was_group_id": existing.group_id},
-            )
-            existing.group_id = None
-            existing.is_platform_service = True
-            db.flush()
-        return  # Already seeded
-
-    # The configured key (the DB then matches the deployed secret). None
-    # configured: nothing to register, and nothing secret to log.
-    from app.constants.proxy import gateway_service_api_key
-
-    env_key = gateway_service_api_key()
-    if not env_key:
-        logger.warning(
-            f"{BRUTOR_GATEWAY_SERVICE_API_KEY.name} is not set: the control plane's calls to the "
-            "gateway (model health checks, the assurance judge) are refused until it is. Set it "
-            "and restart; the key is registered then.",
-            context={"tenant_id": tenant_id},
-        )
-        return
-
-    import hashlib
-    key_hash = hashlib.sha256(env_key.encode()).hexdigest()
-    key_prefix = env_key[:20]
-
-    api_key = APIKey(
-        id=str(ULID()),
-        tenant_id=tenant_id,
-        name="system-health-check",
-        description=(
-            "The key the control plane presents to the gateway on its own calls. "
-            f"Set as {BRUTOR_GATEWAY_SERVICE_API_KEY.name}."
-        ),
-        key_hash=key_hash,
-        key_prefix=key_prefix,
-        scope="global",
-        group_id=None,  # unbound: see the docstring
-        is_platform_service=True,
-        enabled=True,
-        created_by="system",
-    )
-    db.add(api_key)
-    db.flush()
-
-    # The operator's own key: it is in the environment, and nowhere else.
-    logger.info(
-        "Registered the configured gateway service key",
-        context={"tenant_id": tenant_id},
-    )
+    register_configured_key(db, tenant_id, logger)
 
 
 def ensure_unbound_resource_groups(db: Session):

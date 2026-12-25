@@ -141,6 +141,7 @@ const TESTED: &[&str] = &[
     "BRUTOR_GATEWAY_DB_POOL_SIZE",
     "BRUTOR_TOOL_PRICE_CEILING_USD",
     "BRUTOR_MCP_TIMEOUT_SECS",
+    "BRUTOR_GATEWAY_STOP_GRACE_SECS",
     "BRUTOR_A2A_DELEGATION_MAX_AGE_SECS",
     "BRUTOR_EMBEDDING_MODEL",
     "BRUTOR_JUDGE_MODEL",
@@ -315,6 +316,7 @@ fn the_defaults_are_the_registered_ones() {
     assert_eq!(c.pool_saturation_sustained_secs, 60);
     assert_eq!(c.model_metrics_flush_interval_secs, 5);
     assert_eq!(c.default_mcp_timeout_secs, 30);
+    assert_eq!(c.stop_grace_secs, 120);
     assert_eq!(c.mcp_request_state_max_bytes, 65536);
     assert_eq!(c.guardrail_cache_ttl_secs, 60);
     assert_eq!((c.embedding_model, c.judge_model), (None, None));
@@ -383,6 +385,7 @@ fn each_variable_changes_the_configuration_under_its_new_name() {
         ("BRUTOR_GATEWAY_DB_POOL_SIZE", "50"),
         ("BRUTOR_TOOL_PRICE_CEILING_USD", "2500"),
         ("BRUTOR_MCP_TIMEOUT_SECS", "61"),
+        ("BRUTOR_GATEWAY_STOP_GRACE_SECS", "300"),
         ("BRUTOR_EMBEDDING_MODEL", "embed-x"),
         ("BRUTOR_JUDGE_MODEL", "judge-x"),
         ("BRUTOR_MEDIA_STORAGE_BACKEND", "S3"),
@@ -420,6 +423,7 @@ fn each_variable_changes_the_configuration_under_its_new_name() {
     assert_eq!(c.db_pool_size, 50);
     assert_eq!(c.tool_price_ceiling_usd, 2500);
     assert_eq!(c.default_mcp_timeout_secs, 61);
+    assert_eq!(c.stop_grace_secs, 300);
     assert_eq!(c.embedding_model.as_deref(), Some("embed-x"));
     assert_eq!(c.judge_model.as_deref(), Some("judge-x"));
     assert_eq!(c.media_storage_backend, "s3");
@@ -746,6 +750,8 @@ fn a_value_the_gateway_cannot_use_is_refused_and_never_replaced_by_a_default() {
         // 0 where the gateway cannot work with 0, and out of range.
         ("BRUTOR_GATEWAY_DB_POOL_SIZE", "0"),
         ("BRUTOR_MCP_TIMEOUT_SECS", "0"),
+        ("BRUTOR_GATEWAY_STOP_GRACE_SECS", "39"),
+        ("BRUTOR_GATEWAY_STOP_GRACE_SECS", "3601"),
         ("BRUTOR_A2A_DELEGATION_MAX_AGE_SECS", "0"),
         ("BRUTOR_SKILL_RUNNER_SANDBOX_TIMEOUT_SECS", "0"),
         ("BRUTOR_SKILL_RUNNER_TRUSTED_TIMEOUT_SECS", "0"),

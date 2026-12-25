@@ -78,6 +78,7 @@ use sqlx::PgPool;
 
 use crate::routes::images::parse_provider_error_message;
 use crate::services::media_storage::{MediaKind, ObjectKey, Storage};
+use crate::services::tenant_gate::{TenantGate, held_sql};
 
 /// Default cadence — 10 s gives a snappy "in-progress" feel
 /// without burning provider quota on a low-traffic dev cluster.
@@ -101,12 +102,32 @@ fn call_timeout_secs(timeout: Option<f64>) -> u64 {
     (timeout.unwrap_or(60.0).max(1.0) as u64).min(MAX_CALL_SECS)
 }
 
-/// The ids of up to [`MAX_BATCH`] rows in `status` no tick holds, oldest
-/// first by `order` (a column name of the table).
-async fn unclaimed(db: &PgPool, status: &str, order: &str) -> Result<Vec<String>, sqlx::Error> {
+/// Which `pending` rows a tick may take: not those of a tenant whose work
+/// waits (`tenant_gate::held_sql`), unless the job's submission is recorded:
+/// it may be at the provider and is only looked up there, never sent.
+fn may_go(gate: &dyn TenantGate) -> String {
+    format!(
+        "(submit_started_at IS NOT NULL OR NOT {})",
+        held_sql(gate, "video_generation_jobs.tenant_id")
+    )
+}
+
+/// Every row: a job the provider has is read back and cancelled whatever
+/// became of its tenant.
+const ANY: &str = "true";
+
+/// The ids of up to [`MAX_BATCH`] rows in `status` that meet `condition` and
+/// no tick holds, oldest first by `order` (a column name of the table).
+async fn unclaimed(
+    db: &PgPool,
+    status: &str,
+    condition: &str,
+    order: &str,
+) -> Result<Vec<String>, sqlx::Error> {
     let sql = format!(
         "SELECT id FROM video_generation_jobs \
          WHERE status = $1 AND (claim_expires_at IS NULL OR claim_expires_at <= NOW()) \
+           AND {condition} \
          ORDER BY {order} ASC LIMIT $2"
     );
     // The text is built from constants only; every value is bound.
@@ -118,12 +139,13 @@ async fn unclaimed(db: &PgPool, status: &str, order: &str) -> Result<Vec<String>
 }
 
 /// Take the claim on row `id` for `token`, if the row is still in
-/// `status` and no other tick holds it; the row's `columns`, or `None`. One
+/// `status`, meets `condition` and no other tick holds it; the row's `columns`, or `None`. One
 /// statement: two replicas asking at once, one gets the row.
 async fn claim<T>(
     db: &PgPool,
     id: &str,
     status: &str,
+    condition: &str,
     token: &str,
     columns: &str,
 ) -> Result<Option<T>, sqlx::Error>
@@ -135,6 +157,7 @@ where
          SET claimed_by = $2, claim_expires_at = NOW() + make_interval(secs => $3) \
          WHERE id = $1 AND status = $4 \
            AND (claim_expires_at IS NULL OR claim_expires_at <= NOW()) \
+           AND {condition} \
          RETURNING {columns}"
     );
     // The text is built from constants only; every value is bound.
@@ -348,11 +371,12 @@ impl ProviderCtx<'_> {
 /// drive the loop synchronously.
 pub async fn run_once(
     db: &PgPool,
+    gate: &dyn TenantGate,
     storage: Arc<dyn Storage>,
     http: &ProviderClient,
     encryption: &crate::services::encryption::EncryptionService,
 ) {
-    if let Err(err) = drive_pending(db, http, encryption).await {
+    if let Err(err) = drive_pending(db, gate, http, encryption).await {
         tracing::warn!("video pipeline: drive_pending failed: {err}");
     }
     if let Err(err) = drive_submitted(db, storage.clone(), http, encryption).await {
@@ -367,6 +391,7 @@ pub async fn run_once(
 /// handle for completeness; the task only exits at shutdown.
 pub fn spawn_loop(
     db: PgPool,
+    gate: Arc<dyn TenantGate>,
     storage: Arc<dyn Storage>,
     http: ProviderClient,
     encryption: crate::services::encryption::EncryptionService,
@@ -380,7 +405,7 @@ pub fn spawn_loop(
         ticker.tick().await;
         loop {
             ticker.tick().await;
-            run_once(&db, storage.clone(), &http, &encryption).await;
+            run_once(&db, gate.as_ref(), storage.clone(), &http, &encryption).await;
         }
     })
 }
@@ -403,15 +428,18 @@ struct PendingRow {
 
 async fn drive_pending(
     db: &PgPool,
+    gate: &dyn TenantGate,
     http: &ProviderClient,
     encryption: &crate::services::encryption::EncryptionService,
 ) -> Result<(), sqlx::Error> {
     let token = claim_token();
     let mut held: Option<String> = None;
-    for candidate in unclaimed(db, "pending", "created_at").await? {
+    let may_go = may_go(gate);
+    for candidate in unclaimed(db, "pending", &may_go, "created_at").await? {
         release(db, &mut held, &token).await;
         let Some(row) =
-            claim::<PendingRow>(db, &candidate, "pending", &token, PENDING_COLUMNS).await?
+            claim::<PendingRow>(db, &candidate, "pending", &may_go, &token, PENDING_COLUMNS)
+                .await?
         else {
             // Another replica has it, or it is no longer pending.
             continue;
@@ -721,10 +749,11 @@ async fn drive_submitted(
     let token = claim_token();
     let mut held: Option<String> = None;
     let now = UtcDateTime::now();
-    for candidate in unclaimed(db, "submitted", "updated_at").await? {
+    for candidate in unclaimed(db, "submitted", ANY, "updated_at").await? {
         release(db, &mut held, &token).await;
         let Some(row) =
-            claim::<SubmittedRow>(db, &candidate, "submitted", &token, SUBMITTED_COLUMNS).await?
+            claim::<SubmittedRow>(db, &candidate, "submitted", ANY, &token, SUBMITTED_COLUMNS)
+                .await?
         else {
             continue;
         };
@@ -882,10 +911,11 @@ async fn drive_cancelling(
     let token = claim_token();
     let mut held: Option<String> = None;
     let now = UtcDateTime::now();
-    for candidate in unclaimed(db, "cancelling", "updated_at").await? {
+    for candidate in unclaimed(db, "cancelling", ANY, "updated_at").await? {
         release(db, &mut held, &token).await;
         let Some(row) =
-            claim::<SubmittedRow>(db, &candidate, "cancelling", &token, SUBMITTED_COLUMNS).await?
+            claim::<SubmittedRow>(db, &candidate, "cancelling", ANY, &token, SUBMITTED_COLUMNS)
+                .await?
         else {
             continue;
         };

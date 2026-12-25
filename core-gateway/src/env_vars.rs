@@ -34,6 +34,25 @@ pub static BRUTOR_GATEWAY_LISTEN_ADDR: EnvVar = EnvVar {
     accepted: "host:port",
 };
 
+pub static BRUTOR_GATEWAY_STOP_GRACE_SECS: EnvVar = EnvVar {
+    name: "BRUTOR_GATEWAY_STOP_GRACE_SECS",
+    kind: Kind::Integer,
+    default: Some("120"),
+    required: false,
+    secret: false,
+    edition: Edition::Both,
+    description: "How long the gateway takes at most to stop, in seconds, from the stop signal \
+                  (SIGTERM) on. It takes no new connection, lets the calls in progress finish \
+                  for all but the last 30 seconds, and uses those to write the audit and usage \
+                  rows it still holds in memory. A call still open then is cut, and recorded as \
+                  interrupted by the next start. With nothing in progress it stops at once. \
+                  Whatever stops the process must wait as long: the packages give the container \
+                  the same value (stop_grace_period), the Helm chart the pod \
+                  (terminationGracePeriodSeconds). Raise it when calls run longer.",
+    example: "600",
+    accepted: "a whole number from 40 to 3600",
+};
+
 pub static BRUTOR_GATEWAY_PUBLIC_URL: EnvVar = EnvVar {
     name: "BRUTOR_GATEWAY_PUBLIC_URL",
     kind: Kind::Url,
@@ -2224,7 +2243,7 @@ pub static BRUTOR_GATEWAY_SERVICE_API_KEY: EnvVar = EnvVar {
     secret: true,
     edition: Edition::Both,
     description: "The platform service key: the value the Control Plane holds under the same \
-                  name and registers at its first start. The gateway presents it to the \
+                  name and registers at a start. The gateway presents it to the \
                   Control Plane when it forwards a partner's finding from the mTLS listener. \
                   Required when BRUTOR_CONTROL_PLANE_INTERNAL_URL is set; never logged.",
     example: "<the service API key of the installation>",
@@ -2281,6 +2300,7 @@ pub static REGISTRY: Registry = Registry {
         &BRUTOR_KEYRING_PKCS11_PIN_FILE,
         &BRUTOR_KEYRING_PKCS11_PREVIOUS_KEYS,
         &BRUTOR_GATEWAY_LISTEN_ADDR,
+        &BRUTOR_GATEWAY_STOP_GRACE_SECS,
         &BRUTOR_GATEWAY_PUBLIC_URL,
         &BRUTOR_CORS_ORIGINS,
         &BRUTOR_TRUSTED_PROXIES,

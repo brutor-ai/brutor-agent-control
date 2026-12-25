@@ -66,8 +66,12 @@ def db(engine):
 
 
 @pytest.fixture
-def module():
+def module(monkeypatch):
+    """A logger of its own, on the list of those that take a level."""
+    from app.services.system_ops import logs
+
     name = f"brutor-test-{uuid.uuid4().hex[:8]}"
+    monkeypatch.setattr(logs, "KNOWN_LOG_MODULES", (*logs.KNOWN_LOG_MODULES, name))
     yield name
     logging.getLogger(name).setLevel(logging.NOTSET)
 
@@ -113,7 +117,6 @@ def test_the_listing_reports_the_stored_level_and_who_set_it(db, module):
     assert entry["override_level"] == "debug"
     assert entry["override_by"] == "adm-7"
     assert entry["override_at"]
-    assert entry["is_curated"] is False
 
 
 def test_stored_overrides_are_applied_at_start(db, module):

@@ -129,6 +129,8 @@ def test_the_engine_takes_tls_from_the_url_and_fixes_the_pool(monkeypatch):
     assert engine == {
         # Every JSON value is stored by the stored-JSON writer (`test_stored_json_numbers.py`).
         "json_serializer": stored_json.dumps,
+        # No log and no error names a statement's values.
+        "hide_parameters": True,
         "pool_pre_ping": True,
         "pool_size": 7,
         "max_overflow": 7,

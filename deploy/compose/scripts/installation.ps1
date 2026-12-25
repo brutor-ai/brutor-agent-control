@@ -452,8 +452,8 @@ function Invoke-InstallationUpgradePrepare([string]$from) {
         }
         Push-Location $old
         try {
-            if (Test-Path (Join-Path $old 'spire\runtime\bundle.pem')) { & docker compose --profile spire down --remove-orphans 2>$null | Out-Null }
-            else { & docker compose down --remove-orphans 2>$null | Out-Null }
+            if (Test-Path (Join-Path $old 'spire\runtime\bundle.pem')) { & docker compose --profile spire down --remove-orphans -t 120 2>$null | Out-Null }
+            else { & docker compose down --remove-orphans -t 120 2>$null | Out-Null }
         } finally {
             Pop-Location
             foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }

@@ -82,6 +82,7 @@ from app.database.models.admin import (
 from app.database.models.api_key import APIKey
 from app.database.models.end_user import EndUser
 from app.database.models.proxy_log import ProxyLog
+from app.services.platform_service_key import refuse_change_of_platform_key, revoke_key_value
 from app.services.system_ops.notify import (
     CHANNEL_SESSION_REVOKE,
     publish_system_notify,
@@ -381,6 +382,7 @@ def list_api_keys(
     *,
     limit: int = DEFAULT_LIMIT,
     offset: int = 0,
+    operator: bool = False,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """API keys that are usable RIGHT NOW for the given tenant: one page
     and the total.
@@ -402,6 +404,9 @@ def list_api_keys(
         APIKey.revoked.is_(False),
         or_(APIKey.expires_at.is_(None), APIKey.expires_at > now),
     )
+    if not operator:
+        # The platform's own key is the operator's to see and to end.
+        q = q.filter(APIKey.is_platform_service.is_(False))
     total = q.count()
     rows = (
         q.order_by(desc(APIKey.last_used_at), desc(APIKey.created_at), APIKey.id)
@@ -449,6 +454,7 @@ def revoke_session(
     id: str,
     revoked_by: Optional[str] = None,
     reason: Optional[str] = None,
+    operator: bool = False,
 ) -> Dict[str, Any]:
     """Tombstone the matching row + publish NOTIFY.
 
@@ -523,15 +529,9 @@ def revoke_session(
             raise SessionNotFoundError(
                 f"No api_key id={id!r} for tenant={tenant_id!r}"
             )
-        row.revoked = True
-        row.revoked_at = datetime.now(timezone.utc)
-        row.revoked_by = revoked_by
-        row.revoked_reason = reason or "system_console_revoke"
-        # Defensive: also flip enabled=False so older code paths that
-        # only consult `enabled` (legacy auth checks pre-revoked
-        # column) still 401 the next request. The proxy's modern auth
-        # path checks both, so this is belt-and-braces.
-        row.enabled = False
+        refuse_change_of_platform_key(row, operator=operator)
+        # Every row of the key's value, `revoked` and `enabled` both.
+        revoke_key_value(db, row, admin_id=revoked_by, reason=reason or "system_console_revoke")
         db.commit()
 
     elif kind == KIND_PORTAL:

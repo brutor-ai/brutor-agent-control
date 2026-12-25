@@ -195,6 +195,29 @@ class TestLostToLoad:
         assert [n["source_network"] for n in one(h, "first_seen_network")["evidence"]["networks"]] == [
             "192.0.2.0/24"]
 
+    def test_a_tick_finds_what_it_recovers_whatever_the_databases_clock_says(self, h):
+        """The recovered pair was noticed at the database's clock. On SQLite
+        that has whole seconds, so a tick that crossed one read the pair as
+        noticed after itself, and its first_seen_network was missing (about
+        one run in twenty). The tick here is five seconds old when it writes."""
+        ref = key(h, "ks")
+        network(h, ref, "203.0.113.0/24", first=60 * 24 * 3, last=60 * 2, noticed=60 * 24 * 3)
+        calls(h, ref, "192.0.2.77", minutes_ago=118)
+        gap(h, start_ago=125, end_ago=115, updated_ago=1)
+        tick = _now() - timedelta(seconds=5)
+
+        s = h.Factory()
+        try:
+            detector.detect_tenant(s, "t1", now=tick)
+            s.commit()
+            noticed = {r.source_network: r.noticed_at for r in s.query(CredentialNetworkSighting)}
+        finally:
+            s.close()
+
+        assert [n["source_network"] for n in one(h, "first_seen_network")["evidence"]["networks"]] == [
+            "192.0.2.0/24"]
+        assert noticed["192.0.2.0/24"].replace(tzinfo=timezone.utc) == tick
+
     def test_uses_further_apart_than_the_window_are_not_concurrent(self, h):
         ref = key(h, "kf")
         network(h, ref, "203.0.113.0/24", first=60 * 24 * 3, last=60 * 3, noticed=60 * 24 * 3)

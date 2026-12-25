@@ -422,6 +422,7 @@ fn video_pipeline(ctx: &TaskContext<'_>) {
     let video_pipeline_enc = state.encryption.clone();
     services::video_pipeline::spawn_loop(
         video_pipeline_db,
+        state.tenant_gate.clone(),
         video_pipeline_storage,
         video_pipeline_http,
         video_pipeline_enc,
@@ -799,6 +800,7 @@ fn skill_scan_worker(ctx: &TaskContext<'_>) {
         ctx.state.db.clone(),
         services::skill_scan_worker::ScanRunner::of_process(),
     )
+    .gated_by(ctx.state.tenant_gate.clone())
     .spawn(ctx.state.shutdown_token.clone());
     tracing::info!("Skill scan worker started");
 }

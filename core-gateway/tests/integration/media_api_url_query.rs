@@ -178,6 +178,7 @@ async fn video_keeps_the_query_of_the_api_url(pool: PgPool) {
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     brutor_gateway_core::services::video_pipeline::run_once(
         &pool,
+        state.tenant_gate.as_ref(),
         state.media_storage.clone(),
         &state.provider_client,
         &state.encryption,

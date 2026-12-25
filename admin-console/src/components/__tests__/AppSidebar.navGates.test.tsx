@@ -3,11 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// A deployment gate whose probe asks a tenant-scoped route (the MCP Registry
-// instance's status needs a tenant) is probed for a tenant administrator only.
-// For the system administrator the route answers 400, which the browser shows
-// as a console error on every page; the gate stays closed instead, as for any
-// gate nobody reports.
+// The probe of a deployment gate runs for every administrator: a gate that is
+// not the signed-in administrator's to ask about says so itself (the MCP
+// Registry's asks only for who operates the installation), so an entry of an
+// administrator of no tenant can require one too.
 
 import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
@@ -28,18 +27,13 @@ import type { SlotRegistry } from '../../app/slots';
 
 const probed: string[] = [];
 
-const TenantProbe: React.FC = () => {
-  probed.push('tenant-gate');
-  return null;
-};
-const AnyProbe: React.FC = () => {
-  probed.push('any-gate');
+const Probe: React.FC = () => {
+  probed.push('gate');
   return null;
 };
 const slots: SlotRegistry = {
   'app.nav-gates': [
-    { id: 'tenant-gate', requiresTenantAdmin: true, Probe: TenantProbe },
-    { id: 'any-gate', Probe: AnyProbe },
+    { id: 'gate', Probe },
   ],
 };
 
@@ -67,16 +61,12 @@ const sidebar = (isTenantAdmin: boolean) => (
 );
 
 describe('AppSidebar: deployment gates', () => {
-  it('probes a tenant gate for a tenant administrator', () => {
+  it.each([
+    ['a tenant administrator', true],
+    ['an administrator of no tenant', false],
+  ])('are probed for %s', (_, isTenantAdmin) => {
     probed.length = 0;
-    render(sidebar(true));
-    expect(new Set(probed)).toEqual(new Set(['tenant-gate', 'any-gate']));
-  });
-
-  it('never probes a tenant gate for an administrator of no tenant', () => {
-    probed.length = 0;
-    render(sidebar(false));
-    expect(probed).not.toContain('tenant-gate');
-    expect(probed).toContain('any-gate');
+    render(sidebar(isTenantAdmin));
+    expect(new Set(probed)).toEqual(new Set(['gate']));
   });
 });

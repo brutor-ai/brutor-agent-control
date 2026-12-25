@@ -233,12 +233,6 @@ export interface NavGateSlotItem {
     id: string;
     /** Enterprise feature, or absent for the Community Edition. */
     edition?: EnterpriseFeature;
-    /**
-     * The probe asks a route of a tenant: it runs for a tenant administrator
-     * only, and the gate stays closed for an administrator of no tenant
-     * (whom such a route answers 400).
-     */
-    requiresTenantAdmin?: boolean;
     Probe: React.ComponentType<NavGateProbeProps>;
 }
 

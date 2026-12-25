@@ -177,13 +177,16 @@ const _: () = assert!(
 /// How long the breaker stays open before a probe is allowed through.
 pub const DETECTOR_RECOVERY_SECS: u64 = 30;
 
-/// Breaker key for a detector.
+/// Breaker key of one check of one guardrail configuration of a tenant.
 ///
-/// Keyed by provider + check rather than by guardrail config: when Presidio
-/// is down it is down for every config that points at it, and per-config keys
-/// would make each config rediscover the same outage independently.
-pub fn breaker_key(provider: &str, check: &str) -> String {
-    format!("guardrail:{provider}:{check}")
+/// The provider's name says nothing about whose detector is down: the address
+/// and the credential are the configuration's, so "Presidio" is as many
+/// services as there are configurations naming one. Keyed by provider and
+/// check alone, a tenant whose detector failed (or was made to) opened the
+/// breaker for every tenant, and theirs were not asked. Two configurations of
+/// a tenant that share one provider each find out about its outage.
+pub fn breaker_key(tenant_id: &str, config_id: &str, provider: &str, check: &str) -> String {
+    format!("guardrail:{tenant_id}:{config_id}:{provider}:{check}")
 }
 
 #[cfg(test)]
@@ -315,14 +318,22 @@ mod tests {
         assert_eq!(ResolutionTier::Policy.as_str(), "policy");
     }
 
+    /// One tenant's (or one configuration's) detector being down is no
+    /// evidence about another's: the address and the credential are the
+    /// configuration's own. (The key used to be the provider and the check
+    /// alone, "however many configs point at it": a tenant whose detector
+    /// failed switched every tenant's off.)
     #[test]
-    fn breaker_key_groups_by_provider_and_check_not_by_config() {
-        // One broken Presidio is one outage, however many configs point at it.
-        assert_eq!(breaker_key("presidio", "pii"), "guardrail:presidio:pii");
-        assert_ne!(breaker_key("presidio", "pii"), breaker_key("lakera", "pii"));
-        assert_ne!(
-            breaker_key("lakera", "pii"),
-            breaker_key("lakera", "jailbreak")
-        );
+    fn the_breaker_key_is_the_tenants_and_the_configurations() {
+        let key = breaker_key("t1", "cfg", "presidio", "pii");
+        assert_eq!(key, breaker_key("t1", "cfg", "presidio", "pii"));
+        for other in [
+            breaker_key("t2", "cfg", "presidio", "pii"),
+            breaker_key("t1", "cfg2", "presidio", "pii"),
+            breaker_key("t1", "cfg", "lakera", "pii"),
+            breaker_key("t1", "cfg", "presidio", "jailbreak"),
+        ] {
+            assert_ne!(key, other);
+        }
     }
 }

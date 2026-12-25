@@ -43,6 +43,7 @@ from app.services.system_ops.notify import (
     SystemAckPayload,
 )
 from tests.admin_endpoint_harness import build_admin_harness
+from tests.principal_matrix import community_principals
 
 
 def ack(instance: str, applied: bool = True, cid: str = "c0ffee00", **extra) -> SystemAckPayload:
@@ -237,11 +238,15 @@ class TestReleaseAndRecycle:
         calls = []
         recycled = ack("a", recycle={"previous_client_id": 7, "client_id": 9})
         monkeypatch.setattr(replica_ack, "collect_sync", fake_collector(harness, calls, lambda _c: (["a", "b"], {"a": recycled})))
-        r = harness.client.post(
-            "/v1/admin/system/connections/recycle",
-            json={"kind": "redis", "reason": "failover"},
-            headers=harness.headers("t1"),
-        )
+        # The gateway replicas serve every tenant: the recycle is the operator's,
+        # here the administrator of an installation without a system administrator.
+        headers = harness.headers("t1")
+        with community_principals():
+            r = harness.client.post(
+                "/v1/admin/system/connections/recycle",
+                json={"kind": "redis", "reason": "failover"},
+                headers=headers,
+            )
         assert r.status_code == 200, r.text
         body = r.json()
         assert body["status"] == "partial" and body["kind"] == "redis"

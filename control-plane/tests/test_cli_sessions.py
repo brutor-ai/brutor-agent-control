@@ -402,7 +402,8 @@ class TestTheKindsAreAnExtensibleSet:
         for prefix in ("bcs_", "bc", "bcs_x"):
             with pytest.raises(ValueError, match="session kind"):
                 PrincipalRegistry([self._spec(credential_class=AUTOMATION, bearer_prefix=prefix,
-                                              verify_bearer=lambda *a: None, audit_channel="api_token")])
+                                              verify_bearer=lambda *a: None, bearer_tenant=lambda *a: None,
+                                              audit_channel="api_token")])
 
     def test_automation_holds_no_session_of_a_kind(self):
         with pytest.raises(ValueError, match="person"):

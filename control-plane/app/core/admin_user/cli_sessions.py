@@ -370,6 +370,26 @@ def looks_like(token: Any) -> bool:
     return isinstance(token, str) and token.startswith(CLI_TOKEN_PREFIX)
 
 
+def tenant_of(db: Session, token: str) -> Optional[str]:
+    """The tenant of the live CLI session `token` opens, or None (nobody's
+    token, an ended session, or a person of no tenant: the system
+    administrator). What the tenant gates ask before the session is verified:
+    it reads one row and changes nothing."""
+    from app.composition.principals import PRINCIPALS
+
+    if not looks_like(token) or len(token) > MAX_TOKEN_LEN:
+        return None
+    digest = sha256_hex(token)
+    for principal in PRINCIPALS.specs():
+        if principal.session_model is None:
+            continue
+        model = principal.session_model()
+        row = db.query(model).filter(model.token_hash == digest, model.kind == ClientKind.CLI.value).first()
+        if row is not None:
+            return getattr(row, "tenant_id", None) if ended(row) is None else None
+    return None
+
+
 def verify(db: Session, token: str) -> Optional[Tuple[Any, Any, str]]:
     """The person, session row and principal name a CLI session token
     stands for, or None. An ended session is closed (committed) on the
@@ -430,5 +450,6 @@ __all__ = [
     "scope_of",
     "sha256_hex",
     "sign_in",
+    "tenant_of",
     "verify",
 ]

@@ -9,11 +9,11 @@ One row, id `platform`. Written by the Control Plane
 (`/v1/admin/platform/settings`, system administrator only, every change in
 the system administrator's audit log); read by the Core Gateway.
 
-* `global_key_allowed_target_tenants`: the tenants a shared (global-scope)
-  API key may act for besides its own. NULL: no list, and only the platform
-  service key acts for other tenants. A JSON array of tenant ids: such a key
-  acts for a tenant on it and is refused for any other, the platform service
-  key included. Never an empty array. It replaced the gateway's
+* `global_key_allowed_target_tenants`: the tenants the platform service key
+  may act for besides its own. NULL: no list, and it acts for every tenant. A
+  JSON array of tenant ids: it acts for a tenant on it and is refused for any
+  other. Never an empty array. A tenant's own shared (global-scope) keys act
+  for no other tenant, whatever is stored here. It replaced the gateway's
   `BRUTOR_GLOBAL_KEY_ALLOWED_TARGET_TENANTS`.
 """
 

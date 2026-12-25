@@ -36,8 +36,9 @@ import {
 } from '@testing-library/react';
 
 const mockHasPermission = vi.fn();
+let mockUser: { is_installation_operator?: boolean } | null = null;
 vi.mock('../../../hooks/useAuth', () => ({
-    useAuth: () => ({ hasPermission: mockHasPermission }),
+    useAuth: () => ({ hasPermission: mockHasPermission, user: mockUser }),
 }));
 
 const mockGetMaintenance = vi.fn();
@@ -77,6 +78,17 @@ describe('SystemMaintenancePane', () => {
         mockRestartRolling.mockReset();
         mockDbVacuum.mockReset();
         mockGetMaintenance.mockResolvedValue(sample);
+        mockUser = { is_installation_operator: true };
+    });
+
+    it('leaves a tenant administrator the mode of its own tenant, and says whose the rest is', async () => {
+        mockUser = { is_installation_operator: false };
+        grant(['system:read', 'system:maintenance:toggle']);
+        render(<SystemMaintenancePane />);
+        expect(await screen.findByTestId('system-maintenance-set-read_only')).toBeEnabled();
+        expect(screen.queryByTestId('system-maintenance-restart-card')).toBeNull();
+        expect(screen.queryByTestId('system-maintenance-vacuum-card')).toBeNull();
+        expect(screen.getByTestId('system-maintenance-operator-only')).toHaveTextContent(/system administrator/);
     });
 
     it('renders the current mode badge', async () => {

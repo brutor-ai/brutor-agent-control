@@ -42,10 +42,12 @@ from app.database.models.agent_identity import (
     AgentIdentity,
     ResourceGroupAgentMember,
 )
+from app.database.models.end_user import EndUser
 from app.database.models.idp_server import IdPServer
 from app.services import admin_audit, grant_constraints, mcp_targets, workload_presets
 from app.services import agent_implementation as impl
 from app.services.cache_invalidation import invalidate_proxy_cache
+from app.services.tenant_references import require_in_tenant
 
 #: The cache-invalidation type of an agent identity change, with the agent's
 #: id. The core evicts the verified tokens of that agent (workload and Brutor
@@ -207,6 +209,8 @@ def check_identity(db: Session, tid: str, agent: Optional[AgentIdentity], data: 
     def final(field: str, default: Any = None) -> Any:
         return data[field] if field in data else (getattr(agent, field) if agent is not None else default)
 
+    if "owner_user_id" in data:
+        require_in_tenant(db, EndUser, [data["owner_user_id"]], tid, "Owner")
     check_against_preset(db, tid, final("idp_server_id"), final("idp_subject"), final("required_claims"))
     binding = final("credential_binding", "any") or "any"
     check_binding(db, tid, binding, final("idp_server_id"), final("required_claims"))

@@ -1369,7 +1369,12 @@ impl GatewayBuilder {
 
         let shutdown_state = state.clone();
         let shutdown_fut = async move {
-            shutdown_signal().await;
+            // The signal, or a stop the gateway decided itself (a licence
+            // that ran out).
+            tokio::select! {
+                () = shutdown_signal() => {}
+                () = shutdown_state.shutdown_token.cancelled() => {}
+            }
             shutdown_state.shutdown_token.cancel();
             tracing::info!("Cancellation token fired — SSE streams will terminate");
         };
@@ -1386,8 +1391,20 @@ impl GatewayBuilder {
             state.shutdown_token.cancel();
             served
         };
-        let (served, _) = tokio::join!(plain_served, tls_served);
-        served?;
+        let calls_budget = crate::stop::calls_budget(config.stop_grace_secs);
+        let both = async { tokio::join!(plain_served, tls_served) };
+        match crate::stop::serve_within(both, &state.shutdown_token, calls_budget).await {
+            Some((served, _)) => served?,
+            None => {
+                tracing::warn!(
+                    waited_secs = calls_budget.as_secs(),
+                    "Calls still open are cut: the stop's time is needed to write the audit rows \
+                     in memory. The next start records them as interrupted \
+                     (BRUTOR_GATEWAY_STOP_GRACE_SECS)"
+                );
+                state.background_writer.cut_open_calls();
+            }
+        }
 
         // Every refused-agent-credential record still pending goes to the
         // audit writer before it drains: a stop loses none.
@@ -1399,7 +1416,7 @@ impl GatewayBuilder {
         .await;
         state
             .background_writer
-            .drain(std::time::Duration::from_secs(15))
+            .drain(std::time::Duration::from_secs(crate::stop::DRAIN_SECS))
             .await;
 
         // A graceful stop gives the instance lease back, so that the next

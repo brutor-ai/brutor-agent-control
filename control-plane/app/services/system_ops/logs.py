@@ -41,10 +41,11 @@ Multi-replica scope:
     it receives a payload from another replica.
 
 Module curation:
-    `KNOWN_LOG_MODULES` is the curated allowlist the UI surfaces as
-    sliders. Anything outside that list is still settable — the
-    runtime call accepts any logger name — but it won't appear in
-    the default response so the slider grid stays human-scannable.
+    `KNOWN_LOG_MODULES` is the list the UI surfaces as sliders, and the
+    only loggers a level is set for: this product's own. A library's logger
+    is refused, because some write what no log may hold (`sqlalchemy.engine`
+    writes statements and rows). A level stored for any other logger is not
+    applied.
     The curated list was built by grepping `BrutorLogger("…")` calls
     in `app/` and bucketing them under five high-traffic prefixes
     that on-call reaches for most often.
@@ -149,6 +150,12 @@ SYNC_INTERVAL_SECONDS = 5.0
 _applied_rows: Dict[str, Tuple[str, Any]] = {}
 
 
+def require_known_module(module: str) -> None:
+    """Refuse (ValueError) a logger that is not one of `KNOWN_LOG_MODULES`."""
+    if module not in KNOWN_LOG_MODULES:
+        raise ValueError(f"Unknown log module {module!r}. Accepted: {sorted(KNOWN_LOG_MODULES)}")
+
+
 def _normalise_level(level: str) -> Tuple[str, int]:
     """Canonical (display_name, stdlib_int) for a wire-format level.
 
@@ -212,16 +219,17 @@ def set_log_level(
 
     Args:
         db: Open SQLAlchemy session; the stored row commits here.
-        module: Python logger name: one of `KNOWN_LOG_MODULES` or any other.
+        module: Python logger name: one of `KNOWN_LOG_MODULES`.
         level: One of `CANONICAL_LEVELS` or an alias of `_LEVEL_ALIASES`.
         actor_id: Id of the administrator; stored as `set_by`.
         persist: Store the level (`scope: all`). False: this process only.
 
     Returns:
         `{module, level, effective_level_int, applied_at}`, after alias
-        normalisation. An unknown level raises ValueError before anything
-        changes.
+        normalisation. An unknown module or level raises ValueError before
+        anything changes.
     """
+    require_known_module(module)
     display, level_int = _normalise_level(level)
 
     now = datetime.now(timezone.utc)
@@ -265,14 +273,18 @@ def apply_persisted_log_levels(db: Session, *, changed_only: bool = False) -> Di
     """Apply stored levels to this process's loggers: all of them (at
     start), or with `changed_only` those whose level or time changed since
     this process last applied them (the sync loop). Returns
-    `{module: level}` of what was applied; a stored value that is not a
-    level is logged and skipped."""
+    `{module: level}` of what was applied; a row whose logger is not one of
+    `KNOWN_LOG_MODULES`, or whose value is not a level, is logged and
+    skipped."""
     applied: Dict[str, str] = {}
     for row in db.execute(select(RuntimeLogLevel)).scalars().all():
         stamp = (row.level, row.set_at)
         if changed_only and _applied_rows.get(row.module) == stamp:
             continue
         _applied_rows[row.module] = stamp
+        if row.module not in KNOWN_LOG_MODULES:
+            logger.warning("a level is stored for a logger that takes none; skipped", context={"module": row.module})
+            continue
         try:
             display, level_int = _normalise_level(row.level)
         except ValueError:
@@ -311,8 +323,7 @@ async def sync_loop(session_factory, every: float = SYNC_INTERVAL_SECONDS) -> No
 
 
 def get_log_levels(db: Session) -> List[Dict[str, Any]]:
-    """Effective log level for every module in `KNOWN_LOG_MODULES`, plus
-    every module with a stored level.
+    """Effective log level for every module in `KNOWN_LOG_MODULES`.
 
     `level` is read from the logger (`getEffectiveLevel()`): what the next
     log call dispatches against. `override_level`, `override_at` and
@@ -323,20 +334,14 @@ def get_log_levels(db: Session) -> List[Dict[str, Any]]:
         row.module: row for row in db.execute(select(RuntimeLogLevel)).scalars().all()
     }
 
-    union: List[str] = list(KNOWN_LOG_MODULES)
-    for name in persisted:
-        if name not in union:
-            union.append(name)
-
     result: List[Dict[str, Any]] = []
-    for name in union:
+    for name in KNOWN_LOG_MODULES:
         effective_int = logging.getLogger(name).getEffectiveLevel()
         row = persisted.get(name)
         result.append({
             "module": name,
             "level": _level_to_display(effective_int),
             "effective_level_int": effective_int,
-            "is_curated": name in KNOWN_LOG_MODULES,
             "override_level": row.level if row is not None else None,
             "override_at": row.set_at.isoformat() if row is not None and row.set_at else None,
             "override_by": row.set_by if row is not None else None,

@@ -52,6 +52,7 @@ from app.database import get_db
 from app.database.models.admin import TenantAdmin, TenantAdminSession
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.database.models.end_user import EndUser
+from app.database.models.llm_model import LLModel
 from app.database.models.tenant import Tenant
 from app.services.mfa.policy import (
     MFA_OPTIONAL,
@@ -61,6 +62,7 @@ from app.services.mfa.policy import (
     requires_2fa_for_end_users,
 )
 from app.middleware.trusted_proxies import client_ip
+from app.services.tenant_references import require_in_tenant
 
 #: `deactivation_reason` of an admin session ended by a stricter policy.
 MFA_POLICY_TIGHTENED = "mfa_policy_tightened"
@@ -396,6 +398,11 @@ def update_tenant_record(
         # they are stored: the general update neither sets nor drops them.
         if "settings" in update_data:
             update_data["settings"] = _with_kept_settings(tenant.settings, update_data["settings"])
+
+        # A default model is one of the tenant's own.
+        for field in ("default_embedding_model_id", "default_judge_model_id"):
+            if update_data.get(field) != getattr(tenant, field):
+                require_in_tenant(db, LLModel, [update_data.get(field)], tenant_id, "LLM model")
 
         # Check for duplicate domain
         if 'domain' in update_data and update_data['domain'] != tenant.domain:

@@ -466,8 +466,6 @@ export interface LogLevelEntry {
     level: LogLevel;
     /** Numeric effective level for clients that want exact comparisons. */
     effective_level_int: number;
-    /** True when the module appears in the curated slider list. */
-    is_curated: boolean;
     /** Persisted override level. NULL when no override row exists. */
     override_level: LogLevel | null;
     /** ISO-8601 timestamp the override was last written. */

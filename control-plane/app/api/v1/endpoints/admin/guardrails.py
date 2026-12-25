@@ -71,7 +71,9 @@ from app.services.keyring.context import Row, json_pointer
 from app.services.oauth.encryption_service import EncryptionService
 from app.services.guardrails import configs, provider_secrets
 from app.core.logging_system import BrutorLogger
+from app.database.models.mcp_server import MCPServer
 from app.middleware.trusted_proxies import client_ip
+from app.services.tenant_references import require_in_tenant
 
 
 def _cannot_decrypt(value: str, key: str = "") -> str:
@@ -276,6 +278,7 @@ def create_guardrails_router(
             # to detect deliberate presence-of-key vs absence.
             update_payload_dict = update_data.model_dump(exclude_unset=True)
             if "scope_mcp_server_id" in update_payload_dict:
+                require_in_tenant(db, MCPServer, [update_data.scope_mcp_server_id], tenant_id, "MCP server")
                 _set_if_changed(
                     config, "scope_mcp_server_id",
                     update_data.scope_mcp_server_id, changes,

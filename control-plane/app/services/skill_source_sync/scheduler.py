@@ -41,6 +41,7 @@ from app.database.models.scheduler_runtime_state import (
     SCHEDULER_SKILL_SOURCE_SYNC,
 )
 from app.services.scheduler_leader import run_as_leader
+from app.services.tenant.tenant_work import held_tenants
 from app.services.skill_source_sync import credentials
 from app.services.skill_source_sync.credentials import (
     CredentialRefused,
@@ -183,6 +184,7 @@ def _fetch_due_source_ids() -> List[str]:
     We pre-filter in SQL on the easy predicates (enabled, status) to
     keep the candidate set small, then evaluate `is_due()` in Python
     because it does timezone-aware arithmetic that's awkward in SQL.
+    The sources of a tenant whose work waits (`tenant_work.py`) stay due.
     """
     from app.database.models.skill_source import (
         SYNC_STATUS_SYNCING,
@@ -200,7 +202,9 @@ def _fetch_due_source_ids() -> List[str]:
             )
             .all()
         )
-        return [r.id for r in rows if r.is_due(now)]
+        due = [r for r in rows if r.is_due(now)]
+        held = held_tenants(db, (r.tenant_id for r in due))
+        return [r.id for r in due if r.tenant_id not in held]
     finally:
         db.close()
 

@@ -1,6 +1,6 @@
 {
   "name": "brutor-agent-control-admin-console",
-  "version": "0.11.36",
+  "version": "0.11.37",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {

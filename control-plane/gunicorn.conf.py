@@ -22,10 +22,12 @@ read through their definitions: the listen address
 (`BRUTOR_LOG_LEVEL`). Everything else is fixed here.
 """
 
+import glob
 import importlib
 import os.path
 import platform
 import sys
+import tempfile
 
 # Gunicorn reads this file before it puts the working directory, or a
 # `--pythonpath`, on the module path: the packages are looked for beside
@@ -135,8 +137,23 @@ forwarded_allow_ips = ""
 # Server Hooks
 # =============================================================================
 
+def _forget_an_earlier_start():
+    """Remove the marks "this master's database is initialised"
+    (`app/database/__init__.py`, `_init_sentinel_path`) that carry this
+    master's process id. In a container the master is always process 1 and a
+    restarted container keeps its /tmp: with the mark of the start before, no
+    worker would migrate, seed or register the platform's key again."""
+    for mark in glob.glob(os.path.join(tempfile.gettempdir(), f"brutor-init-{os.getpid()}-*.done")):
+        try:
+            os.unlink(mark)
+        except OSError:
+            pass
+
+
 def on_starting(server):
     """Called just before the master process is initialized"""
+    _forget_an_earlier_start()
+
     # What the engine of each worker is built with (`app/database/database_config.py`).
     # Each worker's overflow equals its pool size.
     total = workers * 2 * E.BRUTOR_CONTROL_PLANE_DB_POOL_SIZE.integer()

@@ -19,6 +19,8 @@ import {
 
 import { useAuth } from '../../hooks/useAuth';
 import { useGateway } from '../../hooks/useGateway';
+import InstallationOnlyNotice from './InstallationOnlyNotice';
+import { useInstallationOperator } from './useInstallationOperator';
 import { PERM_MAINTENANCE } from './systemPermissions';
 import {
     MaintenanceMode,
@@ -91,6 +93,8 @@ const SystemMaintenancePane: React.FC = () => {
     const { hasPermission } = useAuth();
     const { gatewayClient } = useGateway();
     const canMaintenance = hasPermission(PERM_MAINTENANCE);
+    // The restart and the database are every tenant's; the mode is the tenant's own.
+    const isInstallationOperator = useInstallationOperator();
 
     const [state, setState] = useState<MaintenanceStateResponse | null>(null);
     const [loading, setLoading] = useState(true);
@@ -255,7 +259,7 @@ const SystemMaintenancePane: React.FC = () => {
     return (
         <div className="space-y-6 max-w-5xl">
             {/* ── Fat warning banner ────────────────────────────── */}
-            <BlastRadiusBanner />
+            <BlastRadiusBanner vacuum={isInstallationOperator} />
 
             {feedback && (
                 <div
@@ -275,14 +279,22 @@ const SystemMaintenancePane: React.FC = () => {
                     onDrainGraceChange={setDrainGraceInput}
                     onSelect={openModeModal}
                 />
-                <RestartCard
-                    canMaintenance={canMaintenance}
-                    onClick={openRestartModal}
-                />
-                <VacuumCard
-                    canMaintenance={canMaintenance}
-                    onSelect={openVacuumModal}
-                />
+                {isInstallationOperator ? (
+                    <>
+                        <RestartCard
+                            canMaintenance={canMaintenance}
+                            onClick={openRestartModal}
+                        />
+                        <VacuumCard
+                            canMaintenance={canMaintenance}
+                            onSelect={openVacuumModal}
+                        />
+                    </>
+                ) : (
+                    <InstallationOnlyNotice section="system-maintenance" title="Restart and database">
+                        A rolling restart and VACUUM act on the whole installation, so they are for the system administrator.
+                    </InstallationOnlyNotice>
+                )}
             </div>
 
             {pending && (
@@ -302,7 +314,7 @@ const SystemMaintenancePane: React.FC = () => {
 
 // ─── Banner ───────────────────────────────────────────────────────
 
-const BlastRadiusBanner: React.FC = () => (
+const BlastRadiusBanner: React.FC<{ vacuum: boolean }> = ({ vacuum }) => (
     <div
         data-testid="system-maintenance-blast-banner"
         className="bg-red-50 dark:bg-red-900/20 border-l-4 border-red-500 text-red-900 dark:text-red-200 p-4 rounded-md"
@@ -317,9 +329,13 @@ const BlastRadiusBanner: React.FC = () => (
                     Every action on this page affects all live traffic for this
                     tenant. <strong>paused</strong> cuts requests off completely.
                     <strong> drain</strong> rejects new writes and signals
-                    in-flight connections to close. <strong>VACUUM</strong> can
-                    block writers on a large table for minutes. Confirm the
-                    tenant id verbatim before submitting.
+                    in-flight connections to close.{' '}
+                    {vacuum && (
+                        <>
+                            <strong>VACUUM</strong> can block writers on a large table for minutes.{' '}
+                        </>
+                    )}
+                    Confirm the tenant id verbatim before submitting.
                 </p>
             </div>
         </div>

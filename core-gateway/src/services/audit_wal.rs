@@ -59,7 +59,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -672,6 +672,8 @@ pub struct IntentLog {
     files: std::sync::Arc<Mutex<IntentFiles>>,
     commits: std::sync::Arc<AtomicU64>,
     committed: std::sync::Arc<AtomicU64>,
+    /// The stop does not wait for the calls still open ([`Self::cut`]).
+    cut: AtomicBool,
 }
 
 impl std::fmt::Debug for IntentLog {
@@ -698,6 +700,7 @@ impl IntentLog {
             files: files.clone(),
             commits: commits.clone(),
             committed: committed.clone(),
+            cut: AtomicBool::new(false),
         });
         let dir = wal.dir().to_path_buf();
         std::thread::Builder::new()
@@ -733,6 +736,9 @@ impl IntentLog {
     /// marker lost in a crash only makes the next process check whether the
     /// call's rows landed.
     pub fn done(&self, id: &str, file: u64) {
+        if self.cut.load(Ordering::Acquire) {
+            return;
+        }
         let _ = self
             .tx
             .lock()
@@ -756,7 +762,15 @@ impl IntentLog {
             .send(Job::Note(encode(RecordKind::Classified, &payload)));
     }
 
-    /// Intents this log holds that are not done (a test's view).
+    /// The process stops with calls open: no intent is done from now on. A
+    /// call that is dropped as the process ends would otherwise count as
+    /// ended, with no row and no trace. The next process records the open
+    /// ones as interrupted, except those whose row it finds.
+    pub fn cut(&self) {
+        self.cut.store(true, Ordering::Release);
+    }
+
+    /// Intents this log holds that are not done.
     pub fn open_intents(&self) -> usize {
         self.files
             .lock()

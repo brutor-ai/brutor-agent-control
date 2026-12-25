@@ -28,9 +28,8 @@ class RestartRollingRequest(BrutorModel):
     tenant_id: Optional[str] = Field(
         default=None,
         description=(
-            "Target tenant for the restart announcement. NULL = use "
-            "the caller's tenant context. Sysadmin only when set "
-            "explicitly."
+            "Target tenant for the restart announcement. NULL = the "
+            "caller's tenant. Only the system administrator may name another."
         ),
     )
     reason: Optional[str] = Field(default=None, max_length=4096)
@@ -65,7 +64,10 @@ class DbVacuumRequest(BrutorModel):
     )
     tenant_id: Optional[str] = Field(
         default=None,
-        description="Target tenant (audit row scope). NULL = caller's tenant.",
+        description=(
+            "Target tenant (audit row scope). NULL = the caller's tenant. "
+            "Only the system administrator may name another."
+        ),
     )
     reason: Optional[str] = Field(default=None, max_length=4096)
 

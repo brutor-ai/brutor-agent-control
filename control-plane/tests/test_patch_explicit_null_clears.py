@@ -24,6 +24,7 @@ from app.api.v1.models.admin.llm_routing_group import RoutingGroupResponse, Rout
 from app.core.admin_user.permissions import Permission
 from app.core.logging_system import BrutorLogger
 from app.database.models.llm_model import LLModel
+from app.database.models.llm_provider import LlmProvider
 from app.database.models.llm_routing_group import LLMRoutingGroup
 from app.database.models.semantic_policy import SemanticPolicy
 from app.services.llm.router.llm_router_service import (
@@ -47,6 +48,14 @@ def harness():
             ],
             database_url=url,
         )
+
+        def seed(session):
+            session.add(LlmProvider(id="prov-judge", tenant_id="t1", key="openai", display_name="OpenAI"))
+            session.flush()
+            session.add(LLModel(id="judge-1", tenant_id="t1", name="judge-1", model_name="m",
+                                provider_id="prov-judge"))
+
+        h.seed(seed)
         yield h
         h.close()
 
@@ -155,10 +164,17 @@ class TestSemanticPolicyPatch:
         got = harness.client.get(f"{POLICIES}/{p['id']}", headers=harness.headers("t1"))
         assert got.json()["resource_group_ids"] == ["group-default-t1"]
 
-    def test_a_failed_binding_sync_does_not_lose_the_save(self, harness):
-        """`_sync_system_bindings` is documented as never fatal. A judge id with no
-        model behind it fails the binding insert on the foreign key."""
-        p = _policy(harness, "sync-fails", resource_group_ids=["group-default-t1"], judge_model_id="no-such-model")
+    def test_a_failed_binding_sync_does_not_lose_the_save(self, harness, monkeypatch):
+        """`_sync_system_bindings` is documented as never fatal: a statement
+        the database refuses in it is rolled back alone."""
+        from app.services import system_model_bindings
+
+        p = _policy(harness, "sync-fails", resource_group_ids=["group-default-t1"])
+
+        def refused(db, _tenant_id):
+            db.execute(text("INSERT INTO no_such_table VALUES (1)"))
+
+        monkeypatch.setattr(system_model_bindings, "sync_tenant", refused)
         r = harness.client.patch(
             f"{POLICIES}/{p['id']}", json={"description": "kept"}, headers=harness.headers("t1")
         )
@@ -169,14 +185,6 @@ class TestSemanticPolicyPatch:
         finally:
             s.close()
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "judge_model_id is not checked on write: an id from another tenant (or none at all) is "
-            "stored, and at runtime a policy with no resolvable judge refuses every call (fail closed). "
-            "Needs a decision on whether to validate against the tenant's models here."
-        ),
-    )
     def test_a_judge_model_id_that_does_not_exist_is_refused(self, harness):
         r = harness.client.post(
             POLICIES,

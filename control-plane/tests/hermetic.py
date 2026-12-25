@@ -556,6 +556,10 @@ LOOPBACK_OPT_IN: Dict[str, str] = {
         "the deployer's own HTTP door, started by the test on a loopback port in front of a Unix "
         "socket the test serves: what reaches that socket is what the deployer let through"
     ),
+    "enterprise/tests/test_deploy_stop.py": (
+        "the relay's and the deployer's own servers, started by the test on a loopback port to be stopped "
+        "with a request in progress"
+    ),
     "tests/live/": (
         "the live suites (`-m live_e2e`, `-m live_api`): they are deselected by default and exist to "
         "address a stack somebody started for them; their session fixture asks whether one is there"

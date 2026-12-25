@@ -56,12 +56,6 @@ class LogLevelEntry(BrutorModel):
         ge=0,
         description="Numeric level for clients that want exact equality checks.",
     )
-    is_curated: bool = Field(
-        description=(
-            "True when the module appears in the curated slider list — "
-            "the UI renders these prominently, ad-hoc overrides below."
-        ),
-    )
     override_level: Optional[LogLevel] = Field(
         default=None,
         description="The level stored for every replica. NULL when none is stored.",
@@ -93,8 +87,8 @@ class SetLogLevelRequest(BrutorModel):
         min_length=1,
         max_length=255,
         description=(
-            "Python logger name to mutate. Open enum — any name "
-            "accepted; UI uses the curated list to fill the slider grid."
+            "Python logger name: one the list of levels answers. Any "
+            "other name is refused with 400."
         ),
     )
     level: LogLevel = Field(

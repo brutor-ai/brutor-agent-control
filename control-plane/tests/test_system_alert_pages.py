@@ -26,10 +26,14 @@ def h():
     from app.api.v1.endpoints.admin.system_alerts import create_system_alerts_router
     from app.core.logging_system import BrutorLogger
     from tests.admin_endpoint_harness import build_admin_harness, throwaway_pg_database
+    from tests.principal_matrix import community_principals
 
     for url in throwaway_pg_database("system_alert_pages"):
         harness = build_admin_harness([create_system_alerts_router(BrutorLogger("t"))], database_url=url)
-        yield harness
+        # Without a system administrator the tenant's administrator lists the
+        # installation's alerts too (beside one: test_system_area_tenant_isolation.py).
+        with community_principals():
+            yield harness
         harness.close()
 
 

@@ -46,6 +46,7 @@ from app.database.models.tool_approval_request import ToolApprovalRequest
 from app.services.evidence import core_client
 from tests.admin_endpoint_harness import PASSWORD
 from tests.cli_session_harness import CLI_CLIENT, DEVICE, LOGIN, Clock, bearer, build, code, console_sign_in, enable_totp
+from tests.principal_matrix import community_principals
 
 UPDATE_ENV = "BRUTOR_UPDATE_CLI_ANSWERS"
 RECORDING = (
@@ -231,7 +232,9 @@ def _text(exchanges: List[dict]) -> str:
 
 
 def test_the_cli_fixtures_are_the_servers_own_answers(h, monkeypatch, core):
-    exchanges = _record(h, monkeypatch)
+    # Who operates the installation differs by edition: the Community answer is recorded.
+    with community_principals():
+        exchanges = _record(h, monkeypatch)
     statuses = {e["name"]: e["status"] for e in exchanges}
     assert statuses == {
         "device_start": 200, "device_token_pending": 400, "device_token_slow_down": 400,

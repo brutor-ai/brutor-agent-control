@@ -65,6 +65,7 @@ async fn submit_job(
 async fn tick(state: &brutor_gateway_core::services::SharedState, pool: &PgPool) {
     brutor_gateway_core::services::video_pipeline::run_once(
         pool,
+        state.tenant_gate.as_ref(),
         state.media_storage.clone(),
         &state.provider_client,
         &state.encryption,
@@ -156,4 +157,60 @@ async fn a_claim_another_replica_holds_is_not_taken_until_it_expires(pool: PgPoo
     .unwrap();
     tick(&state, &pool).await;
     assert_eq!(submits(&mock).await, 1);
+}
+
+/// A job queued before its tenant was suspended (deactivated, paused) is not
+/// sent while that lasts, and goes on after it. One the provider may already
+/// have is still followed.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_queued_video_waits_while_its_tenant_may_not_work(pool: PgPool) {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(wm_path(format!("/gw/{MODEL}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"request_id": "rq-held"})))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(wm_path(format!("/gw/{MODEL}/requests/rq-held/status")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "IN_QUEUE"})))
+        .mount(&mock)
+        .await;
+    let state = submit_job(&pool, &mock).await;
+    let set = async |change: &str| {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE tenants SET {change} WHERE id = $1"
+        )))
+        .bind(T)
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    let status = async || -> String {
+        sqlx::query_scalar("SELECT status FROM video_generation_jobs WHERE model_id = $1")
+            .bind(MODEL)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    for (hold, release) in [
+        ("suspended = true", "suspended = false"),
+        ("is_active = false", "is_active = true"),
+        ("maintenance_mode = 'paused'", "maintenance_mode = 'drain'"),
+    ] {
+        set(hold).await;
+        tick(&state, &pool).await;
+        assert_eq!(submits(&mock).await, 0, "{hold}: nothing is sent");
+        assert_eq!(status().await, "pending", "{hold}: the job waits");
+        set(release).await;
+    }
+    tick(&state, &pool).await;
+    assert_eq!(submits(&mock).await, 1, "it goes on afterwards");
+    assert_eq!(status().await, "submitted");
+
+    // The provider has it: it is polled, suspended or not.
+    set("suspended = true").await;
+    let polls = async || mock.received_requests().await.unwrap_or_default().len();
+    let before = polls().await;
+    tick(&state, &pool).await;
+    assert!(polls().await > before);
 }

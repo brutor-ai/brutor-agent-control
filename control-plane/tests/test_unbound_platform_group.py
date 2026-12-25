@@ -139,9 +139,13 @@ def test_without_a_configured_key_no_secret_is_logged(db, monkeypatch):
     assert _key(db).key_hash == hashlib.sha256(("sk_brutor_api_" + "c" * 40).encode()).hexdigest()
 
 
-def test_a_key_an_earlier_release_bound_to_default_is_converged(db):
+def test_a_key_an_earlier_release_bound_to_default_is_converged(db, monkeypatch):
+    import hashlib
+    value = "sk_brutor_api_" + "e" * 40
+    digest = hashlib.sha256(value.encode()).hexdigest()
+    monkeypatch.setenv("BRUTOR_GATEWAY_SERVICE_API_KEY", value)
     db.add(APIKey(id="k-old", tenant_id="default", name="system-health-check",
-                  key_hash="h" * 64, key_prefix="sk_brutor_api_xxxxxx",
+                  key_hash=digest, key_prefix="sk_brutor_api_xxxxxx",
                   scope="global", group_id="group-default", enabled=True,
                   created_by="system"))
     db.commit()
@@ -150,7 +154,7 @@ def test_a_key_an_earlier_release_bound_to_default_is_converged(db):
     db.commit()
     key = _key(db)
     assert key.group_id is None and key.is_platform_service is True
-    assert key.key_hash == "h" * 64, "the deployed secret is kept"
+    assert key.key_hash == digest, "the deployed secret is kept"
     assert any("platform" in line for line in log.lines), log.lines
 
 

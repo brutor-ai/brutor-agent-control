@@ -85,6 +85,7 @@ pub mod mtls;
 pub mod openapi;
 pub mod routes;
 pub mod services;
+pub mod stop;
 pub mod tasks;
 #[cfg(test)]
 #[path = "../tests/common/tls_fixture.rs"]

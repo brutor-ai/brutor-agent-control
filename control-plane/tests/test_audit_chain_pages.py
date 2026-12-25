@@ -52,9 +52,13 @@ def h(pg_url):
     from app.api.v1.endpoints.admin.audit_chain import create_audit_chain_router
     from app.core.logging_system import BrutorLogger
     from tests.admin_endpoint_harness import build_admin_harness
+    from tests.principal_matrix import community_principals
 
     harness = build_admin_harness([create_audit_chain_router(BrutorLogger("t"))], database_url=pg_url)
-    yield harness
+    # An installation without a system administrator: its administrator is the
+    # operator, whose the chains are (beside one: test_system_area_tenant_isolation.py).
+    with community_principals():
+        yield harness
     harness.close()
 
 

@@ -175,7 +175,12 @@ jobs:
         run: |
           pip install pip-audit==2.10.1
           pip freeze --exclude-editable > /tmp/audit-requirements.txt
-          pip-audit --strict --desc on --no-deps --disable-pip -r /tmp/audit-requirements.txt
+          # One finding is accepted: Pillow's ImageMath (CVE-2026-137940) has no
+          # fixed release yet, and the product never calls ImageMath (a test
+          # holds that). Remove the line when Pillow releases the fix.
+          pip-audit --strict --desc on --no-deps --disable-pip \
+            --ignore-vuln GHSA-rr9w-vmjp-9cg9 --ignore-vuln CVE-2026-137940 \
+            -r /tmp/audit-requirements.txt
 
   # The Community image's third-party licences: THIRD_PARTY_LICENSES
   # regenerated on Linux from the lock with the generator the image runs; a

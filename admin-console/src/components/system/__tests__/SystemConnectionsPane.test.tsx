@@ -39,8 +39,9 @@ vi.mock('../../../hooks/useGateway', () => ({
     }),
 }));
 
+let mockUser: { is_installation_operator?: boolean } | null = null;
 vi.mock('../../../hooks/useAuth', () => ({
-    useAuth: () => ({ hasPermission: mockHasPermission }),
+    useAuth: () => ({ hasPermission: mockHasPermission, user: mockUser }),
 }));
 
 import SystemConnectionsPane from '../SystemConnectionsPane';
@@ -115,6 +116,7 @@ beforeEach(() => {
     mockListPools.mockReset();
     mockRecyclePool.mockReset();
     mockHasPermission.mockReset();
+    mockUser = { is_installation_operator: true };
 });
 
 describe('SystemConnectionsPane', () => {
@@ -181,6 +183,19 @@ describe('SystemConnectionsPane', () => {
         );
         expect((btn as HTMLButtonElement).disabled).toBe(true);
         expect(btn.getAttribute('title')).toMatch(/system:operate/);
+    });
+
+    it('offers no recycle to an administrator who does not operate the installation, and says whose it is', async () => {
+        mockUser = { is_installation_operator: false };
+        grant(['system:operate']);
+        mockListPools.mockResolvedValueOnce(POOLS_FIXTURE);
+
+        render(<SystemConnectionsPane />);
+
+        expect(await screen.findByTestId('system-connections-card-postgres')).toBeInTheDocument();
+        expect(screen.queryByTestId('system-connections-recycle-postgres')).toBeNull();
+        expect(screen.queryByTestId('system-connections-recycle-redis')).toBeNull();
+        expect(screen.getByText(/recycling one is for the system administrator/)).toBeInTheDocument();
     });
 
     it('recycles postgres and surfaces the result', async () => {

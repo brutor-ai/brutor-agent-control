@@ -112,6 +112,12 @@ def verify_bearer(db: Session, token: str, ip_address: Optional[str] = None):
     return None
 
 
+def bearer_tenant(db: Session, token: str) -> Optional[str]:
+    """None: an integration secret stands for no caller of an admin route,
+    and the findings routes take the tenant themselves."""
+    return None
+
+
 def resolve_tenant(admin, tenant_id_query: Optional[str]) -> str:
     own = getattr(admin, "tenant_id", None)
     if not own:

@@ -23,14 +23,16 @@ control plane *could* check sequence gaps and checkpoint signatures on its own,
 because those formats are simple and stable. It could not check row hashes.
 A partial check that reported "verified" would be worse than no check at all.
 
-## Why this is system-admin only
+## Why this is the installation operator's only
 
 A hash chain belongs to a *writer process*, and one chain interleaves rows from
 every tenant that process served. A tenant admin verifying a chain would learn
 its sequence ranges, and therefore the traffic volume of everyone else on the
 same proxy. The report itself carries no row contents — only counts, sequence
-numbers and verdicts — but the ranges alone are enough, so the permission gate
-is the control.
+numbers and verdicts — but the ranges alone are enough, so who
+may ask is the control (`require_installation_operator`): the system
+administrator, or the tenant's administrator where the installation has no
+system administrator and one tenant.
 
 ## Failure to check is not a clean bill of health
 
@@ -55,6 +57,7 @@ from app.database.models.admin import TenantAdmin
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.constants.tenant import TenantResourceTypes
 from app.core.admin_user.dependencies import (
+    require_installation_operator,
     require_permission,
     require_tenant_resource_access,
 )
@@ -65,6 +68,13 @@ from app.core.admin_user.dependencies import (
 #: this one does real work.
 VERIFY_TIMEOUT_SECONDS = 30.0
 LIST_TIMEOUT_SECONDS = 5.0
+
+
+CHAIN_WHO = (
+    "A chain interleaves the calls of every tenant, so it is the system administrator's where the "
+    "installation has one, and in a single-tenant installation the tenant administrator's. Requires the "
+    "`system:read` permission."
+)
 
 
 class AuditChainListResponse(BrutorModel):
@@ -104,8 +114,7 @@ def create_audit_chain_router(logger: BrutorLogger) -> APIRouter:
             "Chains present in `proxy_logs`. A chain corresponds to one proxy "
             "process; a restart begins a new one, which is expected and not a "
             "fault. One page, newest first: `limit` (1 to 1000) chains from "
-            "`offset`, with the `total` of every chain. Requires the "
-            "`system:read` permission."
+            "`offset`, with the `total` of every chain. " + CHAIN_WHO
         ),
     )
     def list_chains(
@@ -115,6 +124,7 @@ def create_audit_chain_router(logger: BrutorLogger) -> APIRouter:
         admin_and_tenant: tuple = Depends(
             require_tenant_resource_access(TenantResourceTypes.SYSTEM_OPS)
         ),
+        _operator: AdminPrincipal = Depends(require_installation_operator),
         db: Session = Depends(get_db),
         _perm: AdminPrincipal = Depends(
             require_permission(Permission.SYSTEM_READ)
@@ -158,8 +168,7 @@ def create_audit_chain_router(logger: BrutorLogger) -> APIRouter:
             "trusted), `unchained` (rows predate the chain — not a pass and not "
             "a failure).\n\n"
             "`truncated: true` means the scan stopped at the limit, so the "
-            "verdict describes the range examined and not the whole chain. "
-            "Requires the `system:read` permission."
+            "verdict describes the range examined and not the whole chain. " + CHAIN_WHO
         ),
     )
     def verify_chain(
@@ -170,6 +179,7 @@ def create_audit_chain_router(logger: BrutorLogger) -> APIRouter:
         admin_and_tenant: tuple = Depends(
             require_tenant_resource_access(TenantResourceTypes.SYSTEM_OPS)
         ),
+        _operator: AdminPrincipal = Depends(require_installation_operator),
         db: Session = Depends(get_db),
         _perm: AdminPrincipal = Depends(
             require_permission(Permission.SYSTEM_READ)

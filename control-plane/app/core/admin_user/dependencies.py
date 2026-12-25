@@ -6,7 +6,7 @@ FastAPI Dependencies for Multi-Tenant Admin RBAC
 Supports both SystemAdmin (platform-wide) and TenantAdmin (tenant-scoped) users
 """
 
-from typing import Optional, List, Callable, Union
+from typing import Dict, Optional, List, Callable, Union
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import APIKeyCookie, HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
@@ -391,6 +391,16 @@ def is_installation_operator(admin_type) -> bool:
     if PRINCIPALS.get(admin_type) is None:
         return False
     return is_platform_wide(admin_type) or not PRINCIPALS.has_platform_wide()
+
+
+def installation_standing(admin_type) -> Dict[str, bool]:
+    """What an administrator of this type is in this installation. Part of the
+    administrator in every answer that starts a session (`browser_session.deliver`)
+    and in `GET /v1/admin/users/me`, so a client never derives it."""
+    return {
+        "installation_has_system_admin": PRINCIPALS.has_platform_wide(),
+        "is_installation_operator": is_installation_operator(admin_type),
+    }
 
 
 def require_installation_operator(

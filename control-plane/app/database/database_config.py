@@ -94,6 +94,9 @@ class DatabaseConfig:
             "max_overflow": self.max_overflow,
             "pool_timeout": POOL_TIMEOUT_SECS,
             "pool_recycle": POOL_RECYCLE_SECS,
+            # The statement log and a failed statement's error name no
+            # value: a parameter is a tenant's data, or a credential.
+            "hide_parameters": True,
             # Every JSON value is stored so that it reads back as written.
             **stored_json.ENGINE_OPTIONS,
         }

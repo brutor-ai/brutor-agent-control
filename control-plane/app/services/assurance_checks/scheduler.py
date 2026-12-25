@@ -37,6 +37,7 @@ from app.database.models.assurance_check import (
 from app.services.assurance_checks.judge import JudgeExecutor, _value_breached
 from app.services.assurance_inbox import AssuranceInboxService
 from app.services.scheduler_leader import run_as_leader
+from app.services.tenant.tenant_work import held_tenants
 
 log = logging.getLogger("brutor.assurance-checks")
 
@@ -180,7 +181,11 @@ def run_once() -> Dict[str, int]:
                 )
                 .all()
             )
+            # The judge is a model call of the tenant's.
+            held = held_tenants(db, (check.tenant_id for check in semantic))
             for check in semantic:
+                if check.tenant_id in held:
+                    continue
                 try:
                     check_stats = _executor.run_check(db, check)
                     stats["judged"] += check_stats.get("judged", 0)

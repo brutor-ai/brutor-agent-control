@@ -332,6 +332,7 @@ async fn a_row_with_no_destination_is_refused(pool: PgPool, surface: Surface) {
         // Video is submitted by the pipeline's tick, not by the route.
         brutor_gateway_core::services::video_pipeline::run_once(
             &pool,
+            state.tenant_gate.as_ref(),
             state.media_storage.clone(),
             &state.provider_client,
             &state.encryption,

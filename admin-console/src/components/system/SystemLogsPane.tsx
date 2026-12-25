@@ -21,6 +21,8 @@ import {
 
 import { useAuth } from '../../hooks/useAuth';
 import { useGateway } from '../../hooks/useGateway';
+import InstallationOnlyNotice from './InstallationOnlyNotice';
+import { useInstallationOperator } from './useInstallationOperator';
 import { TABLE_TH_TYPE, TABLE_THEAD, TABLE_TBODY } from '../ui/tableStyles';
 import {
     LogLevel,
@@ -61,7 +63,8 @@ import { asyncHandler, runBackground } from '../../lib/asyncSafe';
  *   the line-state model already separates render from buffer so the
  *   swap is local to this file.
  *
- * Permission posture:
+ * Permission posture (for who operates the installation; a tenant's
+ * administrator beside a system administrator is told whose the page is):
  *   - `system:read`  → connect + render sliders (read-only).
  *   - `system:operate` → modify level sliders.
  *   The backend is the authoritative gate; the UI hints at the right
@@ -119,7 +122,9 @@ const SystemLogsPane: React.FC = () => {
     const { hasPermission } = useAuth();
     const { gatewayClient } = useGateway();
     const canOperate = hasPermission(PERM_OPERATE);
-    const canRead = hasPermission(PERM_READ);
+    // The log is the whole process's, every tenant's lines in it.
+    const isInstallationOperator = useInstallationOperator();
+    const canRead = hasPermission(PERM_READ) && isInstallationOperator;
 
     // ─── Levels state ────────────────────────────────────────────
     const [levels, setLevels] = useState<LogLevelEntry[]>([]);
@@ -312,6 +317,15 @@ const SystemLogsPane: React.FC = () => {
     }, []);
 
     // ─── Render ──────────────────────────────────────────────────
+    if (!isInstallationOperator) {
+        return (
+            <InstallationOnlyNotice section="system-logs" title="The log belongs to the installation">
+                The Control Plane writes one log for every tenant, so the live tail and the log levels are for the system
+                administrator. Your tenant's own records are in the audit trail and in the request logs.
+            </InstallationOnlyNotice>
+        );
+    }
+
     if (!canRead) {
         // Defence-in-depth — the parent permission gate already
         // hides this pane, but a deep-link could still land here.
@@ -499,11 +513,6 @@ const LevelRow: React.FC<LevelRowProps> = ({
         <tr>
             <td className="px-3 py-2">
                 <code className="text-default">{entry.module}</code>
-                {!entry.is_curated && (
-                    <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-surface-muted text-tertiary">
-                        ad-hoc
-                    </span>
-                )}
             </td>
             <td className="px-3 py-2">
                 <div

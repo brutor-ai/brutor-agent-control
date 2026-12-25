@@ -209,13 +209,35 @@ async fn replay_every_step(pool: &PgPool) -> Vec<(&'static str, &'static str, St
     replay_every_step_under(pool, &contract).await
 }
 
+/// The writer is batched, and slow on a busy machine: wait until the agent has
+/// recorded steps and no more came for half a second.
+async fn steps_are_written(pool: &PgPool) {
+    let mut before = 0_i64;
+    for _ in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let now: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM proxy_logs \
+              WHERE tenant_id = $1 AND actor_agent_id = $2 AND root_task_id IS NOT NULL",
+        )
+        .bind(T)
+        .bind(crate::run_controls_parity::agent())
+        .fetch_one(pool)
+        .await
+        .expect("count the steps");
+        if now > 0 && now == before {
+            return;
+        }
+        before = now;
+    }
+    panic!("no step was recorded within 30 seconds, or they never stopped");
+}
+
 /// Every recorded step of the agent, replayed under `contract`.
 async fn replay_every_step_under(
     pool: &PgPool,
     contract: &Contract,
 ) -> Vec<(&'static str, &'static str, String)> {
-    // The writer is batched; give it a moment.
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    steps_are_written(pool).await;
     // This world runs no run step, which is what records a step's
     // prior-access fact; a step without it is unreadable. Record what the
     // run step would have: none of these calls touched a protected scope.
@@ -421,7 +443,7 @@ async fn a_step_is_judged_at_the_time_it_was_taken(pool: PgPool) {
     // Replayed a day later: the window is shut, the day is another. The
     // recorded step is moved a day into the past, as a replay of an old run
     // sees it (every time it holds moves with it).
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    steps_are_written(&pool).await;
     move_steps_back(&pool, brutor_time::days(1)).await;
     grant_window_to(&pool, "g-rp-minute", (today + 6) % 7, &start, &end).await;
     assert_parity(&replay_every_step(&pool).await, &["allowed"]);
@@ -482,7 +504,7 @@ async fn the_named_contracts_grants_decide_not_the_live_ones(pool: PgPool) {
     annotate_tool(&pool, json!({"readOnlyHint": true})).await;
     grant(&pool, "g-rp-ctr", "allow", json!(null)).await;
     assert_eq!(call_mcp(&state, &key, None).await, 200);
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    steps_are_written(&pool).await;
     let c1 = mint_from_live(&pool, SYSTEM, 1).await;
 
     sqlx::query("UPDATE agent_grants SET effect = 'deny' WHERE id = 'g-rp-ctr'")

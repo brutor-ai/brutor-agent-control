@@ -8,6 +8,7 @@ import { AlertCircle, CheckCircle2, Lock, RefreshCw, RotateCcw } from 'lucide-re
 
 import { useAuth } from '../../hooks/useAuth';
 import { useGateway } from '../../hooks/useGateway';
+import { useInstallationOperator } from './useInstallationOperator';
 import { PERM_OPERATE } from './systemPermissions';
 import { TABLE_TH_TYPE, TABLE_THEAD, TABLE_TBODY } from '../ui/tableStyles';
 import { Pagination } from '../ui/Pagination';
@@ -68,10 +69,10 @@ function parseCorrections(text: string): Record<string, unknown> | string {
 const PAGE_SIZE = 50;
 
 const SystemUsageDeadLettersPane: React.FC = () => {
-    const { hasPermission, user } = useAuth();
+    const { hasPermission } = useAuth();
     const { gatewayClient } = useGateway();
     const canOperate = hasPermission(PERM_OPERATE);
-    const isInstallationOperator = user?.is_installation_operator === true;
+    const isInstallationOperator = useInstallationOperator();
 
     const [status, setStatusState] = useState<UsageDeadLetterStatus>('open');
     const [unattributed, setUnattributedState] = useState(false);

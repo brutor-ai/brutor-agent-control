@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use brutor_gateway_core::services::skill_scan_worker::{
     self as w, MAX_ATTEMPTS, Processed, SCAN_AUDIENCE, ScanRunner, ScanStatus, ScanWorker,
 };
+use brutor_gateway_core::services::tenant_gate::NoTenantGate;
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use sqlx::PgPool;
@@ -403,7 +404,7 @@ async fn a_lapsed_lease_is_claimed_again_and_its_old_holder_writes_nothing(pool:
     let rq = queue(&pool, T, "skl-scan-4", &hash, "cisco-skill-scanner", 900).await;
     // Worker A claims with a lease that is over at once (a worker that
     // stopped mid-scan).
-    let a = w::claim(&pool, "sw-a", 10, 0).await.unwrap();
+    let a = w::claim(&pool, &NoTenantGate, "sw-a", 10, 0).await.unwrap();
     assert_eq!(a.len(), 1);
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let (server, _) = runner(Mode::Clean).await;
@@ -438,8 +439,8 @@ async fn two_workers_never_claim_one_request(pool: PgPool) {
         ids.push(queue(&pool, T, "skl-scan-5", &hash, scanner, 900).await);
     }
     let (x, y) = tokio::join!(
-        w::claim(&pool, "sw-x", 2, 300),
-        w::claim(&pool, "sw-y", 2, 300)
+        w::claim(&pool, &NoTenantGate, "sw-x", 2, 300),
+        w::claim(&pool, &NoTenantGate, "sw-y", 2, 300)
     );
     let mut all: Vec<String> = x
         .unwrap()
@@ -451,7 +452,12 @@ async fn two_workers_never_claim_one_request(pool: PgPool) {
     ids.sort();
     assert_eq!(all, ids, "each request claimed exactly once");
     // While the leases hold, nothing is claimed again.
-    assert!(w::claim(&pool, "sw-z", 10, 300).await.unwrap().is_empty());
+    assert!(
+        w::claim(&pool, &NoTenantGate, "sw-z", 10, 300)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
@@ -570,4 +576,45 @@ async fn each_tenants_scan_is_that_tenants(pool: PgPool) {
         };
         assert_eq!(body["tenant_id"], tenant);
     }
+}
+
+/// A suspended (deactivated, paused) tenant's scans wait in the queue, and
+/// other tenants' scans go on.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_queued_scan_waits_while_its_tenant_may_not_work(pool: PgPool) {
+    let mut queued = Vec::new();
+    for (tenant, skill) in [(T, "skl-held"), (T2, "skl-going")] {
+        let hash = published_skill(&pool, tenant, skill).await;
+        queued.push(queue(&pool, tenant, skill, &hash, "cisco-skill-scanner", 900).await);
+    }
+    let (server, _) = runner(Mode::Clean).await;
+    let w = worker(&pool, &server.uri());
+    let set = async |change: &str| {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE tenants SET {change} WHERE id = $1"
+        )))
+        .bind(T)
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    for (n, (hold, release)) in [
+        ("suspended = true", "suspended = false"),
+        ("is_active = false", "is_active = true"),
+        ("maintenance_mode = 'paused'", "maintenance_mode = 'off'"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        set(hold).await;
+        let done = w.run_once().await.unwrap();
+        assert_eq!(done.len(), usize::from(n == 0), "{hold}: the other's only");
+        let r = request(&pool, &queued[0]).await;
+        assert_eq!((r.status.as_str(), r.attempts), ("queued", 0), "{hold}");
+        set(release).await;
+    }
+    assert_eq!(
+        w.run_once().await.unwrap(),
+        [settled(ScanStatus::Clean, None)]
+    );
 }

@@ -34,6 +34,7 @@ from app.core.admin_user.admin_principal import AdminPrincipal
 from app.core.admin_user.permissions import Permission
 from app.core.admin_user.dependencies import (
     acting_tenant_id,
+    is_installation_operator,
     require_permission,
     get_audit_logger,
     get_current_admin
@@ -42,6 +43,7 @@ from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.services.usage_limit_enforcer import UsageLimitEnforcer
 from app.services.cache_invalidation import invalidate_proxy_cache
 from app.services import mcp_exec_limits
+from app.services.platform_service_key import refuse_change_of_platform_key, revoke_key_value
 from app.core.logging_system import BrutorLogger
 from app.api.v1.pagination import offset_pagination
 from app.api.v1.models.admin.resource_group import (
@@ -1130,6 +1132,11 @@ def create_resource_groups_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"API key '{key_id}' not found"
                 )
+            refuse_change_of_platform_key(
+                key, operator=is_installation_operator(admin_type),
+                breaks=bool(key_data.enabled is False or key_data.expires_at or key_data.allowed_cidrs
+                            or key_data.agent_id),
+            )
             if key.revoked:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -1314,6 +1321,7 @@ def create_resource_groups_router(
                     detail=f"API key '{key_id}' not found"
                 )
 
+            refuse_change_of_platform_key(key, operator=is_installation_operator(admin_type), breaks=True)
             key.disable_key()
             key.updated_by = admin.id
             db.flush()
@@ -1387,15 +1395,16 @@ def create_resource_groups_router(
                     detail=f"API key '{key_id}' not found"
                 )
 
-            if key.revoked:
+            refuse_change_of_platform_key(key, operator=is_installation_operator(admin_type))
+            reason = revoke_request.reason if revoke_request else None
+            revoked = revoke_key_value(db, key, admin_id=admin.id, reason=reason)
+            if not revoked:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="API key is already revoked"
                 )
-
-            reason = revoke_request.reason if revoke_request else None
-            key.revoke(admin_id=admin.id, reason=reason)
-            key.updated_by = admin.id
+            for row in revoked:
+                row.updated_by = admin.id
             db.flush()
 
             block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, key.group_id, action="delete"))
@@ -1417,7 +1426,8 @@ def create_resource_groups_router(
                 resource_id=key_id,
                 details={
                     "key_name": key.name,
-                    "reason": reason
+                    "reason": reason,
+                    "revoked_key_ids": [row.id for row in revoked],
                 },
                 ip_address=client_ip(request),
                 user_agent=request.headers.get('user-agent'),
