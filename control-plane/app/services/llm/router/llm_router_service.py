@@ -1445,6 +1445,18 @@ class LLMRouterService:
         if not routing_group_id:
             return
 
+        # The group is the tenant's whatever the model's mode.
+        group = db.query(LLMRoutingGroup).filter(
+            and_(
+                LLMRoutingGroup.id == routing_group_id,
+                LLMRoutingGroup.tenant_id == tenant_id,
+            )
+        ).first()
+        if not group:
+            raise ValueError(
+                f"Routing group {routing_group_id!r} not found for this tenant."
+            )
+
         # Virtual routing-group models (the synthetic LLModel
         # the control plane creates with id `rg-<group_id>` and
         # `mode='routing'` to act as the dispatch entry-point)
@@ -1457,17 +1469,6 @@ class LLMRouterService:
         # group access, description, enabled flag) on them.
         if model_mode == "routing":
             return
-
-        group = db.query(LLMRoutingGroup).filter(
-            and_(
-                LLMRoutingGroup.id == routing_group_id,
-                LLMRoutingGroup.tenant_id == tenant_id,
-            )
-        ).first()
-        if not group:
-            raise ValueError(
-                f"Routing group {routing_group_id!r} not found for this tenant."
-            )
 
         group_mode = group.mode or "chat"
         # `model_mode` defaults to chat for legacy rows that

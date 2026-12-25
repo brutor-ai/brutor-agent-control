@@ -184,3 +184,33 @@ def assert_answer_declared(app: Any, method: str, path: str, value: Any, status:
     document, schema = answer_schema(app, method, path, status)
     missing = undeclared_members(document, schema, jsonable_encoder(value))
     assert not missing, f"{method} {path} answers members its schema does not declare: {missing}"
+
+
+#: What an administrator is in the installation: in every answer that starts or restores a session.
+STANDING = ("installation_has_system_admin", "is_installation_operator")
+
+
+def assert_says_who_operates(answer: dict, admin_type: str) -> None:
+    """A sign-in answer that issued a session says who its administrator is
+    in the installation, by the rule the operator's routes are guarded with;
+    one that owes a second step issued none, and says nothing."""
+    from app.core.admin_user.dependencies import PRINCIPALS, is_installation_operator
+
+    said = {name: answer["admin"][name] for name in STANDING if name in answer["admin"]}
+    if answer.get("temp_token") or answer.get("requires_2fa") or answer.get("requires_2fa_enrollment"):
+        assert said == {}
+    else:
+        assert said == {
+            "installation_has_system_admin": PRINCIPALS.has_platform_wide(),
+            "is_installation_operator": is_installation_operator(admin_type),
+        }
+
+
+def assert_the_restored_session_says_the_same(browser: Any, answer: dict) -> None:
+    """What the console asks for on a reload (`GET /v1/admin/session`, then
+    `/v1/admin/users/me`) says what the sign-in said."""
+    me = browser.get("/v1/admin/users/me")
+    session = browser.get("/v1/admin/session")
+    assert (me.status_code, session.status_code) == (200, 200), (me.text, session.text)
+    assert {name: me.json()[name] for name in STANDING} == {name: answer["admin"][name] for name in STANDING}
+    assert session.json()["is_installation_operator"] is answer["admin"]["is_installation_operator"]

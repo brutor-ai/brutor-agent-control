@@ -7,6 +7,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { ShieldCheck, ShieldAlert, ShieldQuestion, Loader2 } from 'lucide-react';
 
 import { useGateway } from '../../hooks/useGateway';
+import InstallationOnlyNotice from './InstallationOnlyNotice';
+import { useInstallationOperator } from './useInstallationOperator';
 import type { AuditChainReport } from '../../lib/types';
 import { displayVerdict, type DisplayVerdict } from './chainVerdict';
 import { Pagination } from '../ui/Pagination';
@@ -121,7 +123,20 @@ const pairs = (g: Array<[number, number]>) => g.map(([a, b]) => `${a}→${b}`).j
 /** Chains per page; the server pages the list (`limit` + `offset` against `total`). */
 const PAGE_SIZE = 50;
 
+/** The chains, for who operates the installation: they hold every tenant's calls. */
 const SystemChainsPane: React.FC = () => {
+    if (!useInstallationOperator()) {
+        return (
+            <InstallationOnlyNotice section="system-chains" title="The audit chains belong to the installation">
+                A chain holds the calls of every tenant in the order they were made, so listing and verifying chains is
+                for the system administrator. Your tenant's own evidence log is below.
+            </InstallationOnlyNotice>
+        );
+    }
+    return <AuditChains />;
+};
+
+const AuditChains: React.FC = () => {
     const { gatewayClient } = useGateway();
 
     const [chains, setChains] = useState<string[] | null>(null);

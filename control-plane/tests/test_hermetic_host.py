@@ -304,7 +304,7 @@ def test_listed_code_may_reach_a_loopback_server_and_other_code_may_not(expected
 # Enterprise suite (`enterprise/tests/test_hermetic_deployment_routes.py`),
 # since this tree may be the public one, which has no `enterprise/`.
 ENTERPRISE_LOOPBACK_OPT_IN = {
-    "enterprise/tests/test_deployer_rules.py",
+    "enterprise/tests/test_deploy_stop.py", "enterprise/tests/test_deployer_rules.py",
     "enterprise/tests/test_portal_end_user_security.py",
 }
 

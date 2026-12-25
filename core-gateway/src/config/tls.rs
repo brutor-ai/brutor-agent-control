@@ -97,7 +97,12 @@ pub struct TlsSettings {
 }
 
 /// A number within inclusive bounds.
-fn bounded(env: &Env, var: &'static EnvVar, min: u64, max: u64) -> Result<u64, EnvError> {
+pub(super) fn bounded(
+    env: &Env,
+    var: &'static EnvVar,
+    min: u64,
+    max: u64,
+) -> Result<u64, EnvError> {
     let value: u64 = env.number(var).map_err(|_| invalid(var, var.accepted))?;
     if (min..=max).contains(&value) {
         Ok(value)

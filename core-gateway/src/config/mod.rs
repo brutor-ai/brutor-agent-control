@@ -37,6 +37,9 @@ pub mod fixed {
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub listen_addr: String,
+    /// The longest a stop takes (`crate::stop`).
+    /// `BRUTOR_GATEWAY_STOP_GRACE_SECS`.
+    pub stop_grace_secs: u64,
     /// Where `/metrics` is served when `BRUTOR_METRICS_ENABLED`: its own
     /// listener, never the public one. `BRUTOR_METRICS_LISTEN_ADDR`.
     pub metrics_listen_addr: String,
@@ -258,6 +261,12 @@ impl AppConfig {
         let tls = reading.take(tls::TlsSettings::from_env(env, &trusted_proxies));
 
         let config = Self {
+            stop_grace_secs: reading.take(tls::bounded(
+                env,
+                &env_vars::BRUTOR_GATEWAY_STOP_GRACE_SECS,
+                40,
+                3_600,
+            )),
             metrics_listen_addr: reading
                 .take(env.required_string(&env_vars::BRUTOR_METRICS_LISTEN_ADDR)),
             cors_origins: reading.take(cors_origins(env)),
@@ -395,6 +404,7 @@ impl AppConfig {
     pub fn for_test(database_url: String) -> Self {
         Self {
             listen_addr: "127.0.0.1:0".to_string(),
+            stop_grace_secs: 120,
             metrics_listen_addr: "127.0.0.1:0".to_string(),
             cors_origins: vec![
                 "http://localhost:3001".to_string(),

@@ -58,6 +58,7 @@ use crate::services::skill_runner_client::{
     self as runner, AssetInput, EXECUTION_TOKEN_TTL_SECS, ResourceInput, RunnerFailure,
     RunnerInstanceCache, ScriptInput, TokenBinding, TokenPurpose,
 };
+use crate::services::tenant_gate::{NoTenantGate, TenantGate, held_sql};
 
 pub use crate::services::skill_runner_client::SCAN_AUDIENCE;
 
@@ -442,18 +443,22 @@ pub struct ClaimedScan {
 /// Claim up to `limit` due requests for `worker`: queued and due, or
 /// running under a lapsed lease. Each becomes `running`, one attempt more,
 /// leased to `worker` for `lease_secs`. Rows another worker holds or is
-/// claiming are skipped, never waited for.
+/// claiming are skipped, never waited for. So are those of a tenant whose
+/// work waits (`tenant_gate::held_sql`).
 pub async fn claim(
     db: &PgPool,
+    gate: &dyn TenantGate,
     worker: &str,
     limit: i64,
     lease_secs: i64,
 ) -> Result<Vec<ClaimedScan>, sqlx::Error> {
-    sqlx::query_as(
+    let held = held_sql(gate, "q.tenant_id");
+    let sql = format!(
         r#"WITH next AS (
-               SELECT id FROM agent_skill_scan_requests
-                WHERE (status = 'queued' AND next_attempt_at <= now())
-                   OR (status = 'running' AND lease_expires_at < now())
+               SELECT id FROM agent_skill_scan_requests q
+                WHERE ((status = 'queued' AND next_attempt_at <= now())
+                    OR (status = 'running' AND lease_expires_at < now()))
+                  AND NOT {held}
                 ORDER BY next_attempt_at, id
                 LIMIT $2
                 FOR UPDATE SKIP LOCKED)
@@ -466,13 +471,15 @@ pub async fn claim(
              FROM next
             WHERE r.id = next.id
         RETURNING r.id, r.tenant_id, r.skill_id, r.content_hash, r.scanner_id,
-                  r.scanner_version, r.trigger, r.requested_by, r.attempts, r.deadline_at"#,
-    )
-    .bind(worker)
-    .bind(limit)
-    .bind(lease_secs as f64)
-    .fetch_all(db)
-    .await
+                  r.scanner_version, r.trigger, r.requested_by, r.attempts, r.deadline_at"#
+    );
+    // The text is built from constants only; every value is bound.
+    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(worker)
+        .bind(limit)
+        .bind(lease_secs as f64)
+        .fetch_all(db)
+        .await
 }
 
 /// Why a settlement wrote nothing.
@@ -874,6 +881,7 @@ pub struct ScanWorker {
     runner: ScanRunner,
     id: String,
     instance: Arc<RunnerInstanceCache>,
+    gate: Arc<dyn TenantGate>,
 }
 
 impl ScanWorker {
@@ -885,7 +893,15 @@ impl ScanWorker {
             runner,
             id: format!("sw-{}", ulid::Ulid::new()),
             instance: Arc::new(RunnerInstanceCache::default()),
+            gate: Arc::new(NoTenantGate),
         }
+    }
+
+    /// The installation's own reasons to hold a tenant's work, besides
+    /// suspension (`services::tenant_gate`).
+    pub fn gated_by(mut self, gate: Arc<dyn TenantGate>) -> Self {
+        self.gate = gate;
+        self
     }
 
     pub fn id(&self) -> &str {
@@ -894,7 +910,7 @@ impl ScanWorker {
 
     /// Claim up to `limit` due requests.
     pub async fn claim(&self, limit: i64) -> Result<Vec<ClaimedScan>, sqlx::Error> {
-        claim(&self.db, &self.id, limit, LEASE_SECS).await
+        claim(&self.db, self.gate.as_ref(), &self.id, limit, LEASE_SECS).await
     }
 
     /// Run one claimed request to its settlement (or its requeue).

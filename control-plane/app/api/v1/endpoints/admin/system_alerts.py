@@ -32,7 +32,7 @@ from typing import Optional, Union, List, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
 from pydantic import ConfigDict, Field
 from app.core.model_base import BrutorModel
-from sqlalchemy import case, func
+from sqlalchemy import case, false, func, or_
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -40,7 +40,7 @@ from app.database.models.system_alert import SystemAlert, SEVERITIES, CATEGORIES
 from app.database.models.admin import TenantAdmin
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.core.admin_user.permissions import Permission
-from app.core.admin_user.dependencies import require_permission, get_current_admin
+from app.core.admin_user.dependencies import get_current_admin, is_installation_operator, require_permission
 from app.composition.principals import PRINCIPALS
 from app.core.logging_system import BrutorLogger
 from app.services import admin_audit
@@ -179,9 +179,10 @@ def create_system_alerts_router(logger: BrutorLogger) -> APIRouter:
             "self",
             pattern=r"^(self|all)$",
             description=(
-                "'self' returns alerts for the caller's tenant (or platform-wide "
-                "rows where tenant_id IS NULL). 'all' returns every row across "
-                "tenants — system admins only."
+                "'self' returns the alerts of the caller's tenant. The alerts of "
+                "the installation (no tenant) are the system administrator's; a "
+                "single-tenant installation's administrator gets them too. 'all' "
+                "returns every row across tenants — system admins only."
             ),
         ),
         limit: int = Query(100, ge=1, le=500),
@@ -215,14 +216,7 @@ def create_system_alerts_router(logger: BrutorLogger) -> APIRouter:
 
         query = db.query(SystemAlert)
         if effective_scope == "self":
-            # Tenant admin (or system admin opting into their own scope):
-            # own tenant's alerts AND platform-wide rows (tenant_id IS NULL).
-            query = query.filter(
-                # A system administrator has no tenant of its own:
-                # its own scope is the platform-wide rows.
-                (SystemAlert.tenant_id == getattr(admin_user, "tenant_id", None))
-                | (SystemAlert.tenant_id.is_(None))
-            )
+            query = query.filter(_own_alerts(admin_user, admin_type_val))
 
         if alert_status:
             query = query.filter(SystemAlert.status == alert_status)
@@ -436,6 +430,16 @@ def create_system_alerts_router(logger: BrutorLogger) -> APIRouter:
 # ---------------------------------------------------------------------------
 
 
+def _own_alerts(admin_user: AdminPrincipal, admin_type):
+    """The rows `tenant_scope=self` means: the caller's tenant's, and for who
+    operates the installation also those of no tenant (a cache invalidation
+    that fails, say). Those concern every tenant, so no single one of several
+    reads, acknowledges or resolves them."""
+    tenant_id = getattr(admin_user, "tenant_id", None)
+    own = SystemAlert.tenant_id == tenant_id if tenant_id else false()
+    return or_(own, SystemAlert.tenant_id.is_(None)) if is_installation_operator(admin_type) else own
+
+
 def _find_alert_with_scope(
     db: Session,
     alert_id: str,
@@ -443,17 +447,12 @@ def _find_alert_with_scope(
 ) -> Optional[SystemAlert]:
     """Fetch an alert, enforcing tenant isolation.
 
-    Tenant admins can touch only alerts in their own tenant plus platform-
-    wide rows (tenant_id IS NULL). System admins see everything.
+    A tenant administrator touches the alerts it lists (`_own_alerts`); the
+    system administrator every one; an administrator object no registered
+    principal owns, none.
     """
     query = db.query(SystemAlert).filter(SystemAlert.id == alert_id)
-    # Everything is the platform-wide principal's only; anyone else — and an
-    # administrator object no registered principal owns — gets its own
-    # tenant's rows and the platform-wide ones.
     owner = PRINCIPALS.owner_of(admin_user)
     if owner is None or not owner.platform_wide:
-        query = query.filter(
-            (SystemAlert.tenant_id == getattr(admin_user, "tenant_id", None))
-            | (SystemAlert.tenant_id.is_(None))
-        )
+        query = query.filter(_own_alerts(admin_user, owner.name if owner is not None else None))
     return query.first()

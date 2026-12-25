@@ -23,11 +23,14 @@ export const TENANT_ADMIN = {
     role_name: 'Tenant Admin',
     tenant_id: 'acme',
     permissions: ['resourcegroup:read', 'system:read'],
+    installation_has_system_admin: true,
+    is_installation_operator: false,
 };
 /**
  * The `admin` of the control plane's answer to a system administrator's
  * sign-in, field for field (`SystemAdmin.to_dict()` in
- * `app/database/models/admin.py`). It has no `role_id` and no `role_name`:
+ * `app/database/models/admin.py`, and what it is in the installation:
+ * `installation_standing` in `app/core/admin_user/dependencies.py`). It has no `role_id` and no `role_name`:
  * a system administrator has no tenant role. What makes it hold every
  * permission there is `system:admin` among its `permissions`.
  */
@@ -44,6 +47,8 @@ export const SYSTEM_ADMIN = {
     last_login: null,
     created_at: '2026-11-15T09:00:00+00:00',
     totp_enabled: false,
+    installation_has_system_admin: true,
+    is_installation_operator: true,
 };
 /** The CSRF token of a session the fake issues. */
 export const CSRF = 'csrf-of-the-session';

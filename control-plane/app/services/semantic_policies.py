@@ -24,10 +24,12 @@ from ulid import ULID
 from app.api.v1.models.admin.semantic_policy import SemanticPolicyCreateRequest, SemanticPolicyUpdateRequest
 from app.core.logging_system import BrutorLogger
 from app.core.sync_bridge import block_on
+from app.database.models.llm_model import LLModel
 from app.database.models.resource_group import ResourceGroup
 from app.database.models.semantic_policy import SemanticPolicy
 from app.services import admin_audit
 from app.services.cache_invalidation import invalidate_proxy_cache
+from app.services.tenant_references import require_in_tenant
 
 # Nullable columns, where null is a real state: no description; every surface;
 # the tenant's default judge model.
@@ -112,9 +114,10 @@ def create(
     body: SemanticPolicyCreateRequest,
     logger: BrutorLogger,
 ) -> SemanticPolicy:
-    """Create a policy; 409 for a name the tenant has, 400 for a group of
-    another tenant or a value the model refuses."""
+    """Create a policy; 409 for a name the tenant has, 400 for a group or
+    a judge model of another tenant or a value the model refuses."""
     _refuse_taken_name(db, tenant_id, body.name, None)
+    require_in_tenant(db, LLModel, [body.judge_model_id], tenant_id, "Judge model")
     try:
         row = SemanticPolicy(
             id=f"sgp-{ULID()}",
@@ -160,6 +163,8 @@ def update(
     column and is dropped for a required one (there is no state to move to)."""
     if "name" in body.model_fields_set and body.name is not None:
         _refuse_taken_name(db, tenant_id, body.name, row.id)
+    if "judge_model_id" in body.model_fields_set:
+        require_in_tenant(db, LLModel, [body.judge_model_id], tenant_id, "Judge model")
     before = admin_audit.snapshot(row)
     try:
         for field in PATCHABLE_FIELDS & body.model_fields_set:

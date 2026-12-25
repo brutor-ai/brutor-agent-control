@@ -3783,10 +3783,9 @@ deactivated_user_shards!(
 //
 // A shared (`global`-scope) API key is a tenant's own: a tenant administrator
 // mints it, bound to one of the tenant's resource groups. It used to
-// authenticate for whichever tenant `X-Tenant-ID` named unless the operator
-// had listed the tenants a shared key may act for. Now, with no list, it acts for
-// its own tenant only; with a list, for its own tenant and the tenants on
-// it. The rule is the key lookup's (`auth::authenticate_request`), so it
+// authenticate for whichever tenant `X-Tenant-ID` named, and later for every
+// tenant the operator had listed. Now it acts for its own tenant only: the
+// list bounds the platform service key and is about no other. The rule is the key lookup's (`auth::authenticate_request`), so it
 // holds on every route: asked here on all of them.
 
 /// Another tenant's shared key, bound to a group of that tenant.
@@ -3831,9 +3830,9 @@ async fn key_status(app: &Router, route: &Route, key: &str) -> u16 {
     .as_u16()
 }
 
-/// With no allow-list (and with a list that names some other tenant), a
-/// shared key of tenant A that names tenant B is no credential of B: on
-/// every route it answers what a revoked key answers. The control is the
+/// With no allow-list, with a list that names some other tenant and with one
+/// that names B, a shared key of tenant A that names tenant B is no
+/// credential of B: on every route it answers what a revoked key answers. The control is the
 /// matrix's own key: the shard has routes that tell it from a revoked one.
 pub(crate) async fn a_foreign_shared_key_answers_as_a_revoked_key(
     pool: PgPool,
@@ -3934,98 +3933,38 @@ foreign_shared_key_shards!(
     with_another_tenant_listed_a_foreign_shared_key_is_refused_everywhere_7 = 7,
 );
 
-/// With the tenant on the allow-list the key is a credential there: it is
-/// authenticated as acting for that tenant (the context names the tenant
-/// acted for, and the key), and the routes stop answering it as a revoked
-/// key. It is still its own tenant's key: where a route holds a credential
-/// to the tenant's own resources (model access through the key's group, the
-/// media routes' owner check) it is refused there, as before.
-pub(crate) async fn a_listed_tenant_accepts_the_foreign_shared_key(pool: PgPool, shard: usize) {
-    use brutor_gateway_core::models::auth::AuthType;
-    use brutor_gateway_core::services::auth::{
-        authenticate_request, configure_global_key_allowed_targets,
-    };
-    assert!(configure_global_key_allowed_targets(Some(vec![
-        TENANT.to_string()
-    ])));
-    let world = seed_world(&pool).await;
-    let foreign = seed_foreign_shared_key(&pool).await;
-
-    let state = common::build_test_state(pool.clone());
-    let mut headers = axum::http::HeaderMap::new();
-    headers.insert("x-api-key", foreign.parse().expect("header"));
-    let ctx = authenticate_request(
-        &headers,
-        TENANT,
-        &pool,
-        &state.credential_verifiers,
-        &crate::common::caller(None),
-        true,
-    )
-    .await
-    .expect("a listed tenant accepts the key");
-    assert_eq!(ctx.auth_type, AuthType::ApiKey);
-    assert_eq!(ctx.tenant_id, TENANT, "the tenant acted for");
-    assert_eq!(ctx.api_key_name.as_deref(), Some("matrix-foreign"));
-    // A tenant that is not listed is still refused.
-    common::seed_tenant(&pool, "tenant-matrix-unlisted").await;
-    assert!(
-        authenticate_request(
-            &headers,
-            "tenant-matrix-unlisted",
-            &pool,
-            &state.credential_verifiers,
-            &crate::common::caller(None),
-            true,
-        )
-        .await
-        .is_err(),
-        "the key acted for a tenant that is not on the list"
-    );
-
-    let mut accepted = 0;
-    for (_, route) in ROUTES
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| i % SHARDS == shard)
-    {
-        let app = common::edition_app(pool.clone());
-        let revoked = key_status(&app, route, &world.revoked_api_key).await;
-        if key_status(&app, route, &foreign).await != revoked {
-            accepted += 1;
-        }
-    }
-    assert!(
-        accepted >= 3,
-        "only {accepted} routes of shard {shard} answer a listed tenant's foreign shared key \
-         differently from a revoked key"
-    );
-}
-
 macro_rules! listed_tenant_shards {
     ($($name:ident = $shard:expr),+ $(,)?) => {$(
+        /// Naming the tenant on the list changes nothing either: the list
+        /// bounds the platform service key and admits no tenant's key. (It
+        /// admitted every tenant's shared key to a listed tenant.)
         #[sqlx::test(migrations = "./tests/migrations")]
         async fn $name(pool: PgPool) {
-            a_listed_tenant_accepts_the_foreign_shared_key(pool, $shard).await;
+            a_foreign_shared_key_answers_as_a_revoked_key(
+                pool,
+                $shard,
+                Some(vec![TENANT.to_string()]),
+            )
+            .await;
         }
     )+};
 }
 
 listed_tenant_shards!(
-    with_the_tenant_listed_a_foreign_shared_key_is_accepted_0 = 0,
-    with_the_tenant_listed_a_foreign_shared_key_is_accepted_1 = 1,
-    with_the_tenant_listed_a_foreign_shared_key_is_accepted_2 = 2,
-    with_the_tenant_listed_a_foreign_shared_key_is_accepted_3 = 3,
-    with_the_tenant_listed_a_foreign_shared_key_is_accepted_4 = 4,
-    with_the_tenant_listed_a_foreign_shared_key_is_accepted_5 = 5,
-    with_the_tenant_listed_a_foreign_shared_key_is_accepted_6 = 6,
-    with_the_tenant_listed_a_foreign_shared_key_is_accepted_7 = 7,
+    with_the_tenant_listed_a_foreign_shared_key_is_refused_everywhere_0 = 0,
+    with_the_tenant_listed_a_foreign_shared_key_is_refused_everywhere_1 = 1,
+    with_the_tenant_listed_a_foreign_shared_key_is_refused_everywhere_2 = 2,
+    with_the_tenant_listed_a_foreign_shared_key_is_refused_everywhere_3 = 3,
+    with_the_tenant_listed_a_foreign_shared_key_is_refused_everywhere_4 = 4,
+    with_the_tenant_listed_a_foreign_shared_key_is_refused_everywhere_5 = 5,
+    with_the_tenant_listed_a_foreign_shared_key_is_refused_everywhere_6 = 6,
+    with_the_tenant_listed_a_foreign_shared_key_is_refused_everywhere_7 = 7,
 );
 
 /// The platform service key is not a tenant's shared key: the control plane
 /// seeds it and no tenant administrator can mint one. It serves every tenant
 /// (health checks, the KB uploader, the control plane's routes) with no list,
-/// as before; a configured list bounds it as it bounds every global key.
+/// as before; a configured list bounds it, and it alone.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn the_platform_service_key_acts_for_any_tenant_with_no_list(pool: PgPool) {
     use brutor_gateway_core::services::auth::{
@@ -4056,15 +3995,17 @@ async fn a_configured_list_bounds_the_platform_service_key_too(pool: PgPool) {
     use brutor_gateway_core::services::auth::{
         authenticate_request, configure_global_key_allowed_targets,
     };
+    const LISTED: &str = "tenant-matrix-listed";
     assert!(configure_global_key_allowed_targets(Some(vec![
-        "some-third-tenant".to_string()
+        LISTED.to_string()
     ])));
     seed_world(&pool).await;
+    common::seed_tenant(&pool, LISTED).await;
     let platform = common::seed_key(&pool, OTHER_TENANT, None, true, "matrix-platform").await;
     let state = common::build_test_state(pool.clone());
     let mut headers = axum::http::HeaderMap::new();
     headers.insert("x-api-key", platform.parse().expect("header"));
-    for (tenant, stands) in [(TENANT, false), (OTHER_TENANT, true)] {
+    for (tenant, stands) in [(TENANT, false), (OTHER_TENANT, true), (LISTED, true)] {
         let got = authenticate_request(
             &headers,
             tenant,

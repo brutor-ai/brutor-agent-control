@@ -94,7 +94,8 @@ class TenantService:
 
         The tenant ID comes from:
         1. TenantAdmin JWT token (contains tenant_id claim)
-        2. API Key (contains tenant_id in database record)
+        2. API Key, CLI session or service account token (tenant_id in the
+           database record)
         3. SystemAdmin can access any tenant (no tenant_id in token)
         4. Request state set by authentication middleware
 
@@ -162,6 +163,17 @@ class TenantService:
                         "key_prefix": token[:20] if token else None,
                     })
                     return None, None
+
+            # The two opaque tokens of the admin API: a CLI session and a
+            # service account's token name no tenant themselves, their rows do.
+            from app.composition.principals import PRINCIPALS
+            from app.core.admin_user import cli_sessions
+
+            if cli_sessions.looks_like(token):
+                return cli_sessions.tenant_of(db, token), 'cli_session'
+            bearer = PRINCIPALS.for_bearer(token)
+            if bearer is not None:
+                return bearer.bearer_tenant(db, token), bearer.name
 
             # The tenant of an administrator's session, verified as the
             # session check verifies it (the `admin-session` issuer's keys);
@@ -280,7 +292,9 @@ class TenantService:
             })
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Tenant account is suspended: {tenant.suspension_reason}"
+                # The reason is in the log and in the tenant's own answers:
+                # this one also reaches a caller that only named the tenant.
+                detail="Tenant account is suspended"
             )
 
         # What else can make a tenant unusable is not this edition's to know

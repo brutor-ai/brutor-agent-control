@@ -432,6 +432,22 @@ started with a different `.env` cannot read the data of this one. If you
 download the package again, keep using your first `.env`, or remove the old
 data first (see below).
 
+### Replace the platform service key
+
+`BRUTOR_GATEWAY_SERVICE_API_KEY` is the key the installation's own services call the
+gateway with. To replace it, after a leak for example:
+
+1. In `.env`, delete the value and leave the line `BRUTOR_GATEWAY_SERVICE_API_KEY=`.
+2. Run `./docker-start.sh` (`.\docker-start.ps1`) with the options you always start with.
+   It generates a new key and restarts the services that use it. Both keys work now.
+3. In the Admin Console, open System, Sessions, API keys
+   and revoke `system-health-check (registered <date>)`. The old key stops working at once.
+
+The order does not matter for safety: a revoked key never works again, also when it is
+still in `.env` at a later start. If you revoke first, the installation's own calls to the
+gateway (model health checks, the assurance judge) fail until steps 1 and 2 are done; your
+agents' keys are not affected. No data has to be deleted.
+
 ## Media
 
 Files users upload and models generate are kept by the core gateway on the
@@ -588,6 +604,12 @@ data when you do want to go back on that database.
 docker compose down                  # stop; data is kept
 ./docker-cleanup.sh                  # remove the installation (.\docker-cleanup.ps1 on Windows)
 ```
+
+`docker compose down` waits for the calls in progress: up to 90 seconds, then the core
+gateway writes the audit records it holds in memory and stops. With nothing in progress
+it stops at once. `BRUTOR_GATEWAY_STOP_GRACE_SECS` in `.env` (120) is the whole time a stop
+may take; raise it when calls run longer. A call still open at the end is cut, and is
+recorded as interrupted at the next start.
 
 `./docker-cleanup.sh` lists what it removes, then asks "Are you sure?": every
 container of this installation, its volumes (ALL ITS DATA: the database, the

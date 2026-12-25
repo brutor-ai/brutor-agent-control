@@ -95,19 +95,47 @@ use super::resilience::{self, ResolutionTier};
 /// cached config on every request — a per-instance breaker would forget the
 /// outage between calls and never reach its threshold, which is the whole
 /// signal it exists to produce.
+///
+/// One entry per tenant, configuration, provider and check: entries idle for
+/// minutes are dropped on the way (at most once a [`BREAKER_TIDY_SECS`]), so
+/// that configurations that are gone leave nothing behind. An idle breaker
+/// has long passed its recovery time.
 fn detector_breakers() -> &'static crate::services::circuit_breaker::CircuitBreakerRegistry {
+    use std::sync::atomic::{AtomicU64, Ordering};
     static REG: std::sync::OnceLock<crate::services::circuit_breaker::CircuitBreakerRegistry> =
         std::sync::OnceLock::new();
-    REG.get_or_init(crate::services::circuit_breaker::CircuitBreakerRegistry::new)
+    static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static TIDIED: AtomicU64 = AtomicU64::new(0);
+    let registry = REG.get_or_init(crate::services::circuit_breaker::CircuitBreakerRegistry::new);
+    let now = STARTED
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs();
+    let last = TIDIED.load(Ordering::Relaxed);
+    if now >= last + BREAKER_TIDY_SECS
+        && TIDIED
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        registry.cleanup();
+    }
+    registry
 }
 
-/// Configure (idempotently) and expose the breaker for a detector provider.
-/// Used by the health endpoint and by tests.
+/// How often idle detector breakers are dropped.
+const BREAKER_TIDY_SECS: u64 = 60;
+
+/// The state of the breaker of one check of one configuration of a tenant.
+/// Used by tests.
 pub fn detector_breaker_state(
+    tenant_id: &str,
+    config_id: &str,
     provider: &str,
     check: &str,
 ) -> Option<crate::services::circuit_breaker::CircuitState> {
-    detector_breakers().get_state(&resilience::breaker_key(provider, check))
+    detector_breakers().get_state(&resilience::breaker_key(
+        tenant_id, config_id, provider, check,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -159,6 +187,9 @@ pub struct GuardrailOrchestrator {
     /// same governance failure as one that errors, and the operator has
     /// already said which way they want that to go.
     check_timeout: Option<Duration>,
+    /// The config's tenant. A detector's circuit breaker is the tenant's
+    /// and this config's own (`resilience::breaker_key`).
+    tenant_id: String,
     /// The config's id, carried once here rather than onto each of the
     /// thirteen binding construction sites, and stamped onto every violation
     /// this orchestrator emits.
@@ -889,6 +920,7 @@ impl GuardrailOrchestrator {
                 bindings,
                 break_glass: false,
                 check_timeout,
+                tenant_id: config.tenant_id.clone(),
                 config_id: config.id.clone(),
                 requested: Vec::new(),
             },
@@ -930,9 +962,9 @@ impl GuardrailOrchestrator {
             );
         }
 
-        let key = binding
-            .provider
-            .map(|p| resilience::breaker_key(p, binding.detector.name()));
+        let key = binding.provider.map(|p| {
+            resilience::breaker_key(&self.tenant_id, &self.config_id, p, binding.detector.name())
+        });
 
         // --- is the provider already known to be down? ---------------------
         let breaker_open = key
@@ -1979,6 +2011,7 @@ mod tests {
                 fallback: None,
             }],
             check_timeout: None,
+            tenant_id: "t".into(),
             config_id: "g1".into(),
             requested: Vec::new(),
         }
@@ -2049,6 +2082,7 @@ mod tests {
                     bindings: vec![],
                     break_glass: false,
                     check_timeout: None,
+                    tenant_id: "t".into(),
                     config_id: "g1".into(),
                     requested: Vec::new(),
                 };
@@ -2178,6 +2212,7 @@ mod tests {
                 fallback: None,
             }],
             check_timeout: budget,
+            tenant_id: "t".into(),
             config_id: "cfg-budget-test".to_string(),
             requested: Vec::new(),
         }
@@ -4744,6 +4779,7 @@ mod resilience_ladder_tests {
             break_glass,
             bindings: vec![binding],
             check_timeout: None,
+            tenant_id: "t".into(),
             config_id: "cfg".into(),
             requested: Vec::new(),
         }
@@ -4941,7 +4977,7 @@ mod resilience_ladder_tests {
         }
         assert!(
             !matches!(
-                detector_breaker_state(provider, "pii"),
+                detector_breaker_state("t", "cfg", provider, "pii"),
                 Some(crate::services::circuit_breaker::CircuitState::Open { .. })
             ),
             "config errors must not open the breaker"
@@ -4976,7 +5012,7 @@ mod resilience_ladder_tests {
         }
         assert!(
             matches!(
-                detector_breaker_state(provider, "pii"),
+                detector_breaker_state("t", "cfg", provider, "pii"),
                 Some(crate::services::circuit_breaker::CircuitState::Open { .. })
             ),
             "sustained failure should be diagnosed as a provider outage"
@@ -4989,6 +5025,64 @@ mod resilience_ladder_tests {
             before,
             "open breaker must not call the dead provider at all"
         );
+    }
+
+    /// Two installations of one provider: a tenant names its detector's
+    /// address itself, so what its detector does says nothing about another
+    /// tenant's, nor about another configuration's of its own.
+    #[tokio::test]
+    async fn a_failing_detector_opens_no_one_elses_breaker() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let broken = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&broken)
+            .await;
+        let healthy = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&healthy)
+            .await;
+        let presidio = |tenant: &str, id: &str, endpoint: String| {
+            let config = GuardrailConfig {
+                id: id.into(),
+                tenant_id: tenant.into(),
+                enabled: true,
+                pii_detection_enabled: true,
+                pii_provider: Some("presidio".into()),
+                providers: Some(serde_json::json!([
+                    {"provider": "presidio", "enabled": true, "endpoint": endpoint}
+                ])),
+                ..Default::default()
+            };
+            GuardrailOrchestrator::from_config(
+                &config,
+                reqwest::Client::new(),
+                SurfaceKind::Input,
+                Some("chat_input"),
+            )
+            .0
+        };
+        let of_a = presidio("breaker-a", "cfg-a", broken.uri());
+        for _ in 0..resilience::DETECTOR_FAILURE_THRESHOLD {
+            let _ = of_a.resolve(&of_a.bindings[0], "hello").await;
+        }
+        assert!(matches!(
+            detector_breaker_state("breaker-a", "cfg-a", "presidio", "pii"),
+            Some(crate::services::circuit_breaker::CircuitState::Open { .. })
+        ));
+
+        for (tenant, id) in [("breaker-b", "cfg-b"), ("breaker-a", "cfg-a2")] {
+            let before = healthy.received_requests().await.unwrap().len();
+            let other = presidio(tenant, id, healthy.uri());
+            let (res, tier) = other.resolve(&other.bindings[0], "hello").await;
+            assert!(res.is_ok(), "{tenant}/{id}: {:?}", res.err());
+            assert_eq!(tier, ResolutionTier::Primary, "{tenant}/{id}");
+            let after = healthy.received_requests().await.unwrap().len();
+            assert_eq!(after, before + 1, "{tenant}/{id}: its detector is asked");
+        }
     }
 
     #[tokio::test]
@@ -5011,7 +5105,7 @@ mod resilience_ladder_tests {
         for _ in 0..(resilience::DETECTOR_FAILURE_THRESHOLD + 2) {
             let _ = o.resolve(&o.bindings[0], "hello").await;
         }
-        assert!(detector_breaker_state("local", "banned_words").is_none());
+        assert!(detector_breaker_state("t", "cfg", "local", "banned_words").is_none());
     }
 }
 
@@ -5049,6 +5143,7 @@ mod annotate_breaker_tests {
                 fallback: None,
             }],
             check_timeout: None,
+            tenant_id: "t".into(),
             config_id: "cfg".into(),
             requested: Vec::new(),
         };

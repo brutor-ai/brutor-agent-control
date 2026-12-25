@@ -3885,7 +3885,7 @@ export interface paths {
         };
         /**
          * List audit hash chains
-         * @description Chains present in `proxy_logs`. A chain corresponds to one proxy process; a restart begins a new one, which is expected and not a fault. One page, newest first: `limit` (1 to 1000) chains from `offset`, with the `total` of every chain. Requires the `system:read` permission.
+         * @description Chains present in `proxy_logs`. A chain corresponds to one proxy process; a restart begins a new one, which is expected and not a fault. One page, newest first: `limit` (1 to 1000) chains from `offset`, with the `total` of every chain. A chain interleaves the calls of every tenant, so it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's. Requires the `system:read` permission.
          */
         get: operations["list_chains_v1_admin_audit_chains_get"];
         put?: never;
@@ -3911,7 +3911,7 @@ export interface paths {
          *
          *     Verdicts: `verified` (hashes link **and** a valid checkpoint covers them — the only verdict asserting integrity), `unattested` (hashes link, nothing signed them), `pruned` (rows are missing and every missing row was declared by retention or an erasure: `pruned_rows`), `gap` (rows are missing and at least one was not declared: `undeclared_gaps`), `broken` (a hash does not match), `forged` (a checkpoint signed by a key this installation never trusted), `unchained` (rows predate the chain — not a pass and not a failure).
          *
-         *     `truncated: true` means the scan stopped at the limit, so the verdict describes the range examined and not the whole chain. Requires the `system:read` permission.
+         *     `truncated: true` means the scan stopped at the limit, so the verdict describes the range examined and not the whole chain. A chain interleaves the calls of every tenant, so it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's. Requires the `system:read` permission.
          */
         post: operations["verify_chain_v1_admin_audit_chains__chain_id__verify_post"];
         delete?: never;
@@ -11450,7 +11450,7 @@ export interface paths {
         put?: never;
         /**
          * Recycle an outbound connection pool
-         * @description `postgres` disposes the Control Plane's pool so the next checkout opens a fresh connection (audited with ACTION_POOL_RECONNECT before the dispose, so a click is durable even if the dispose raises). `redis`: every live gateway replica closes its Redis connection on the server and opens a new one, and acknowledges; the Control Plane holds no Redis connection between calls. The answer's `acknowledgement` and the audit row, written after the acknowledgements, say how many replicas did (as for a counter reset; `status` is `applied`, `partial` or `not_applied`). Requires `system:operate`.
+         * @description `postgres` disposes the Control Plane's pool so the next checkout opens a fresh connection (audited with ACTION_POOL_RECONNECT before the dispose, so a click is durable even if the dispose raises). `redis`: every live gateway replica closes its Redis connection on the server and opens a new one, and acknowledges; the Control Plane holds no Redis connection between calls. The answer's `acknowledgement` and the audit row, written after the acknowledgements, say how many replicas did (as for a counter reset; `status` is `applied`, `partial` or `not_applied`). This belongs to the installation, not to a tenant: it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's. Requires `system:operate`.
          */
         post: operations["recycle_pool_endpoint_v1_admin_system_connections_recycle_post"];
         delete?: never;
@@ -11527,14 +11527,14 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * List runtime log-level overrides + curated modules
-         * @description Returns one entry per curated logger (see KNOWN_LOG_MODULES) plus any ad-hoc overrides not in the curated list. `level` is the LIVE effective level; `override_level` is the persisted row value. They should agree; the UI surfaces drift so an operator can spot a manual DB edit or boot-replay glitch immediately. Requires `system:read`.
+         * List runtime log levels
+         * @description Returns one entry per logger whose level can be set. `level` is the LIVE effective level; `override_level` is the persisted row value. They should agree; the UI surfaces drift so an operator can spot a manual DB edit or boot-replay glitch immediately. This belongs to the installation, not to a tenant: it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's. Requires `system:read`.
          */
         get: operations["list_log_levels_v1_admin_system_logs_levels_get"];
         put?: never;
         /**
          * Set a module's runtime log level
-         * @description Sets `logging.getLogger(module).level` on the receiving replica. With `scope='all'` the level is also stored: every Control Plane replica applies it within seconds and at each start, and a NOTIFY on `brutor:log_level` tells the other services. Writes an audit row first. Requires `system:operate`.
+         * @description Sets `logging.getLogger(module).level` on the receiving replica. With `scope='all'` the level is also stored: every Control Plane replica applies it within seconds and at each start, and a NOTIFY on `brutor:log_level` tells the other services. Only the loggers the list answers take a level. Writes an audit row first. This belongs to the installation, not to a tenant: it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's. Requires `system:operate`.
          */
         post: operations["set_log_level_endpoint_v1_admin_system_logs_levels_post"];
         delete?: never;
@@ -11554,7 +11554,7 @@ export interface paths {
         put?: never;
         /**
          * Mint a ticket that opens the log tail
-         * @description A ticket for one connection to the log-tail WebSocket (`/v1/admin/system/logs/tail?ticket=…`). It is random, may wait 30 seconds to be presented, is consumed by the first connection that presents it, and is bound to the calling administrator, its tenant (for a system administrator the tenant it names, as on the other system routes) and that stream. The session token is never put in the address of the WebSocket. Changes no configuration.
+         * @description A ticket for one connection to the log-tail WebSocket (`/v1/admin/system/logs/tail?ticket=…`). It is random, may wait 30 seconds to be presented, is consumed by the first connection that presents it, and is bound to the calling administrator, its tenant (for a system administrator the tenant it names, as on the other system routes) and that stream. The session token is never put in the address of the WebSocket. Changes no configuration. The log is the whole process's, every tenant's lines in it: it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's.
          */
         post: operations["mint_tail_ticket_v1_admin_system_logs_tail_ticket_post"];
         delete?: never;
@@ -11584,7 +11584,7 @@ export interface paths {
         head?: never;
         /**
          * Set tenant maintenance mode
-         * @description Switches mode between off / read_only / drain / paused. Writes an audit row and publishes `brutor:maintenance` NOTIFY so every replica picks up the new mode within milliseconds. Requires `system:maintenance:toggle`.
+         * @description Switches mode between off / read_only / drain / paused. Writes an audit row and publishes `brutor:maintenance` NOTIFY so every replica picks up the new mode within milliseconds. A tenant administrator changes its own tenant only: naming another in `tenant_id` answers 403. Requires `system:maintenance:toggle`.
          */
         patch: operations["patch_maintenance_endpoint_v1_admin_system_maintenance_patch"];
         trace?: never;
@@ -11600,7 +11600,7 @@ export interface paths {
         put?: never;
         /**
          * VACUUM ANALYZE a whitelisted table
-         * @description Executes VACUUM ANALYZE on the supplied table. Only whitelisted tables are accepted — see ALLOWED_VACUUM_TABLES. Requires `system:maintenance:toggle`.
+         * @description Executes VACUUM ANALYZE on the supplied table. Only whitelisted tables are accepted — see ALLOWED_VACUUM_TABLES. This belongs to the installation, not to a tenant: it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's. Requires `system:maintenance:toggle`.
          */
         post: operations["db_vacuum_endpoint_v1_admin_system_maintenance_db_vacuum_post"];
         delete?: never;
@@ -11620,7 +11620,7 @@ export interface paths {
         put?: never;
         /**
          * Record a rolling restart
-         * @description Writes an audit row recording the operator's intent. The actual rolling restart is operator-driven (kubectl rollout / ECS new deployment). Requires `system:maintenance:toggle`.
+         * @description Writes an audit row recording the operator's intent. The actual rolling restart is operator-driven (kubectl rollout / ECS new deployment). This belongs to the installation, not to a tenant: it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's. Requires `system:maintenance:toggle`.
          */
         post: operations["restart_rolling_endpoint_v1_admin_system_maintenance_restart_rolling_post"];
         delete?: never;
@@ -14864,6 +14864,11 @@ export interface components {
              * @description A CLI session: when it ends unless a request comes first (ISO 8601, UTC)
              */
             idle_expires_at?: string | null;
+            /**
+             * Is Installation Operator
+             * @description Whether the caller operates what the whole installation shares, as `GET /v1/admin/users/me` says it
+             */
+            is_installation_operator: boolean;
             /**
              * Scope
              * @description A narrowed session: the permissions it may use; null for all the person holds
@@ -25315,7 +25320,7 @@ export interface components {
             table: string;
             /**
              * Tenant Id
-             * @description Target tenant (audit row scope). NULL = caller's tenant.
+             * @description Target tenant (audit row scope). NULL = the caller's tenant. Only the system administrator may name another.
              */
             tenant_id?: string | null;
         };
@@ -37039,11 +37044,6 @@ export interface components {
              */
             effective_level_int: number;
             /**
-             * Is Curated
-             * @description True when the module appears in the curated slider list — the UI renders these prominently, ad-hoc overrides below.
-             */
-            is_curated: boolean;
-            /**
              * Level
              * @description Live effective level as reported by `logging.getLogger(module).getEffectiveLevel()`.
              * @enum {string}
@@ -37938,9 +37938,9 @@ export interface components {
          * MaintenancePatchRequest
          * @description Body for PATCH /v1/admin/system/maintenance.
          *
-         *     Tenant id rides the auth context for tenant-admin callers; sysadmin
-         *     callers may set it explicitly to act on a tenant they have access
-         *     to. The endpoint enforces the rule.
+         *     A tenant administrator changes its own tenant; the system administrator
+         *     names the tenant. The endpoint enforces it (`resolve_tenant_id`): another
+         *     tenant named by a tenant administrator answers 403.
          */
         MaintenancePatchRequest: {
             /**
@@ -37960,7 +37960,7 @@ export interface components {
             reason?: string | null;
             /**
              * Tenant Id
-             * @description Target tenant. NULL = use the caller's tenant context. Sysadmin only when set explicitly.
+             * @description Target tenant. NULL = the caller's tenant. Only the system administrator may name another tenant.
              */
             tenant_id?: string | null;
         };
@@ -43610,7 +43610,7 @@ export interface components {
             reason?: string | null;
             /**
              * Tenant Id
-             * @description Target tenant for the restart announcement. NULL = use the caller's tenant context. Sysadmin only when set explicitly.
+             * @description Target tenant for the restart announcement. NULL = the caller's tenant. Only the system administrator may name another.
              */
             tenant_id?: string | null;
         };
@@ -48816,7 +48816,7 @@ export interface components {
             level: "trace" | "debug" | "info" | "warn" | "error";
             /**
              * Module
-             * @description Python logger name to mutate. Open enum — any name accepted; UI uses the curated list to fill the slider grid.
+             * @description Python logger name: one the list of levels answers. Any other name is refused with 400.
              */
             module: string;
             /**
@@ -48955,8 +48955,18 @@ export interface components {
              * @description Administrator ID (absent in a second-step challenge)
              */
             id?: string | null;
+            /**
+             * Installation Has System Admin
+             * @description As `GET /v1/admin/users/me` says it (absent in a second-step challenge)
+             */
+            installation_has_system_admin?: boolean | null;
             /** Is Active */
             is_active?: boolean | null;
+            /**
+             * Is Installation Operator
+             * @description Whether the administrator operates what the whole installation shares, as `GET /v1/admin/users/me` says it (absent in a second-step challenge)
+             */
+            is_installation_operator?: boolean | null;
             /**
              * Last Login
              * @description ISO 8601
@@ -80011,7 +80021,7 @@ export interface operations {
                 severity?: string | null;
                 /** @description Filter by category. Valid values: downstream_provider, downstream_idp, downstream_cache, downstream_vector_db, resource_health, infrastructure_threshold, internal_error, ai_system_liveness, ai_system_behaviour, ai_system_cost, ai_system_dependency */
                 category?: string | null;
-                /** @description 'self' returns alerts for the caller's tenant (or platform-wide rows where tenant_id IS NULL). 'all' returns every row across tenants — system admins only. */
+                /** @description 'self' returns the alerts of the caller's tenant. The alerts of the installation (no tenant) are the system administrator's; a single-tenant installation's administrator gets them too. 'all' returns every row across tenants — system admins only. */
                 tenant_scope?: string;
                 limit?: number;
                 offset?: number;

@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 from app.core import audit_attribution
 from app.core.admin_user import browser_session, cli_sessions
 from app.core.admin_user.session_kinds import ClientKind, spec_of
-from app.core.admin_user.dependencies import get_auth_service, get_current_admin
+from app.core.admin_user.dependencies import get_auth_service, get_current_admin, is_installation_operator
 from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
 from app.database import get_db
 
@@ -33,6 +33,9 @@ class AdminSessionResponse(BrutorModel):
 
     admin_type: str = Field(..., description="The kind of administrator the session is of (`tenant`, or a contributed one)")
     tenant_id: Optional[str] = Field(None, description="The session's tenant; none for an administrator of no tenant")
+    is_installation_operator: bool = Field(
+        ..., description="Whether the caller operates what the whole installation shares, as `GET /v1/admin/users/me` says it"
+    )
     expires_at: Optional[str] = Field(None, description="When the session ends (ISO 8601, UTC)")
     csrf_token: Optional[str] = Field(
         None,
@@ -101,6 +104,7 @@ def create_admin_session_router() -> APIRouter:
         return AdminSessionResponse(
             admin_type=getattr(admin_type, "value", admin_type),
             tenant_id=getattr(admin, "tenant_id", None),
+            is_installation_operator=is_installation_operator(admin_type),
             expires_at=expires_at,
             csrf_token=browser_session.csrf_token(str(claims["jti"])) if found and found.is_cookie and claims.get("jti") else None,
             session_kind=kind.kind if kind is not None else None,

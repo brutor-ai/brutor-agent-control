@@ -75,6 +75,7 @@ OPTIONAL_PARTS = (
     "active_sessions",
     "audit_log_model",
     "verify_bearer",
+    "bearer_tenant",
     "session_model",
 )
 
@@ -128,7 +129,11 @@ class PrincipalSpec:
     principal whose credential is an opaque token rather than a session JWT
     (the service account's `bsa_...`): a bearer token that starts with the
     prefix is verified by this principal alone and never decoded as a JWT.
-    `verify_bearer` returns `(admin, session)` or None. `audit_channel` is
+    `verify_bearer` returns `(admin, session)` or None.
+    `bearer_tenant(db, token)` returns the tenant such a token acts for, or
+    None: the tenant's suspension, trial end and maintenance mode are asked
+    before the token is verified (`TenantMiddleware`), so a principal with
+    opaque tokens states it. `audit_channel` is
     the audit channel such a token is (`app/core/audit_attribution.py`):
     required with a bearer prefix, and only with one (a session's channel is
     decided by how it is presented and its kind).
@@ -165,6 +170,7 @@ class PrincipalSpec:
     audit_log_model: Optional[Callable[[], Any]] = None
     bearer_prefix: Optional[str] = None
     verify_bearer: Optional[Callable[..., Any]] = None
+    bearer_tenant: Optional[Callable[[Any, str], Optional[str]]] = None
     audit_channel: Optional[str] = None
     session_model: Optional[Callable[[], Any]] = None
     cli_password_sign_in: bool = False
@@ -205,6 +211,8 @@ class PrincipalRegistry:
                     raise ValueError(f"principal {spec.name}: {part} is not callable")
             if (spec.bearer_prefix is None) != (spec.verify_bearer is None):
                 raise ValueError(f"principal {spec.name}: a bearer prefix and its verifier come together")
+            if (spec.bearer_prefix is None) != (spec.bearer_tenant is None):
+                raise ValueError(f"principal {spec.name}: a bearer prefix and the tenant of its tokens come together")
             if (spec.bearer_prefix is None) != (spec.audit_channel is None):
                 raise ValueError(f"principal {spec.name}: a bearer prefix and its audit channel come together")
             if spec.session_model is not None and spec.credential_class != HUMAN_SESSION:
@@ -332,6 +340,7 @@ SERVICE_ACCOUNT = PrincipalSpec(
     audit_entry=service_account_principal.audit_entry,
     bearer_prefix="bsa_",
     verify_bearer=service_account_principal.verify_bearer,
+    bearer_tenant=service_account_principal.bearer_tenant,
     audit_channel=audit_attribution.Channel.SERVICE_ACCOUNT.value,
 )
 
@@ -350,6 +359,7 @@ INTEGRATION = PrincipalSpec(
     audit_entry=integration_principal.audit_entry,
     bearer_prefix=integration_principal.SECRET_PREFIX,
     verify_bearer=integration_principal.verify_bearer,
+    bearer_tenant=integration_principal.bearer_tenant,
     audit_channel=audit_attribution.Channel.API_TOKEN.value,
 )
 

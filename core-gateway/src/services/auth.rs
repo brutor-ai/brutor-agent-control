@@ -802,11 +802,10 @@ async fn authenticate(
         };
 
         // The tenant the key acts for. A shared
-        // (`global`-scope) key is its own tenant's; it acts for another
-        // tenant only where the installation lists that tenant
-        // (`configure_global_key_targets`). The platform service key,
-        // which no tenant can mint, serves every tenant unless a list bounds
-        // it. A key that may not act for the tenant the request names is no
+        // (`global`-scope) key is its own tenant's and acts for no other.
+        // The platform service key, which no tenant can mint, serves every
+        // tenant, unless the installation's list bounds it
+        // (`configure_global_key_targets`). A key that may not act for the tenant the request names is no
         // credential of this request: the request goes on as one that
         // carries no key, exactly as with a revoked one (401 wherever a
         // credential is required). It is never quietly moved to its own
@@ -818,9 +817,10 @@ async fn authenticate(
         // key, so an audit sees "key X acting for Y".
         'key: {
             if let Some(key) = api_key {
-                // Asked only of a global-scope key that names another
+                // Asked only for the platform service key naming another
                 // tenant: the only case the list decides.
-                let names_another_tenant = key.scope == "global"
+                let names_another_tenant = key.is_platform_service
+                    && key.scope == "global"
                     && !tenant_id.is_empty()
                     && tenant_id != "n/a"
                     && tenant_id != key.tenant_id;
@@ -842,7 +842,8 @@ async fn authenticate(
                         owner_tenant = %key.tenant_id,
                         requested_tenant = %tenant_id,
                         "global API key refused: it may not act for the tenant the request names \
-                         (it is not on the installation's list of tenants a shared key acts for)"
+                         (only the platform service key acts for another tenant, one on the \
+                         installation's list where there is one)"
                     );
                     break 'key;
                 };
@@ -2379,17 +2380,14 @@ pub fn session_credential(token_type: &str, user_id: Option<&str>) -> Option<Cre
 /// - A `global`-scope key in a request that names no tenant (empty, or the
 ///   `n/a` of a route that is not tenant-scoped) or names its own acts for
 ///   its own tenant.
-/// - A `global`-scope key in a request that names ANOTHER tenant:
-///   - with a list configured (`allowed_targets`), acts for that tenant if
-///     the tenant is on the list, and is refused otherwise — the platform
-///     service key included;
-///   - with no list, is refused, unless it is the platform service key
-///     (`is_platform`: seeded by the control plane, never minted by a
-///     tenant), which serves every tenant.
+/// - A `global`-scope key in a request that names ANOTHER tenant is refused,
+///   unless it is the platform service key (`is_platform`: seeded by the
+///   control plane, never minted by a tenant). That key serves every tenant,
+///   or with a list configured (`allowed_targets`) the tenants on it.
 ///
-/// It used to be the other way round: with no list every shared key acted
-/// for whichever tenant the request named, and a refused target fell back to
-/// the key's own tenant while the request went on naming the other one.
+/// The list used to admit every shared key: "shared" is a scope each tenant
+/// gives its own keys, so listing tenant B for the platform's sake let any
+/// other tenant's key act in B.
 ///
 /// Pure function — extracted for unit testing without DB dependencies.
 fn resolve_effective_tenant(
@@ -2404,22 +2402,20 @@ fn resolve_effective_tenant(
     if key_scope != "global" || !names_another_tenant {
         return Some(key_tenant_id.to_string());
     }
-    let permitted = match allowed_targets {
-        Some(list) => list.iter().any(|t| t == header_tenant),
-        None => is_platform,
-    };
-    permitted.then(|| header_tenant.to_string())
+    let listed = allowed_targets.is_none_or(|list| list.iter().any(|t| t == header_tenant));
+    (is_platform && listed).then(|| header_tenant.to_string())
 }
 
-/// Where the tenants a global-scope key may act for besides its own come
-/// from. The gateway itself has no such setting: an installation with one
+/// Where the tenants the platform service key may act for besides its own
+/// come from. The gateway itself has no such setting: an installation with one
 /// tenant has no other tenant to name. A distribution that serves several
 /// tenants states where its list is ([`configure_global_key_targets`]).
 #[async_trait::async_trait]
 pub trait GlobalKeyTargets: Send + Sync {
-    /// `Ok(None)`: no list (only the platform service key acts for other
-    /// tenants). `Ok(Some(list))`: a global key acts for a listed tenant
-    /// only. `Err`: the list cannot be known; the caller refuses.
+    /// `Ok(None)`: no list (the platform service key acts for every tenant).
+    /// `Ok(Some(list))`: it acts for a listed tenant only. `Err`: the list
+    /// cannot be known; the caller refuses. No other key acts for another
+    /// tenant, whatever this answers.
     async fn allowed_targets(&self, db: &PgPool) -> Result<Option<Vec<String>>, String>;
 }
 
@@ -2450,9 +2446,9 @@ pub fn configure_global_key_allowed_targets(list: Option<Vec<String>>) -> bool {
 }
 
 /// The list in force for this request. Nothing stated: no list. A source
-/// that cannot answer: an empty list, so no global key acts for another
-/// tenant, the platform service key included (fail closed: never "no list",
-/// which would let the platform service key act for every tenant).
+/// that cannot answer: an empty list, so the platform service key acts for
+/// no other tenant (fail closed: never "no list", which would let it act for
+/// every tenant).
 pub async fn global_key_allowed_targets(db: &PgPool) -> Option<Vec<String>> {
     let source = GLOBAL_KEY_TARGETS.get()?;
     match source.allowed_targets(db).await {
@@ -2460,7 +2456,7 @@ pub async fn global_key_allowed_targets(db: &PgPool) -> Option<Vec<String>> {
         Err(why) => {
             tracing::error!(
                 error = %why,
-                "the tenants a shared key may act for cannot be read: every global key is refused \
+                "the tenants the platform service key may act for cannot be read: it is refused \
                  for any tenant but its own until they can"
             );
             Some(Vec::new())
@@ -4328,18 +4324,25 @@ mod tests {
         assert_eq!(resolved.as_deref(), Some("ten-abc"));
     }
 
+    /// The list bounds where the platform service key acts, and lets nobody
+    /// else in. (A shared key of any tenant used to act for every listed
+    /// tenant: "shared" is a scope each tenant gives its own keys.)
     #[test]
-    fn effective_tenant_allowlist_permits_listed_target() {
+    fn effective_tenant_allowlist_permits_the_platform_key_alone() {
         let allow = vec!["ten-abc".to_string(), "ten-def".to_string()];
-        for platform in [SHARED, PLATFORM] {
-            let resolved =
-                resolve_effective_tenant("global", "default", "ten-abc", Some(&allow), platform);
-            assert_eq!(
-                resolved.as_deref(),
-                Some("ten-abc"),
-                "target on the allowlist is honoured"
-            );
-        }
+        let resolve = |platform| {
+            resolve_effective_tenant("global", "default", "ten-abc", Some(&allow), platform)
+        };
+        assert_eq!(
+            resolve(PLATFORM).as_deref(),
+            Some("ten-abc"),
+            "target on the allowlist is honoured"
+        );
+        assert_eq!(
+            resolve(SHARED),
+            None,
+            "a tenant's shared key is no credential of a listed tenant"
+        );
     }
 
     /// A target off the list is refused. (Before: the key fell back to its

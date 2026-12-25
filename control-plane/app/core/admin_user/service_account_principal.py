@@ -132,6 +132,17 @@ def verify_bearer(db: Session, token: str, ip_address: Optional[str] = None) -> 
     return ServiceAccountCaller(account, row), None
 
 
+def bearer_tenant(db: Session, token: str) -> Optional[str]:
+    """The tenant of a live `bsa_` token, or None: what the tenant gates ask
+    before the token is verified. Reads one row and records nothing."""
+    if not token.startswith(TOKEN_PREFIX) or len(token) > 128:
+        return None
+    row = db.query(ServiceAccountToken).filter(ServiceAccountToken.token_sha256 == sha256_hex(token)).first()
+    if row is None or row.state(datetime.now(timezone.utc)) != "active":
+        return None
+    return row.tenant_id
+
+
 def verify(service, payload: Dict[str, Any], db: Session):
     """A session JWT never stands for a service account."""
     return None

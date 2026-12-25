@@ -126,6 +126,16 @@ class SignInAdmin(BrutorModel):
     avatar_url: Optional[str] = None
     totp_enabled: Optional[bool] = None
     password_change_required: Optional[bool] = None
+    installation_has_system_admin: Optional[bool] = Field(
+        None, description="As `GET /v1/admin/users/me` says it (absent in a second-step challenge)"
+    )
+    is_installation_operator: Optional[bool] = Field(
+        None,
+        description=(
+            "Whether the administrator operates what the whole installation shares, as "
+            "`GET /v1/admin/users/me` says it (absent in a second-step challenge)"
+        ),
+    )
 
 
 class SignInResponse(BrutorModel):

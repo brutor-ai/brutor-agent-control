@@ -4,35 +4,26 @@
 """
 Boot-time secret-consistency preflight.
 
-Every trial download mints a UNIQUE ``ENCRYPTION_KEY`` /
-``BRUTOR_GATEWAY_SERVICE_API_KEY`` (the trial download service stamps fresh
-``secrets.token_urlsafe`` values into the bundle's ``.env``). If an
-operator reuses a Postgres **volume** from a previous install while
-running a new download, the persisted rows were encrypted/hashed under
-the *old* secrets and silently stop validating under the new ones:
+Every download mints its own ``ENCRYPTION_KEY`` and
+``BRUTOR_GATEWAY_SERVICE_API_KEY``. Two cheap checks, once per process at
+startup, say in one line each what would otherwise show only as a flurry of
+per-request errors:
 
-  * stored ``llm_model.api_key`` ciphertext → HMAC verification fails →
-    the proxy forwards no key → upstream returns 401.
-  * the seeded ``BRUTOR_GATEWAY_SERVICE_API_KEY`` row (planted into
-    ``api_keys`` on first DB init, create-once) no longer matches the new
-    env value → every internal control→proxy call returns
-    ``401 Authentication required``.
+  * ``ENCRYPTION_KEY`` does not open a stored model credential: the database
+    was encrypted under another one (an older download's volume, say). The
+    credentials fail their HMAC check and providers answer 401.
+  * the configured platform service key does not open the gateway: it was
+    revoked, is an ordinary key, or could not be registered. What it is, and
+    what to do, is said by ``platform_service_key.configured_key_problem``;
+    a key is replaced by setting another one, never by deleting data.
 
-Today that surfaces only as a flurry of per-request HMAC errors and
-opaque 401s — hard to connect to the real cause. This preflight runs the
-two cheap checks once at startup and, on mismatch, emits a single loud,
-actionable line so the operator immediately knows to wipe the volume
-(``docker compose down -v``) or restore the original secrets.
-
-Non-fatal by design: the gateway still boots (an operator may be
-mid-migration), but the cause is now in the first page of logs.
+Non-fatal by design: the Control Plane still starts, and the cause is in the
+first page of its log.
 """
 
 from __future__ import annotations
 
 from app.constants.proxy import gateway_service_api_key
-
-import hashlib
 
 from sqlalchemy.orm import Session
 
@@ -42,14 +33,11 @@ from sqlalchemy.orm import Session
 _PLACEHOLDER_MARKERS = ("your-", "change-this", "changeme")
 
 _REMEDIATION = (
-    "This usually means you reused a Postgres volume from a PREVIOUS "
-    "install while running a NEW trial download — each download mints "
-    "unique ENCRYPTION_KEY / BRUTOR_GATEWAY_SERVICE_API_KEY, so "
-    "data encrypted/hashed under the old secrets cannot validate under "
-    "the new ones. Fix: either wipe the stale volume "
-    "(`docker compose down -v` then `up`) to re-seed under the current "
-    ".env, OR restore the ORIGINAL secrets from your previous download's "
-    ".env into this one."
+    "This usually means a database volume of a PREVIOUS install is used "
+    "with the .env of a NEW download: each download mints its own "
+    "ENCRYPTION_KEY. Fix: put the ENCRYPTION_KEY of the previous "
+    "download's .env into this one and restart. Only if nothing in that "
+    "database is needed: start with an empty volume instead."
 )
 
 
@@ -109,35 +97,17 @@ def _check_encryption_key(db: Session, encryption_service, logger) -> None:
 
 
 def _check_health_check_api_key(db: Session, logger) -> None:
-    """Confirm BRUTOR_GATEWAY_SERVICE_API_KEY hashes to a live api_keys row.
-    A miss ⇒ the control→proxy internal calls (health checks, embeddings,
-    cache invalidation) will all 401."""
+    """Does the configured platform service key open the gateway?"""
+    from app.services.platform_service_key import configured_key_problem
+
     key = gateway_service_api_key()
     if _is_placeholder(key):
         # Not configured (or still the placeholder) — internal health
         # checks aren't expected to authenticate; skip quietly.
         return
 
-    from app.database.models.api_key import APIKey
-
-    key_hash = hashlib.sha256(key.encode()).hexdigest()
-    match = (
-        db.query(APIKey.id)
-        .filter(
-            APIKey.key_hash == key_hash,
-            APIKey.enabled.is_(True),
-            APIKey.revoked.is_(False),
-        )
-        .first()
-    )
-    if match is None:
-        logger.error(
-            "BRUTOR_GATEWAY_SERVICE_API_KEY does not match any active row in "
-            "the api_keys table — the seed plants this key on FIRST DB "
-            "init only (create-once), so a stale volume + a new key never "
-            "reconcile. Internal control→proxy calls (model health checks, "
-            "embeddings, cache invalidation) will return "
-            "401 Authentication required. " + _REMEDIATION,
-        )
+    problem = configured_key_problem(db, key)
+    if problem:
+        logger.error(problem)
     else:
         logger.info("Secret preflight: BRUTOR_GATEWAY_SERVICE_API_KEY resolves to an api_keys row")

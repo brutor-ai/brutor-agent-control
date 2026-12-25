@@ -15,6 +15,7 @@ import {
 
 import { useAuth } from '../../hooks/useAuth';
 import { useGateway } from '../../hooks/useGateway';
+import { useInstallationOperator } from './useInstallationOperator';
 import { PERM_OPERATE } from './systemPermissions';
 import { TABLE_TH_TYPE, TABLE_THEAD, TABLE_TBODY } from '../ui/tableStyles';
 import {
@@ -43,7 +44,7 @@ import { asyncHandler, runBackground } from '../../lib/asyncSafe';
  * operator is the system administrator where the installation has
  * one, and the tenant administrator where it has none. The session's
  * own answer says which the signed-in administrator is
- * (`/v1/admin/users/me`: `is_installation_operator`). To anyone else
+ * (`useInstallationOperator`). To anyone else
  * the buttons are disabled and say why; the Control Plane refuses the
  * action itself, and its sentence is shown as it words it.
  *
@@ -73,12 +74,12 @@ interface PendingAction {
 }
 
 const SystemTasksPane: React.FC = () => {
-    const { hasPermission, user } = useAuth();
+    const { hasPermission } = useAuth();
     const { gatewayClient } = useGateway();
     // The session says whether the signed-in administrator operates what
     // the installation shares; a session that does not say is not taken
     // for the operator.
-    const isInstallationOperator = user?.is_installation_operator === true;
+    const isInstallationOperator = useInstallationOperator();
     const whyBlocked = !isInstallationOperator ? NEEDS_SYSTEM_ADMINISTRATOR : !hasPermission(PERM_OPERATE) ? NEEDS_PERMISSION : null;
 
     const [items, setItems] = useState<SchedulerStatus[]>([]);

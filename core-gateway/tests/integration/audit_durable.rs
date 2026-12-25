@@ -1282,6 +1282,66 @@ async fn a_call_in_flight_at_a_crash_is_recorded_as_interrupted(pool: PgPool) {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A stop that does not wait for a call any longer (`stop::serve_within`)
+/// writes the other calls' rows, reports nothing lost, and leaves the open
+/// call's intent for the next process, also when the call is dropped as the
+/// process ends.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_call_cut_by_a_stop_keeps_its_intent_and_nothing_is_reported_lost(pool: PgPool) {
+    let _serial = SERIAL.lock().await;
+    let t = "t-audit-cut";
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(wm_path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(openai_fixture())
+                .set_delay(Duration::from_secs(300)),
+        )
+        .mount(&upstream)
+        .await;
+    let key = seed_llm(&pool, t, &upstream.uri()).await;
+    let root = spill_root();
+    let mut state = common::new_state(pool.clone());
+    state.background_writer =
+        BackgroundWriter::new().with_wal(Some(open_spill(&root, 64 * 1024 * 1024)));
+    let gateway = common::compose(state, crate::composition::extensions());
+    let call = tokio::spawn(gateway.app.clone().oneshot(chat(&key, t)));
+    until("the call reaches its upstream", 60, async || {
+        !upstream
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty()
+    })
+    .await;
+    let writer = &gateway.state.background_writer;
+    writer.write_proxy_log(pool.clone(), row(t));
+
+    writer.cut_open_calls();
+    writer.drain(Duration::from_secs(10)).await;
+    call.abort();
+    let _ = call.await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM proxy_logs WHERE tenant_id = $1")
+        .bind(t)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1, "the other call's row is written");
+    let dir = std::fs::read_dir(&root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(dir.join("CLEAN").exists(), "no row was lost in memory");
+    let (open, _) = brutor_gateway_core::services::audit_wal::open_intents(&dir).unwrap();
+    assert_eq!(open.len(), 1, "the call is recorded by the next process");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// A call that completes leaves no open intent: its row names the intent,
 /// and once the row is durable the intent is done. The same for a streamed
 /// response, whose row is built after the handler returned.

@@ -216,6 +216,8 @@ pub struct BackgroundWriter {
     sightings: crate::services::network_sightings::Handoff,
     sightings_intervals: crate::services::network_sightings::Intervals,
     sightings_shutdown: tokio_util::sync::CancellationToken,
+    /// The stop does not wait for the calls still open.
+    calls_cut: std::sync::atomic::AtomicBool,
     sightings_consumer: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// What the audit rows' client addresses are classified with: the
     /// gateway's loaded classification (`AppState::network_classification`,
@@ -351,6 +353,7 @@ impl BackgroundWriter {
             sightings,
             sightings_intervals: Default::default(),
             sightings_shutdown: tokio_util::sync::CancellationToken::new(),
+            calls_cut: Default::default(),
             sightings_consumer: Mutex::new(None),
             classification: crate::services::source_network::Classification::unconfigured(),
             watermark: Arc::new(WatermarkTracker::new()),
@@ -808,6 +811,25 @@ impl BackgroundWriter {
         self.started.store(true, Ordering::Release);
     }
 
+    /// Before a [`drain`](Self::drain) that does not wait for the calls still
+    /// open (`crate::stop`): each keeps its intent, and the next process
+    /// records it as interrupted.
+    pub fn cut_open_calls(&self) {
+        if let Some(log) = self.custody.intent_log() {
+            self.calls_cut.store(true, Ordering::Release);
+            log.cut();
+        }
+    }
+
+    /// The units of calls that were cut: they hold no row in memory, and
+    /// their intents are on the disk.
+    fn units_of_cut_calls(&self) -> usize {
+        match self.custody.intent_log() {
+            Some(log) if self.calls_cut.load(Ordering::Acquire) => log.open_intents(),
+            _ => 0,
+        }
+    }
+
     /// Flush everything queued, then wait for the consumers to finish.
     ///
     /// Call this after the HTTP server has drained and before
@@ -884,11 +906,11 @@ impl BackgroundWriter {
                 if let Some(pool) = pool {
                     self.losses.report(&pool).await;
                 }
-                // Drained only when nothing is left in memory and every loss
+                // Drained only when no row is left in memory and every loss
                 // was raised: otherwise the next process reports this stop.
                 let (tenants, system) = self.losses.pending();
                 if let Some(wal) = &self.wal
-                    && self.custody.outstanding() == 0
+                    && self.custody.outstanding() <= self.units_of_cut_calls()
                     && tenants.is_empty()
                     && system.is_empty()
                 {

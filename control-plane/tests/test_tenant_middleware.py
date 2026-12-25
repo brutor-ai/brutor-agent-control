@@ -245,7 +245,7 @@ class TestSuccessCleanup:
 
 
 class TestExcludedPaths:
-    @pytest.mark.parametrize("path", ["/health", "/v1/public/tenants/x/theme", "/v1/admin/tenants/x", "/v1/thing/icon"])
+    @pytest.mark.parametrize("path", ["/health", "/v1/public/tenants/x/theme", "/v1/thing/icon"])
     def test_public_paths_skip_tenant_resolution(self, client, sessions, path):
         r = client.get(path, headers={"X-Tenant-ID": "nope"})
         assert r.status_code == 200
@@ -253,7 +253,32 @@ class TestExcludedPaths:
         assert sessions.opened == []
         assert "X-Tenant-ID" not in r.headers
 
+    def test_tenant_management_asks_the_credential_alone(self, client, sessions):
+        """The path names the tenant: neither the header nor the default
+        tenant's state holds a system administrator back. A tenant's own
+        administrator is held to its tenant (it was not: these paths skipped
+        the gate for everyone)."""
+        for headers in ({}, _token(admin_type="system")):
+            r = client.get("/v1/admin/tenants/x", headers={**headers, "X-Tenant-ID": "t-suspended"})
+            assert r.status_code == 200 and r.json()["state"] is None
+            assert "X-Tenant-ID" not in r.headers
+        own = client.get("/v1/admin/tenants/x", headers=_token(tenant_id="t1", admin_type="tenant"))
+        assert own.json()["state"] == "t1"
+        client.handled.clear()
+        r = client.get("/v1/admin/tenants/x", headers=_token(tenant_id="t-suspended", admin_type="tenant"))
+        assert r.status_code == 403 and client.handled == []
+        assert sessions.opened and sessions.all_closed
+
     def test_a_guarded_path_with_the_same_header_is_refused(self, client):
         assert client.get("/v1/echo", headers={"X-Tenant-ID": "nope"}).status_code == 404
 
 
+def test_only_reading_an_icon_is_public():
+    """Storing or deleting one is a tenant's write: a suspended tenant's
+    administrator could still do it."""
+    from app.middleware.tenant import TenantMiddleware
+
+    middleware = TenantMiddleware(app=None)
+    for path in ("/v1/admin/mcp-servers/s1/icon", "/v1/admin/providers/p1/icon"):
+        assert middleware._is_excluded_path(path, "GET") and middleware._is_excluded_path(path, "HEAD")
+        assert not any(middleware._is_excluded_path(path, method) for method in ("POST", "PUT", "PATCH", "DELETE"))

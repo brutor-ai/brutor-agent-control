@@ -57,6 +57,9 @@ services:
   postgres:
     image: postgres:16.14-alpine
     restart: unless-stopped
+    # A stop writes what is in memory (a checkpoint); cut, the next start
+    # has to recover first.
+    stop_grace_period: 60s
     environment:
       POSTGRES_USER: ${DB_USER:-brutor}
       POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is empty in .env. Run ./docker-start.sh once, or set it}
@@ -106,7 +109,7 @@ services:
   # Plane's own crypto, on a host that may have no openssl.
   # ---------------------------------------------------------------------------
   install-ca:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.36}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.37}
     restart: "no"
     user: "0"
     entrypoint:
@@ -162,6 +165,8 @@ services:
   redis:
     image: valkey/valkey:9.1.3-alpine
     restart: unless-stopped
+    # A stop writes the append-only file out.
+    stop_grace_period: 30s
     # noeviction: the store holds the usage-limit and run-budget counters; an
     # evicting policy would silently reset a limit. Full at maxmemory, it
     # refuses writes and the gateway refuses requests: size it for your traffic.
@@ -206,8 +211,11 @@ services:
   # and seeds the default tenant and its administrator on the first start.
   # ---------------------------------------------------------------------------
   control-plane:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.36}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.37}
     restart: unless-stopped
+    # Gunicorn lets the requests in progress finish for 30 seconds
+    # (graceful_timeout in gunicorn.conf.py).
+    stop_grace_period: 40s
     # The egress proxy's username:password (.env), when it has one.
     secrets:
       - brutor-proxy-credentials
@@ -246,7 +254,7 @@ services:
       # Forwarded headers are trusted from no one (no proxy in this package);
       # behind a reverse proxy, set BRUTOR_TRUSTED_PROXIES in .env.
       BRUTOR_TRUSTED_PROXIES: ${BRUTOR_TRUSTED_PROXIES:-}
-      BRUTOR_VERSION: ${BRUTOR_VERSION:-0.11.36}
+      BRUTOR_VERSION: ${BRUTOR_VERSION:-0.11.37}
       # The same entries of .env as the core gateway's below (spire-oidc and
       # spire-server are added to the allow-list for both: see the spire
       # profile).
@@ -307,12 +315,19 @@ services:
   # is off unless BRUTOR_METRICS_ENABLED=true. It is not published here.
   # ---------------------------------------------------------------------------
   core:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.36}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.37}
     restart: unless-stopped
+    # How long a stop may take: the gateway is told the same value below. It
+    # lets the calls in progress finish for all but the last 30 seconds and
+    # then writes the audit and usage rows it holds in memory. Docker's own 10
+    # seconds would cut both.
+    stop_grace_period: ${BRUTOR_GATEWAY_STOP_GRACE_SECS:-120}s
     # The egress proxy's username:password (.env), when it has one.
     secrets:
       - brutor-proxy-credentials
     environment:
+      # Seconds a stop may take (stop_grace_period above is the same entry).
+      BRUTOR_GATEWAY_STOP_GRACE_SECS: ${BRUTOR_GATEWAY_STOP_GRACE_SECS:-120}
       DATABASE_URL: *database-url
       BRUTOR_GATEWAY_DB_POOL_SIZE: ${BRUTOR_GATEWAY_DB_POOL_SIZE:-20}
       # The installation's CA and extra_trust, as for the control plane.
@@ -455,7 +470,7 @@ services:
   # proxy, the trust file), so it goes out the way the gateway does.
   # ---------------------------------------------------------------------------
   cloud-ip-ranges:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.36}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.37}
     profiles:
       - cloud-ip-ranges
     restart: "no"
@@ -507,8 +522,11 @@ services:
   # https://docs.brutor.ai/agent-skills/sandbox/#internet-access.
   # ---------------------------------------------------------------------------
   skill-runner:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-skill-runner:${BRUTOR_VERSION:-0.11.36}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-skill-runner:${BRUTOR_VERSION:-0.11.37}
     restart: unless-stopped
+    # A script in progress finishes: at most its own time limit (120 seconds),
+    # and a margin.
+    stop_grace_period: 130s
     environment:
       BRUTOR_SKILL_RUNNER_LISTEN_ADDR: 0.0.0.0:8210
       # Must match the core gateway's value. The runner refuses to start if
@@ -578,7 +596,7 @@ services:
   # control plane pinned.
   # ---------------------------------------------------------------------------
   witness:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-witness:${BRUTOR_VERSION:-0.11.36}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-witness:${BRUTOR_VERSION:-0.11.37}
     restart: unless-stopped
     environment:
       CAPSULE_ANCHOR_SIGNING_KEY: ${BRUTOR_WITNESS_SIGNING_KEY:?BRUTOR_WITNESS_SIGNING_KEY is empty in .env. Run ./docker-start.sh once, or set it (openssl rand -hex 32)}
@@ -615,7 +633,7 @@ services:
   # URLs below are the ones your browser uses, not Compose service names.
   # ---------------------------------------------------------------------------
   admin-console:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-admin-console:${BRUTOR_VERSION:-0.11.36}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-admin-console:${BRUTOR_VERSION:-0.11.37}
     restart: unless-stopped
     environment:
       # The control plane: every call the console makes goes there. It

@@ -289,12 +289,10 @@ def _llm_provider_pools(
     pool state from here. The Connections tab points the operator at
     the proxy metrics endpoint via the entry's detail line.
     """
-    # Provider rows are platform-wide (no tenant_id column) — every
-    # tenant sees the same provider catalogue. We surface all of them
-    # regardless of tenant_id so the tab is useful for both tenant
-    # and platform admins.
+    # A provider row is a tenant's: the ones of the tenant asked about.
     providers = (
         db.query(LlmProvider)
+        .filter(LlmProvider.tenant_id == tenant_id)
         .order_by(LlmProvider.display_name.asc().nullslast(), LlmProvider.id.asc())
         .all()
     )

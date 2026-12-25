@@ -39,7 +39,9 @@ Auth flow:
 
     The connection is then held to every check the session token was
     held to: the session the ticket was minted in is still open, the
-    administrator is still active, and still holds `system:read`. That
+    administrator is still active, operates the installation (the log
+    holds every tenant's lines: `is_installation_operator`), and still
+    holds `system:read`. That
     is checked ONCE at connect. We don't re-verify mid-stream — a
     long-running revoked session keeps streaming until the operator
     closes it, which is acceptable because the data being streamed
@@ -77,7 +79,13 @@ from app.core.logging_system import BrutorLogger
 from app.core.admin_user import browser_session
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.constants.tenant import TenantResourceTypes
-from app.core.admin_user.dependencies import get_auth_service, require_permission, require_tenant_resource_access
+from app.core.admin_user.dependencies import (
+    get_auth_service,
+    is_installation_operator,
+    require_installation_operator,
+    require_permission,
+    require_tenant_resource_access,
+)
 from app.database import SessionLocal, get_db
 from app.database.models.admin_stream_ticket import (
     STREAM_SYSTEM_LOGS_TAIL,
@@ -428,12 +436,15 @@ def create_system_logs_ws_router(logger: BrutorLogger) -> APIRouter:
             "presented, is consumed by the first connection that presents it, and is bound to "
             "the calling administrator, its tenant (for a system administrator the tenant it "
             "names, as on the other system routes) and that stream. The session token is never "
-            "put in the address of the WebSocket. Changes no configuration."
+            "put in the address of the WebSocket. Changes no configuration. The log is the whole "
+            "process's, every tenant's lines in it: it is the system administrator's where the "
+            "installation has one, and in a single-tenant installation the tenant administrator's."
         ),
     )
     def mint_tail_ticket(
         request: Request,
         admin_and_tenant: tuple = Depends(require_tenant_resource_access(TenantResourceTypes.SYSTEM_OPS)),
+        _operator: AdminPrincipal = Depends(require_installation_operator),
         _perm: AdminPrincipal = Depends(require_permission(Permission.SYSTEM_READ)),
         auth_service: UnifiedAuthService = Depends(get_auth_service),
         db: Session = Depends(get_db),
@@ -522,6 +533,19 @@ def create_system_logs_ws_router(logger: BrutorLogger) -> APIRouter:
                 await websocket.close(
                     code=status.WS_1008_POLICY_VIOLATION,
                     reason="invalid or expired ticket",
+                )
+                return
+
+            # The log is the whole process's: every tenant's lines are in
+            # it. Only who operates the installation reads it.
+            if not is_installation_operator(_admin_type):
+                logger.warning(
+                    "log-tail WS rejected: not the installation's operator",
+                    context={"admin_id": getattr(admin, "id", None), "admin_type": str(_admin_type)},
+                )
+                await websocket.close(
+                    code=status.WS_1008_POLICY_VIOLATION,
+                    reason="system administrator access required",
                 )
                 return
 

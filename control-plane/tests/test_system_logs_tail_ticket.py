@@ -12,6 +12,11 @@ request, random, good for thirty seconds and for one connection, bound to
 the administrator, its tenant and this stream. The connection is held to
 every check the session token was: the session is still open, the
 administrator is still active and still holds `system:read`.
+
+The log is the whole process's, so the ticket is the installation operator's
+(`tests/test_system_area_tenant_isolation.py` holds who that is). The tests
+here ask as the administrator of a single-tenant installation; the last one
+as the system administrator.
 """
 
 from __future__ import annotations
@@ -26,18 +31,27 @@ from app.core.admin_user.permissions import Permission
 from app.core.logging_system import BrutorLogger
 from app.database.models.admin_stream_ticket import AdminStreamTicket
 from tests.admin_endpoint_harness import build_admin_harness
+from tests.principal_matrix import community_principals
 
 MINT = "/v1/admin/system/logs/tail/ticket"
 TAIL = "/v1/admin/system/logs/tail"
 
 
 @pytest.fixture()
-def h(monkeypatch):
+def every_principal(monkeypatch):
+    """The harness with the principals of the edition under test."""
     harness = build_admin_harness([system_logs_ws.create_system_logs_ws_router(BrutorLogger("tail-ticket"))])
     # The upgrade runs outside a request: it opens its own session.
     monkeypatch.setattr(system_logs_ws, "SessionLocal", harness.Factory)
     yield harness
     harness.close()
+
+
+@pytest.fixture()
+def h(every_principal):
+    """An installation without a system administrator."""
+    with community_principals():
+        yield every_principal
 
 
 def _ticket(h, headers=None) -> str:
@@ -204,7 +218,13 @@ def test_a_reader_of_the_stream_gets_the_lines_logged_after_it_connected(h, monk
                 root.removeHandler(handler)
 
 
-def test_a_system_administrator_names_the_tenant_as_on_the_other_system_routes(h):
+def test_a_ticket_is_for_the_callers_own_tenant_whatever_it_names(h):
+    assert h.client.post(f"{MINT}?tenant_id=t2", headers=h.headers("t1")).status_code == 201
+    assert [row.tenant_id for row in _rows(h)] == ["t1"]
+
+
+def test_a_system_administrator_names_the_tenant_as_on_the_other_system_routes(every_principal):
+    h = every_principal
     from tests import app_factory
 
     if app_factory.edition_under_test() != app_factory.ENTERPRISE:
@@ -215,9 +235,10 @@ def test_a_system_administrator_names_the_tenant_as_on_the_other_system_routes(h
     (row,) = _rows(h)
     assert row.tenant_id == "t1"
     assert _opens(h, f"ticket={r.json()['ticket']}")
-    # A tenant administrator's ticket is for its own tenant, whatever it names.
-    assert h.client.post(f"{MINT}?tenant_id=t2", headers=h.headers("t1")).status_code == 201
-    assert [row.tenant_id for row in _rows(h)] == ["t1"]
+    # Beside a system administrator, a tenant's administrator gets no ticket:
+    # the log holds every tenant's lines.
+    assert h.client.post(MINT, headers=h.headers("t1")).status_code == 403
+    assert _rows(h) == []
 
 
 def test_a_session_that_expired_after_the_ticket_was_minted_opens_nothing(h):

@@ -315,16 +315,24 @@ def _seconds_left(claims: Mapping[str, Any]) -> int:
 def deliver(request: Request, result: Dict[str, Any]) -> Any:
     """The answer of a sign-in step (`result`, as the route built it).
 
+    One that issues a session also says what its administrator is in this
+    installation (`installation_standing`), as `GET /v1/admin/users/me` does
+    when the session is restored: every principal's sign-in ends here.
+
     Not a browser: `result` itself. A browser: the same body without any
     token, plus `csrf_token` and `session_expires_at` when a session was
     issued; the session or second-step token goes into its cookie. A browser
     from an origin that is not listed is refused before anything is sent.
     """
+    token = next((result[key] for key in _TOKEN_MEMBERS if result.get(key)), None)
+    if token:
+        from app.core.admin_user.dependencies import installation_standing
+
+        result = {**result, "admin": {**result["admin"], **installation_standing(result["admin_type"])}}
     if not is_browser(request):
         return result
     require_listed_origin(request)
     body = {key: value for key, value in result.items() if key not in _TOKEN_MEMBERS and key != _CHALLENGE_MEMBER}
-    token = next((result[key] for key in _TOKEN_MEMBERS if result.get(key)), None)
     challenge = result.get(_CHALLENGE_MEMBER)
     claims = _unverified_claims(token) if token else None
     if claims is not None:

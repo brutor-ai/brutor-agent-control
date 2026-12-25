@@ -5,13 +5,13 @@
 // cli/api-coverage.yaml. Do not edit: change the API or the ledger, then
 // regenerate (cli/scripts/regen-api.sh runs the whole order).
 
-#![doc = " The control_plane client, generated from `control-plane/tests/fixtures/openapi_snapshot_community.json` (SHA-256 of its canonical text without `info.version`: `1c1d082ce18abc06ab12f633e9d9cdc05a18e83fd779d3f130dd6ad56b0358e2`)."]
+#![doc = " The control_plane client, generated from `control-plane/tests/fixtures/openapi_snapshot_community.json` (SHA-256 of its canonical text without `info.version`: `be96924350a7478da805a962cd1952c9cfddefacaba246f6d7c19f056f7e01ff`)."]
 #[doc = r" The recorded document this module is generated from, from the repository root."]
 pub const DOCUMENT: &str = "control-plane/tests/fixtures/openapi_snapshot_community.json";
 #[doc = r" The digest a server reports on `/version` for the document it serves;"]
 #[doc = r" equal when the server serves this document."]
 pub const DOCUMENT_SHA256: &str =
-    "1c1d082ce18abc06ab12f633e9d9cdc05a18e83fd779d3f130dd6ad56b0358e2";
+    "be96924350a7478da805a962cd1952c9cfddefacaba246f6d7c19f056f7e01ff";
 #[doc = r" The bound operations' descriptors."]
 pub mod operations {
     #[doc = " `GET /`."]
@@ -1414,6 +1414,8 @@ pub mod types {
         #[doc = "A CLI session: when it ends unless a request comes first (ISO 8601, UTC)"]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub idle_expires_at: ::std::option::Option<::std::string::String>,
+        #[doc = "Whether the caller operates what the whole installation shares, as `GET /v1/admin/users/me` says it"]
+        pub is_installation_operator: bool,
         #[doc = "A narrowed session: the permissions it may use; null for all the person holds"]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub scope: ::std::option::Option<::std::vec::Vec<::std::string::String>>,
@@ -18144,8 +18146,14 @@ pub mod types {
         #[doc = "Administrator ID (absent in a second-step challenge)"]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub id: ::std::option::Option<::std::string::String>,
+        #[doc = "As `GET /v1/admin/users/me` says it (absent in a second-step challenge)"]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub installation_has_system_admin: ::std::option::Option<bool>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub is_active: ::std::option::Option<bool>,
+        #[doc = "Whether the administrator operates what the whole installation shares, as `GET /v1/admin/users/me` says it (absent in a second-step challenge)"]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub is_installation_operator: ::std::option::Option<bool>,
         #[doc = "ISO 8601"]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub last_login: ::std::option::Option<::std::string::String>,

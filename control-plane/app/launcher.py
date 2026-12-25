@@ -87,9 +87,9 @@ def log_settings(log_level: Optional[str], json_logs: bool) -> tuple:
 
 def enable_sql_echo() -> None:
     """What SQLAlchemy's `echo` and `echo_pool` do, for the development
-    server only: every statement with its parameters (secrets and personal
-    data included) and the pool's checkouts go to the log. Not an
-    operator setting."""
+    server only: every statement, without its parameters
+    (`hide_parameters`, `app/database/database_config.py`), and the pool's
+    checkouts go to the log. Not an operator setting."""
     import logging
 
     logging.getLogger("sqlalchemy.engine").setLevel(logging.INFO)
@@ -133,7 +133,7 @@ def load_and_show_config(logger: Optional[BrutorLogger] = None):
 @click.option(
     '--sql-echo',
     is_flag=True,
-    help='Development only: log every SQL statement, with its parameters, and the pool\'s checkouts'
+    help='Development only: log every SQL statement, without its parameters, and the pool\'s checkouts'
 )
 @click.option(
     '--reload',

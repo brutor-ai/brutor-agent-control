@@ -28,7 +28,14 @@ from fastapi.testclient import TestClient
 from app.database.models.tenant import Tenant
 from tests.admin_endpoint_harness import PASSWORD
 from tests.cli_session_harness import CLI_CLIENT, CONSOLE, LOGIN, Clock, build, code, enable_totp
-from tests.response_fidelity import assert_answer_declared, assert_every_answer_kept, served_answers
+from tests.principal_matrix import community_principals
+from tests.response_fidelity import (
+    assert_answer_declared,
+    assert_every_answer_kept,
+    assert_says_who_operates,
+    assert_the_restored_session_says_the_same,
+    served_answers,
+)
 
 LOGIN_2FA = "/v1/admin/users/login/2fa"
 ENROLL_SETUP = "/v1/admin/users/login/2fa/enroll/setup"
@@ -62,6 +69,7 @@ def _post(h, path, body):
         r = h.client.post(path, json=body, headers={"X-Brutor-Client": CLI_CLIENT})
     assert r.status_code == 200, r.text
     _kept_and_declared(h, rec, path, r.json())
+    assert_says_who_operates(r.json(), "tenant")
     return r.json()
 
 
@@ -164,6 +172,9 @@ def test_a_browser_answer_is_declared_and_carries_no_token(h, clock):
     assert body["csrf_token"] and body["session_expires_at"] and body["session_kind"] == "console"
     assert not {"access_token", "token", "temp_token"} & set(body)
     assert_answer_declared(h.app, "POST", LOGIN, body)
+    assert_says_who_operates(body, "tenant")
+    # The same browser's session, restored.
+    assert_the_restored_session_says_the_same(browser, body)
 
     secret = enable_totp(h)
     browser = TestClient(h.app, base_url="https://testserver", headers={"Origin": CONSOLE})
@@ -174,6 +185,16 @@ def test_a_browser_answer_is_declared_and_carries_no_token(h, clock):
     assert done.status_code == 200, done.text
     assert done.json()["csrf_token"] and not {"access_token", "token"} & set(done.json())
     assert_answer_declared(h.app, "POST", LOGIN_2FA, done.json())
+    assert_says_who_operates(done.json(), "tenant")
+
+
+def test_where_there_is_no_system_administrator_the_tenants_administrator_is_the_operator(h):
+    with community_principals():
+        browser = TestClient(h.app, base_url="https://testserver", headers={"Origin": CONSOLE})
+        body = browser.post(LOGIN, json=CREDENTIALS).json()
+        assert body["admin"]["is_installation_operator"] is True
+        assert body["admin"]["installation_has_system_admin"] is False
+        assert_the_restored_session_says_the_same(browser, body)
 
 
 def test_the_answer_model_declares_the_members_of_every_step(h):

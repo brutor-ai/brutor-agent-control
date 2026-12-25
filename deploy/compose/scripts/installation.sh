@@ -500,10 +500,12 @@ installation_upgrade_prepare() {
   [ -z "$other" ] || installation_fail "Containers of this installation were started from $other, not $UPGRADE_FROM." \
     "Stop them there (docker compose down, without -v) or name that folder. Nothing was changed."
   if echo "$running" | grep -qxF "$UPGRADE_FROM"; then
+    # -t: a release before 0.11.37 gives its gateway 10 seconds, too few to
+    # finish the calls in progress and write the audit rows in memory.
     if [ -f "$UPGRADE_FROM/spire/runtime/bundle.pem" ]; then
-      (cd "$UPGRADE_FROM" && env -u COMPOSE_FILE -u COMPOSE_PROFILES -u COMPOSE_PROJECT_NAME docker compose --profile spire down --remove-orphans >/dev/null 2>&1) || true
+      (cd "$UPGRADE_FROM" && env -u COMPOSE_FILE -u COMPOSE_PROFILES -u COMPOSE_PROJECT_NAME docker compose --profile spire down --remove-orphans -t 120 >/dev/null 2>&1) || true
     else
-      (cd "$UPGRADE_FROM" && env -u COMPOSE_FILE -u COMPOSE_PROFILES -u COMPOSE_PROJECT_NAME docker compose down --remove-orphans >/dev/null 2>&1) || true
+      (cd "$UPGRADE_FROM" && env -u COMPOSE_FILE -u COMPOSE_PROFILES -u COMPOSE_PROJECT_NAME docker compose down --remove-orphans -t 120 >/dev/null 2>&1) || true
     fi
     installation_ok "the installation in $UPGRADE_FROM is stopped (its data stays)"
   fi

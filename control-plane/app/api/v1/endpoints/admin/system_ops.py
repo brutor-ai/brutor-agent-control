@@ -28,6 +28,7 @@ from app.core.admin_user.dependencies import (
     require_installation_operator,
     require_permission,
     require_tenant_resource_access,
+    resolve_tenant_id,
 )
 from app.core.admin_user.permissions import Permission
 from app.core.logging_system import BrutorLogger
@@ -76,7 +77,7 @@ from app.database.models.system_operation_log import ACTION_POOL_RECONNECT
 from app.services.system_ops.connections import list_pools, recycle_pool
 from app.api.v1.models.admin.system_ops_logs import ( LogLevelEntry, LogLevelListResponse, SetLogLevelRequest, SetLogLevelResponse, )
 from app.database.models.system_operation_log import ACTION_LOG_LEVEL_CHANGE
-from app.services.system_ops.logs import ( get_log_levels, set_log_level, KNOWN_LOG_MODULES, )
+from app.services.system_ops.logs import get_log_levels, require_known_module, set_log_level
 from app.services.system_ops.notify import CHANNEL_LOG_LEVEL
 from app.api.v1.models.admin.system_ops import (
     MaintenancePatchRequest,
@@ -153,6 +154,14 @@ from app.api.v1.models.admin.system_ops_usage_dead_letters import (
 from app.core.admin_user.dependencies import is_installation_operator
 from app.services.system_ops import usage_dead_letters as udl
 
+
+# Who may call a route that acts on, or shows, what every tenant shares
+# (`require_installation_operator`). The one sentence every such route says.
+INSTALLATION_WHO = (
+    "This belongs to the installation, not to a tenant: it is the system "
+    "administrator's where the installation has one, and in a single-tenant "
+    "installation the tenant administrator's."
+)
 
 SCHEDULER_ACTION_WHO = (
     "A scheduler belongs to the installation, not to a tenant: the action is the "
@@ -893,7 +902,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             "between calls. The answer's `acknowledgement` and the audit row, "
             "written after the acknowledgements, say how many replicas did "
             "(as for a counter reset; `status` is `applied`, `partial` or "
-            "`not_applied`). Requires `system:operate`."
+            "`not_applied`). " + INSTALLATION_WHO + " Requires `system:operate`."
         ),
         status_code=status.HTTP_200_OK,
     )
@@ -903,6 +912,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         admin_and_tenant: tuple = Depends(
             require_tenant_resource_access(TenantResourceTypes.SYSTEM_OPS)
         ),
+        _operator: AdminPrincipal = Depends(require_installation_operator),
         db: Session = Depends(get_db),
         _perm: AdminPrincipal = Depends(
             require_permission(Permission.SYSTEM_OPERATE)
@@ -1181,13 +1191,17 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             require_permission(Permission.SYSTEM_READ)
         ),
     ) -> SessionListResponse:
-        admin, tenant_id, _admin_type = admin_and_tenant
+        admin, tenant_id, admin_type = admin_and_tenant
         try:
-            lister = {
-                KIND_ADMIN: list_admin_sessions,
-                KIND_PORTAL: list_portal_sessions,
-            }.get(kind, list_api_keys)
-            rows, total = lister(db, tenant_id, limit=limit, offset=offset)
+            page = {"limit": limit, "offset": offset}
+            if kind == KIND_ADMIN:
+                rows, total = list_admin_sessions(db, tenant_id, **page)
+            elif kind == KIND_PORTAL:
+                rows, total = list_portal_sessions(db, tenant_id, **page)
+            else:
+                rows, total = list_api_keys(
+                    db, tenant_id, operator=is_installation_operator(admin_type), **page
+                )
             return SessionListResponse(
                 tenant_id=tenant_id,
                 kind=kind,
@@ -1240,7 +1254,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             require_permission(Permission.SYSTEM_OPERATE)
         ),
     ) -> SessionRevokeResponse:
-        admin, tenant_id, _admin_type = admin_and_tenant
+        admin, tenant_id, admin_type = admin_and_tenant
         try:
             result = revoke_session(
                 db=db,
@@ -1249,6 +1263,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
                 id=body.id,
                 revoked_by=getattr(admin, "id", None),
                 reason=body.reason,
+                operator=is_installation_operator(admin_type),
             )
             # Audit AFTER the service call so the row reflects what
             # actually happened (force_logout never fires for a not-found id).
@@ -1308,14 +1323,13 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
     @router.get(
         "/logs/levels",
         response_model=LogLevelListResponse,
-        summary="List runtime log-level overrides + curated modules",
+        summary="List runtime log levels",
         description=(
-            "Returns one entry per curated logger (see KNOWN_LOG_MODULES) plus "
-            "any ad-hoc overrides not in the curated list. `level` is the LIVE "
-            "effective level; `override_level` is the persisted row value. They "
-            "should agree; the UI surfaces drift so an operator can spot a "
-            "manual DB edit or boot-replay glitch immediately. Requires "
-            "`system:read`."
+            "Returns one entry per logger whose level can be set. `level` is the "
+            "LIVE effective level; `override_level` is the persisted row value. "
+            "They should agree; the UI surfaces drift so an operator can spot a "
+            "manual DB edit or boot-replay glitch immediately. "
+            + INSTALLATION_WHO + " Requires `system:read`."
         ),
     )
     def list_log_levels(
@@ -1323,6 +1337,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         admin_and_tenant: tuple = Depends(
             require_tenant_resource_access(TenantResourceTypes.SYSTEM_OPS)
         ),
+        _operator: AdminPrincipal = Depends(require_installation_operator),
         db: Session = Depends(get_db),
         _perm: AdminPrincipal = Depends(
             require_permission(Permission.SYSTEM_READ)
@@ -1352,7 +1367,8 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             "replica. With `scope='all'` the level is also stored: every "
             "Control Plane replica applies it within seconds and at each "
             "start, and a NOTIFY on `brutor:log_level` tells the other "
-            "services. Writes an audit row first. Requires `system:operate`."
+            "services. Only the loggers the list answers take a level. Writes an "
+            "audit row first. " + INSTALLATION_WHO + " Requires `system:operate`."
         ),
         status_code=status.HTTP_200_OK,
     )
@@ -1362,6 +1378,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         admin_and_tenant: tuple = Depends(
             require_tenant_resource_access(TenantResourceTypes.SYSTEM_OPS)
         ),
+        _operator: AdminPrincipal = Depends(require_installation_operator),
         db: Session = Depends(get_db),
         _perm: AdminPrincipal = Depends(
             require_permission(Permission.SYSTEM_OPERATE)
@@ -1370,6 +1387,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         admin, tenant_id, _admin_type = admin_and_tenant
         payload = body.model_dump(mode="json")
         try:
+            require_known_module(body.module)
             write_system_operation(
                 db=db,
                 action=ACTION_LOG_LEVEL_CHANGE,
@@ -1481,8 +1499,9 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         description=(
             "Switches mode between off / read_only / drain / paused. Writes "
             "an audit row and publishes `brutor:maintenance` NOTIFY so every "
-            "replica picks up the new mode within milliseconds. Requires "
-            "`system:maintenance:toggle`."
+            "replica picks up the new mode within milliseconds. A tenant "
+            "administrator changes its own tenant only: naming another in "
+            "`tenant_id` answers 403. Requires `system:maintenance:toggle`."
         ),
     )
     def patch_maintenance_endpoint(
@@ -1496,11 +1515,10 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             require_permission(Permission.SYSTEM_MAINTENANCE_TOGGLE)
         ),
     ) -> MaintenanceStateResponse:
-        admin, tenant_id, _admin_type = admin_and_tenant
-        # Caller may override tenant_id (sysadmin acting on a specific
-        # tenant); when null, use the auth-context tenant. Same pattern
-        # other admin endpoints follow.
-        target_tenant = body.tenant_id or tenant_id
+        admin, tenant_id, admin_type = admin_and_tenant
+        # The tenant the body names, or the caller's. The principal decides:
+        # a tenant administrator naming another tenant gets 403.
+        target_tenant = resolve_tenant_id(admin, admin_type, body.tenant_id or tenant_id)
         try:
             payload = set_maintenance(
                 db=db,
@@ -1541,7 +1559,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         description=(
             "Writes an audit row recording the operator's intent. The actual "
             "rolling restart is operator-driven (kubectl rollout / ECS new "
-            "deployment). Requires `system:maintenance:toggle`."
+            "deployment). " + INSTALLATION_WHO + " Requires `system:maintenance:toggle`."
         ),
         status_code=status.HTTP_202_ACCEPTED,
     )
@@ -1551,13 +1569,14 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         admin_and_tenant: tuple = Depends(
             require_tenant_resource_access(TenantResourceTypes.SYSTEM_OPS)
         ),
+        _operator: AdminPrincipal = Depends(require_installation_operator),
         db: Session = Depends(get_db),
         _perm: AdminPrincipal = Depends(
             require_permission(Permission.SYSTEM_MAINTENANCE_TOGGLE)
         ),
     ) -> RestartRollingResponse:
-        admin, tenant_id, _admin_type = admin_and_tenant
-        target_tenant = body.tenant_id or tenant_id
+        admin, tenant_id, admin_type = admin_and_tenant
+        target_tenant = resolve_tenant_id(admin, admin_type, body.tenant_id or tenant_id)
         try:
             result = trigger_rolling_restart(
                 db=db,
@@ -1587,8 +1606,8 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         summary="VACUUM ANALYZE a whitelisted table",
         description=(
             "Executes VACUUM ANALYZE on the supplied table. Only whitelisted "
-            "tables are accepted — see ALLOWED_VACUUM_TABLES. Requires "
-            "`system:maintenance:toggle`."
+            "tables are accepted — see ALLOWED_VACUUM_TABLES. "
+            + INSTALLATION_WHO + " Requires `system:maintenance:toggle`."
         ),
     )
     def db_vacuum_endpoint(
@@ -1597,13 +1616,14 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         admin_and_tenant: tuple = Depends(
             require_tenant_resource_access(TenantResourceTypes.SYSTEM_OPS)
         ),
+        _operator: AdminPrincipal = Depends(require_installation_operator),
         db: Session = Depends(get_db),
         _perm: AdminPrincipal = Depends(
             require_permission(Permission.SYSTEM_MAINTENANCE_TOGGLE)
         ),
     ) -> DbVacuumResponse:
-        admin, tenant_id, _admin_type = admin_and_tenant
-        target_tenant = body.tenant_id or tenant_id
+        admin, tenant_id, admin_type = admin_and_tenant
+        target_tenant = resolve_tenant_id(admin, admin_type, body.tenant_id or tenant_id)
         try:
             result = run_db_vacuum(
                 db=db,

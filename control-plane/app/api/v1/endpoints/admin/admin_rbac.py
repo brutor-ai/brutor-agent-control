@@ -57,7 +57,7 @@ from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.core.admin_user.dependencies import (
     get_auth_service,
     get_audit_logger,
-    get_current_admin, is_installation_operator, is_platform_wide, may_act_on_tenant, require_permission,
+    get_current_admin, installation_standing, is_platform_wide, may_act_on_tenant, require_permission,
     resolve_tenant_id, tenant_scope,
 )
 from app.api.v1.models.admin.admin_rbac import (
@@ -1803,8 +1803,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
 
         return CurrentAdminResponse(
             **current_admin.to_dict(),
-            installation_has_system_admin=PRINCIPALS.has_platform_wide(),
-            is_installation_operator=is_installation_operator(admin_type),
+            **installation_standing(admin_type),
         )
 
 

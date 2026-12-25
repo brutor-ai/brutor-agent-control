@@ -227,13 +227,20 @@ def _rows(db: Session, tenant_id: str, start: datetime, end: datetime, end_inclu
     )
 
 
-def _upsert(db: Session, table: str, dimension: str, rows: List[Dict[str, Any]], with_class: bool) -> None:
-    """Insert missing pairs; widen existing ones without counting twice."""
+def _upsert(db: Session, table: str, dimension: str, rows: List[Dict[str, Any]], with_class: bool, *,
+            now: datetime) -> None:
+    """Insert missing pairs; widen existing ones without counting twice.
+
+    A pair new here (or back) is noticed at `now`, the tick's own time: the
+    decision of the same tick reads what was noticed up to it. The database's
+    clock is that time on Postgres (one transaction); SQLite's has whole
+    seconds, and a tick across one missed what it had just recovered."""
     if not rows:
         return
+    from app.services.identity_detection.detector import sql_time
+
     greatest, least = ("GREATEST", "LEAST") if _postgres(db) else ("MAX", "MIN")
     thirty = "interval '30 days'" if _postgres(db) else None
-    now_sql = "now()" if _postgres(db) else "CURRENT_TIMESTAMP"
     if thirty:
         returned = f"EXCLUDED.first_seen > s.last_seen + {thirty}"
     else:
@@ -255,18 +262,20 @@ def _upsert(db: Session, table: str, dimension: str, rows: List[Dict[str, Any]],
     )
     statement = text(
         f"""
-        INSERT INTO {table} AS s (tenant_id, credential_ref, {dimension}{cls_cols}, first_seen, last_seen, calls)
-        VALUES (:tenant_id, :credential_ref, :{dimension}{cls_vals}, :first_seen, :last_seen, :calls)
+        INSERT INTO {table} AS s (tenant_id, credential_ref, {dimension}{cls_cols}, first_seen, last_seen, calls,
+          noticed_at)
+        VALUES (:tenant_id, :credential_ref, :{dimension}{cls_vals}, :first_seen, :last_seen, :calls,
+          :noticed_at)
         ON CONFLICT (tenant_id, credential_ref, {dimension}) DO UPDATE SET
           last_seen = {greatest}(s.last_seen, EXCLUDED.last_seen),
           first_seen = {least}(s.first_seen, EXCLUDED.first_seen)
           {cls_set}
           {returned_set},
-          noticed_at = CASE WHEN {returned} THEN {now_sql} ELSE s.noticed_at END
+          noticed_at = CASE WHEN {returned} THEN EXCLUDED.noticed_at ELSE s.noticed_at END
         """
     )
     for row in rows:
-        db.execute(statement, row)
+        db.execute(statement, {**row, "noticed_at": sql_time(db, now)})
 
 
 def _concurrency(buckets: Dict[str, Dict[Any, Dict[str, Tuple[datetime, datetime]]]]):
@@ -326,12 +335,12 @@ def rescan_tenant(db: Session, tenant_id: str, *, now: datetime) -> Recovered:
         {"tenant_id": tenant_id, "credential_ref": key, "source_network": net, "network_class": u.cls or "other",
          "network_label": u.label, "first_seen": sql_time(db, u.first), "last_seen": sql_time(db, u.last), "calls": max(u.calls, 1)}
         for (key, net), u in networks.items()
-    ], with_class=True)
+    ], with_class=True, now=now)
     _upsert(db, "credential_client_sightings", "client_label", [
         {"tenant_id": tenant_id, "credential_ref": key, "client_label": label,
          "first_seen": sql_time(db, u.first), "last_seen": sql_time(db, u.last), "calls": max(u.calls, 1)}
         for (key, label), u in clients.items()
-    ], with_class=False)
+    ], with_class=False, now=now)
     for key, found in _concurrency(buckets).items():
         result.concurrent[key] = [
             findings.NetworkSighting(

@@ -231,9 +231,9 @@ class MaintenanceStateResponse(BrutorModel):
 class MaintenancePatchRequest(BrutorModel):
     """Body for PATCH /v1/admin/system/maintenance.
 
-    Tenant id rides the auth context for tenant-admin callers; sysadmin
-    callers may set it explicitly to act on a tenant they have access
-    to. The endpoint enforces the rule.
+    A tenant administrator changes its own tenant; the system administrator
+    names the tenant. The endpoint enforces it (`resolve_tenant_id`): another
+    tenant named by a tenant administrator answers 403.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -241,8 +241,8 @@ class MaintenancePatchRequest(BrutorModel):
     tenant_id: Optional[str] = Field(
         default=None,
         description=(
-            "Target tenant. NULL = use the caller's tenant context. "
-            "Sysadmin only when set explicitly."
+            "Target tenant. NULL = the caller's tenant. Only the system "
+            "administrator may name another tenant."
         ),
     )
     mode: MaintenanceMode

@@ -473,14 +473,13 @@ async fn a_key_of_an_agent_that_does_not_stand_is_refused_where_no_route_reaches
 }
 
 /// At the route: a shared (`global`-scope) key bound
-/// to an agent identity, acting for a tenant the operator listed
-/// (the installation's list of the tenants a shared key may act for), is authenticated as that agent:
-/// the identity stands in the key's own tenant. In the tenant acted for the
-/// agent's gate finds no identity row (`agent_authz_db::
-/// an_agent_with_no_identity_in_the_acting_tenant_is_denied`). On this
-/// route the call is refused in both tenants and no provider is called:
-/// model access through the key's group refuses the other tenant's model
-/// before the gate is asked.
+/// to an agent identity is that agent in the key's own tenant alone. In
+/// another tenant it is no credential (401), also where the operator listed
+/// that tenant: the list is the platform service key's. (It used to be let
+/// in there, to be refused by model access and by the agent's gate, which
+/// finds no identity row: `agent_authz_db::
+/// an_agent_with_no_identity_in_the_acting_tenant_is_denied`.) No provider
+/// is called in either.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn an_agent_key_acting_for_another_tenant_is_not_ungated_there(pool: PgPool) {
     use wiremock::matchers::{method, path as wm_path};
@@ -556,8 +555,8 @@ async fn an_agent_key_acting_for_another_tenant_is_not_ungated_there(pool: PgPoo
     );
     assert_eq!(
         answers[1].1,
-        StatusCode::FORBIDDEN,
-        "acting for the listed tenant it is refused too: {}",
+        StatusCode::UNAUTHORIZED,
+        "in the listed tenant it is no credential: {}",
         answers[1].2
     );
     assert_eq!(

@@ -142,7 +142,23 @@ def compute_required_bindings(db: Session, tenant_id: str) -> Set[Binding]:
         ).scalars().all()
         required.update((gid, default_embedding) for gid in group_ids)
 
-    return required
+    return _within_tenant(db, tenant_id, required)
+
+
+def _within_tenant(db: Session, tenant_id: str, pairs: Set[Binding]) -> Set[Binding]:
+    """The pairs whose group and model are both the tenant's. The writes that
+    store these ids hold them to the tenant (`tenant_references.py`); a pair
+    that crosses tenants would give one tenant's model to another's group."""
+    from app.database.models.llm_model import LLModel
+    from app.database.models.resource_group import ResourceGroup
+
+    if not pairs:
+        return pairs
+    groups = {i for (i,) in db.query(ResourceGroup.id).filter(
+        ResourceGroup.tenant_id == tenant_id, ResourceGroup.id.in_({g for g, _ in pairs}))}
+    models = {i for (i,) in db.query(LLModel.id).filter(
+        LLModel.tenant_id == tenant_id, LLModel.id.in_({m for _, m in pairs}))}
+    return {(g, m) for g, m in pairs if g in groups and m in models}
 
 
 def sync_tenant(db: Session, tenant_id: str, actor: str = "system") -> Dict[str, int]:

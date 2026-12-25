@@ -28,7 +28,8 @@ class TenantMiddleware(BaseHTTPMiddleware):
     Middleware to automatically set tenant context for each request
 
     This middleware:
-    1. Extracts tenant_id from the verified credential (JWT claim / API key)
+    1. Extracts tenant_id from the verified credential (JWT claim / API key /
+       CLI session / service account token)
     2. Falls back to the X-Tenant-ID header
     3. Falls back to default tenant if neither available
     4. Validates tenant is active
@@ -47,8 +48,6 @@ class TenantMiddleware(BaseHTTPMiddleware):
         '/v1/auth/system/login',
         # Tenant Admin login endpoint (before tenant is known)
         '/v1/auth/tenant/login',
-        # System Admin endpoints for managing tenants
-        '/v1/admin/tenants',
         # Public tenant theme — the user portal calls this BEFORE any
         # user signs in so it can theme the login screen with the
         # tenant's brand. The endpoint itself does the tenant lookup
@@ -61,6 +60,14 @@ class TenantMiddleware(BaseHTTPMiddleware):
         # verifies a token, before and without any tenant.
         '/v1/issuers',
     ]
+
+    # Tenant management (the system administrator's, who names the tenant in
+    # the path) and the caller's own tenant. Neither `X-Tenant-ID` nor the
+    # default tenant says anything about these; a credential that belongs to
+    # a tenant does, and is held to that tenant's state as on every route.
+    CREDENTIAL_ONLY_PATHS = (
+        '/v1/admin/tenants',
+    )
 
     # The partner findings routes authenticate their own callers and must
     # answer every credential failure alike (401 `integration_credential_invalid`):
@@ -90,10 +97,12 @@ class TenantMiddleware(BaseHTTPMiddleware):
             Response from next handler
         """
         # Check if path is excluded
-        if self._is_excluded_path(request.url.path):
+        if self._is_excluded_path(request.url.path, request.method):
             return await call_next(request)
         if request.url.path.startswith(self.HEADER_ONLY_PATHS):
             return await self._dispatch_header_only(request, call_next)
+
+        credential_only = request.url.path.startswith(self.CREDENTIAL_ONLY_PATHS)
 
         db = None
         tenant_id = None
@@ -108,26 +117,28 @@ class TenantMiddleware(BaseHTTPMiddleware):
         tenant_id_header = request.headers.get(HttpHeaders.X_TENANT_ID.value)
         try:
             db, tenant_id, tenant_source, tenant = await asyncio.to_thread(
-                self._resolve_tenant_blocking, request, tenant_id_header
+                self._resolve_tenant_blocking, request, tenant_id_header, credential_only
             )
+            if tenant_id is None:
+                db.close()
+            else:
+                # Set tenant context for this request (must run on the event-loop
+                # task so the contextvar is visible to call_next downstream).
+                TenantContext.set_tenant_id(tenant_id)
 
-            # Set tenant context for this request (must run on the event-loop
-            # task so the contextvar is visible to call_next downstream).
-            TenantContext.set_tenant_id(tenant_id)
+                # Store tenant in request.state for easy access
+                request.state.tenant_id = tenant_id
+                request.state.tenant = tenant
+                request.state.tenant_source = tenant_source  # Track where tenant came from
 
-            # Store tenant in request.state for easy access
-            request.state.tenant_id = tenant_id
-            request.state.tenant = tenant
-            request.state.tenant_source = tenant_source  # Track where tenant came from
-
-            # Log tenant context with source
-            logger.debug(f"Tenant context set for request", context={
-                'tenant_id': tenant_id,
-                'tenant_name': tenant.name if tenant is not None else None,
-                'tenant_source': tenant_source,
-                'path': request.url.path,
-                'method': request.method
-            })
+                # Log tenant context with source
+                logger.debug(f"Tenant context set for request", context={
+                    'tenant_id': tenant_id,
+                    'tenant_name': tenant.name if tenant is not None else None,
+                    'tenant_source': tenant_source,
+                    'path': request.url.path,
+                    'method': request.method
+                })
 
         except HTTPException as http_exc:
             # Clean up before returning error response
@@ -149,6 +160,10 @@ class TenantMiddleware(BaseHTTPMiddleware):
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 content={"detail": "Error processing tenant context"}
             )
+
+        if tenant_id is None:
+            # No tenant's credential, on a path no other tenant is asked for.
+            return await call_next(request)
 
         # Process request - this is outside the try block so exceptions from
         # call_next don't get caught by our error handlers
@@ -188,7 +203,7 @@ class TenantMiddleware(BaseHTTPMiddleware):
         finally:
             db.close()
 
-    def _resolve_tenant_blocking(self, request: Request, tenant_id_header):
+    def _resolve_tenant_blocking(self, request: Request, tenant_id_header, credential_only: bool = False):
         """
         Resolve the tenant for a request using synchronous DB access.
 
@@ -196,6 +211,9 @@ class TenantMiddleware(BaseHTTPMiddleware):
         synchronous SQLAlchemy queries and any JWT/API-key decoding never block
         the event loop. Only header reads off ``request`` happen here — the body
         is never touched — so accessing ``request`` from the worker thread is safe.
+
+        ``credential_only``: the tenant of the credential or none (``tenant_id``
+        None), never the header's nor the default one.
 
         Returns a ``(db, tenant_id, tenant_source, tenant)`` tuple. The caller
         owns ``db`` and must close it once the request is done. On any failure the
@@ -207,8 +225,8 @@ class TenantMiddleware(BaseHTTPMiddleware):
             tenant_id = None
             tenant_source = None
 
-            # PRIORITY 1: a verified credential — tenant-admin JWT claim or
-            # API-key row. A signed tenant must win over one anyone can type
+            # PRIORITY 1: a verified credential — tenant-admin JWT claim, or
+            # the row of an API key, a CLI session or a service account's token. A signed tenant must win over one anyone can type
             # into a header (the core proxy makes the same choice). System
             # admins carry no tenant and fall through to the header, which
             # is how they name the tenant they act on.
@@ -218,6 +236,9 @@ class TenantMiddleware(BaseHTTPMiddleware):
                     logger.debug(f"Tenant ID found via {tenant_source}: {tenant_id}")
             except Exception as e:
                 logger.debug(f"Could not extract tenant from request: {e}")
+
+            if not tenant_id and credential_only:
+                return db, None, None, None
 
             # PRIORITY 2: X-Tenant-ID header, only when no credential named one
             if not tenant_id and tenant_id_header:
@@ -243,12 +264,13 @@ class TenantMiddleware(BaseHTTPMiddleware):
             db.close()
             raise
 
-    def _is_excluded_path(self, path: str) -> bool:
+    def _is_excluded_path(self, path: str, method: str) -> bool:
         """
         Check if path should be excluded from tenant context
 
         Args:
             path: Request path
+            method: Request method
 
         Returns:
             True if path is excluded and this would be a public endpoint
@@ -262,8 +284,9 @@ class TenantMiddleware(BaseHTTPMiddleware):
             if path.startswith(excluded_path):
                 return True
 
-        # Icon endpoints are public (icons are non-sensitive, server_id is globally unique)
-        if path.endswith('/icon'):
+        # Reading an icon is public (icons are non-sensitive, server_id is globally unique).
+        # Storing and deleting one is a tenant's write like any other.
+        if path.endswith('/icon') and method in ("GET", "HEAD"):
             return True
 
         return False

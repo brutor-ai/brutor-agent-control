@@ -209,6 +209,11 @@ def _binding_rows(db: Session, table, group_ids: List[str], id_column: str):
     )
 
 
+# The four resolvers below keep to the group's own tenant: the link tables do
+# not (single-column keys), and the gateway serves a group nothing of another
+# tenant, so a row that crosses tenants is no part of what governs the system.
+
+
 def _llm_models(db: Session, chain: List[ResourceGroup]) -> List[Dict[str, Any]]:
     ids = [g.id for g in chain]
     rows = _binding_rows(db, resource_group_llm_models, ids, "llm_model_id")
@@ -217,9 +222,11 @@ def _llm_models(db: Session, chain: List[ResourceGroup]) -> List[Dict[str, Any]]
     models = {
         m.id: m
         for m in db.query(LLModel).filter(
-            LLModel.id.in_({r.llm_model_id for r in rows})
+            LLModel.id.in_({r.llm_model_id for r in rows}),
+            LLModel.tenant_id == chain[0].tenant_id,
         )
     }
+    rows = [r for r in rows if r.llm_model_id in models]
     out = []
     for r in rows:
         model = models.get(r.llm_model_id)
@@ -252,9 +259,11 @@ def _mcp_servers(db: Session, chain: List[ResourceGroup]) -> List[Dict[str, Any]
     configs = {
         c.id: c
         for c in db.query(ServerConfig).filter(
-            ServerConfig.id.in_({r.server_config_id for r in rows})
+            ServerConfig.id.in_({r.server_config_id for r in rows}),
+            ServerConfig.tenant_id == chain[0].tenant_id,
         )
     }
+    rows = [r for r in rows if r.server_config_id in configs]
     prices = _server_prices(db, configs.values())
     out = []
     for r in rows:
@@ -393,9 +402,11 @@ def _skills(db: Session, chain: List[ResourceGroup]) -> List[Dict[str, Any]]:
     skills = {
         s.id: s
         for s in db.query(AgentSkill).filter(
-            AgentSkill.id.in_({r.agent_skill_id for r in rows})
+            AgentSkill.id.in_({r.agent_skill_id for r in rows}),
+            AgentSkill.tenant_id == chain[0].tenant_id,
         )
     }
+    rows = [r for r in rows if r.agent_skill_id in skills]
     out = []
     for r in rows:
         skill = skills.get(r.agent_skill_id)
@@ -507,9 +518,11 @@ def _knowledge_bases(db: Session, chain: List[ResourceGroup]) -> List[Dict[str, 
     collections = {
         c.id: c
         for c in db.query(KbCollection).filter(
-            KbCollection.id.in_({r.kb_collection_id for r in rows})
+            KbCollection.id.in_({r.kb_collection_id for r in rows}),
+            KbCollection.tenant_id == chain[0].tenant_id,
         )
     }
+    rows = [r for r in rows if r.kb_collection_id in collections]
     out = []
     for r in rows:
         col = collections.get(r.kb_collection_id)

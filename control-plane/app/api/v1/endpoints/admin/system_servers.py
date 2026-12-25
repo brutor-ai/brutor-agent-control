@@ -15,7 +15,7 @@ from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 
-from app.core.sync_bridge import block_on
+from app.constants.tenant import TenantResourceTypes
 from app.database.models import TenantAdmin
 from app.database.models.search_provider_config import SearchProviderConfig as SearchProviderConfigRow
 from app.core.logging_system import BrutorLogger
@@ -26,6 +26,7 @@ from app.services.config_manager import ConfigManager
 from app.services import release_scope
 from app.core.admin_user.dependencies import (
     require_permission,
+    require_tenant_resource_access,
     get_audit_logger
 )
 from app.core.admin_user.permissions import Permission
@@ -126,38 +127,31 @@ def create_system_servers_admin_router(logger: Optional[BrutorLogger] = None) ->
     )
     def get_search_config(
         request: Request,
+        # The caller's own tenant; the system administrator names one
+        # (`?tenant_id=`, 400 without it): never the default tenant by omission.
+        admin_and_tenant: tuple = Depends(require_tenant_resource_access(TenantResourceTypes.GATEWAY_CONFIGS)),
         db: Session = Depends(get_db),
         admin: AdminPrincipal = Depends(require_permission(Permission.GATEWAY_CONFIG_READ)),
     ):
         """Get the current search provider configuration for this tenant."""
-        tenant_id = getattr(request.state, 'tenant_id', 'default')
+        _admin, tenant_id, _admin_type = admin_and_tenant
+        return _stored_config(db, tenant_id)
 
-        row = db.execute(
-            text("""
-                SELECT id, tenant_id, provider, api_key_encrypted, google_cx_id,
-                       searxng_base_url, max_results_per_query, safe_search,
-                       allowed_domains, blocked_domains, daily_query_limit, enabled
-                FROM search_provider_configs
-                WHERE tenant_id = :tid
-                LIMIT 1
-            """),
-            {"tid": tenant_id}
-        ).fetchone()
-
-        if not row:
+    def _stored_config(db: Session, tenant_id: str) -> SearchProviderConfig:
+        row = db.query(SearchProviderConfigRow).filter(SearchProviderConfigRow.tenant_id == tenant_id).first()
+        if row is None:
             return SearchProviderConfig(tenant_id=tenant_id)
-
         return SearchProviderConfig(
-            id=row[0],
-            tenant_id=row[1],
-            provider=row[2],
-            api_key_configured=bool(row[3]),
-            google_cx_id=row[4],
-            searxng_base_url=row[5],
-            safe_search=row[7],
-            allowed_domains=row[8] or [],
-            blocked_domains=row[9] or [],
-            enabled=row[11],
+            id=row.id,
+            tenant_id=row.tenant_id,
+            provider=row.provider,
+            api_key_configured=bool(row.api_key_encrypted),
+            google_cx_id=row.google_cx_id,
+            searxng_base_url=row.searxng_base_url,
+            safe_search=row.safe_search,
+            allowed_domains=row.allowed_domains or [],
+            blocked_domains=row.blocked_domains or [],
+            enabled=row.enabled,
         )
 
     @router.put(
@@ -168,6 +162,9 @@ def create_system_servers_admin_router(logger: Optional[BrutorLogger] = None) ->
     def update_search_config(
         request: Request,
         body: UpdateSearchProviderRequest,
+        # The caller's own tenant; the system administrator names one
+        # (`?tenant_id=`, 400 without it): never the default tenant by omission.
+        admin_and_tenant: tuple = Depends(require_tenant_resource_access(TenantResourceTypes.GATEWAY_CONFIGS)),
         db: Session = Depends(get_db),
         admin: AdminPrincipal = Depends(require_permission(Permission.GATEWAY_CONFIG_UPDATE)),
         audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
@@ -180,7 +177,7 @@ def create_system_servers_admin_router(logger: Optional[BrutorLogger] = None) ->
         `can't adapt type 'list'` on every save because psycopg2 has
         no default adapter for list→JSON on a raw bind parameter.
         """
-        tenant_id = getattr(request.state, 'tenant_id', 'default')
+        _admin, tenant_id, admin_type = admin_and_tenant
 
         row: Optional[SearchProviderConfigRow] = (
             db.query(SearchProviderConfigRow)
@@ -260,11 +257,10 @@ def create_system_servers_admin_router(logger: Optional[BrutorLogger] = None) ->
                 ["api_key"] if api_key_plain is not None else []
             )}
 
-        admin_obj, admin_type = (admin, None) if not isinstance(admin, tuple) else admin
         audit.log(
             action=audit_action,
             db=db,
-            admin=admin_obj,
+            admin=admin,
             admin_type=admin_type,
             success=True,
             resource_type="search_provider_config",
@@ -278,7 +274,7 @@ def create_system_servers_admin_router(logger: Optional[BrutorLogger] = None) ->
         )
 
         # Return updated config
-        return block_on(get_search_config(request, db, admin))
+        return _stored_config(db, tenant_id)
 
     @router.delete(
         "/search-config/api-key",
@@ -286,14 +282,17 @@ def create_system_servers_admin_router(logger: Optional[BrutorLogger] = None) ->
     )
     def clear_search_api_key(
         request: Request,
+        # The caller's own tenant; the system administrator names one
+        # (`?tenant_id=`, 400 without it): never the default tenant by omission.
+        admin_and_tenant: tuple = Depends(require_tenant_resource_access(TenantResourceTypes.GATEWAY_CONFIGS)),
         db: Session = Depends(get_db),
         admin: AdminPrincipal = Depends(require_permission(Permission.GATEWAY_CONFIG_UPDATE)),
         audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
     ):
         """Remove the API key from the search provider configuration."""
-        tenant_id = getattr(request.state, 'tenant_id', 'default')
+        _admin, tenant_id, admin_type = admin_and_tenant
         db.execute(
-            text("UPDATE search_provider_configs SET api_key_encrypted = NULL, updated_at = NOW() WHERE tenant_id = :tid"),
+            text("UPDATE search_provider_configs SET api_key_encrypted = NULL, updated_at = CURRENT_TIMESTAMP WHERE tenant_id = :tid"),
             {"tid": tenant_id}
         )
         db.commit()
@@ -304,11 +303,10 @@ def create_system_servers_admin_router(logger: Optional[BrutorLogger] = None) ->
             .first()
         )
 
-        admin_obj, admin_type = (admin, None) if not isinstance(admin, tuple) else admin
         audit.log(
             action="search_provider_api_key_clear",
             db=db,
-            admin=admin_obj,
+            admin=admin,
             admin_type=admin_type,
             success=True,
             resource_type="search_provider_config",

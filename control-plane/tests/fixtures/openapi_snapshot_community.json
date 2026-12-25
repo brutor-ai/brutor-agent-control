@@ -4218,6 +4218,11 @@
             "description": "A CLI session: when it ends unless a request comes first (ISO 8601, UTC)",
             "title": "Idle Expires At"
           },
+          "is_installation_operator": {
+            "description": "Whether the caller operates what the whole installation shares, as `GET /v1/admin/users/me` says it",
+            "title": "Is Installation Operator",
+            "type": "boolean"
+          },
           "scope": {
             "anyOf": [
               {
@@ -4265,6 +4270,7 @@
         },
         "required": [
           "admin_type",
+          "is_installation_operator",
           "channel"
         ],
         "title": "AdminSessionResponse",
@@ -30289,7 +30295,7 @@
                 "type": "null"
               }
             ],
-            "description": "Target tenant (audit row scope). NULL = caller's tenant.",
+            "description": "Target tenant (audit row scope). NULL = the caller's tenant. Only the system administrator may name another.",
             "title": "Tenant Id"
           }
         },
@@ -60349,11 +60355,6 @@
             "title": "Effective Level Int",
             "type": "integer"
           },
-          "is_curated": {
-            "description": "True when the module appears in the curated slider list \u2014 the UI renders these prominently, ad-hoc overrides below.",
-            "title": "Is Curated",
-            "type": "boolean"
-          },
           "level": {
             "description": "Live effective level as reported by `logging.getLogger(module).getEffectiveLevel()`.",
             "enum": [
@@ -60418,8 +60419,7 @@
         "required": [
           "module",
           "level",
-          "effective_level_int",
-          "is_curated"
+          "effective_level_int"
         ],
         "title": "LogLevelEntry",
         "type": "object"
@@ -62252,7 +62252,7 @@
       },
       "MaintenancePatchRequest": {
         "additionalProperties": false,
-        "description": "Body for PATCH /v1/admin/system/maintenance.\n\nTenant id rides the auth context for tenant-admin callers; sysadmin\ncallers may set it explicitly to act on a tenant they have access\nto. The endpoint enforces the rule.",
+        "description": "Body for PATCH /v1/admin/system/maintenance.\n\nA tenant administrator changes its own tenant; the system administrator\nnames the tenant. The endpoint enforces it (`resolve_tenant_id`): another\ntenant named by a tenant administrator answers 403.",
         "properties": {
           "drain_grace_secs": {
             "anyOf": [
@@ -62300,7 +62300,7 @@
                 "type": "null"
               }
             ],
-            "description": "Target tenant. NULL = use the caller's tenant context. Sysadmin only when set explicitly.",
+            "description": "Target tenant. NULL = the caller's tenant. Only the system administrator may name another tenant.",
             "title": "Tenant Id"
           }
         },
@@ -76956,7 +76956,7 @@
                 "type": "null"
               }
             ],
-            "description": "Target tenant for the restart announcement. NULL = use the caller's tenant context. Sysadmin only when set explicitly.",
+            "description": "Target tenant for the restart announcement. NULL = the caller's tenant. Only the system administrator may name another.",
             "title": "Tenant Id"
           }
         },
@@ -88580,7 +88580,7 @@
             "type": "string"
           },
           "module": {
-            "description": "Python logger name to mutate. Open enum \u2014 any name accepted; UI uses the curated list to fill the slider grid.",
+            "description": "Python logger name: one the list of levels answers. Any other name is refused with 400.",
             "maxLength": 255,
             "minLength": 1,
             "title": "Module",
@@ -88859,6 +88859,18 @@
             "description": "Administrator ID (absent in a second-step challenge)",
             "title": "Id"
           },
+          "installation_has_system_admin": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "As `GET /v1/admin/users/me` says it (absent in a second-step challenge)",
+            "title": "Installation Has System Admin"
+          },
           "is_active": {
             "anyOf": [
               {
@@ -88869,6 +88881,18 @@
               }
             ],
             "title": "Is Active"
+          },
+          "is_installation_operator": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the administrator operates what the whole installation shares, as `GET /v1/admin/users/me` says it (absent in a second-step challenge)",
+            "title": "Is Installation Operator"
           },
           "last_login": {
             "anyOf": [
@@ -123358,7 +123382,7 @@
     },
     "/v1/admin/audit/chains": {
       "get": {
-        "description": "Chains present in `proxy_logs`. A chain corresponds to one proxy process; a restart begins a new one, which is expected and not a fault. One page, newest first: `limit` (1 to 1000) chains from `offset`, with the `total` of every chain. Requires the `system:read` permission.",
+        "description": "Chains present in `proxy_logs`. A chain corresponds to one proxy process; a restart begins a new one, which is expected and not a fault. One page, newest first: `limit` (1 to 1000) chains from `offset`, with the `total` of every chain. A chain interleaves the calls of every tenant, so it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's. Requires the `system:read` permission.",
         "operationId": "list_chains_v1_admin_audit_chains_get",
         "parameters": [
           {
@@ -123429,7 +123453,7 @@
     },
     "/v1/admin/audit/chains/{chain_id}/verify": {
       "post": {
-        "description": "Recomputes each row's hash and checks it against its stored value and its predecessor, reports sequence gaps, and validates any signed checkpoints covering the range.\n\nVerdicts: `verified` (hashes link **and** a valid checkpoint covers them \u2014 the only verdict asserting integrity), `unattested` (hashes link, nothing signed them), `pruned` (rows are missing and every missing row was declared by retention or an erasure: `pruned_rows`), `gap` (rows are missing and at least one was not declared: `undeclared_gaps`), `broken` (a hash does not match), `forged` (a checkpoint signed by a key this installation never trusted), `unchained` (rows predate the chain \u2014 not a pass and not a failure).\n\n`truncated: true` means the scan stopped at the limit, so the verdict describes the range examined and not the whole chain. Requires the `system:read` permission.",
+        "description": "Recomputes each row's hash and checks it against its stored value and its predecessor, reports sequence gaps, and validates any signed checkpoints covering the range.\n\nVerdicts: `verified` (hashes link **and** a valid checkpoint covers them \u2014 the only verdict asserting integrity), `unattested` (hashes link, nothing signed them), `pruned` (rows are missing and every missing row was declared by retention or an erasure: `pruned_rows`), `gap` (rows are missing and at least one was not declared: `undeclared_gaps`), `broken` (a hash does not match), `forged` (a checkpoint signed by a key this installation never trusted), `unchained` (rows predate the chain \u2014 not a pass and not a failure).\n\n`truncated: true` means the scan stopped at the limit, so the verdict describes the range examined and not the whole chain. A chain interleaves the calls of every tenant, so it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's. Requires the `system:read` permission.",
         "operationId": "verify_chain_v1_admin_audit_chains__chain_id__verify_post",
         "parameters": [
           {
@@ -158196,13 +158220,13 @@
             }
           },
           {
-            "description": "'self' returns alerts for the caller's tenant (or platform-wide rows where tenant_id IS NULL). 'all' returns every row across tenants \u2014 system admins only.",
+            "description": "'self' returns the alerts of the caller's tenant. The alerts of the installation (no tenant) are the system administrator's; a single-tenant installation's administrator gets them too. 'all' returns every row across tenants \u2014 system admins only.",
             "in": "query",
             "name": "tenant_scope",
             "required": false,
             "schema": {
               "default": "self",
-              "description": "'self' returns alerts for the caller's tenant (or platform-wide rows where tenant_id IS NULL). 'all' returns every row across tenants \u2014 system admins only.",
+              "description": "'self' returns the alerts of the caller's tenant. The alerts of the installation (no tenant) are the system administrator's; a single-tenant installation's administrator gets them too. 'all' returns every row across tenants \u2014 system admins only.",
               "pattern": "^(self|all)$",
               "title": "Tenant Scope",
               "type": "string"
@@ -159126,7 +159150,7 @@
     },
     "/v1/admin/system/connections/recycle": {
       "post": {
-        "description": "`postgres` disposes the Control Plane's pool so the next checkout opens a fresh connection (audited with ACTION_POOL_RECONNECT before the dispose, so a click is durable even if the dispose raises). `redis`: every live gateway replica closes its Redis connection on the server and opens a new one, and acknowledges; the Control Plane holds no Redis connection between calls. The answer's `acknowledgement` and the audit row, written after the acknowledgements, say how many replicas did (as for a counter reset; `status` is `applied`, `partial` or `not_applied`). Requires `system:operate`.",
+        "description": "`postgres` disposes the Control Plane's pool so the next checkout opens a fresh connection (audited with ACTION_POOL_RECONNECT before the dispose, so a click is durable even if the dispose raises). `redis`: every live gateway replica closes its Redis connection on the server and opens a new one, and acknowledges; the Control Plane holds no Redis connection between calls. The answer's `acknowledgement` and the audit row, written after the acknowledgements, say how many replicas did (as for a counter reset; `status` is `applied`, `partial` or `not_applied`). This belongs to the installation, not to a tenant: it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's. Requires `system:operate`.",
         "operationId": "recycle_pool_endpoint_v1_admin_system_connections_recycle_post",
         "requestBody": {
           "content": {
@@ -159433,7 +159457,7 @@
     },
     "/v1/admin/system/logs/levels": {
       "get": {
-        "description": "Returns one entry per curated logger (see KNOWN_LOG_MODULES) plus any ad-hoc overrides not in the curated list. `level` is the LIVE effective level; `override_level` is the persisted row value. They should agree; the UI surfaces drift so an operator can spot a manual DB edit or boot-replay glitch immediately. Requires `system:read`.",
+        "description": "Returns one entry per logger whose level can be set. `level` is the LIVE effective level; `override_level` is the persisted row value. They should agree; the UI surfaces drift so an operator can spot a manual DB edit or boot-replay glitch immediately. This belongs to the installation, not to a tenant: it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's. Requires `system:read`.",
         "operationId": "list_log_levels_v1_admin_system_logs_levels_get",
         "responses": {
           "200": {
@@ -159455,7 +159479,7 @@
             "APIKeyCookie": []
           }
         ],
-        "summary": "List runtime log-level overrides + curated modules",
+        "summary": "List runtime log levels",
         "tags": [
           "System Operations"
         ],
@@ -159467,7 +159491,7 @@
         }
       },
       "post": {
-        "description": "Sets `logging.getLogger(module).level` on the receiving replica. With `scope='all'` the level is also stored: every Control Plane replica applies it within seconds and at each start, and a NOTIFY on `brutor:log_level` tells the other services. Writes an audit row first. Requires `system:operate`.",
+        "description": "Sets `logging.getLogger(module).level` on the receiving replica. With `scope='all'` the level is also stored: every Control Plane replica applies it within seconds and at each start, and a NOTIFY on `brutor:log_level` tells the other services. Only the loggers the list answers take a level. Writes an audit row first. This belongs to the installation, not to a tenant: it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's. Requires `system:operate`.",
         "operationId": "set_log_level_endpoint_v1_admin_system_logs_levels_post",
         "requestBody": {
           "content": {
@@ -159523,7 +159547,7 @@
     },
     "/v1/admin/system/logs/tail/ticket": {
       "post": {
-        "description": "A ticket for one connection to the log-tail WebSocket (`/v1/admin/system/logs/tail?ticket=\u2026`). It is random, may wait 30 seconds to be presented, is consumed by the first connection that presents it, and is bound to the calling administrator, its tenant (for a system administrator the tenant it names, as on the other system routes) and that stream. The session token is never put in the address of the WebSocket. Changes no configuration.",
+        "description": "A ticket for one connection to the log-tail WebSocket (`/v1/admin/system/logs/tail?ticket=\u2026`). It is random, may wait 30 seconds to be presented, is consumed by the first connection that presents it, and is bound to the calling administrator, its tenant (for a system administrator the tenant it names, as on the other system routes) and that stream. The session token is never put in the address of the WebSocket. Changes no configuration. The log is the whole process's, every tenant's lines in it: it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's.",
         "operationId": "mint_tail_ticket_v1_admin_system_logs_tail_ticket_post",
         "responses": {
           "201": {
@@ -159593,7 +159617,7 @@
         }
       },
       "patch": {
-        "description": "Switches mode between off / read_only / drain / paused. Writes an audit row and publishes `brutor:maintenance` NOTIFY so every replica picks up the new mode within milliseconds. Requires `system:maintenance:toggle`.",
+        "description": "Switches mode between off / read_only / drain / paused. Writes an audit row and publishes `brutor:maintenance` NOTIFY so every replica picks up the new mode within milliseconds. A tenant administrator changes its own tenant only: naming another in `tenant_id` answers 403. Requires `system:maintenance:toggle`.",
         "operationId": "patch_maintenance_endpoint_v1_admin_system_maintenance_patch",
         "requestBody": {
           "content": {
@@ -159649,7 +159673,7 @@
     },
     "/v1/admin/system/maintenance/db-vacuum": {
       "post": {
-        "description": "Executes VACUUM ANALYZE on the supplied table. Only whitelisted tables are accepted \u2014 see ALLOWED_VACUUM_TABLES. Requires `system:maintenance:toggle`.",
+        "description": "Executes VACUUM ANALYZE on the supplied table. Only whitelisted tables are accepted \u2014 see ALLOWED_VACUUM_TABLES. This belongs to the installation, not to a tenant: it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's. Requires `system:maintenance:toggle`.",
         "operationId": "db_vacuum_endpoint_v1_admin_system_maintenance_db_vacuum_post",
         "requestBody": {
           "content": {
@@ -159705,7 +159729,7 @@
     },
     "/v1/admin/system/maintenance/restart-rolling": {
       "post": {
-        "description": "Writes an audit row recording the operator's intent. The actual rolling restart is operator-driven (kubectl rollout / ECS new deployment). Requires `system:maintenance:toggle`.",
+        "description": "Writes an audit row recording the operator's intent. The actual rolling restart is operator-driven (kubectl rollout / ECS new deployment). This belongs to the installation, not to a tenant: it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's. Requires `system:maintenance:toggle`.",
         "operationId": "restart_rolling_endpoint_v1_admin_system_maintenance_restart_rolling_post",
         "requestBody": {
           "content": {

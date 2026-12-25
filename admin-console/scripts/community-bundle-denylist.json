@@ -35,6 +35,7 @@
     "prompt-cache",
     "platform-prompt-cache",
     "mcp-registry-instance",
+    "platform-mcp-registry",
     "knowledge-base",
     "kb-collections",
     "kb-connectors",

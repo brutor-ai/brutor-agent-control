@@ -109,6 +109,7 @@ pub async fn create_test_state_with(
 
     let config = AppConfig {
         listen_addr: "127.0.0.1:0".to_string(),
+        stop_grace_secs: 120,
         metrics_listen_addr: "127.0.0.1:0".to_string(),
         cors_origins: vec![
             "http://localhost:3001".to_string(),

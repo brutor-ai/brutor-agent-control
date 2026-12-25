@@ -31,6 +31,9 @@ vi.mock('../../../hooks/useGateway', () => ({
     }),
 }));
 
+let mockUser: { is_installation_operator?: boolean } | null = null;
+vi.mock('../../../hooks/useAuth', () => ({ useAuth: () => ({ user: mockUser }) }));
+
 import SystemChainsPane from '../SystemChainsPane';
 
 const report = (over: Record<string, unknown> = {}) => ({
@@ -52,10 +55,18 @@ const report = (over: Record<string, unknown> = {}) => ({
 
 beforeEach(() => {
     vi.clearAllMocks();
+    mockUser = { is_installation_operator: true };
     mockListAuditChains.mockResolvedValue({ chains: ['chain-a'], total: 1, limit: 50, offset: 0 });
 });
 
 describe('SystemChainsPane', () => {
+    it('tells an administrator who does not operate the installation whose the chains are', () => {
+        mockUser = { is_installation_operator: false };
+        render(<SystemChainsPane />);
+        expect(screen.getByTestId('system-chains-operator-only')).toHaveTextContent(/system administrator/);
+        expect(mockListAuditChains).not.toHaveBeenCalled();
+    });
+
     it('lists chains on mount', async () => {
         render(<SystemChainsPane />);
         expect(await screen.findByTestId('chain-chain-a')).toBeInTheDocument();

@@ -83,11 +83,11 @@ def db():
     Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES)
     session: Session = sessionmaker(bind=engine, future=True)()
 
-    # No LLModel rows are seeded on purpose: the binding sync never joins
-    # to llm_model, it only moves model *ids* between config columns and
-    # the association table. Seeding real rows would drag in llm_providers
-    # (provider_id is a non-null FK) for no coverage benefit. The table
-    # itself is created so the FK targets resolve.
+    # The models are the tenant's: a pair with another tenant's model (or
+    # with one that is gone) is not bound. Their provider is not seeded, and
+    # SQLite checks no foreign key here.
+    for model in (JUDGE, EMBED, OTHER):
+        session.add(LLModel(id=model, tenant_id=TENANT, name=model, model_name=model, provider_id="prov"))
     session.add(Tenant(
         id=TENANT, name=TENANT, display_name=TENANT,
         primary_contact_email="ops@example.com", is_default=True,

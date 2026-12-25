@@ -12,7 +12,6 @@
  "DELETE /v1/admin/prompt-cache/policies/{policy_id}/model-overrides/{group_id}/{model_id}",
  "DELETE /v1/admin/resource-groups/{group_id}/end-user-groups",
  "DELETE /v1/admin/resource-groups/{group_id}/members/{user_id}",
- "DELETE /v1/admin/system-servers/search-config/api-key",
  "DELETE /v1/admin/users/tenant/{admin_id}",
  "DELETE /v1/admin/users/tenant/{admin_id}/photo",
  "GET /v1/admin/ai-systems/{ai_system_id}/contracts/{version}",
@@ -60,7 +59,6 @@
  "GET /v1/admin/standards",
  "GET /v1/admin/standards/{slug}/schema",
  "GET /v1/admin/system-alerts",
- "GET /v1/admin/system-servers/search-config",
  "GET /v1/admin/tenants/current",
  "GET /v1/admin/users/me",
  "GET /v1/admin/users/permissions",
@@ -192,6 +190,5 @@
  "PUT /v1/admin/resource-groups/{group_id}/server-configs/{config_id}/capabilities",
  "PUT /v1/admin/runtime-hooks/ai-systems/{ai_system_id}",
  "PUT /v1/admin/runtime-hooks/ai-systems/{ai_system_id}/acs-attachments/{attachment_id}",
- "PUT /v1/admin/runtime-hooks/argument-policies/{policy_id}",
- "PUT /v1/admin/system-servers/search-config"
+ "PUT /v1/admin/runtime-hooks/argument-policies/{policy_id}"
 ]

@@ -801,7 +801,7 @@ admin_console:
     traffic_import: [traffic-import]
     response_cache: [cache, semantic-cache]
     prompt_cache:   [prompt-cache, platform-prompt-cache]   # platform-prompt-cache: the system administrator's entry (Platform), the same screen for a named tenant
-    mcp_registry:   [mcp-registry-instance]
+    mcp_registry:   [mcp-registry-instance, platform-mcp-registry]   # platform-mcp-registry: the system administrator's entry (Platform), the same screen
     knowledge_base: [knowledge-base, kb-collections, kb-connectors]
     policy_as_code: [policies]
     batch_jobs:     [batch-jobs]

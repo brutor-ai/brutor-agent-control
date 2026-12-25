@@ -39,8 +39,9 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 
 const mockHasPermission = vi.fn();
+let mockUser: { is_installation_operator?: boolean } | null = null;
 vi.mock('../../../hooks/useAuth', () => ({
-    useAuth: () => ({ hasPermission: mockHasPermission }),
+    useAuth: () => ({ hasPermission: mockHasPermission, user: mockUser }),
 }));
 
 const mockGetLogLevels = vi.fn();
@@ -82,7 +83,6 @@ const sampleLevels: LogLevelListResponse = {
             module: 'guardrails-service',
             level: 'info',
             effective_level_int: 20,
-            is_curated: true,
             override_level: null,
             override_at: null,
             override_by: null,
@@ -91,7 +91,6 @@ const sampleLevels: LogLevelListResponse = {
             module: 'mcp-server-client',
             level: 'debug',
             effective_level_int: 10,
-            is_curated: true,
             override_level: 'debug',
             override_at: '2026-06-07T11:00:00Z',
             override_by: 'adm-42',
@@ -105,7 +104,21 @@ describe('SystemLogsPane', () => {
         mockGetLogLevels.mockReset();
         mockSetLogLevel.mockReset();
         mockOpenLogsWebSocket.mockReset();
+        mockUser = { is_installation_operator: true };
     });
+
+    it.each([[{ is_installation_operator: false }], [{}], [null]])(
+        'tells who the log is for, and asks for nothing, when the session says %j',
+        user => {
+            mockUser = user;
+            grant(['system:read', 'system:operate']);
+            render(<SystemLogsPane />);
+            expect(screen.getByTestId('system-logs-operator-only')).toHaveTextContent(/system\s+administrator/);
+            expect(screen.queryByTestId('system-logs-levels')).not.toBeInTheDocument();
+            expect(mockGetLogLevels).not.toHaveBeenCalled();
+            expect(mockOpenLogsWebSocket).not.toHaveBeenCalled();
+        },
+    );
 
     it('renders permission hint when read is missing', async () => {
         grant([]); // no permissions

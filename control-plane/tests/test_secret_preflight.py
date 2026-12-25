@@ -19,6 +19,7 @@ Run: pytest tests/test_secret_preflight.py -v
 """
 
 import hashlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -34,12 +35,18 @@ class _FakeQuery:
     def filter(self, *a, **k):
         return self
 
+    def order_by(self, *a):
+        return self
+
     def first(self):
         return self._result
 
+    def all(self):
+        return [] if self._result is None else [self._result]
+
 
 class _FakeDB:
-    """Returns a canned `.first()` per call to `.query()`, in order."""
+    """Returns a canned `.first()` (or `.all()` of it) per call to `.query()`, in order."""
 
     def __init__(self, results):
         self._results = list(results)
@@ -85,7 +92,9 @@ def test_encryption_key_mismatch_logs_error(monkeypatch):
     db = _FakeDB([("llm-1", "default", "ciphertext-from-old-key")])  # one model row
     log = _FakeLogger()
     run_secret_consistency_preflight(db, _Enc(ok=False), log)
-    assert any("ENCRYPTION_KEY does not match" in m for m in log.errors)
+    (line,) = [m for m in log.errors if "ENCRYPTION_KEY does not match" in m]
+    # The cure that keeps the data comes first, and no command deletes it.
+    assert "put the ENCRYPTION_KEY of the previous" in line and "down -v" not in line
 
 
 def test_encryption_key_match_logs_info_no_error(monkeypatch):
@@ -111,12 +120,15 @@ def test_health_check_key_missing_row_logs_error(monkeypatch):
     db = _FakeDB([None, None])
     log = _FakeLogger()
     run_secret_consistency_preflight(db, _Enc(ok=True), log)
-    assert any("BRUTOR_GATEWAY_SERVICE_API_KEY does not match" in m for m in log.errors)
+    (line,) = log.errors
+    assert "BRUTOR_GATEWAY_SERVICE_API_KEY is not registered" in line
+    assert "volume" not in line and "down -v" not in line and "delete" not in line
 
 
 def test_health_check_key_present_row_logs_info(monkeypatch):
     monkeypatch.setenv("BRUTOR_GATEWAY_SERVICE_API_KEY", "sk_brutor_api_realkey123realkey123realkey123realkey")
-    db = _FakeDB([None, ("apikey-1",)])  # model None, api_keys row found
+    row = SimpleNamespace(id="apikey-1", revoked=False, is_platform_service=True, is_valid=True)
+    db = _FakeDB([None, row])  # model None, api_keys row found
     log = _FakeLogger()
     run_secret_consistency_preflight(db, _Enc(ok=True), log)
     assert not log.errors
