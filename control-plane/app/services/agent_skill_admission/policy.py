@@ -33,7 +33,18 @@ The default:
   runtime does not take. An administrator whose skills are also installed
   elsewhere (an agent that runs `pip install -r`) turns it on: `pinned`
   requires every dependency pinned or locked, `pinned_and_hashed` also
-  hashed, and both require a complete inventory.
+  hashed, and both require a complete inventory;
+* commands that run when a host loads the skill (`commands_on_load`, found
+  by the content check) **block** an imported skill and are reported for one
+  written in the Admin Console: whoever writes such a skill sees what it
+  runs, whoever imports one may not;
+* a shell or an interpreter that `allowed-tools` pre-approves without limits
+  (`preapproved_shells`) is reported everywhere. Many honest skills ask for
+  one, and Brutor honours none of them;
+* a published version is scanned again by itself every 7 days
+  (`rescan_days`) by each scanner its origin requires. When a new result
+  would no longer admit it, an administrator is alerted; the version is
+  switched off only if the policy says so (`on_bad_rescan`).
 """
 
 from __future__ import annotations
@@ -78,6 +89,19 @@ class OriginRule(BrutorModel):
                     "pinned_and_hashed (also hashed). Both need a complete inventory: a manifest that is not "
                     "supported or does not parse blocks. No exception waives it."
     )
+    commands_on_load: Literal["report", "block"] = Field(
+        "block",
+        description="Commands in SKILL.md that some hosts run when they load the skill, before the model sees "
+                    "it, as Brutor's content check finds them: report (shown with the decision) or block. "
+                    "Block also refuses content the check cannot read. An exception of the kind "
+                    "commands_on_load accepts them for one content hash."
+    )
+    preapproved_shells: Literal["report", "block"] = Field(
+        "report",
+        description="Entries of allowed-tools that pre-approve a shell, an interpreter, a package runner or a "
+                    "downloader without limits (Bash, Bash(*), Bash(node:*), npx, curl): report or block, as "
+                    "for commands_on_load. An exception of the kind preapproved_shells accepts them."
+    )
 
     @field_validator("required_scanners")
     @classmethod
@@ -102,6 +126,19 @@ class AdmissionPolicy(BrutorModel):
     )
     max_evidence_age_days: int = Field(ge=1, le=365, description="Scan evidence older than this is stale.")
     max_exception_days: int = Field(ge=1, le=365, description="The longest an exception may last.")
+    rescan_days: int = Field(
+        7, ge=0, le=365,
+        description="A published, enabled version is scanned again when the newest evidence of a scanner its "
+                    "origin requires is older than this many days, or was made by another scanner version. 0: "
+                    "never by itself. Longer than max_evidence_age_days, the evidence is stale before the scan."
+    )
+    on_bad_rescan: Literal["alert", "switch_off"] = Field(
+        "alert",
+        description="What happens when a new result means the version would not be admitted now because of its "
+                    "findings: alert (an alert and an audit entry) or switch_off (also enabled=false on the "
+                    "version, so the gateway refuses it by name and by id). A scan that fails switches nothing "
+                    "off. Copies already distributed are not recalled."
+    )
 
     @model_validator(mode="after")
     def _every_origin(self) -> "AdmissionPolicy":
@@ -127,7 +164,8 @@ class AdmissionPolicy(BrutorModel):
 
 DEFAULT_POLICY = AdmissionPolicy(
     origins={
-        SkillOrigin.MANUAL: OriginRule(required_scanners=[], separation_of_duties=False),
+        SkillOrigin.MANUAL: OriginRule(required_scanners=[], separation_of_duties=False,
+                                       commands_on_load="report"),
         SkillOrigin.ZIP: OriginRule(required_scanners=[CISCO_SKILL_SCANNER], separation_of_duties=True),
         SkillOrigin.GIT: OriginRule(required_scanners=[CISCO_SKILL_SCANNER], separation_of_duties=True),
     },

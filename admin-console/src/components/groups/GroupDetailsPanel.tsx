@@ -26,7 +26,7 @@ import {
     Hourglass,
     Fingerprint,
 } from 'lucide-react';
-import { ResourceGroup, UsageAlertInfo, GROUP_TYPE_LABELS, GroupType } from '../../lib/groupTypes';
+import { ResourceGroup, UsageAlertInfo, GROUP_TYPE_LABELS, GroupType, inUseText } from '../../lib/groupTypes';
 import { useGateway } from '../../hooks/useGateway';
 import { useConfigOwnership } from '../../hooks/useConfigOwnership';
 import { ManagedAsCodeBadge, ManagedAsCodeBanner } from '../common/ManagedAsCode';
@@ -52,6 +52,7 @@ import { errorKind, failureSentence } from '../../lib/narrow';
 import toast from 'react-hot-toast';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { RoleButton } from '../common/RoleButton';
 
 // ============================================================================
 // Tab Configuration
@@ -502,7 +503,7 @@ const GroupDetailsPanel: React.FC<Props> = ({ group, onUpdate, onDelete, initial
                                                                         {alert.period}
                                                                     </p>
                                                                 </div>
-                                                                <button
+                                                                <RoleButton needs="resourcegroup:update"
                                                                     onClick={(e) => {
                                                                         e.stopPropagation();
                                                                         runBackground(handleAcknowledge(alert.id), 'acknowledge');
@@ -511,7 +512,7 @@ const GroupDetailsPanel: React.FC<Props> = ({ group, onUpdate, onDelete, initial
                                                                     title="Acknowledge"
                                                                 >
                                                                     <Check className="w-3.5 h-3.5" />
-                                                                </button>
+                                                                </RoleButton>
                                                             </div>
                                                         </div>
                                                     ))}
@@ -527,7 +528,7 @@ const GroupDetailsPanel: React.FC<Props> = ({ group, onUpdate, onDelete, initial
                                     ? 'text-green-700 bg-surface-alt'
                                     : 'text-secondary bg-surface-raised'
                             }`}>
-                                {group.is_active ? 'Active' : 'Inactive'}
+                                {inUseText(group)}
                             </span>
                         </div>
                     </div>

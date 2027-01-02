@@ -28,6 +28,13 @@ vi.mock('../../../hooks/useGateway', () => ({
         listLLMs: () => request('/v1/admin/llms?mode=chat&enabled=true', { method: 'GET' }),
         updateCurrentTenantSettings: (body: unknown) => request('/v1/admin/tenants/current', { method: 'PATCH', body: JSON.stringify(body) }) } }),
 }));
+vi.mock('../../../hooks/useAuth', () => ({
+    useAuth: () => ({ gatewayClient: auth }),
+}));
+const auth = {
+    getTwoFactorStatus: () => Promise.resolve({ enabled: true, passkeys: 0, prove_with: ['totp', 'recovery_code'] }),
+    getPasskeysOnly: () => Promise.resolve({ on: false, app_until: null, days: 14, must_first: ['ben'], others_without: [] }),
+};
 vi.mock('../../common/ConfirmationDialog', () => ({
     useConfirm: () => vi.fn().mockResolvedValue(true),
 }));
@@ -147,8 +154,35 @@ describe('TenantSettingsTab — Security (two-factor policy)', () => {
         expect(screen.queryByTestId('mfa-policy-tightening')).toBeNull();
         fireEvent.change(select, { target: { value: 'required_all' } });
         expect(screen.getByTestId('mfa-policy-tightening')).toHaveTextContent(/signed out/i);
+        expect(screen.queryByTestId('mfa-policy-loosening')).toBeNull();
         fireEvent.change(select, { target: { value: 'optional' } });
         expect(screen.queryByTestId('mfa-policy-tightening')).toBeNull();
+        expect(screen.getByTestId('mfa-policy-loosening')).toHaveTextContent(/password alone.*audit log/i);
+    });
+
+    it('sends a looser policy only with a proof of now, and says a wrong one where it was given', async () => {
+        let tries = 0;
+        wireRequests(tenant({ mfa_policy: 'required_admins' }), () => {
+            tries += 1;
+            if (tries === 1) throw Object.assign(new Error('This is not right, or it was used before. Try again.'), { status: 401 });
+            return tenant({ mfa_policy: 'optional' });
+        });
+        fireEvent.change(await openSecurity(), { target: { value: 'optional' } });
+        fireEvent.click(screen.getByText('Save changes'));
+        const field = await screen.findByLabelText('Code of your authenticator app');
+        expect(patchBodies()).toHaveLength(0);
+        const give = (value: string) => {
+            fireEvent.change(screen.getByLabelText('Code of your authenticator app'), { target: { value } });
+            fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+        };
+        expect(field).toBeInTheDocument();
+        give('000000');
+        expect(await screen.findByText(/This is not right/)).toBeInTheDocument();
+        await waitFor(() => expect(screen.getByLabelText('Code of your authenticator app')).toBeEnabled());
+        give('123456');
+        await waitFor(() => expect(patchBodies()).toHaveLength(2));
+        expect(patchBodies()[1]).toMatchObject({ mfa_policy: 'optional', proof: { code: '123456' } });
+        await waitFor(() => expect(screen.queryByText('Show that it is you')).toBeNull());
     });
 
     it('says what each of the three values does', async () => {
@@ -172,7 +206,7 @@ describe('TenantSettingsTab — Security (two-factor policy)', () => {
         expect(help).toHaveTextContent(/next sign-in/i);
         // You cannot lock yourself out, and 2FA cannot be switched off under the policy.
         expect(help).toHaveTextContent(/your own account/i);
-        expect(help).toHaveTextContent(/cannot be disabled/i);
+        expect(help).toHaveTextContent(/nobody removes their last second factor/i);
         // External identity providers.
         expect(help).toHaveTextContent(/identity provider/i);
         // System administrators are outside it.

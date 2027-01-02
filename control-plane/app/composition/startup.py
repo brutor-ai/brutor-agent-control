@@ -620,6 +620,28 @@ def _start_skill_clearance_sweep(context: StartupContext) -> None:
         )
 
 
+def _start_skill_rescan_sweep(context: StartupContext) -> None:
+    logger = context.logger
+    app = context.app
+
+    # Published skill versions are scanned again when their evidence is old,
+    # and a result that would no longer admit one alerts, or switches it off
+    # (`app/services/agent_skill_rescan_sweep.py`).
+    try:
+        from app.services.agent_skill_rescan_sweep import start_skill_rescan_scheduler
+
+        app.state.skill_rescan_sweep_task = start_skill_rescan_scheduler(
+            SessionLocal, redis=lambda: getattr(app.state, "redis", None))
+        logger.info("Skill rescan sweep started")
+    except Exception as e:  # noqa: BLE001 - must not crash boot
+        logger.error(
+            "Failed to start the skill rescan sweep: published skill versions are not scanned again by "
+            "themselves, and a scan that finds something in one raises no alert, until restart",
+            context={"error": str(e)},
+            exc_info=True,
+        )
+
+
 STARTUP: Tuple[LifecycleStep, ...] = (
     LifecycleStep("extra_ca", _check_extra_ca),
     LifecycleStep("egress_proxy", _check_egress_proxy),
@@ -642,6 +664,7 @@ STARTUP: Tuple[LifecycleStep, ...] = (
     LifecycleStep("card_key_lifecycle_scheduler", _start_card_key_lifecycle),
     LifecycleStep("skill_source_sync_scheduler", _start_skill_source_sync),
     LifecycleStep("skill_clearance_sweep", _start_skill_clearance_sweep),
+    LifecycleStep("skill_rescan_sweep", _start_skill_rescan_sweep),
     LifecycleStep("cache_invalidation_publisher", _connect_cache_invalidation_publisher),
 )
 

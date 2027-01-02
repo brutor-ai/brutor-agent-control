@@ -42,7 +42,7 @@ is a change there.
 
 from __future__ import annotations
 
-from typing import Dict, FrozenSet, Iterable, Tuple
+from typing import Dict, FrozenSet, Iterable, Optional, Tuple
 
 from app.composition.features import (
     BATCH_JOBS,
@@ -54,6 +54,7 @@ from app.composition.features import (
     MULTI_TENANT,
     POLICY_AS_CODE,
     PORTAL,
+    PRIVATE_NETWORKS,
     PROMPT_CACHE,
     RESPONSE_CACHE,
     RUNTIME_HOOKS,
@@ -104,7 +105,23 @@ ENTERPRISE_ONLY_TABLES: Dict[str, Tuple[str, ...]] = {
     ),
     POLICY_AS_CODE: ("policy_bundles", "policy_bundle_versions", "policy_templates"),
     BATCH_JOBS: ("batch_jobs", "batch_requests"),
-    MULTI_TENANT: ("system_admins", "system_admin_sessions", "system_admin_audit_logs", "platform_settings"),
+    MULTI_TENANT: (
+        "system_admins",
+        "system_admin_sessions",
+        "system_admin_audit_logs",
+        "platform_settings",
+        "cloud_tenants",
+        "tenant_addresses",
+        "cloud_jobs",
+        "cloud_token_uses",
+        "cloud_idempotency_keys",
+        "cloud_usage_days",
+        "tenant_call_counts",
+        "admin_invitations",
+        "support_grants",
+        "cloud_entra_applications",
+        "whole_exports",
+    ),
     DISCOVERY: (
         "collector_keys",
         "discovered_assets",
@@ -118,6 +135,13 @@ ENTERPRISE_ONLY_TABLES: Dict[str, Tuple[str, ...]] = {
         "hook_decisions",
         "hook_run_coverage",
         "acs_policy_attachments",
+    ),
+    PRIVATE_NETWORKS: (
+        "private_networks",
+        "private_network_addresses",
+        "network_bridges",
+        "network_bridge_enrolments",
+        "network_bridge_root_changes",
     ),
 }
 
@@ -169,6 +193,15 @@ def enterprise_action_prefixes() -> Tuple[Tuple[str, str, Tuple[str, ...]], ...]
         for feature, subjects in ENTERPRISE_ACTION_PREFIXES.items()
         for subject, prefixes in subjects.items()
     )
+
+
+def feature_of_action(action: str) -> Optional[str]:
+    """The Enterprise feature whose actions `action` is one of (its prefix,
+    `ENTERPRISE_ACTION_PREFIXES`), or None for a Community action."""
+    for _subject, feature, prefixes in enterprise_action_prefixes():
+        if action.startswith(prefixes):
+            return feature
+    return None
 
 
 def enterprise_values() -> Tuple[Tuple[str, str, Tuple[str, ...]], ...]:

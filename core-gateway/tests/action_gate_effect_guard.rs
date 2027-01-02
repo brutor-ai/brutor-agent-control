@@ -44,7 +44,8 @@ use std::path::{Path, PathBuf};
 const GATE: &str = "src/services/action_gate.rs";
 
 /// The calls that act: write a counter, a record or a hold, or redeem.
-const ACTS: [&str; 20] = [
+const ACTS: [&str; 21] = [
+    "governed_calls::admit(",
     "require_or_enqueue(",
     "gate_recording(",
     "admit_step(",
@@ -69,7 +70,11 @@ const ACTS: [&str; 20] = [
 
 /// `(function, what it does)`: the only functions of the gate that act, each
 /// taking `_: Enforcing`.
-const ENFORCE_ONLY: [(&str, &str); 12] = [
+const ENFORCE_ONLY: [(&str, &str); 13] = [
+    (
+        "count_call",
+        "the call counted for the tenant's plan, or refused for its month (`governed_calls::admit`)",
+    ),
     (
         "check_run",
         "the run step's verdicts, recording what the step brings to its run (`run_controls::check`)",
@@ -531,6 +536,10 @@ async fn raise_hold(
 
 async fn check_run(state: &SharedState, step: Step<'_>, _: Enforcing) -> R {
     run_controls::check(state, step).await
+}
+
+async fn count_call(input: &GateInput<'_>, _: Enforcing) -> R {
+    governed_calls::admit(input.state, input.auth).await
 }
 
 async fn admit_and_record(input: &GateInput<'_>, progress: &mut Progress, _: Enforcing) -> R {

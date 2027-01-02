@@ -93,8 +93,8 @@ describe('API typing ratchet', () => {
         // module directory that are not modules (base, modules).
         const names = CLIENT_FILES.map((f) => f.split('/').pop())
         expect(new Set(names).size).toBe(names.length)
-        // 35 Community modules (partner integrations, exchange rates, run policies and configuration ownership among them); 48 with the Enterprise ones.
-        expect(names.length - 3).toBe(HAS_ENTERPRISE ? 48 : 35)
+        // 36 Community modules (partner integrations, exchange rates, run policies and configuration ownership among them); 50 with the Enterprise ones.
+        expect(names.length - 3).toBe(HAS_ENTERPRISE ? 50 : 36)
     })
 
     it('the ratchet is not stale', () => {

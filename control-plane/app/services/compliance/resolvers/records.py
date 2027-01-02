@@ -189,7 +189,7 @@ def _tenant_row_groups(ctx: ResolverContext) -> List[Dict[str, Any]]:
                    COALESCE(a.backfilled, false) AS backfilled,
                    count(*) AS n
               FROM proxy_logs p
-              LEFT JOIN action_records a ON a.record_id = p.record_id
+              LEFT JOIN action_records a ON a.record_id = p.record_id AND a.tenant_id = p.tenant_id
              WHERE p.tenant_id = :t
                AND p.timestamp >= :ws AND p.timestamp < :we
                AND p.resource_group_id IS NOT NULL
@@ -375,10 +375,10 @@ def witnessed(ctx: ResolverContext, spec: EvidenceSpec) -> Outcome:
         heads = ctx.db.execute(
             text(
                 "SELECT id, tree_size, prev_size, grade FROM evidence_tree_heads "
-                "WHERE log_id = :l AND tree_size > :lo AND prev_size <= :hi "
+                "WHERE tenant_id = :t AND log_id = :l AND tree_size > :lo AND prev_size <= :hi "
                 "ORDER BY tree_size"
             ),
-            {"l": log_id, "lo": int(min_seq), "hi": int(max_seq)},
+            {"t": ctx.tenant_id, "l": log_id, "lo": int(min_seq), "hi": int(max_seq)},
         ).fetchall()
         covered_to = max((int(h[1]) for h in heads), default=0)
         for hid, _size, _prev, grade in heads:

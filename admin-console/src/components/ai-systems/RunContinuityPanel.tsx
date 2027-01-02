@@ -49,6 +49,7 @@ import {
     type RunContinuitySettings,
     type RunContinuityValue,
 } from '../../lib/runContinuity';
+import { RoleButton } from '../common/RoleButton';
 
 /** The lifecycle gate's requirement for run continuity. */
 export const RUN_CONTINUITY_REQUIREMENT = 'run_continuity_enforced';
@@ -208,7 +209,7 @@ export function RunContinuityPanel({ aiSystemId, onChanged, onOpenEnvelope }: Ru
                             The strictest value wins: what you declare here can tighten what the gateway enforces, never loosen it.
                         </p>
                     </div>
-                    <button
+                    <RoleButton needs="resourcegroup:update"
                         type="button"
                         onClick={() => void save()}
                         disabled={saving || draft === settings.declared}
@@ -217,7 +218,7 @@ export function RunContinuityPanel({ aiSystemId, onChanged, onOpenEnvelope }: Ru
                     >
                         <Save className="w-4 h-4" />
                         Save
-                    </button>
+                    </RoleButton>
                 </div>
                 <fieldset className="space-y-2">
                     <legend className="sr-only">Run continuity declared for this AI System</legend>

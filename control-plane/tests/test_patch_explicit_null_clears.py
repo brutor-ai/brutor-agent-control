@@ -273,7 +273,7 @@ class TestRoutingGroupPatch:
         assert r.json()["description"] is None
         s = harness.Factory()
         try:
-            virtual = s.get(LLModel, f"rg-{g['id']}")
+            virtual = s.query(LLModel).filter_by(routing_group_id=g["id"], mode="routing").one_or_none()
             assert virtual is not None and virtual.description is None
         finally:
             s.close()
@@ -291,7 +291,7 @@ class TestRoutingGroupPatch:
         assert r.status_code == 404
         s = harness.Factory()
         try:
-            assert s.get(LLMRoutingGroup, g["id"]).rpm_limit == 100
+            assert s.get(LLMRoutingGroup, ("t1", g["id"])).rpm_limit == 100
         finally:
             s.close()
 

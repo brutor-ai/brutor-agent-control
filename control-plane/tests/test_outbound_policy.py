@@ -253,3 +253,40 @@ def test_teredo_is_refused_by_default_and_the_translated_form_is_its_ipv4(monkey
     monkeypatch.setenv("BRUTOR_OUTBOUND_ALLOW_HOSTS", "2001::/32")
     for ip in teredo:
         assert op.check_ip(ipaddress.ip_address(ip)) is None, ip
+
+
+# --- an IPv4 address written as IPv6 --------------------------------------------------------------
+# The same table is in the tests of the Core Gateway, KB Connector Sync and the MCP Registry.
+
+SINGLE = [form + end for form in ("::ffff:10.50.0.5", "::10.50.0.5", "::ffff:0:10.50.0.5", "64:ff9b::10.50.0.5",
+                                  "64:ff9b:1::10.50.0.5", "2002:a32:5::1") for end in ("", "/128")] + ["2002:a32:5::/48"]
+UNCERTAIN = ["::ffff:10.50.0.0/95", "::ffff:10.50.0.0/24", "::10.50.0.0/112", "::ffff:0:10.50.0.0/112", "64:ff9b::/96",
+             "64:ff9b::/32", "64:ff9b:1::10.50.0.0/112", "2002:a32::/32", "2002::/16", "2002:a32:5::/15"]
+
+
+def _covers(monkeypatch, entry, *addresses):
+    monkeypatch.setenv("BRUTOR_OUTBOUND_ALLOW_HOSTS", entry)
+    return [op.check_ip(ipaddress.ip_address(address)) is None for address in addresses]
+
+
+@pytest.mark.parametrize("entry", SINGLE)
+def test_an_ipv4_entry_written_as_ipv6_is_that_address_and_no_other(monkeypatch, entry):
+    assert _covers(monkeypatch, entry, "10.50.0.5", "::ffff:10.50.0.5") == [True, True]
+    assert not any(_covers(monkeypatch, entry, "10.50.0.6", "10.51.0.1", "192.168.1.1", "127.0.0.1"))
+
+
+def test_a_mapped_range_is_the_range_it_maps(monkeypatch):
+    assert _covers(monkeypatch, "::ffff:10.50.0.0/112", "10.50.7.7", "10.51.0.1", "192.168.1.1") == [True, False, False]
+
+
+@pytest.mark.parametrize("entry", UNCERTAIN)
+def test_a_range_of_which_it_is_not_certain_what_it_covers_is_refused(entry):
+    from app.services.egress_proxy import check_no_proxy
+
+    assert "IPv4" in op.check_allow_list(entry)
+    assert "IPv4" in check_no_proxy(entry)
+
+
+def test_networks_of_ipv6_itself_are_what_they_were(monkeypatch):
+    assert _covers(monkeypatch, "64:ff9b:1::/48", "64:ff9b:1:a00:0:500::", "10.0.0.5", "64:ff9b:1::10.0.0.5") == [True, False, False]
+    assert _covers(monkeypatch, "::/0", "fd12::1", "10.0.0.5", "::ffff:10.0.0.5") == [True, False, False]

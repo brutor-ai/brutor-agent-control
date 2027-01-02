@@ -17,6 +17,10 @@ import {MCPServerConfig} from "./types";
 // ENUMS
 // ============================================================================
 
+/** What reading the resource groups, and making one, ask for. */
+export const RESOURCE_GROUP_READ = 'resourcegroup:read';
+export const RESOURCE_GROUP_CREATE = 'resourcegroup:create';
+
 export enum GroupType {
     // Organizational units
     ORGANIZATION = 'organization',
@@ -1353,3 +1357,12 @@ export interface OAuthTokensBulkRevokeRequest {
      */
     status_filter?: OAuthTokenStatus;
 }
+
+/**
+ * Whether a group is in use, in a word. Of an AI System "active" is a stage of
+ * its lifecycle, which this is not: it is switched on or off.
+ */
+export const inUseText = ({ group_type, is_active }: Pick<ResourceGroup, 'group_type' | 'is_active'>): string =>
+    group_type === GroupType.AI_SYSTEM
+        ? (is_active ? 'Switched on' : 'Switched off')
+        : (is_active ? 'Active' : 'Inactive');

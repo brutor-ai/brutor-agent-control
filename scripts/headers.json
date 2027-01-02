@@ -150,6 +150,7 @@
    "reason": "fixtures are test inputs compared or parsed byte for byte (hand-written source modules under a fixtures directory are named in force_include and do carry a header)",
    "path_globs": [
     "*/fixtures/*",
+    "/skill-runner/scanners/check/skill/*",
     "*/testdata/*",
     "*/test_data/*",
     "*/golden/*"

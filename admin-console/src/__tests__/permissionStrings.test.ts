@@ -8,7 +8,8 @@
  * registers.
  *
  * The console shows an action or a sidebar entry to an administrator who
- * holds a permission (`hasPermission(...)`, `requiresPermission: ...`). A
+ * holds a permission (`hasPermission(...)`, `requiresPermission: ...`,
+ * `needs="..."`). A
  * string the Control Plane does not register is in nobody's session, so
  * what it guards is shown to nobody but an administrator who holds every
  * permission: a misspelt permission hides a feature without an error.
@@ -72,7 +73,7 @@ const code = (text: string): string => text.replace(/\/\*[\s\S]*?\*\//g, '').rep
  * What is passed on, not checked: the sidebar hands an entry's own
  * `requiresPermission` to `hasPermission`, and the types say `string`.
  */
-const PASSED_ON: ReadonlySet<string> = new Set(['item.requiresPermission', 'child.requiresPermission', 'leaf.requiresPermission', 'permission', 'string']);
+const PASSED_ON: ReadonlySet<string> = new Set(['item.requiresPermission', 'child.requiresPermission', 'leaf.requiresPermission', 'permission', 'string', 'required', 'RequiredPermission', 's.permission']);
 
 interface Check {
     file: string;
@@ -89,6 +90,11 @@ function checks(): Check[] {
     // The string constants of the trees, by name: a check may name one.
     const constants = new Map<string, Set<string>>();
     for (const text of texts.values()) {
+        // A list of which one is enough (`RequiredPermission`): its strings; the constants in it are checks of their own.
+        for (const match of text.matchAll(/\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*readonly string\[\]\s*=\s*\[([^\]]*)\]/g)) {
+            const listed = [...match[2].matchAll(/'([^']+)'/g)].map((one) => one[1]);
+            constants.set(match[1], new Set([...(constants.get(match[1]) ?? []), ...listed]));
+        }
         for (const match of text.matchAll(/\bconst\s+([A-Z][A-Z0-9_]*)\s*(?::\s*string\s*)?=\s*(['"])([^'"]*)\2/g)) {
             constants.set(match[1], (constants.get(match[1]) ?? new Set()).add(match[3]));
         }
@@ -98,6 +104,9 @@ function checks(): Check[] {
         const written = [
             ...[...text.matchAll(/\bhasPermission\(\s*([^)]*?)\s*\)/g)].map((match) => match[1]),
             ...[...text.matchAll(/\brequiresPermission\??\s*:\s*([^,;}\n]+)/g)].map((match) => match[1].trim()),
+            // What a `RoleButton` or `RoleFields` needs: one string, or an expression that names them.
+            ...[...text.matchAll(/\bneeds="([^"]+)"/g)].map((match) => `'${match[1]}'`),
+            ...[...text.matchAll(/\bneeds=\{([^}]*)\}|\buseRoleReason\(([^)]*)\)/g)].flatMap((match) => [...(match[1] ?? match[2]).matchAll(/'[^']*:[^']*'/g)].map((one) => one[0])),
         ];
         for (const argument of written) {
             if (PASSED_ON.has(argument)) continue;
@@ -118,6 +127,8 @@ describe('the permission strings the console checks', () => {
         expect(written).toContain("'system:read'");
         expect(written).toContain('ADMIN_USER_UPDATE');
         expect(written).toContain('TOOL_APPROVAL_MANAGE');
+        // A button that is held for a role without it.
+        expect(written).toContain("'ai:model:create'");
         // The Enterprise package's run reads the Enterprise tree too.
         expect(all.some((check) => check.file.startsWith('enterprise/'))).toBe(enterpriseUnderTest());
     });

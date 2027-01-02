@@ -1735,7 +1735,12 @@ INSERT INTO ai_system_runs (
     feedback_score
 ) VALUES (
     $1, $2, $3, $4, $5, $6,
-    $7, $8, $9, $10, $52, $53,
+    $7, $8,
+    -- The tenant's own agent and group, or none: a step records what its
+    -- call named, and that can be gone by now or another tenant's, which
+    -- the database refuses as a link. `actor_id` keeps what was said.
+    (SELECT id FROM agent_identities WHERE id = $9 AND tenant_id = CAST($2 AS VARCHAR)),
+    $10, $52, $53,
     $11, $12, $13, $58, $59,
     $14, $15,
     $16, $17, $18, $19, $20,
@@ -1752,7 +1757,7 @@ INSERT INTO ai_system_runs (
     $60, $61, $62, $63,
     $64,
     -- The group the run started in (its first grouped step).
-    $65,
+    (SELECT id FROM resource_groups WHERE id = $65 AND tenant_id = CAST($2 AS VARCHAR)),
     -- The judgement, computed in `run_outcome` from the merged
     -- outcome (stated now / on a root step / stated earlier) and the
     -- governing contract.

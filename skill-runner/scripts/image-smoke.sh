@@ -305,6 +305,22 @@ EOF
     --data-binary "@$smoke_dir/scan.json"
 }
 
+# The runner tries each scanner by itself after its start and says on
+# /health whether it works here (src/scanner_check.rs).
+for _ in $(seq 1 60); do
+  checked="$(curl -fs "$url/health")"
+  case "$checked" in *'"state":"not_checked"'*) sleep 2 ;; *) break ;; esac
+done
+CHECKED="$checked" python3 - <<'EOF'
+import json, os, sys
+scanners = json.loads(os.environ["CHECKED"]).get("scanners", [])
+bad = [s for s in scanners if s["state"] != "works"]
+if bad or {s["id"] for s in scanners} != {"cisco-skill-scanner", "skillspector"}:
+    print(f"FAIL: /health does not say that both scanners work: {scanners}", file=sys.stderr)
+    sys.exit(1)
+print("OK: /health says that both scanners work")
+EOF
+
 clean="$(scan "$samples/clean-greeter" scan-clean)"
 risky="$(scan "$samples/risky-installer" scan-risky)"
 planted="$(scan "$samples/clean-greeter" scan-planted 'json.py=raise SystemExit(99)')"

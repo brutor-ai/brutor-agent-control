@@ -41,8 +41,8 @@ ADMIN_PREFIX = "/v1/admin"
 APP_PACKAGES = ("app.", "brutor_enterprise.")
 
 
-def admin_routes(app) -> Iterator[Tuple[str, str, Any]]:
-    """(method, path, route) for every admin route `app` serves."""
+def every_route(app) -> Iterator[Tuple[str, Any]]:
+    """(path, route) for every route `app` serves."""
 
     def walk(routes, prefix=""):
         for route in routes:
@@ -52,7 +52,12 @@ def admin_routes(app) -> Iterator[Tuple[str, str, Any]]:
             elif getattr(route, "dependant", None) is not None and getattr(route, "methods", None):
                 yield prefix + route.path, route
 
-    for path, route in walk(app.routes):
+    yield from walk(app.routes)
+
+
+def admin_routes(app) -> Iterator[Tuple[str, str, Any]]:
+    """(method, path, route) for every admin route `app` serves."""
+    for path, route in every_route(app):
         if path == ADMIN_PREFIX or path.startswith(ADMIN_PREFIX + "/"):
             for method in sorted(route.methods - {"HEAD", "OPTIONS"}):
                 yield method, path, route

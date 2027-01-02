@@ -173,7 +173,7 @@ describe('signing in, in the Community composition', () => {
         ['names another kind beside the admin', sessionAnswer({ username: 'x' }, { admin_type: 'system' })],
         ['names a kind that is not a string', sessionAnswer({ username: 'x', admin_type: 7 })],
     ])('a second-factor answer that %s is not a session', async (_what, answer) => {
-        plane.tenantLogin = { requires_2fa: true, tenant_id: 'acme' };
+        plane.tenantLogin = { requires_2fa: true, tenant_id: 'acme', second_factors: ['totp'] };
         plane.secondFactor = answer;
         mountCommunity();
         await signInForm();
@@ -352,7 +352,7 @@ describe('the API client of the Community modules alone', () => {
         const naming = readdirSync(dir)
             .filter((file) => file === 'base.ts' || community.has(file))
             .filter((file) => /admin\/users\/system|system\/login/.test(readFileSync(path.join(dir, file), 'utf8')));
-        expect(community.size).toBe(35);
+        expect(community.size).toBe(36);
         expect(naming).toEqual([]);
     });
 });

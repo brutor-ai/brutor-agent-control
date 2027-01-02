@@ -23,6 +23,7 @@ import { OAuthAppClient } from '../../../../../lib/types.ts';
 import { errorKind, errorMessage } from '../../../../../lib/narrow';
 import { inUseRefusalOf, type InUseRefusal } from '../../../../../lib/inUseRefusal';
 import { asyncHandler, runBackground } from '../../../../../lib/asyncSafe';
+import { RoleButton } from '../../../../common/RoleButton';
 
 interface IdP {
     id: string;
@@ -203,7 +204,7 @@ const OAuthAppClientTab: React.FC = () => {
                             <RefreshCw className="w-4 h-4" />
                             <span>Refresh</span>
                         </button>
-                        <button
+                        <RoleButton needs="oauth:client:create"
                             onClick={() => {
                                 setEditingClient(null);
                                 setShowCreateModal(true);
@@ -212,7 +213,7 @@ const OAuthAppClientTab: React.FC = () => {
                         >
                             <Plus className="w-4 h-4" />
                             <span>Create OAuth App Client</span>
-                        </button>
+                        </RoleButton>
                     </div>
                 </div>
 

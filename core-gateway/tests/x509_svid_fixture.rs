@@ -21,8 +21,8 @@ use brutor_gateway_core::mtls::authority::{Authority, PemBundleError, parse_pem_
 use brutor_gateway_core::mtls::pem;
 use brutor_gateway_core::mtls::{
     BundleRefusal, CertRefusal, CertificateSource, CertificateTrust, ConnectionState, Generation,
-    HandshakeLimits, PeerChain, PresentedCertificate, StatusCheck, TrustDomainProvider,
-    UnionAnchors, VerifiedPeer, VerifyingBundle, svid,
+    HandshakeLimits, PeerChain, PresentedCertificate, StatusCheck, TenantAnchors,
+    TrustDomainProvider, UnionAnchors, VerifiedPeer, VerifyingBundle, svid,
 };
 use brutor_time::UtcDateTime;
 use rustls::pki_types::CertificateDer;
@@ -121,6 +121,11 @@ impl CertificateTrust for CaseTrust {
                 .collect::<Vec<_>>(),
             self.providers.len(),
         ))
+    }
+
+    fn anchors_of(&self, _tenant_id: &str, _now: UtcDateTime) -> TenantAnchors {
+        // The cases are asked by request, never in a handshake.
+        TenantAnchors::default()
     }
 
     fn certificate_status<'a>(

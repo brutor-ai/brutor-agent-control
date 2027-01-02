@@ -1,7 +1,7 @@
 # =============================================================================
 # Brutor Agent Control Community Edition - mutual TLS (optional, with SPIRE)
 #
-#   ./docker-start.sh --with-spire --with-mtls     (.\docker-start.ps1 -WithSpire -WithMtls)
+#   ./docker-start.sh --with-spire --with-mtls     (.\docker-start.bat -WithSpire -WithMtls)
 #
 # An override of docker-compose.yml, valid only with the spire profile (it
 # needs the SPIRE Agent; without the profile Compose refuses it): the core
@@ -60,9 +60,15 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    # `restart`: `docker compose restart spire-agent` restarts this too. When
+    # the SPIRE Agent alone stops or is replaced (a crash, `docker restart`,
+    # an `up` that names only it), this stops with it, and Docker does not
+    # start it again reliably: the gateway's health check below says so in
+    # time, and the start script repairs it.
     depends_on:
       spire-agent:
         condition: service_healthy
+        restart: true
     healthcheck:
       test: ["CMD", "python", "-I", "/opt/tls-helper/healthcheck.py"]
       interval: 5s
@@ -88,6 +94,17 @@ services:
     # The group of the helper's files: the gateway reads the key, no one else.
     group_add:
       - "10202"
+    # The gateway's own check, and that its certificate is being renewed: red
+    # a quarter of an hour before the certificate would end, at the latest,
+    # with the reason in the gateway's log. The other listener serves on all
+    # the same.
+    configs:
+      - source: spire-certificate-check
+        target: /opt/brutor/mtls_certificate.py
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8100/health && python3 -I /opt/brutor/mtls_certificate.py --gateway"]
+      start_period: 60s
+      start_interval: 1s  # as in docker-compose.yml
     depends_on:
       spire-tls-helper:
         condition: service_healthy
@@ -107,6 +124,8 @@ services:
 configs:
   spire-helper-conf:
     file: ./spire/helper.conf
+  spire-certificate-check:
+    file: ./spire/tls-helper/healthcheck.py
 
 volumes:
   # The gateway's X.509-SVID, its key and the trust bundle, as spire-tls-helper

@@ -497,9 +497,9 @@ describe('LifecyclePanel — the workload identity requirement', () => {
 
     it('lists the offending credentials under the requirement in the transition\'s checklist', async () => {
         const requirement = {
-            ...req('workload_identity_enforced', 'Machine callers authenticate with workload identity', false, '1 credential(s) reached this system below workload'),
+            ...req('workload_identity_enforced', 'Machine callers authenticate with workload identity', false, '1 credential reached this system below workload'),
             offending_credentials: [
-                { credential_ref: 'api_key:k-9', credential_kind: 'api_key', credential_assurance: 'key', calls: 3, last_seen: '2026-11-17T08:00:00Z' },
+                { credential_ref: 'api_key:k-9', credential_kind: 'api_key', credential_assurance: 'key', calls: 3, last_seen: '2026-11-17T08:00:00Z', api_key_name: 'first-call-test' },
             ],
             offending_total: 1,
         };
@@ -507,6 +507,7 @@ describe('LifecyclePanel — the workload identity requirement', () => {
         render(<LifecyclePanel aiSystemId="sys-1" />);
         const row = await screen.findByTestId('transition-active');
         const list = within(row).getByTestId('offending-active');
+        expect(list).toHaveTextContent('first-call-test');
         expect(list).toHaveTextContent('api_key:k-9');
         expect(list).toHaveTextContent('3 calls');
         expect(list).not.toHaveTextContent('more not listed');
@@ -534,7 +535,7 @@ describe('LifecyclePanel — the workload identity requirement', () => {
             lifecycle({ current_stage: 'approved', transitions: [option('active', [req('workload_identity_enforced', 'Machine callers authenticate with workload identity', true)])] }),
         );
         const unmet = {
-            ...req('workload_identity_enforced', 'Machine callers authenticate with workload identity', false, '2 credential(s) reached this system below workload'),
+            ...req('workload_identity_enforced', 'Machine callers authenticate with workload identity', false, '2 credentials reached this system below workload'),
             offending_credentials: [
                 { credential_ref: 'api_key:k-7', credential_kind: 'api_key', credential_assurance: 'key', calls: 5, last_seen: '2026-11-18T08:00:00Z' },
                 { credential_ref: null, credential_kind: 'anonymous', credential_assurance: null, calls: 1, last_seen: null },
@@ -753,7 +754,7 @@ describe('LifecyclePanel — a level nobody can present', () => {
 
     it('shows nothing of it for a requirement unmet by the calls alone', async () => {
         const byCalls = {
-            ...req('workload_identity_enforced', 'Machine callers authenticate with workload identity', false, '1 credential(s) reached this system below workload'),
+            ...req('workload_identity_enforced', 'Machine callers authenticate with workload identity', false, '1 credential reached this system below workload'),
             unmet_reasons: ['credentials_below_level'],
             offending_credentials: [{ credential_ref: 'api_key:k-1', credential_kind: 'api_key', credential_assurance: 'key', calls: 1, last_seen: null }],
             offending_total: 1,
@@ -794,5 +795,61 @@ describe('LifecyclePanel — the run policies requirement', () => {
         render(<LifecyclePanel aiSystemId="sys-1" />);
         await screen.findByTestId('transition-active');
         expect(screen.queryByTestId('offending-policies-active')).toBeNull();
+    });
+});
+
+describe('LifecyclePanel — an approval that takes a second person', () => {
+    const waiting = (createdBy: string, extra: Record<string, unknown> = {}) => ({
+        contracts: [{ id: 'c-1', version: 1, status: 'draft', is_approved: false, created_by: createdBy, created_by_principal: 'tenant_admin' }],
+        total: 1, active_version: null, config_drifted: false, ...extra,
+    });
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+        mockLifecycle.mockResolvedValue(lifecycle({
+            current_stage: 'approved',
+            transitions: [option('active', [
+                req('approver_recorded', 'An approver is recorded on the contract', false, 'Contract v1 has not been approved'),
+                req('workload_identity_enforced', 'Machine callers authenticate with workload identity', false),
+            ])],
+        }));
+    });
+
+    it('says so instead of offering a button that could only be refused', async () => {
+        const setActiveTab = vi.fn();
+        mockContracts.mockResolvedValue(waiting('admin'));
+        render(<LifecyclePanel aiSystemId="sys-1" setActiveTab={setActiveTab} />);
+        expect(await screen.findByTestId('gate-approval-by-another')).toHaveTextContent('You made contract v1, so another administrator has to approve it.');
+        expect(screen.queryByTestId('gate-action-approver_recorded')).toBeNull();
+        fireEvent.click(screen.getByTestId('gate-open-users'));
+        expect(setActiveTab).toHaveBeenCalledWith('users:admin_users');
+    });
+
+    it('offers the button to another person, and where the installation allows self-approval', async () => {
+        mockContracts.mockResolvedValue(waiting('someone-else'));
+        const { unmount } = render(<LifecyclePanel aiSystemId="sys-1" />);
+        expect(await screen.findByTestId('gate-action-approver_recorded')).toBeInTheDocument();
+        unmount();
+        mockContracts.mockResolvedValue(waiting('admin', { self_approval_allowed: true }));
+        render(<LifecyclePanel aiSystemId="sys-1" />);
+        expect(await screen.findByTestId('gate-action-approver_recorded')).toBeInTheDocument();
+    });
+
+    it('keeps the gate on the screen when an approval is refused', async () => {
+        mockContracts.mockResolvedValue(waiting('someone-else'));
+        mockApprove.mockRejectedValue(new Error('refused for a reason'));
+        render(<LifecyclePanel aiSystemId="sys-1" />);
+        fireEvent.click(await screen.findByTestId('gate-action-approver_recorded'));
+        expect(await screen.findByText('refused for a reason')).toBeInTheDocument();
+        expect(screen.getByTestId('gate-panel-active')).toBeInTheDocument();
+    });
+
+    it('says to approve last while the sign-in of the agents is open, and leads there', async () => {
+        const setActiveTab = vi.fn();
+        mockContracts.mockResolvedValue(waiting('someone-else'));
+        render(<LifecyclePanel aiSystemId="sys-1" setActiveTab={setActiveTab} />);
+        expect(await screen.findByTestId('gate-approval-last')).toBeInTheDocument();
+        fireEvent.click(screen.getByTestId('gate-action-workload_identity_enforced'));
+        expect(setActiveTab).toHaveBeenCalledWith('groups:sys-1:governance:identity');
     });
 });

@@ -161,6 +161,13 @@ pub trait Extension: Send + Sync + 'static {
         &[]
     }
 
+    /// The URLs by which this extension reaches services of the installation's
+    /// own: no entry of the installation's list of allowed addresses opens
+    /// them (`services::installation_list`).
+    fn own_services(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The guardrail surfaces of this extension, judged in the output
     /// direction, whose text is third-party text a model reads next (a tool's
     /// result), not a model's generation: prompt injection and jailbreak run
@@ -434,6 +441,24 @@ impl Gateway {
         self.tasks.iter().map(|t| t.name).collect()
     }
 
+    /// Read the installation's list of allowed addresses, now and from now on
+    /// (`services::installation_list`). Not where every tenant has a list of
+    /// its own: nothing is allowed for all of them there.
+    async fn begin_allowed_addresses(&self) -> anyhow::Result<()> {
+        use services::outbound_policy::{LIST, list_settings};
+        if self.state.tenant_limits.on() {
+            return Ok(());
+        }
+        let of_extensions: Vec<String> = self
+            .installed
+            .iter()
+            .flat_map(|e| e.own_services())
+            .collect();
+        let settings = list_settings(&env_vars::process(), &of_extensions)?;
+        LIST.begin(self.state.db.clone(), settings).await;
+        Ok(())
+    }
+
     /// Start every background task, built-in then extension.
     pub fn start_tasks(&self) {
         tasks::start_all(
@@ -452,6 +477,7 @@ pub struct GatewayBuilder {
     telemetry: telemetry::Source,
     extensions: Vec<Box<dyn Extension>>,
     lease: LeaseSettings,
+    database_patience: std::time::Duration,
 }
 
 impl GatewayBuilder {
@@ -467,7 +493,15 @@ impl GatewayBuilder {
             }),
             extensions: Vec::new(),
             lease: LeaseSettings::community(),
+            database_patience: services::diagnostics::FIRST_CONNECTION_PATIENCE,
         }
+    }
+
+    /// How long [`GatewayBuilder::build`] tries for its first connection to
+    /// the database, when not `FIRST_CONNECTION_PATIENCE`.
+    pub fn database_patience(mut self, patience: std::time::Duration) -> Self {
+        self.database_patience = patience;
+        self
     }
 
     /// The environment variables of this composition: the gateway's own and
@@ -569,12 +603,16 @@ impl GatewayBuilder {
         // Database connection pool: `BRUTOR_GATEWAY_DB_POOL_SIZE`
         // connections at most.
         // Every checkout is timed (`proxy_db_pool_acquire_wait_seconds`).
-        let db_pool = services::diagnostics::main_pool_options()
+        let options = services::diagnostics::main_pool_options()
             .max_connections(config.db_pool_size)
             .acquire_timeout(std::time::Duration::from_secs(5))
-            .idle_timeout(std::time::Duration::from_secs(600))
-            .connect(&config.database_url)
-            .await?;
+            .idle_timeout(std::time::Duration::from_secs(600));
+        let db_pool = services::diagnostics::connect_main_pool(
+            options,
+            &config.database_url,
+            self.database_patience,
+        )
+        .await?;
 
         tracing::info!(
             max_connections = config.db_pool_size,
@@ -1313,6 +1351,10 @@ impl GatewayBuilder {
             tracing::info!(extensions = ?gateway.extensions, "Extensions assembled");
         }
 
+        // Before anything calls out: the private addresses the administrator
+        // allows while the gateway runs.
+        gateway.begin_allowed_addresses().await?;
+
         // The background tasks, in the order of `tasks::BACKGROUND_TASKS`,
         // then each extension's.
         gateway.start_tasks();
@@ -1331,11 +1373,7 @@ impl GatewayBuilder {
         tracing::info!("Listening on {}", config.listen_addr);
         // The TLS listeners (mTLS, proxy), when configured: bound before
         // anything is served, so a refusal stops the start.
-        let tls_listeners = crate::mtls::listener::bind_all(
-            &config.tls,
-            state.pop.bundles().clone() as Arc<dyn crate::mtls::CertificateTrust>,
-        )
-        .await?;
+        let tls_listeners = crate::mtls::listener::bind_all(&state).await?;
 
         // Metrics on a listener of their own, when telemetry exposes them.
         if state.telemetry.prometheus_handle.is_some() {
@@ -1998,6 +2036,7 @@ mod tests {
         }
         let connect = match GatewayBuilder::new(config())
             .extension(Versioned("current", EXTENSION_INTERFACE_VERSION))
+            .database_patience(std::time::Duration::ZERO)
             .build()
             .await
         {

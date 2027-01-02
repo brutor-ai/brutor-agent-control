@@ -31,6 +31,7 @@
 //! on a client of its own that trusted neither BRUTOR_EXTRA_CA_FILE nor
 //! went through BRUTOR_OUTBOUND_PROXY).
 
+use crate::services::outbound_policy::PolicyClient;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -206,17 +207,18 @@ fn error_chain(error: &dyn std::error::Error) -> String {
 /// The client of the token endpoints: the outbound-policy client (the
 /// policy, the installation's trust, the egress proxy). No redirect is
 /// followed with an assertion in the body.
-fn token_client() -> Result<&'static reqwest::Client, String> {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client);
-    }
-    let client = crate::services::outbound_policy::client_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(TOKEN_TIMEOUT)
-        .build()
-        .map_err(|e| format!("the token client could not be built: {e}"))?;
-    Ok(CLIENT.get_or_init(|| client))
+fn token_client() -> Result<reqwest::Client, String> {
+    static CLIENT: PolicyClient = PolicyClient::new(
+        crate::services::tenant_networks::Purpose::Models,
+        |builder| {
+            builder
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(TOKEN_TIMEOUT)
+        },
+    );
+    CLIENT
+        .get()
+        .map_err(|e| format!("the token client could not be built: {e}"))
 }
 
 /// What the gateway keeps per service account, keyed by the SHA-256 of the

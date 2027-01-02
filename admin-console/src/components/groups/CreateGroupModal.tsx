@@ -27,10 +27,14 @@ import { errorKind, errorMessage } from '../../lib/narrow';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { RoleButton } from '../common/RoleButton';
 
 interface Props {
     onClose: () => void;
-    onSuccess: () => void;
+    /** The new group's id and type: whoever opened this opens what was made. */
+    onSuccess: (groupId: string, type: GroupType) => void;
+    /** The type that is chosen at first; Custom without one. An AI System is not asked for its type again. */
+    initialType?: GroupType;
 }
 
 /** The organisational-unit subtypes behind the "Organizational Unit"
@@ -46,7 +50,23 @@ const ORGANIZING_TYPES: GroupType[] = [
     GroupType.INITIATIVE,
 ];
 
-const CreateGroupModal: React.FC<Props> = ({ onClose, onSuccess }) => {
+/** An AI System is kept as a group; whoever makes one is told of an AI System. */
+const WORDS = {
+    group: {
+        title: 'Create New Group', create: 'Create Group', failed: 'Failed to create group',
+        name: 'Internal identifier for the group', namedLike: 'e.g., Engineering, Frontend Team, Customer Portal',
+        purpose: "Optional description of the group's purpose", on: 'Active', off: "Inactive groups won't be available for assignment",
+        parent: 'Select a parent to create a nested group, or leave empty for a root-level group', self: 'this group',
+    },
+    aiSystem: {
+        title: 'Create an AI System', create: 'Create AI System', failed: 'Failed to create the AI System',
+        name: 'Internal identifier for the AI System', namedLike: 'e.g., booking-assistant',
+        purpose: 'What the AI System is for (optional)', on: 'Switched on', off: 'While it is switched off, every call with one of its API keys is refused',
+        parent: 'Choose the resource group it belongs to, or leave empty for none', self: 'this AI System',
+    },
+} as const;
+
+const CreateGroupModal: React.FC<Props> = ({ onClose, onSuccess, initialType = GroupType.CUSTOM }) => {
     const { createResourceGroup, fetchGroupHierarchyTree } = useGateway();
 
     const [isCreating, setIsCreating] = useState(false);
@@ -59,7 +79,7 @@ const CreateGroupModal: React.FC<Props> = ({ onClose, onSuccess }) => {
         name: '',
         display_name: '',
         description: '',
-        group_type: GroupType.CUSTOM,
+        group_type: initialType,
         // Only sent when group_type is AI_SYSTEM. Seeded to
         // AGENT so the AI-System path has a valid default the moment the
         // operator picks it, matching the control plane's own default.
@@ -72,6 +92,7 @@ const CreateGroupModal: React.FC<Props> = ({ onClose, onSuccess }) => {
     });
 
     const isAiSystem = formData.group_type === GroupType.AI_SYSTEM;
+    const words = isAiSystem ? WORDS.aiSystem : WORDS.group;
 
     useEffect(() => {
         runBackground(loadGroups(), 'groups');
@@ -103,7 +124,7 @@ const CreateGroupModal: React.FC<Props> = ({ onClose, onSuccess }) => {
             setIsCreating(true);
             setError('');
 
-            await createResourceGroup({
+            const made = await createResourceGroup({
                 name: formData.name.trim(),
                 display_name: formData.display_name.trim() || undefined,
                 description: formData.description.trim() || undefined,
@@ -118,10 +139,10 @@ const CreateGroupModal: React.FC<Props> = ({ onClose, onSuccess }) => {
                 color: formData.color || undefined
             });
 
-            onSuccess();
+            onSuccess(made.id, formData.group_type);
         } catch (err) {
             console.error('Failed to create group:', errorKind(err));
-            setError(errorMessage(err, 'Failed to create group'));
+            setError(errorMessage(err, words.failed));
             setIsCreating(false);
         }
     };
@@ -132,7 +153,7 @@ const CreateGroupModal: React.FC<Props> = ({ onClose, onSuccess }) => {
                 {/* Header */}
                 <div className="flex items-center justify-between p-6 border-b border-default">
                     <h2 className="text-xl font-semibold text-default">
-                        Create New Group
+                        {words.title}
                     </h2>
                     <button
                         onClick={onClose}
@@ -163,7 +184,7 @@ const CreateGroupModal: React.FC<Props> = ({ onClose, onSuccess }) => {
                         purely how group_type gets picked. Nothing requires a
                         tenant to use AI Systems at all: an org tree with teams
                         and bound models is a fully supported way to run. */}
-                    <div>
+                    {initialType !== GroupType.AI_SYSTEM && <div>
                         <label className="block text-sm font-medium text-secondary mb-2">
                             Group Type *
                         </label>
@@ -249,7 +270,7 @@ const CreateGroupModal: React.FC<Props> = ({ onClose, onSuccess }) => {
                                 </div>
                             </div>
                         )}
-                    </div>
+                    </div>}
 
                     {/* AI System kind. Only meaningful for AI
                         Systems, so it appears only when one is selected rather
@@ -309,7 +330,7 @@ const CreateGroupModal: React.FC<Props> = ({ onClose, onSuccess }) => {
                             groupType={formData.group_type}
                         />
                         <p className="text-sm text-muted mt-1">
-                            Optionally override the default group type icon
+                            Optional: another icon than the usual one
                         </p>
                     </div>
 
@@ -323,7 +344,7 @@ const CreateGroupModal: React.FC<Props> = ({ onClose, onSuccess }) => {
                             onChange={(colorKey) => setFormData({ ...formData, color: colorKey })}
                         />
                         <p className="text-sm text-muted mt-1">
-                            Choose a color for the group icon badge
+                            Choose a color for the icon
                         </p>
                     </div>
 
@@ -337,11 +358,11 @@ const CreateGroupModal: React.FC<Props> = ({ onClose, onSuccess }) => {
                             value={formData.name}
                             onChange={(e) => setFormData({ ...formData, name: e.target.value })}
                             className="w-full px-4 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-transparent"
-                            placeholder="e.g., Engineering, Frontend Team, Customer Portal"
+                            placeholder={words.namedLike}
                             required
                         />
                         <p className="text-sm text-muted mt-1">
-                            Internal identifier for the group
+                            {words.name}
                         </p>
                     </div>
 
@@ -372,7 +393,7 @@ const CreateGroupModal: React.FC<Props> = ({ onClose, onSuccess }) => {
                             onChange={(e) => setFormData({ ...formData, description: e.target.value })}
                             rows={3}
                             className="w-full px-4 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-transparent"
-                            placeholder="Optional description of the group's purpose"
+                            placeholder={words.purpose}
                         />
                     </div>
 
@@ -398,7 +419,7 @@ const CreateGroupModal: React.FC<Props> = ({ onClose, onSuccess }) => {
                             />
                         )}
                         <p className="text-sm text-muted mt-2">
-                            🌳 Select a parent to create a nested group, or leave empty for a root-level group
+                            {words.parent}
                         </p>
                     </div>
 
@@ -413,10 +434,10 @@ const CreateGroupModal: React.FC<Props> = ({ onClose, onSuccess }) => {
                             />
                             <div>
                                 <span className="text-sm font-medium text-secondary">
-                                    Active
+                                    {words.on}
                                 </span>
                                 <p className="text-sm text-muted">
-                                    Inactive groups won't be available for assignment
+                                    {words.off}
                                 </p>
                             </div>
                         </label>
@@ -437,12 +458,12 @@ const CreateGroupModal: React.FC<Props> = ({ onClose, onSuccess }) => {
                                         Inherit resources from parent
                                     </span>
                                     <p className="text-sm text-secondary mt-1">
-                                        When enabled, this group inherits LLM models, MCP servers, and agent skills from parent groups.
-                                        When disabled, this group will only use its directly assigned resources.
+                                        When enabled, {words.self} inherits LLM models, MCP servers, and agent skills from parent groups.
+                                        When disabled, {words.self} will only use its directly assigned resources.
                                     </p>
                                     {!formData.inherit_resources && (
                                         <div className="mt-2 p-2 bg-surface-alt border border-default rounded text-xs text-amber-800">
-                                            ⚠️ Warning: Disabling resource inheritance means this group won't have access to parent LLMs, MCPs, or skills.
+                                            ⚠️ Warning: Disabling resource inheritance means {words.self} won't have access to parent LLMs, MCPs, or skills.
                                         </div>
                                     )}
                                 </div>
@@ -460,14 +481,14 @@ const CreateGroupModal: React.FC<Props> = ({ onClose, onSuccess }) => {
                         >
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs="resourcegroup:create"
                             type="submit"
                             disabled={isCreating || !formData.name.trim()}
                             className="px-4 py-2 text-white bg-primary-600 rounded-lg hover:bg-primary-700 transition-colors disabled:opacity-50 flex items-center space-x-2"
                         >
                             {isCreating && <Loader className="w-4 h-4 animate-spin" />}
-                            <span>{isCreating ? 'Creating...' : 'Create Group'}</span>
-                        </button>
+                            <span>{isCreating ? 'Creating...' : words.create}</span>
+                        </RoleButton>
                     </div>
                 </form>
             </div>

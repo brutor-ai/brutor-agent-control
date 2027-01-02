@@ -24,6 +24,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, KeyRound, Loader2, Plus, X } from 'lucide-react';
 
+import { addressIs } from '../../app/ownAddress';
 import { useAuth } from '../../hooks/useAuth';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { errorMessage } from '../../lib/narrow';
@@ -134,7 +135,9 @@ const IntegrationCredentialsPanel: React.FC<Props> = ({ focusCredentialId, onCre
 
     const oidcIdps = useMemo(() => idps.filter((i) => i.method === 'oidc'), [idps]);
     const spiffeIdps = useMemo(() => idps.filter((i) => i.method === 'mtls'), [idps]);
-    const defaultAudience = `brutor-integrations:${user?.tenant_id ?? '<tenant>'}`;
+    // Where the tenant has an address of its own, a partner's token is made for this console.
+    const atOwnAddress = addressIs() === 'tenant';
+    const defaultAudience = atOwnAddress ? window.location.origin : `brutor-integrations:${user?.tenant_id ?? '<tenant>'}`;
 
     const create = async (draft: CreateDraft) => {
         const { body } = createBody(draft);
@@ -309,7 +312,11 @@ const IntegrationCredentialsPanel: React.FC<Props> = ({ focusCredentialId, onCre
                                         maxLength={255}
                                         className="w-full px-2 py-1 border border-strong rounded font-mono"
                                     />
-                                    <span className="block text-xs text-muted">Empty: {defaultAudience}</span>
+                                    <span className="block text-xs text-muted">
+                                        {atOwnAddress
+                                            ? 'What the partner asks its token for. Empty: the address of this console. No other value is accepted, but for an issuer of Microsoft Entra: there it is the Application (client) ID of an application you registered for this partner.'
+                                            : `Empty: ${defaultAudience}`}
+                                    </span>
                                 </label>
                             </>
                         )}

@@ -136,6 +136,10 @@ pub enum RunRefusal {
     /// that fails a check, a requirement the call does not meet, a revoked
     /// skill that stops the run, its state unreadable where it decides.
     SkillActivation(Box<crate::services::skill_activation::Refusal>),
+    /// The tenant's plan has no governed call left (`governed_calls`), or its
+    /// share of skill runs is in use (`tenant_limits`): it answers for the
+    /// tenant, not for the run.
+    PlanCalls(Box<crate::services::tenant_gate::TenantBlock>),
 }
 
 impl RunRefusal {
@@ -350,6 +354,7 @@ impl RunRefusal {
             Self::SkillActivation(r) => {
                 StatusCode::from_u16(r.status()).unwrap_or(StatusCode::FORBIDDEN)
             }
+            Self::PlanCalls(b) => b.refusal().status,
         }
     }
 
@@ -371,6 +376,7 @@ impl RunRefusal {
                 SpendScope::Budget => BUDGET_REFUSED_SUBTYPE,
                 SpendScope::Session => SESSION_REFUSED_SUBTYPE,
             },
+            Self::PlanCalls(_) => BUDGET_REFUSED_SUBTYPE,
         }
     }
 
@@ -380,6 +386,7 @@ impl RunRefusal {
             Self::Context(r) => Some(r.error_type()),
             Self::PrincipalHeld => Some(crate::services::run_intervention::HELD_ERROR_TYPE),
             Self::SkillActivation(r) => Some(r.error_type()),
+            Self::PlanCalls(b) => Some(b.code),
             _ => None,
         }
     }
@@ -412,6 +419,7 @@ impl RunRefusal {
             Self::ToolPriceAboveLimit(p) => p.refusal().message(),
             Self::SpendLimit(b) => b.message(),
             Self::SkillActivation(r) => r.message(),
+            Self::PlanCalls(b) => b.message.clone(),
         }
     }
 
@@ -431,6 +439,7 @@ impl RunRefusal {
                 SpendScope::Session => "session_cap_reached",
             },
             Self::SkillActivation(r) => r.code(),
+            Self::PlanCalls(b) => b.code,
         }
     }
 
@@ -458,6 +467,16 @@ impl RunRefusal {
             Self::ToolPriceRequired(p) => Some(p.refusal()),
             Self::ToolPriceAboveLimit(p) => Some(p.refusal()),
             Self::SkillActivation(r) => Some(r.to_refusal()),
+            Self::PlanCalls(b) => Some(b.refusal()),
+            _ => None,
+        }
+    }
+
+    /// The answer to the JSON-RPC request `id`, where the tenant's plan is the
+    /// reason: `services::tenant_gate` answers those.
+    pub fn of_the_plan(&self, id: Option<&serde_json::Value>) -> Option<axum::response::Response> {
+        match self {
+            Self::PlanCalls(b) => Some(b.rpc_answer(id.cloned().unwrap_or_default())),
             _ => None,
         }
     }
@@ -638,6 +657,7 @@ impl StepCharge {
 
     /// The call left for the upstream.
     pub fn dispatched(&self) {
+        crate::services::governed_calls::passed_on();
         if let Some(hold) = &self.hold {
             hold.mark_dispatched();
         }
@@ -650,6 +670,7 @@ impl StepCharge {
             return;
         }
         self.unsent = true;
+        crate::services::governed_calls::never_left().await;
         if let Some(hold) = self.hold.take() {
             hold.settle_cost(0).await;
         }
@@ -1281,6 +1302,7 @@ pub fn history_dim(
             },
             measure: Measure::One,
             cooldown_on_refuse: None,
+            founded: false,
         },
         refusal: crate::services::limits::DimRefusal::History,
     };

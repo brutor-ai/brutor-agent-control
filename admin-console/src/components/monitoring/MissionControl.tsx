@@ -49,7 +49,7 @@ import MCPIcon from '../common/MCPIcon';
 import { useGateway } from '../../hooks/useGateway';
 import { useLocalStorageString } from '../../hooks/useLocalStorage';
 import { useTimespanPreference, type Timespan } from '../../hooks/useTimespanPreference';
-import { UsageAlertInfo } from '../../lib/groupTypes';
+import { RESOURCE_GROUP_READ, UsageAlertInfo } from '../../lib/groupTypes';
 import type { GroupHierarchyTree } from '../../lib/groupTypes';
 import { periodToHours, periodToRange } from '../../lib/periodRange';
 import { downloadBlob, downloadCsv } from '../../lib/csvExport';
@@ -61,6 +61,7 @@ import type {
 } from '../../lib/aiSystemTypes';
 import { fmtCost } from './fmtCost';
 import { mergeTabs, useSlot } from '../../app/slots';
+import { useAuth } from '../../hooks/useAuth';
 import { TABLE_TH_TYPE, TABLE_THEAD, TABLE_TBODY } from '../ui/tableStyles';
 import {
     RequestVolumeChart,
@@ -660,6 +661,34 @@ const ANALYTICS_TAB_PARTS: Record<string, AnalyticsPart[]> = {
     live: [],
 };
 
+/** "Export exactly what's on screen" — one click, RFC 4180, BOM'd
+ *  for Excel, no server round-trip. */
+const CsvButton: React.FC<{ filename: string; headers: string[]; rows: Array<Array<string | number | null | undefined>> }> =
+    ({ filename, headers, rows }) => (
+    <button
+        onClick={() => downloadCsv(filename, headers, rows)}
+        disabled={rows.length === 0}
+        title="Download this table as CSV"
+        className="text-muted hover:text-primary disabled:opacity-30"
+        data-testid={`csv-${filename}`}
+    >
+        <Download className="w-3.5 h-3.5" />
+    </button>
+);
+
+// In-tab loading spinner: shown while a tab's own data is fetching
+// and it has nothing to render yet. Once data exists, background
+// refreshes update in place (last-good stays visible) — the spinner
+// never replaces content the operator is already reading.
+const TabSpinner = ({ label }: { label: string }) => (
+    <div className="flex items-center justify-center py-16">
+        <div className="text-center">
+            <RefreshCw className="w-6 h-6 animate-spin text-primary mx-auto mb-3" />
+            <p className="text-sm text-muted">{label}</p>
+        </div>
+    </div>
+);
+
 const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActiveTab: setAppTab, initialGroupId }) => {
     // ── Tab state ──
     // A tab is one of this page's own or one contributed to the
@@ -1036,13 +1065,16 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
     }, [autoRefresh, loadAllData]);
 
 
+    const readsSystems = useAuth().hasPermission(RESOURCE_GROUP_READ);
+
     // The AI System fleet — feeds the global scope dropdown, the Overview
     // fleet board AND the assurance band. One request with the materialised
     // health rollup attached (include_health reads ai_system_health in the
     // same query — no per-system fan-out). Best-effort: an empty fleet just
     // disables the filter and renders the "no systems yet" lead.
     useEffect(() => {
-        if (!isAuthenticated || !gatewayClient) return;
+        // A role that does not read them sees every figure unscoped.
+        if (!isAuthenticated || !gatewayClient || !readsSystems) return;
         let cancelled = false;
         // Every system, page after page: a scope to one past the first page
         // would read as unknown below and be dropped.
@@ -1060,7 +1092,7 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
                 if (!cancelled) reads.failed('fleet', ANALYTICS_PART_FAILED.fleet, err);
             });
         return () => { cancelled = true; };
-    }, [isAuthenticated, gatewayClient, selectedPeriod, refreshTick, reads]);
+    }, [isAuthenticated, gatewayClient, readsSystems, selectedPeriod, refreshTick, reads]);
 
     // Self-heal a stale persisted scope. The selector id lives in
     // localStorage and survives DB resets — after one, it names a system
@@ -1948,21 +1980,6 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
      *  compare window exists (never for all-time) and the change is
      *  non-trivial. "new" marks spend with no previous-window baseline. */
 
-    /** "Export exactly what's on screen" — one click, RFC 4180, BOM'd
-     *  for Excel, no server round-trip. */
-    const CsvButton: React.FC<{ filename: string; headers: string[]; rows: Array<Array<string | number | null | undefined>> }> =
-        ({ filename, headers, rows }) => (
-        <button
-            onClick={() => downloadCsv(filename, headers, rows)}
-            disabled={rows.length === 0}
-            title="Download this table as CSV"
-            className="text-muted hover:text-primary disabled:opacity-30"
-            data-testid={`csv-${filename}`}
-        >
-            <Download className="w-3.5 h-3.5" />
-        </button>
-    );
-
     const renderCostTopTable = (
         title: string,
         rows: CostRow[],
@@ -2208,19 +2225,6 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
             </div>
         );
     };
-
-    // In-tab loading spinner: shown while a tab's own data is fetching
-    // and it has nothing to render yet. Once data exists, background
-    // refreshes update in place (last-good stays visible) — the spinner
-    // never replaces content the operator is already reading.
-    const TabSpinner = ({ label }: { label: string }) => (
-        <div className="flex items-center justify-center py-16">
-            <div className="text-center">
-                <RefreshCw className="w-6 h-6 animate-spin text-primary mx-auto mb-3" />
-                <p className="text-sm text-muted">{label}</p>
-            </div>
-        </div>
-    );
 
     // ── Governance posture ──
     const renderGovernance = () => {
@@ -2532,7 +2536,9 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
                             per-group attribution. AI Systems are RGs. */}
                         {(() => {
                             const enabled = GROUP_FILTERABLE_TABS.has(activeTab) && groupFilterOptions.length > 0;
-                            const title = groupFilterOptions.length === 0
+                            const title = !readsSystems
+                                ? 'Your role does not include the AI Systems, so every figure is of all of them together'
+                                : groupFilterOptions.length === 0
                                 ? 'No AI Systems defined yet — create a Resource Group with type "AI System" under Resource Groups'
                                 : enabled
                                     ? 'Scope to one or several AI Systems (a team\'s portfolio is a FinOps unit too)'

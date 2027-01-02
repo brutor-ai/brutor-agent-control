@@ -33,6 +33,7 @@ What is worth defending:
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -213,8 +214,10 @@ class TestEvaluation:
         assert only["credential_assurance"] == "key"
         assert only["calls"] == 2
         assert only["last_seen"]
-        assert req.detail.startswith("1 credential(s) reached this system below workload in the last 7 days: ")
-        assert "api_key:k-live (2 calls, last " in req.detail
+        assert req.detail.startswith("1 credential reached this system below workload in the last 7 days: ")
+        assert only["api_key_name"] == "k-live"
+        # A name and a day: neither an id nor a machine's time.
+        assert re.search(r": k-live \(2 calls, last \d{1,2} [A-Z][a-z]{2} \d{4}\)$", req.detail)
 
     def test_a_disabled_key_still_blocks(self, h):
         sid = _system(h, "sys-dis")
@@ -258,8 +261,8 @@ class TestEvaluation:
         assert len(req.offending_credentials) == 20
         refs = [c["credential_ref"] for c in req.offending_credentials]
         assert refs[0] == "api_key:k24"
-        assert req.detail.startswith("25 credential(s) reached this system below workload in the last 7 days: ")
-        assert req.detail.count(" calls, last ") == 3
+        assert req.detail.startswith("25 credentials reached this system below workload in the last 7 days: ")
+        assert req.detail.count(" (1 call, last ") == 3
 
     def test_a_high_risk_system_needs_proof_of_possession(self, h):
         sid = _system(h, "sys-hr", tier="high")

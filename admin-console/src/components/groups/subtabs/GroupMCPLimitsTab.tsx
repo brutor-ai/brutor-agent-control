@@ -20,6 +20,7 @@ import { errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import { withoutRefused } from '../../../lib/refusedSettings';
 import { mcpExecutionLimitsProblem } from '../../../lib/mcpExecutionLimits';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     group: ResourceGroup;
@@ -127,7 +128,7 @@ const GroupMCPGlobalLimitsTab: React.FC<Props> = ({ group, onUpdate }) => {
                             <X className="w-4 h-4" />
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             onClick={asyncHandler(handleSave, 'click')}
                             disabled={saving || problem !== null}
                             title={problem ?? undefined}
@@ -144,7 +145,7 @@ const GroupMCPGlobalLimitsTab: React.FC<Props> = ({ group, onUpdate }) => {
                                     Save Changes
                                 </>
                             )}
-                        </button>
+                        </RoleButton>
                     </div>
                 )}
             </div>

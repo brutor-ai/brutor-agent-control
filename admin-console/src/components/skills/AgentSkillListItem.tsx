@@ -25,6 +25,9 @@ import {
 } from '../../lib/agentSkillTypes';
 import { AgentSkillStatusBadge } from './AgentSkillStatusBadge';
 import SkillRevocationNotice from './SkillRevocationNotice';
+import SkillBlockNotice from './SkillBlockNotice';
+import SkillRepositoryNotice from './SkillRepositoryNotice';
+import SkillRescanNotice from './SkillRescanNotice';
 import GroupTreeDisplay from '../common/GroupTreeDisplay';
 import { ManagedAsCodeBadge } from '../common/ManagedAsCode';
 import type { OwnedResource } from '../../lib/configOwnership';
@@ -149,6 +152,9 @@ const AgentSkillListItem: React.FC<AgentSkillListItemProps> = ({
                             </p>
                         )}
                         {skill.status === 'revoked' && <div className="mt-0.5"><SkillRevocationNotice compact info={skill} /></div>}
+                        {skill.blocked && <div className="mt-0.5"><SkillBlockNotice compact block={skill.blocked} /></div>}
+                        {skill.rescan_finding && <div className="mt-0.5"><SkillRescanNotice compact finding={skill.rescan_finding} /></div>}
+                        {skill.repository && <div className="mt-0.5"><SkillRepositoryNotice compact repository={skill.repository} /></div>}
                     </div>
                 </div>
 

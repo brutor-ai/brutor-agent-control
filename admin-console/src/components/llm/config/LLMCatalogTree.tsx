@@ -10,6 +10,7 @@ import { ProviderLogo } from './providerLogos';
 import { getProviderInfo, type ProviderInfo } from './providerInfo';
 import { asyncHandler } from '../../../lib/asyncSafe';
 import { errorKind } from '../../../lib/narrow';
+import { RoleButton } from '../../common/RoleButton';
 
 /**
  * Browse the GLOBAL model catalog (llm_catalog) grouped by provider and
@@ -192,7 +193,7 @@ const LLMCatalogTree: React.FC<LLMCatalogTreeProps> = ({
                                                             <span>Added</span>
                                                         </span>
                                                     ) : (
-                                                        <button
+                                                        <RoleButton needs="ai:model:create"
                                                             onClick={asyncHandler(() => handleImport(entry), 'click')}
                                                             disabled={importing}
                                                             className="ml-3 px-3 py-1.5 bg-primary-600 text-white rounded-lg hover:bg-primary-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center space-x-1.5 flex-shrink-0 text-sm"
@@ -208,7 +209,7 @@ const LLMCatalogTree: React.FC<LLMCatalogTreeProps> = ({
                                                                     <span>Add</span>
                                                                 </>
                                                             )}
-                                                        </button>
+                                                        </RoleButton>
                                                     )}
                                                 </div>
                                             );

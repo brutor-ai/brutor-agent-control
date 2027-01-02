@@ -41,6 +41,7 @@ import { CountersDeepLinkButton } from '../system/CountersDeepLinkButton';
 import type { ReadFailure } from '../../hooks/useRead';
 import type { AlertFeed } from '../../lib/alertFeeds';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { RoleButton } from '../common/RoleButton';
 
 interface AlertsDrawerProps {
     usageAlerts: UsageAlertInfo[];
@@ -183,7 +184,7 @@ const AlertsDrawerView: React.FC<AlertsDrawerProps & { alertActions: readonly Al
                                         />
                                     </div>
                                 </div>
-                                <button
+                                <RoleButton needs="resourcegroup:update"
                                     type="button"
                                     aria-label="Acknowledge usage alert"
                                     title="Acknowledge alert"
@@ -191,7 +192,7 @@ const AlertsDrawerView: React.FC<AlertsDrawerProps & { alertActions: readonly Al
                                     onClick={() => onAcknowledgeUsage(a.id)}
                                 >
                                     <Check className="w-4 h-4" />
-                                </button>
+                                </RoleButton>
                             </div>
                         </li>
                     ))}
@@ -266,7 +267,7 @@ const AlertsDrawerView: React.FC<AlertsDrawerProps & { alertActions: readonly Al
                                             );
                                         })}
                                     {!isAcked && (
-                                        <button
+                                        <RoleButton needs="resourcegroup:update"
                                             type="button"
                                             aria-label="Acknowledge system alert"
                                             title="Acknowledge — take ownership so the auto-resolver leaves this alone"
@@ -274,9 +275,9 @@ const AlertsDrawerView: React.FC<AlertsDrawerProps & { alertActions: readonly Al
                                             onClick={() => onAcknowledgeSystem(a.id)}
                                         >
                                             <Eye className="w-4 h-4" />
-                                        </button>
+                                        </RoleButton>
                                     )}
-                                    <button
+                                    <RoleButton needs="resourcegroup:update"
                                         type="button"
                                         aria-label="Resolve system alert"
                                         title="Mark resolved"
@@ -284,7 +285,7 @@ const AlertsDrawerView: React.FC<AlertsDrawerProps & { alertActions: readonly Al
                                         onClick={() => onResolveSystem(a.id)}
                                     >
                                         <CheckCircle2 className="w-4 h-4" />
-                                    </button>
+                                    </RoleButton>
                                 </div>
                             </li>
                         );

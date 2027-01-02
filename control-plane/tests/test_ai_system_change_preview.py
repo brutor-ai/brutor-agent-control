@@ -507,6 +507,8 @@ PREVIEW_MODULES = {
     "composition/routers.py",
     # Classifies `ai_system_replay_runs.preview_side` as not request content.
     "services/personal_data_registry.py",
+    # Names `ai_system_replay_runs.preview_id` among the links of every table.
+    "database/tenant_links.py",
 }
 
 _PREVIEW_NAME = re.compile(r"AISystemChangePreview|ai_system_change_previews|\bpreview_id\b|\bpreview_side\b")

@@ -32,7 +32,7 @@ import {
     Video,
 } from 'lucide-react';
 import MCPIcon from '../../common/MCPIcon';
-import { GroupType, ResourceGroup, GroupUsageResponse, UsagePeriod, GroupUsageQueryParams } from '../../../lib/groupTypes';
+import { GroupType, inUseText, ResourceGroup, GroupUsageResponse, UsagePeriod, GroupUsageQueryParams } from '../../../lib/groupTypes';
 import { bucketDaily } from '../../../lib/timeBuckets';
 import { useGateway } from '../../../hooks/useGateway';
 import { errorKind, errorMessage } from '../../../lib/narrow';
@@ -54,6 +54,7 @@ const PERIOD_VALUES = PERIOD_OPTIONS.map((o) => o.value);
 
 /** Format a number with commas */
 const fmt = (n: number): string => n.toLocaleString();
+const counted = (n: number, thing: string): string => `${fmt(n)} ${thing}${n === 1 ? '' : 's'}`;
 
 /** Compact display for token-scale numbers: 618,842,142 reads as
  *  "618.8M" on a stat tile. Below one million the full grouped number
@@ -526,7 +527,7 @@ const GroupUsageTab: React.FC<Props> = ({ group }) => {
                                 <Brain className="w-4 h-4 text-muted" />
                                 <span>LLM Usage</span>
                                 <span className="ml-auto text-xs font-normal text-muted">
-                                    {fmt(usage.llm.request_count)} requests
+                                    {counted(usage.llm.request_count, 'request')}
                                 </span>
                             </h3>
 
@@ -668,7 +669,7 @@ const GroupUsageTab: React.FC<Props> = ({ group }) => {
                                                             )}
                                                         </div>
                                                         <div className="flex items-center gap-3 flex-shrink-0 ml-2">
-                                                            <span className="text-default font-medium">{fmt(model.request_count)} calls</span>
+                                                            <span className="text-default font-medium">{counted(model.request_count, 'call')}</span>
                                                             <span className="text-muted text-xs">{fmtCompact(model.total_tokens)} tok</span>
                                                             <span className="text-default font-medium">{fmtCost(model.total_cost)}</span>
                                                         </div>
@@ -687,7 +688,7 @@ const GroupUsageTab: React.FC<Props> = ({ group }) => {
                                 <MCPIcon className="w-4 h-4 text-muted" />
                                 <span>MCP Usage</span>
                                 <span className="ml-auto text-xs font-normal text-muted">
-                                    {fmt(usage.mcp.request_count)} requests
+                                    {counted(usage.mcp.request_count, 'request')}
                                 </span>
                             </h3>
 
@@ -751,7 +752,7 @@ const GroupUsageTab: React.FC<Props> = ({ group }) => {
                                                         </div>
                                                         <div className="flex items-center gap-3 flex-shrink-0 ml-2">
                                                             <span className="text-muted text-xs">
-                                                                {fmt(tool.call_count)} calls
+                                                                {counted(tool.call_count, 'call')}
                                                             </span>
                                                             <span className="text-muted text-xs">
                                                                 {fmtMs(tool.total_execution_time_ms)}
@@ -816,7 +817,7 @@ const GroupUsageTab: React.FC<Props> = ({ group }) => {
                                 <Bot className="w-4 h-4 text-amber-600" />
                                 <span>Agent Usage</span>
                                 <span className="ml-auto text-xs font-normal text-muted">
-                                    {fmt(usage.a2a.request_count)} requests
+                                    {counted(usage.a2a.request_count, 'request')}
                                 </span>
                             </h3>
 
@@ -871,7 +872,7 @@ const GroupUsageTab: React.FC<Props> = ({ group }) => {
                                                         </div>
                                                         <div className="flex items-center gap-3 flex-shrink-0 ml-2">
                                                             <span className="text-muted text-xs">
-                                                                {fmt(card.request_count)} calls
+                                                                {counted(card.request_count, 'call')}
                                                             </span>
                                                             <span className="text-muted text-xs">
                                                                 {fmtMs(card.total_duration_ms)}
@@ -912,7 +913,7 @@ const GroupUsageTab: React.FC<Props> = ({ group }) => {
                                                         </div>
                                                         <div className="flex items-center gap-3 flex-shrink-0 ml-2">
                                                             <span className="text-muted text-xs">
-                                                                {fmt(cap.call_count)} calls
+                                                                {counted(cap.call_count, 'call')}
                                                             </span>
                                                             {cap.error_count > 0 && (
                                                                 <span className="text-xs px-1.5 py-0.5 rounded bg-surface-alt text-red-600">
@@ -940,7 +941,7 @@ const GroupUsageTab: React.FC<Props> = ({ group }) => {
                                 <Sparkles className="w-4 h-4 text-primary" />
                                 <span>Skill Usage</span>
                                 <span className="ml-auto text-xs font-normal text-muted">
-                                    {fmt(usage.skill.request_count)} calls
+                                    {counted(usage.skill.request_count, 'call')}
                                 </span>
                             </h3>
 
@@ -975,7 +976,7 @@ const GroupUsageTab: React.FC<Props> = ({ group }) => {
                                                         </div>
                                                         <div className="flex items-center gap-3 flex-shrink-0 ml-2">
                                                             <span className="text-muted text-xs">
-                                                                {fmt(sk.call_count)} calls
+                                                                {counted(sk.call_count, 'call')}
                                                             </span>
                                                             <span className="text-muted text-xs">
                                                                 {fmtMs(sk.total_execution_time_ms)}
@@ -1064,7 +1065,7 @@ const GroupUsageTab: React.FC<Props> = ({ group }) => {
                                 ? <CheckCircle className="w-4 h-4 text-green-600" />
                                 : <XCircle className="w-4 h-4 text-muted" />}
                             label="Status"
-                            value={group.is_active ? 'Active' : 'Inactive'}
+                            value={inUseText(group)}
                             valueColor={group.is_active ? 'text-green-600' : 'text-secondary'}
                         />
                     </div>

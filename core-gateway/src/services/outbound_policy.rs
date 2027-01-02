@@ -51,17 +51,65 @@
 //! semantics are shared with the Control Plane, KB Connector Sync and the
 //! MCP Registry.
 //!
+//! ## Allowed while the gateway runs
+//!
+//! The administrator of the installation allows a private destination in the
+//! Admin Console ("Allowed addresses"), and it is added to what the setting
+//! allows within about five seconds ([`LIST`], `services::installation_list`).
+//! Such an entry opens less than one of the setting: never a service that the
+//! installation itself runs on. The policy of work of no tenant is [`now`]: a
+//! [`PolicyClient`] makes a new client when the list has changed, so that no
+//! connection made while an entry was in it carries a request once it is gone.
+//!
+//! ## Where every tenant has a list of its own
+//!
+//! In an installation whose tenants are strangers to each other
+//! (`services::tenant_outbound`), `BRUTOR_OUTBOUND_ALLOW_HOSTS` is empty and a
+//! request or a job runs [`under`] the policy of its tenant: what the
+//! installation's staff allowed that tenant, and never
+//! ([`OutboundPolicy::never`]) the installation's own networks.
+//! [`check_url`] and every [`PolicyClient`] go by it. A client keeps its
+//! connections, so tenants with different policies never share one
+//! ([`PolicyClient::get`]): a connection made because A may reach a host
+//! answers no request of B's. Work that forgot to say whose it is runs under
+//! the process-wide policy, which allows nothing private there and refuses the
+//! installation's own networks too ([`own_networks_are`]).
+//!
+//! ## Addresses that nobody configured
+//!
+//! What an administrator allows is allowed for what an administrator
+//! configures. An address that comes from a user, a model, a stranger or
+//! another server's answer (a page the search tool reads, the image or clip a
+//! provider answers with, a client's metadata document) reaches public
+//! destinations alone, whatever the setting or a tenant's list allows:
+//! [`check_link`] and [`public_fetch_client`]. Else whoever may use the search
+//! tool could read what was allowed for one MCP server.
+//!
+//! ## Private networks of a tenant
+//!
+//! Where a tenant may say that an address is reached through a network of its
+//! own (`services::tenant_networks`), its rules are asked before all of the
+//! above, for every URL, every redirect and every connection. An address that a
+//! rule covers goes through the network or fails: our DNS is not asked for it,
+//! no list opens it and no proxy of the installation's gets it. A client says
+//! what it is for ([`Purpose`]); one that does not say enters no network.
+//! Without rules nothing changes: the policy has none, and is asked nothing.
+//!
 //! First-party clients that only ever talk to operator-configured
 //! services (the skill runner, the reranker) are deliberately built
 //! without the policy: an operator's own private endpoint is not a
 //! tenant-controlled destination.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 use crate::services::egress_proxy;
+use crate::services::installation_list::{List, Listed, Opens, Settings};
+use crate::services::tenant_networks::{
+    self, Door, NOT_FOR_THIS_CALL, NamedBy, Networks, Purpose, Refusal, Way,
+};
 
 /// A destination the policy refused, with the reason a log or error
 /// message should carry.
@@ -69,27 +117,57 @@ use crate::services::egress_proxy;
 pub struct Denied {
     pub host: String,
     pub reason: &'static str,
+    /// Refused by a tenant's own policy: the operator's setting has no part
+    /// in it, and the message does not send the tenant there.
+    pub of_a_tenant: bool,
+    /// Nobody configured the address, and nothing allows a private one.
+    pub of_a_link: bool,
+    /// The rules of the tenant's private networks refused it. What a caller is
+    /// told of it names nothing; `host` and `reason` are for the log.
+    pub network: Option<Refusal>,
 }
 
 impl std::fmt::Display for Denied {
     /// Names the destination host (never the whole URL, which may carry a
     /// credential) and the setting that decides it.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(refusal) = self.network {
+            return write!(f, "{refusal}");
+        }
         write!(
             f,
             "outbound destination '{}' refused by policy: {}",
             self.host, self.reason
         )?;
-        if ALWAYS_DENIED_REASONS.contains(&self.reason) {
+        if self.of_a_link {
+            write!(
+                f,
+                ". Only public addresses are read from a link that nobody configured"
+            )
+        } else if ALWAYS_DENIED_REASONS.contains(&self.reason) && self.of_a_tenant {
+            write!(f, ". This range is never allowed")
+        } else if DEFAULT_DENIED_REASONS.contains(&self.reason) && self.of_a_tenant {
+            write!(
+                f,
+                ". It is not a public address. The operator of the service can allow it for \
+                 your account: ask support, and name the host"
+            )
+        } else if ALWAYS_DENIED_REASONS.contains(&self.reason) {
             write!(
                 f,
                 ". This range is never allowed, whatever {ALLOW_SETTING} says"
             )
+        } else if self.reason == REASON_OWN_SERVICE {
+            write!(
+                f,
+                ". Allowed addresses never opens it; only {ALLOW_SETTING} can"
+            )
         } else if DEFAULT_DENIED_REASONS.contains(&self.reason) {
             write!(
                 f,
-                ". To allow an internal destination, add it to {ALLOW_SETTING} (a host name, \
-                 *.domain, IP address or CIDR range)"
+                ". To allow an internal destination, add it in the Admin Console, Settings > \
+                 Private addresses, or to {ALLOW_SETTING} (a host name, *.domain, IP address or \
+                 CIDR range)"
             )
         } else {
             Ok(())
@@ -109,13 +187,22 @@ const REASON_CGNAT: &str = "carrier-grade NAT address";
 const REASON_ULA: &str = "unique-local (private) address";
 const REASON_SITE_LOCAL: &str = "site-local (private) address";
 const REASON_LOCAL_NAT64: &str = "local-use NAT64 (private) address";
+const REASON_OWN_NETWORK: &str = "address of the installation's own services";
+/// Of an address that an entry of the installation's list would open. The
+/// setting may still allow it.
+const REASON_OWN_SERVICE: &str = "address of a service the installation itself runs on";
 const REASON_TEREDO: &str = "Teredo (IPv4 tunnel) address";
 /// Through the egress proxy: a name this process cannot resolve is not
 /// handed to the proxy unjudged.
 const REASON_UNRESOLVED: &str = "the name does not resolve here, so it cannot be judged";
 
 /// Reasons no allow-list entry lifts.
-const ALWAYS_DENIED_REASONS: &[&str] = &[REASON_RESERVED, REASON_LINK_LOCAL, REASON_METADATA];
+const ALWAYS_DENIED_REASONS: &[&str] = &[
+    REASON_RESERVED,
+    REASON_LINK_LOCAL,
+    REASON_METADATA,
+    REASON_OWN_NETWORK,
+];
 /// Reasons a matching allow-list entry lifts.
 const DEFAULT_DENIED_REASONS: &[&str] = &[
     REASON_LOOPBACK,
@@ -144,28 +231,32 @@ impl Network {
         let addr = addr.trim_start_matches('[').trim_end_matches(']');
         let addr: IpAddr = addr.parse().ok()?;
         let max = if addr.is_ipv4() { 32 } else { 128 };
-        let prefix = match prefix {
+        let prefix: u8 = match prefix {
             Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => p.parse().ok()?,
             Some(_) => return None,
             None => max,
         };
-        (prefix <= max).then_some(Self { addr, prefix })
+        if prefix > max {
+            return None;
+        }
+        let (addr, prefix) = as_ipv4(addr, prefix)?;
+        Some(Self { addr, prefix })
     }
 
     /// Whether `ip` is in this network. IPv4 carried in IPv6 matches as
     /// the IPv4 address it carries.
     pub fn contains(&self, ip: IpAddr) -> bool {
-        let ip = canonical(ip);
-        match (canonical(self.addr), ip) {
+        // A prefix past the length of the address is the address alone.
+        match (self.addr, canonical(ip)) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {
                 let mask = u32::MAX
-                    .checked_shl(32 - u32::from(self.prefix))
+                    .checked_shl(32_u32.saturating_sub(self.prefix.into()))
                     .unwrap_or(0);
                 u32::from(net) & mask == u32::from(ip) & mask
             }
             (IpAddr::V6(net), IpAddr::V6(ip)) => {
                 let mask = u128::MAX
-                    .checked_shl(128 - u32::from(self.prefix))
+                    .checked_shl(128_u32.saturating_sub(self.prefix.into()))
                     .unwrap_or(0);
                 u128::from(net) & mask == u128::from(ip) & mask
             }
@@ -217,6 +308,27 @@ fn canonical(ip: IpAddr) -> IpAddr {
     ip
 }
 
+/// An entry that is an IPv4 address or range written as IPv6, as the IPv4
+/// one: a single address in every form that carries one ([`canonical`]), a range in
+/// the mapped form (`::ffff:10.0.0.0/104`). `None`: a range of another form, or
+/// one that begins before the IPv4 address does. What it covers is not certain,
+/// and it is refused. An entry of IPv6 itself stays as it is.
+fn as_ipv4(addr: IpAddr, prefix: u8) -> Option<(IpAddr, u8)> {
+    let (IpAddr::V6(v6), IpAddr::V4(v4)) = (addr, canonical(addr)) else {
+        return Some((addr, prefix));
+    };
+    let seg = v6.segments();
+    if prefix == 128 || (seg[0] == 0x2002 && prefix >= 48) {
+        return Some((v4.into(), 32));
+    }
+    if v6.to_ipv4_mapped().is_some() {
+        return Some((v4.into(), prefix.checked_sub(96)?));
+    }
+    // The local-use NAT64 network itself: its other layouts carry nothing that
+    // is read as IPv4 here (`default_denied`).
+    (seg == [0x64, 0xff9b, 1, 0, 0, 0, 0, 0] && prefix < 96).then_some((addr, prefix))
+}
+
 /// The server and the client IPv4 address a Teredo address
 /// (`2001:0:SSSS:SSSS:flags:port:CCCC:CCCC`; the client's
 /// address is stored inverted) carries.
@@ -250,6 +362,108 @@ pub struct OutboundPolicy {
     /// process-wide policy: only [`OutboundPolicy::with_platform_endpoint`]
     /// sets one, on the policy of the one client that needs it.
     platform_endpoints: Vec<IpAddr>,
+    /// The installation's own networks: never allowed, whatever the lists
+    /// say, public addresses included. Set for tenants' policies only.
+    never: Vec<Network>,
+    /// The policy of one tenant ([`OutboundPolicy::of_tenant`]).
+    of_a_tenant: bool,
+    /// For addresses that others name, in work that says of no tenant whose it
+    /// is: refuses the networks of [`own_networks_are`]. A first-party
+    /// client's policy does not.
+    named_by_others: bool,
+    /// [`OutboundPolicy::public_only`].
+    of_a_link: bool,
+    /// The installation's list, on the policy of [`now`], and on a tenant's of
+    /// [`OutboundPolicy::beside_the_list`].
+    listed: Option<Arc<Listed>>,
+    /// The list goes on being read while this policy is in use.
+    beside_the_list: bool,
+    /// The tenant's private networks, if it has rules.
+    private: Option<Private>,
+}
+
+/// Who named the addresses that a piece of work calls.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Named {
+    Administrator,
+    Other,
+    /// Read from the answer of a server in this network; `None`: of one that is
+    /// in none.
+    Answer(Option<String>),
+}
+
+/// A tenant's private networks, as one piece of work or one client has them.
+#[derive(Clone)]
+struct Private {
+    networks: Arc<dyn Networks>,
+    named: Named,
+    /// `None`: whoever calls has not said what for.
+    purpose: Option<Purpose>,
+}
+
+/// Tenant and rules, who named the address, and what for: clients that differ in
+/// one of them share no connection.
+impl PartialEq for Private {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.named, self.purpose) == (&other.named, other.purpose)
+            && self.networks.identity() == other.networks.identity()
+    }
+}
+
+impl Eq for Private {}
+
+impl std::hash::Hash for Private {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.networks.identity().hash(state);
+        self.named.hash(state);
+        self.purpose.hash(state);
+    }
+}
+
+impl std::fmt::Debug for Private {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Private")
+            .field("named", &self.named)
+            .field("purpose", &self.purpose)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Private {
+    fn way(&self, url: &reqwest::Url) -> Way {
+        let by = match &self.named {
+            Named::Administrator => NamedBy::Administrator,
+            Named::Other => NamedBy::Other,
+            Named::Answer(from) => NamedBy::Answer {
+                from: from.as_deref(),
+            },
+        };
+        self.networks.way(url, by)
+    }
+
+    /// Where a redirect of `from` leads. One that begins in a network ends in it.
+    fn way_on(&self, from: &reqwest::Url, to: &reqwest::Url) -> Way {
+        if self.named == Named::Other {
+            return self.way(to);
+        }
+        let from = match self.networks.way(from, NamedBy::Administrator) {
+            Way::Through(network) => Some(network),
+            _ => None,
+        };
+        let from = from.as_deref();
+        self.networks.way(to, NamedBy::Redirect { from })
+    }
+}
+
+/// The networks of [`own_networks_are`].
+static OWN_NETWORKS: OnceLock<Vec<Network>> = OnceLock::new();
+
+/// These networks are the installation's own: the process-wide policy, and
+/// every other one for addresses that others name, refuses them from now on,
+/// in clients that were built before too. Said once, at the start, where
+/// tenants are strangers to each other.
+pub fn own_networks_are(networks: &[Network]) {
+    let _ = OWN_NETWORKS.set(networks.to_vec());
 }
 
 /// Whether `name` is a host name or `*.domain` entry the allow-list
@@ -288,6 +502,134 @@ impl OutboundPolicy {
             }
         }
         Ok(policy)
+    }
+
+    /// The policy of a tenant that has a list of its own: `entries` besides
+    /// public destinations, and never what is in `never`. An entry that
+    /// cannot be read allows nothing (it was checked when it was written).
+    /// Without `never` nobody knows which private addresses are the
+    /// installation's, and no entry allows anything.
+    pub fn of_tenant<S: AsRef<str>>(entries: &[S], never: &[Network]) -> Self {
+        let mut policy = Self {
+            never: never.to_vec(),
+            of_a_tenant: true,
+            ..Self::default()
+        };
+        if never.is_empty() {
+            return policy;
+        }
+        for entry in entries {
+            match Self::with_allowed(&[entry]) {
+                Ok(one) => {
+                    policy.allow_hosts.extend(one.allow_hosts);
+                    policy.allow_networks.extend(one.allow_networks);
+                }
+                Err(_) => tracing::error!("an entry of a tenant's outbound list cannot be read"),
+            }
+        }
+        policy
+    }
+
+    /// Public destinations alone, whatever the operator's list says: for an
+    /// address that anybody may name.
+    pub fn public_only() -> Self {
+        Self {
+            named_by_others: true,
+            of_a_link: true,
+            ..Self::default()
+        }
+    }
+
+    fn denied(&self, host: &str, reason: &'static str) -> Denied {
+        Denied {
+            host: host.to_string(),
+            reason,
+            of_a_tenant: self.of_a_tenant,
+            of_a_link: self.of_a_link,
+            network: None,
+        }
+    }
+
+    /// The rules of the tenant's private networks refuse `host`.
+    fn stopped(&self, host: &str, refusal: Refusal) -> Denied {
+        tracing::warn!(%host, code = refusal.code, "outbound destination refused by the rules of private networks");
+        Denied {
+            network: Some(refusal),
+            ..self.denied(host, refusal.code)
+        }
+    }
+
+    /// This policy, for a tenant that has rules for private networks.
+    pub fn with_networks(mut self, networks: Arc<dyn Networks>) -> Self {
+        self.private = Some(Private {
+            networks,
+            named: Named::Administrator,
+            purpose: None,
+        });
+        self
+    }
+
+    /// The policy of a tenant with rules where all tenants share the
+    /// installation's setting and list: these, and the rules before them.
+    pub fn beside_the_list(networks: Arc<dyn Networks>) -> Self {
+        Self {
+            beside_the_list: true,
+            private: None,
+            ..now().as_ref().clone()
+        }
+        .with_networks(networks)
+    }
+
+    /// With the installation's list as it is now, where this policy goes by it.
+    fn as_of_now(self: Arc<Self>) -> Arc<Self> {
+        if !self.beside_the_list {
+            return self;
+        }
+        let listed = LIST.now();
+        if listed == self.listed {
+            return self;
+        }
+        Arc::new(Self {
+            listed,
+            ..self.as_ref().clone()
+        })
+    }
+
+    fn with_private(&self, change: impl FnOnce(&mut Private)) -> Self {
+        let mut policy = self.clone();
+        if let Some(private) = &mut policy.private {
+            change(private);
+        }
+        policy
+    }
+
+    /// For calls of one purpose. The same one where no tenant has rules.
+    fn for_purpose(self: Arc<Self>, purpose: Option<Purpose>) -> Arc<Self> {
+        match &self.private {
+            None => self,
+            Some(_) => Arc::new(self.with_private(|private| private.purpose = purpose)),
+        }
+    }
+
+    /// Where the rules of the tenant's private networks lead.
+    fn way(&self, url: &reqwest::Url) -> Way {
+        self.private
+            .as_ref()
+            .map_or(Way::Internet, |private| private.way(url))
+    }
+
+    /// The installation's own networks, before any list.
+    fn check_own(&self, ip: IpAddr) -> Result<(), &'static str> {
+        let of_all = OWN_NETWORKS.get().filter(|_| self.named_by_others);
+        let never = || self.never.iter().chain(of_all.into_iter().flatten());
+        let carried = teredo(ip).into_iter().flatten().map(IpAddr::V4);
+        match std::iter::once(ip)
+            .chain(carried)
+            .any(|ip| never().any(|n| n.contains(ip)))
+        {
+            true => Err(REASON_OWN_NETWORK),
+            false => Ok(()),
+        }
     }
 
     /// The policy `env` configures. An allow-list entry it cannot read is
@@ -331,17 +673,37 @@ impl OutboundPolicy {
         if self.platform_endpoints.contains(&ip) {
             return Ok(());
         }
-        always_denied(ip)?;
-        match default_denied(ip) {
-            Err(reason) if !self.allow_networks.iter().any(|n| n.contains(ip)) => Err(reason),
-            _ => Ok(()),
-        }
+        self.judge(None, ip)
     }
 
-    /// [`OutboundPolicy::check_ip`] for an address a host name on the
-    /// allow-list resolved to: only the always-denied ranges are refused.
-    fn check_ip_of_allowed_host(&self, ip: IpAddr) -> Result<(), &'static str> {
-        always_denied(ip)
+    /// [`OutboundPolicy::check_ip`] for an address that the host name `host`
+    /// resolved to. For a name on the allow-list only the always-denied ranges
+    /// are refused.
+    fn check_resolved(&self, host: &str, ip: IpAddr) -> Result<(), &'static str> {
+        self.judge(Some(host), ip)
+    }
+
+    fn judge(&self, host: Option<&str>, ip: IpAddr) -> Result<(), &'static str> {
+        always_denied(ip)?;
+        self.check_own(ip)?;
+        let Err(reason) = default_denied(ip) else {
+            return Ok(());
+        };
+        if host.is_some_and(|host| self.host_allowed(host))
+            || self.allow_networks.iter().any(|n| n.contains(ip))
+        {
+            return Ok(());
+        }
+        let Some(listed) = &self.listed else {
+            return Err(reason);
+        };
+        let carried = teredo(ip).into_iter().flatten().map(IpAddr::V4);
+        let readings: Vec<IpAddr> = [ip, canonical(ip)].into_iter().chain(carried).collect();
+        match listed.opens(host, &readings) {
+            Opens::Yes => Ok(()),
+            Opens::No => Err(reason),
+            Opens::OneOfOurs => Err(REASON_OWN_SERVICE),
+        }
     }
 
     /// Check a URL before it is used: scheme must be http(s); an IP-literal
@@ -349,28 +711,23 @@ impl OutboundPolicy {
     /// [`PolicyResolver`] (which also judges an allow-listed name's
     /// addresses).
     pub fn check_url(&self, url: &str) -> Result<(), Denied> {
-        let parsed = reqwest::Url::parse(url.trim()).map_err(|_| Denied {
-            host: url.to_string(),
-            reason: "not a valid URL",
-        })?;
+        let parsed =
+            reqwest::Url::parse(url.trim()).map_err(|_| self.denied(url, "not a valid URL"))?;
         if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(Denied {
-                host: url.to_string(),
-                reason: "only http and https destinations are allowed",
-            });
+            return Err(self.denied(url, "only http and https destinations are allowed"));
         }
         let Some(host) = parsed.host_str() else {
-            return Err(Denied {
-                host: url.to_string(),
-                reason: "URL has no host",
-            });
+            return Err(self.denied(url, "URL has no host"));
         };
+        match self.way(&parsed) {
+            Way::Internet => {}
+            Way::Through(_) => return Ok(()),
+            Way::Stop(refusal) => return Err(self.stopped(host, refusal)),
+        }
         let literal = host.trim_start_matches('[').trim_end_matches(']');
         if let Ok(ip) = literal.parse::<IpAddr>() {
-            self.check_ip(ip).map_err(|reason| Denied {
-                host: host.to_string(),
-                reason,
-            })?;
+            self.check_ip(ip)
+                .map_err(|reason| self.denied(host, reason))?;
         }
         Ok(())
     }
@@ -468,15 +825,268 @@ pub fn check_mcp_server_url(base_url: &str) -> Result<(), Denied> {
     })
 }
 
-/// The process-wide policy, read once.
-pub fn policy() -> &'static OutboundPolicy {
-    static POLICY: OnceLock<OutboundPolicy> = OnceLock::new();
-    POLICY.get_or_init(|| OutboundPolicy::from_env(&crate::env_vars::process()))
+/// The installation's list of allowed addresses. Empty until the builder begins
+/// to read it, which it does not where every tenant has a list of its own.
+pub static LIST: List = List::new();
+
+/// The settings that lead to a service of the installation's own.
+pub const OWN_SERVICES: &[&crate::env_registry::EnvVar] = &[
+    &crate::env_vars::DATABASE_URL,
+    &crate::env_vars::REDIS_URL,
+    &crate::env_vars::BRUTOR_KEYRING_AWS_KMS_ENDPOINT,
+    &crate::env_vars::BRUTOR_KEYRING_GCP_KMS_ENDPOINT,
+    &crate::env_vars::BRUTOR_KEYRING_AZURE_AUTHORITY_HOST,
+    &crate::env_vars::BRUTOR_KEYRING_VAULT_ADDR,
+    &crate::env_vars::BRUTOR_MEDIA_S3_ENDPOINT,
+    &crate::env_vars::BRUTOR_SKILL_RUNNER_URL,
+    &crate::env_vars::BRUTOR_CONTROL_PLANE_INTERNAL_URL,
+    &crate::env_vars::OTEL_EXPORTER_OTLP_ENDPOINT,
+    &crate::env_vars::IDENTITY_ENDPOINT,
+];
+
+/// What `env` says of the installation's list; `connections`: the URLs of the
+/// services that extensions connect to. An entry that cannot be read is
+/// refused, naming the variable and never the value.
+pub fn list_settings(
+    env: &crate::env_registry::Env,
+    connections: &[String],
+) -> Result<Settings, crate::env_registry::EnvError> {
+    use crate::env_vars::invalid;
+    let mut urls: Vec<String> = OWN_SERVICES.iter().filter_map(|v| env.string(v)).collect();
+    urls.extend_from_slice(connections);
+    let own = env.list(&crate::env_vars::BRUTOR_OUTBOUND_OWN_SERVICES);
+    if Settings::read(&[], &own, &[]).is_none() {
+        let var = &crate::env_vars::BRUTOR_OUTBOUND_OWN_SERVICES;
+        return Err(invalid(var, var.accepted));
+    }
+    let limits = env.list(&crate::env_vars::BRUTOR_OUTBOUND_LIST_LIMITS);
+    let var = &crate::env_vars::BRUTOR_OUTBOUND_LIST_LIMITS;
+    Settings::read(&urls, &own, &limits).ok_or_else(|| invalid(var, var.accepted))
 }
 
-/// [`OutboundPolicy::check_url`] against the process-wide policy.
+/// The policy of work of no tenant as it is now: the setting's, with the
+/// installation's list.
+pub fn now() -> Arc<OutboundPolicy> {
+    static SETTING: OnceLock<Arc<OutboundPolicy>> = OnceLock::new();
+    let networks = OF_NOBODY.get().and_then(|of_nobody| of_nobody());
+    match (LIST.now(), networks) {
+        (None, None) => SETTING.get_or_init(|| Arc::new(policy().clone())).clone(),
+        (listed, networks) => {
+            let policy = OutboundPolicy {
+                listed,
+                ..policy().clone()
+            };
+            Arc::new(match networks {
+                None => policy,
+                Some(networks) => policy.with_networks(networks),
+            })
+        }
+    }
+}
+
+type OfNobody = Box<dyn Fn() -> Option<Arc<dyn Networks>> + Send + Sync>;
+static OF_NOBODY: OnceLock<OfNobody> = OnceLock::new();
+
+/// What holds for work that does not say whose it is, where several tenants
+/// share the installation's list: it knows no tenant's rules, so an address that
+/// any tenant bound is not called by it. Said once, at the start.
+pub fn work_of_nobody_goes_by(networks: OfNobody) {
+    let _ = OF_NOBODY.set(networks);
+}
+
+/// The process-wide policy without the installation's list, read once.
+pub fn policy() -> &'static OutboundPolicy {
+    static POLICY: OnceLock<OutboundPolicy> = OnceLock::new();
+    POLICY.get_or_init(|| OutboundPolicy {
+        named_by_others: true,
+        ..OutboundPolicy::from_env(&crate::env_vars::process())
+    })
+}
+
+tokio::task_local! {
+    static TENANTS: Arc<OutboundPolicy>;
+}
+
+/// Run `work` under a tenant's policy; under the process-wide one, for
+/// `None`.
+pub async fn under<F: Future>(policy: Option<Arc<OutboundPolicy>>, work: F) -> F::Output {
+    // A request or a job is a large future: on the heap once, and not in every
+    // future around it.
+    let work = Box::pin(work);
+    match policy {
+        Some(policy) => TENANTS.scope(policy, work).await,
+        None => work.await,
+    }
+}
+
+/// [`under`], for work of a thread and not of a task.
+pub fn sync_under<T>(policy: Option<Arc<OutboundPolicy>>, work: impl FnOnce() -> T) -> T {
+    match policy {
+        Some(policy) => TENANTS.sync_scope(policy, work),
+        None => work(),
+    }
+}
+
+/// `response`, whose body is made [`under`] `policy` too: a stream goes on
+/// calling out after the handler has returned.
+pub fn body_under(
+    policy: Option<Arc<OutboundPolicy>>,
+    response: axum::response::Response,
+) -> axum::response::Response {
+    match policy {
+        Some(policy) => response.map(|body| axum::body::Body::new(BodyUnder { body, policy })),
+        None => response,
+    }
+}
+
+struct BodyUnder {
+    body: axum::body::Body,
+    policy: Arc<OutboundPolicy>,
+}
+
+impl http_body::Body for BodyUnder {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = &mut *self;
+        TENANTS.sync_scope(this.policy.clone(), || {
+            std::pin::Pin::new(&mut this.body).poll_frame(cx)
+        })
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// `tokio::spawn` for work that goes on with what a request or a job began:
+/// it stays under the same policy.
+pub fn spawn<F>(work: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(under(of_this_work(), work))
+}
+
+/// The tenant's policy this work runs [`under`]; `None`: the process-wide
+/// one. For work that is spawned: take it before, run it [`under`] it.
+pub fn of_this_work() -> Option<Arc<OutboundPolicy>> {
+    TENANTS.try_with(Arc::clone).ok()
+}
+
+/// [`OutboundPolicy::check_url`] against the policy this work runs under.
 pub fn check_url(url: &str) -> Result<(), Denied> {
-    policy().check_url(url)
+    TENANTS
+        .try_with(|tenants| tenants.clone().as_of_now().check_url(url))
+        .unwrap_or_else(|_| now().check_url(url))
+}
+
+/// `error`, without its URL where that is an address in a private network of
+/// the tenant's: the text of an error goes to callers, who are told no name in
+/// there. The log has it, with the call's id.
+pub fn told(error: reqwest::Error) -> reqwest::Error {
+    let work = of_this_work().unwrap_or_else(now);
+    match error
+        .url()
+        .is_some_and(|url| work.way(url) != Way::Internet)
+    {
+        true => error.without_url(),
+        false => error,
+    }
+}
+
+/// The policy for addresses that were read from the answer of `asked` (`None`:
+/// of a server that is in no network, or of nobody we called): the internet, or
+/// the network that `asked` is in. Never another network; and what a list
+/// allows besides public addresses is not for a server in a network to name.
+/// Run the calls [`under`] it. The policy of this work, where no rules are.
+pub fn following(asked: Option<&str>) -> Option<Arc<OutboundPolicy>> {
+    let policy = of_this_work()?.as_of_now();
+    let Some(private) = &policy.private else {
+        return Some(policy);
+    };
+    let asked = asked.and_then(|url| reqwest::Url::parse(url).ok());
+    let from = match asked.map(|url| private.way(&url)) {
+        Some(Way::Through(network)) => Some(network),
+        _ => None,
+    };
+    let mut policy = policy.with_private(|private| private.named = Named::Answer(from.clone()));
+    if from.is_some() {
+        policy.allow_hosts.clear();
+        policy.allow_networks.clear();
+        policy.listed = None;
+        policy.beside_the_list = false;
+    }
+    Some(Arc::new(policy))
+}
+
+/// The policy for an address that belongs to `owner` and has to be at the same
+/// host and port to be called in a private network; anywhere else no network is
+/// entered. The policy of this work, where no rules are.
+pub fn beside(owner: &str, url: &str) -> Option<Arc<OutboundPolicy>> {
+    let policy = of_this_work()?.as_of_now();
+    if policy.private.is_none() {
+        return Some(policy);
+    }
+    let read = |url: &str| reqwest::Url::parse(url).ok();
+    let same = |a: reqwest::Url, b: reqwest::Url| {
+        a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
+    };
+    match read(owner).zip(read(url)) {
+        Some((owner, url)) if same(owner.clone(), url.clone()) => Some(policy),
+        _ => Some(Arc::new(
+            policy.with_private(|private| private.named = Named::Other),
+        )),
+    }
+}
+
+/// The policy of every address that nobody configured
+/// ([`OutboundPolicy::public_only`]). An address that the tenant of this work
+/// bound to a private network is refused by it, public or not.
+pub fn links() -> OutboundPolicy {
+    let work = of_this_work().unwrap_or_else(now);
+    let private = work.private.as_ref().map(|private| Private {
+        networks: private.networks.clone(),
+        named: Named::Other,
+        purpose: None,
+    });
+    #[cfg(any(test, feature = "db-tests"))]
+    if let Some(policy) = LINKS_FOR_TESTS.get() {
+        return OutboundPolicy {
+            private,
+            ..policy.clone()
+        };
+    }
+    OutboundPolicy {
+        private,
+        ..OutboundPolicy::public_only()
+    }
+}
+
+#[cfg(any(test, feature = "db-tests"))]
+static LINKS_FOR_TESTS: OnceLock<OutboundPolicy> = OnceLock::new();
+
+/// Let the links of this test's process lead to `entries`: its mock servers.
+/// Before the first of them is followed.
+#[cfg(any(test, feature = "db-tests"))]
+pub fn links_reach_for_tests(entries: &[&str]) {
+    let policy = OutboundPolicy::with_allowed(entries).expect("readable entries");
+    let _ = LINKS_FOR_TESTS.set(policy);
+}
+
+/// [`OutboundPolicy::check_url`] for an address that nobody configured: public
+/// destinations alone, whatever is allowed to this work.
+pub fn check_link(url: &str) -> Result<(), Denied> {
+    links().check_url(url)
 }
 
 /// A `reqwest` DNS resolver that drops addresses the policy denies.
@@ -498,6 +1108,14 @@ impl Resolve for PolicyResolver {
         let policy = self.policy.clone();
         Box::pin(async move {
             let host = name.as_str().to_string();
+            // Nobody asks our DNS for a name that belongs to a private network,
+            // and no way leads here for one: whoever comes all the same is refused.
+            if let Some(private) = &policy.private
+                && private.networks.covers(&host)
+            {
+                return Err(Box::new(policy.stopped(&host, NOT_FOR_THIS_CALL))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
             let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
@@ -505,22 +1123,14 @@ impl Resolve for PolicyResolver {
             // The connection is made to these addresses, checked here, and to
             // no other: a name re-pointed at a private address after an
             // earlier check (DNS rebinding) is judged again on every connect.
-            let by_name = policy.host_allowed(&host);
             let mut denied_reason = None;
             let allowed: Vec<SocketAddr> = resolved
                 .into_iter()
-                .filter(|addr| {
-                    let verdict = if by_name {
-                        policy.check_ip_of_allowed_host(addr.ip())
-                    } else {
-                        policy.check_ip(addr.ip())
-                    };
-                    match verdict {
-                        Ok(()) => true,
-                        Err(reason) => {
-                            denied_reason = Some(reason);
-                            false
-                        }
+                .filter(|addr| match policy.check_resolved(&host, addr.ip()) {
+                    Ok(()) => true,
+                    Err(reason) => {
+                        denied_reason = Some(reason);
+                        false
                     }
                 })
                 .collect();
@@ -528,9 +1138,8 @@ impl Resolve for PolicyResolver {
                 && let Some(reason) = denied_reason
             {
                 tracing::warn!(host = %host, reason, "outbound destination refused by policy");
-                return Err(
-                    Box::new(Denied { host, reason }) as Box<dyn std::error::Error + Send + Sync>
-                );
+                return Err(Box::new(policy.denied(&host, reason))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             Ok(Box::new(allowed.into_iter()) as Addrs)
         })
@@ -578,6 +1187,12 @@ pub fn redirect_policy(
         // when the `max`-th redirect is being asked for (as `limited`).
         if attempt.previous().len() > max {
             return attempt.error(format!("too many redirects (more than {max})"));
+        }
+        if let (Some(private), Some(from)) = (&policy.private, attempt.previous().last())
+            && let Way::Stop(refusal) = private.way_on(from, attempt.url())
+        {
+            let host = attempt.url().host_str().unwrap_or_default().to_string();
+            return attempt.error(policy.stopped(&host, refusal));
         }
         if let Err(denied) = policy.check_url(attempt.url().as_str()) {
             tracing::warn!(host = %denied.host, reason = denied.reason, "outbound redirect refused by policy");
@@ -631,13 +1246,22 @@ fn routed_builder(
 ) -> reqwest::ClientBuilder {
     let proxy = match route {
         Route::Direct => None,
+        // What a rule covers never comes there: the proxy below is asked first.
         Route::Egress(settings) => Some(egress_proxy::proxy(
-            relay_route(&policy, settings).as_ref(),
+            relay_route(
+                &OutboundPolicy {
+                    private: None,
+                    ..policy.clone()
+                },
+                settings,
+            )
+            .as_ref(),
             settings,
         )),
         Route::Unavailable => Some(egress_proxy::unavailable()),
     };
     let policy = Arc::new(policy);
+    let passage = policy.private.clone().map(Passage::new).map(Arc::new);
     // The installation's extra roots (BRUTOR_EXTRA_CA_FILE) besides the
     // system's: an identity provider or MCP server under the installation's
     // own CA verifies. No proxy of the environment's.
@@ -647,8 +1271,21 @@ fn routed_builder(
         }))
         .connector_layer(ConnectJudge {
             policy: policy.clone(),
+            passage: passage.clone(),
         })
         .redirect(redirect_policy(policy, MAX_REDIRECTS, cross_origin));
+    // The first proxy that takes a destination has it: the private networks'
+    // comes before the installation's.
+    let builder = match passage {
+        None => builder,
+        Some(passage) => {
+            let authorities = passage.private.networks.authorities();
+            let builder = builder.proxy(reqwest::Proxy::custom(move |url| passage.leads(url)));
+            // Also without an authority: these clients are many, and are all made
+            // again when a relay ends. The roots are read once there.
+            crate::services::extra_ca::by_host(builder, authorities)
+        }
+    };
     // With BRUTOR_OUTBOUND_PROXY, an https destination off the bypass list
     // goes through the egress relay, which judges it by this policy before
     // the proxy is asked for it (`services::egress_proxy`).
@@ -656,6 +1293,80 @@ fn routed_builder(
         Some(proxy) => builder.proxy(proxy),
         None => builder,
     }
+}
+
+/// The way of one client into its tenant's private networks.
+struct Passage {
+    private: Private,
+    door: Result<Arc<dyn Door>, Refusal>,
+}
+
+impl std::fmt::Debug for Passage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.private.fmt(f)
+    }
+}
+
+/// Where a connection goes that must not be made: a name that never resolves.
+const NOWHERE: &str = "socks5h://private-network-unavailable.invalid:1";
+
+impl Passage {
+    fn new(private: Private) -> Self {
+        let door = match private.purpose {
+            Some(purpose) => private.networks.door(purpose),
+            None => Err(NOT_FOR_THIS_CALL),
+        };
+        Self { private, door }
+    }
+
+    /// What reqwest dials in place of `url`; `None`: `url` itself. The connector
+    /// ([`ConnectJudge`]) has refused what is not to be called; that it would
+    /// lead nowhere from here too is the second lock.
+    fn leads(&self, url: &reqwest::Url) -> Option<String> {
+        match (self.private.way(url), &self.door) {
+            (Way::Internet, _) => None,
+            (Way::Through(_), Ok(door)) => Some(door.address().to_string()),
+            _ => Some(NOWHERE.to_string()),
+        }
+    }
+
+    /// Why a connection through the door failed, as far as it is known.
+    fn reason(&self, url: &reqwest::Url, began: std::time::Instant, error: BoxError) -> BoxError {
+        let said = self.door.as_ref().ok();
+        if let Some(refusal) = said.and_then(|door| door.refusal(url, began)) {
+            return Box::new(refusal);
+        }
+        if is_a_certificates(error.as_ref()) {
+            tracing::warn!(
+                host = url.host_str().unwrap_or_default(),
+                code = tenant_networks::TARGET_CERTIFICATE.code,
+                "a server in a private network has a certificate that is not trusted"
+            );
+            return Box::new(tenant_networks::TARGET_CERTIFICATE);
+        }
+        error
+    }
+}
+
+/// Whether a connection failed because the server's certificate was not taken.
+fn is_a_certificates(error: &(dyn std::error::Error + 'static)) -> bool {
+    let is = |error: &(dyn std::error::Error + 'static)| {
+        matches!(
+            error.downcast_ref::<rustls::Error>(),
+            Some(rustls::Error::InvalidCertificate(_))
+        )
+    };
+    let mut next = Some(error);
+    while let Some(error) = next {
+        let inside = error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref);
+        if is(error) || inside.is_some_and(|inside| is(inside)) {
+            return true;
+        }
+        next = error.source();
+    }
+    false
 }
 
 // ── Judging every connection ───────────────────────────────────────────────
@@ -673,6 +1384,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 #[derive(Debug, Clone)]
 struct ConnectJudge {
     policy: Arc<OutboundPolicy>,
+    passage: Option<Arc<Passage>>,
 }
 
 impl<S> tower::Layer<S> for ConnectJudge {
@@ -682,6 +1394,7 @@ impl<S> tower::Layer<S> for ConnectJudge {
         Judged {
             inner,
             policy: self.policy.clone(),
+            passage: self.passage.clone(),
         }
     }
 }
@@ -690,6 +1403,7 @@ impl<S> tower::Layer<S> for ConnectJudge {
 struct Judged<S> {
     inner: S,
     policy: Arc<OutboundPolicy>,
+    passage: Option<Arc<Passage>>,
 }
 
 /// The destination of a connection request: reqwest's connector request is
@@ -711,12 +1425,9 @@ fn literal_of(url: &reqwest::Url) -> Option<IpAddr> {
     }
 }
 
-fn refused(host: &str, reason: &'static str) -> BoxError {
+fn refused(policy: &OutboundPolicy, host: &str, reason: &'static str) -> BoxError {
     tracing::warn!(host = %host, reason, "outbound connection refused by policy");
-    Box::new(Denied {
-        host: host.to_string(),
-        reason,
-    })
+    Box::new(policy.denied(host, reason))
 }
 
 impl<S, R> tower::Service<R> for Judged<S>
@@ -742,21 +1453,37 @@ where
     fn call(&mut self, req: R) -> Self::Future {
         let dst = destination(&req);
         let policy = self.policy.clone();
+        let passage = self.passage.clone();
         // The service polled ready is the one called.
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
         Box::pin(async move {
             let Some(dst) = dst else {
                 return Err(refused(
+                    &policy,
                     "the connection",
                     "its destination cannot be read, so it cannot be judged",
                 ));
             };
             let host = dst.host_str().unwrap_or_default().to_string();
+            if let Some(passage) = &passage {
+                let door = passage.door.as_ref().map(drop).map_err(|refusal| *refusal);
+                match (policy.way(&dst), door) {
+                    (Way::Internet, _) => {}
+                    (Way::Stop(refusal), _) | (Way::Through(_), Err(refusal)) => {
+                        return Err(Box::new(policy.stopped(&host, refusal)) as BoxError);
+                    }
+                    (Way::Through(_), Ok(_)) => {
+                        let began = std::time::Instant::now();
+                        let made = inner.call(req).await.map_err(Into::into);
+                        return made.map_err(|error| passage.reason(&dst, began, error));
+                    }
+                }
+            }
             if let Some(ip) = literal_of(&dst) {
                 policy
                     .check_ip(ip)
-                    .map_err(|reason| refused(&host, reason))?;
+                    .map_err(|reason| refused(&policy, &host, reason))?;
             }
             let conn = inner.call(req).await.map_err(Into::into)?;
             Ok(conn)
@@ -953,14 +1680,9 @@ impl PolicyCheck {
         if addresses.is_empty() {
             return Err(REASON_UNRESOLVED);
         }
-        let by_name = self.0.host_allowed(host);
-        addresses.iter().try_for_each(|ip| {
-            if by_name {
-                self.0.check_ip_of_allowed_host(*ip)
-            } else {
-                self.0.check_ip(*ip)
-            }
-        })
+        addresses
+            .iter()
+            .try_for_each(|ip| self.0.check_resolved(host, *ip))
     }
 }
 
@@ -971,13 +1693,7 @@ impl egress_proxy::DestinationCheck for PolicyCheck {
         port: u16,
     ) -> egress_proxy::BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            let refused = |reason: &'static str| {
-                Denied {
-                    host: host.to_string(),
-                    reason,
-                }
-                .to_string()
-            };
+            let refused = |reason: &'static str| self.0.denied(host, reason).to_string();
             if let Ok(ip) = host.parse::<IpAddr>() {
                 return self.0.check_ip(ip).map_err(refused);
             }
@@ -1003,6 +1719,177 @@ pub fn client_builder_with(policy: OutboundPolicy) -> reqwest::ClientBuilder {
 /// fetches a tenant-controlled destination is built through this.
 pub fn client_builder() -> reqwest::ClientBuilder {
     client_builder_with(policy().clone())
+}
+
+/// A client of its own for each policy: the process-wide one's, and one for
+/// every different policy tenants have. How a client is built besides the
+/// policy is `build`'s, which gets a builder that already has the policy.
+///
+/// A `reqwest::Client` keeps its connections by host. Were it shared by
+/// tenants with different policies, a connection opened for the one that may
+/// reach a host would carry the next request of one that may not, and nothing
+/// would judge it: judging happens where a connection is made.
+pub struct PolicyClient {
+    /// What its calls are for: without it no private network is entered.
+    purpose: Option<Purpose>,
+    shared: OnceLock<reqwest::Client>,
+    /// While the installation's list has entries: the client of that policy.
+    listed: RwLock<Option<(Arc<OutboundPolicy>, reqwest::Client)>>,
+    /// With the number of the change ([`Networks::changes`]) that each was made at.
+    tenants: OnceLock<moka::sync::Cache<Arc<OutboundPolicy>, (u64, reqwest::Client)>>,
+    build: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+}
+
+/// The most policies a client is kept for, and how long one that nobody uses.
+const KEPT_CLIENTS: u64 = 1_000;
+const KEPT_CLIENT_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long a tenant with rules keeps a connection that nobody uses: in a
+/// private network it is one of the calls that its plan allows at once.
+const IDLE_IN_A_NETWORK: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl PolicyClient {
+    pub const fn new(
+        purpose: Purpose,
+        build: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Self {
+        Self::of(Some(purpose), build)
+    }
+
+    const fn of(
+        purpose: Option<Purpose>,
+        build: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Self {
+        Self {
+            purpose,
+            shared: OnceLock::new(),
+            listed: RwLock::new(None),
+            tenants: OnceLock::new(),
+            build,
+        }
+    }
+
+    /// The same, with `shared` where no tenant's policy holds. `None`: it is for
+    /// several purposes, and each call says its own ([`Self::now_for`]).
+    pub fn with_shared(
+        purpose: Option<Purpose>,
+        shared: reqwest::Client,
+        build: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Self {
+        let client = Self::of(purpose, build);
+        let _ = client.shared.set(shared);
+        client
+    }
+
+    /// `shared` for everybody and no list of anybody's: a test's.
+    pub fn fixed(shared: reqwest::Client) -> Arc<Self> {
+        Arc::new(Self::with_shared(None, shared, |builder| builder))
+    }
+
+    /// The client of the policy this work runs under. It goes on judging by
+    /// that policy wherever it is taken. `Err`: it cannot be built, and
+    /// nothing stands in for it.
+    pub fn get(&self) -> Result<reqwest::Client, reqwest::Error> {
+        self.get_for(self.purpose)
+    }
+
+    fn get_for(&self, purpose: Option<Purpose>) -> Result<reqwest::Client, reqwest::Error> {
+        let Some(tenants) = of_this_work() else {
+            return self.installations();
+        };
+        let tenants = tenants.as_of_now().for_purpose(purpose);
+        let private = tenants.private.as_ref();
+        let changes = private.map_or(0, |private| private.networks.changes());
+        let kept = self.tenants.get_or_init(|| {
+            moka::sync::Cache::builder()
+                .max_capacity(KEPT_CLIENTS)
+                .time_to_idle(KEPT_CLIENT_FOR)
+                .build()
+        });
+        if let Some((made_at, client)) = kept.get(&tenants)
+            && made_at == changes
+        {
+            return Ok(client);
+        }
+        let builder = (self.build)(client_builder_with(tenants.as_ref().clone()));
+        if private.is_none() {
+            let client = builder.build()?;
+            return Ok(kept.entry(tenants).or_insert((0, client)).into_value().1);
+        }
+        let client = builder.pool_idle_timeout(IDLE_IN_A_NETWORK).build()?;
+        // The one before it goes, with the connections that nobody uses now; the
+        // calls that run on it go on.
+        kept.insert(tenants, (changes, client.clone()));
+        Ok(client)
+    }
+
+    /// The client of work of no tenant: the shared one, or, while the
+    /// installation's list has entries, one that is made again whenever it
+    /// changes. The one before it goes, and its connections with it, once the
+    /// requests it carries have ended.
+    fn installations(&self) -> Result<reqwest::Client, reqwest::Error> {
+        let now = now();
+        let held = || self.listed.read().unwrap_or_else(PoisonError::into_inner);
+        if now.listed.is_none() && now.private.is_none() {
+            if held().is_some() {
+                *self.listed.write().unwrap_or_else(PoisonError::into_inner) = None;
+            }
+            return self.shared();
+        }
+        if let Some((_, client)) = held().as_ref().filter(|(policy, _)| *policy == now) {
+            return Ok(client.clone());
+        }
+        let client = (self.build)(client_builder_with(now.as_ref().clone())).build()?;
+        *self.listed.write().unwrap_or_else(PoisonError::into_inner) = Some((now, client.clone()));
+        Ok(client)
+    }
+
+    /// [`Self::get`], for a client that was built at the start: one that
+    /// cannot be built for a tenant's policy is answered with the
+    /// process-wide policy's, which reaches nothing private.
+    pub fn now(&self) -> reqwest::Client {
+        self.now_of(self.purpose)
+    }
+
+    /// [`Self::now`], of a client for several purposes.
+    pub fn now_for(&self, purpose: Purpose) -> reqwest::Client {
+        self.now_of(Some(purpose))
+    }
+
+    fn now_of(&self, purpose: Option<Purpose>) -> reqwest::Client {
+        self.get_for(purpose)
+            .or_else(|error| {
+                tracing::error!(%error, "a client for a tenant's outbound policy cannot be built");
+                // The shared one knows no rules, and would send to the internet
+                // what belongs to a network.
+                match of_this_work().unwrap_or_else(now).private.is_some() {
+                    true => calls_nobody(),
+                    false => self.shared(),
+                }
+            })
+            // The shared one was built when the process started.
+            .expect("the outbound client")
+    }
+
+    /// The process-wide policy's client; built at the start by whoever wants
+    /// one that cannot be built to refuse the start.
+    pub fn shared(&self) -> Result<reqwest::Client, reqwest::Error> {
+        if let Some(client) = self.shared.get() {
+            return Ok(client.clone());
+        }
+        let client = (self.build)(client_builder_with(policy().clone())).build()?;
+        Ok(self.shared.get_or_init(|| client).clone())
+    }
+}
+
+/// A client that refuses every connection.
+fn calls_nobody() -> Result<reqwest::Client, reqwest::Error> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let policy = OutboundPolicy::default().with_networks(Arc::new(tenant_networks::Unknown));
+    let client = client_builder_with(policy).build()?;
+    Ok(CLIENT.get_or_init(|| client).clone())
 }
 
 /// The connection settings of the gateway's request clients: the shared
@@ -1038,21 +1925,76 @@ pub fn public_fetch_builder_with(policy: OutboundPolicy) -> reqwest::ClientBuild
 /// The client for fetching public URLs with NO credentials: a web page the
 /// search tool extracts, an image or video URL a provider answered with.
 /// Those legitimately redirect across origins (http to https, apex to
-/// www, to a CDN). Never attach an API key, token or auth header to a
+/// www, to a CDN). Nobody configured these addresses, so it reaches public
+/// destinations alone, in every hop, whatever the setting or a tenant's list
+/// allows ([`check_link`]). Never attach an API key, token or auth header to a
 /// request on it: use the shared credentialed client for that.
 /// `tests/outbound_client_guard.rs` limits where it is used.
-pub fn public_fetch_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        public_fetch_builder_with(policy().clone())
+pub fn public_fetch_client() -> reqwest::Client {
+    static CLIENT: LinkClient = LinkClient::new(CrossOrigin::Follow, |builder| {
+        builder
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(120))
-            .build()
-            // Building a client only fails if the TLS backend cannot
-            // initialise, which the shared client at startup would
-            // already have hit.
-            .expect("public fetch client")
-    })
+    });
+    // Building a client only fails if the TLS backend cannot initialise,
+    // which the shared client at startup would already have hit.
+    CLIENT.get().expect("public fetch client")
+}
+
+/// A client for addresses that nobody configured ([`links`]): one for everybody,
+/// and one of its own for each tenant with rules for private networks, which it
+/// never enters.
+pub struct LinkClient {
+    cross_origin: CrossOrigin,
+    everybodys: OnceLock<reqwest::Client>,
+    tenants: OnceLock<moka::sync::Cache<OutboundPolicy, reqwest::Client>>,
+    build: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+}
+
+impl LinkClient {
+    pub const fn new(
+        cross_origin: CrossOrigin,
+        build: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Self {
+        Self {
+            cross_origin,
+            everybodys: OnceLock::new(),
+            tenants: OnceLock::new(),
+            build,
+        }
+    }
+
+    /// The client for this work. `Err`: it cannot be built, and nothing stands
+    /// in for it.
+    pub fn get(&self) -> Result<reqwest::Client, reqwest::Error> {
+        let policy = links();
+        let build = |policy| (self.build)(builder(policy, self.cross_origin)).build();
+        if policy.private.is_none() {
+            if let Some(client) = self.everybodys.get() {
+                return Ok(client.clone());
+            }
+            let client = build(policy)?;
+            return Ok(self.everybodys.get_or_init(|| client).clone());
+        }
+        let kept = self.tenants.get_or_init(|| {
+            moka::sync::Cache::builder()
+                .max_capacity(KEPT_CLIENTS)
+                .time_to_idle(KEPT_CLIENT_FOR)
+                .build()
+        });
+        if let Some(client) = kept.get(&policy) {
+            return Ok(client);
+        }
+        let client = build(policy.clone())?;
+        Ok(kept.entry(policy).or_insert(client).into_value())
+    }
+}
+
+/// A builder for a client of one use, under the policy this work runs under.
+/// Never for a client that is kept: that is a [`PolicyClient`].
+pub fn one_use_builder(purpose: Purpose) -> reqwest::ClientBuilder {
+    let policy = of_this_work().map_or_else(now, OutboundPolicy::as_of_now);
+    client_builder_with(policy.for_purpose(Some(purpose)).as_ref().clone())
 }
 
 #[cfg(test)]
@@ -1092,6 +2034,220 @@ mod tests {
             text.contains("'10.0.0.5'") && text.contains("BRUTOR_OUTBOUND_ALLOW_HOSTS"),
             "{text}"
         );
+    }
+
+    /// An entry of the installation's list opens its address in a client that
+    /// was made before, and closes it again with the connection still open;
+    /// what is ours stays refused, whatever name leads to it.
+    #[tokio::test]
+    async fn the_installations_list_holds_in_clients_that_were_made_before() {
+        // The tests' process allows loopback by the setting; ask as if not.
+        static CLIENT: PolicyClient = PolicyClient::new(Purpose::Mcp, |builder| builder);
+        let closed = "http://10.20.0.7/";
+        assert!(check_url(closed).is_err());
+        CLIENT.get().unwrap();
+        let of_the_list = || {
+            CLIENT
+                .listed
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|(p, _)| p.clone())
+        };
+        assert!(of_the_list().is_none());
+        LIST.hold_for_tests(&["10.20.0.0/16", "mcp.corp.example"], &["10.20.0.9"]);
+        assert!(check_url(closed).is_ok());
+        CLIENT.get().unwrap();
+        assert_eq!(of_the_list(), Some(now()), "a client of its own");
+        let own = check_url("http://10.20.0.9/").unwrap_err();
+        assert_eq!(own.reason, REASON_OWN_SERVICE);
+        assert!(own.to_string().contains("only BRUTOR_OUTBOUND_ALLOW_HOSTS"));
+        for ours in ["::ffff:10.20.0.9", "2002:a14:9::1", "64:ff9b::10.20.0.9"] {
+            let ours = ours.parse().unwrap();
+            assert_eq!(now().check_ip(ours), Err(REASON_OWN_SERVICE));
+            let named = now().check_resolved("mcp.corp.example", ours);
+            assert_eq!(named, Err(REASON_OWN_SERVICE), "a name that moved");
+        }
+        let elsewhere = "192.168.7.7".parse().unwrap();
+        assert!(now().check_resolved("mcp.corp.example", elsewhere).is_ok());
+        assert!(now().check_resolved("other.example", elsewhere).is_err());
+        let metadata = "169.254.169.254".parse().unwrap();
+        assert!(now().check_resolved("mcp.corp.example", metadata).is_err());
+        // A link, and a tenant with a list of its own, do not go by it.
+        assert!(check_link(closed).is_err());
+        let tenants = Arc::new(OutboundPolicy::of_tenant::<&str>(&[], &[]));
+        assert!(
+            under(Some(tenants), async { check_url(closed) })
+                .await
+                .is_err()
+        );
+        // One entry goes and another stays: a client of the list as it is.
+        LIST.hold_for_tests(&["mcp.corp.example"], &[]);
+        assert!(check_url(closed).is_err());
+        CLIENT.get().unwrap();
+        assert_eq!(of_the_list(), Some(now()), "not the one of before");
+        LIST.hold_for_tests(&[], &[]);
+        assert!(check_url(closed).is_err());
+        CLIENT.get().unwrap();
+        assert!(of_the_list().is_none(), "that client is gone");
+    }
+
+    /// An IPv4 address written as IPv6 is that one address, in every form that
+    /// carries one. The prefix of such an entry was counted in IPv4 bits
+    /// although it is written in IPv6 ones: past 32 the subtraction wrapped in a
+    /// release build, and the entry was every IPv4 address.
+    #[test]
+    fn an_ipv4_entry_written_as_ipv6_is_that_address_and_no_other() {
+        let covers =
+            |entry: &str, ip: IpAddr| Network::parse(entry).is_some_and(|n| n.contains(ip));
+        let ip = |ip: &str| ip.parse::<IpAddr>().unwrap();
+        let one = [
+            "10.50.0.6",
+            "10.51.0.1",
+            "192.168.1.1",
+            "127.0.0.1",
+            "8.8.8.8",
+        ];
+        for entry in [
+            "::ffff:10.50.0.5",
+            "::ffff:10.50.0.5/128",
+            "::10.50.0.5",
+            "::10.50.0.5/128",
+            "::ffff:0:10.50.0.5",
+            "::ffff:0:10.50.0.5/128",
+            "64:ff9b::10.50.0.5",
+            "64:ff9b::10.50.0.5/128",
+            "64:ff9b:1::10.50.0.5",
+            "64:ff9b:1::10.50.0.5/128",
+            "2002:a32:5::1",
+            "2002:a32:5::1/128",
+            "2002:a32:5::/48",
+        ] {
+            assert!(covers(entry, ip("10.50.0.5")), "{entry}");
+            assert!(covers(entry, ip("::ffff:10.50.0.5")), "{entry}");
+            for other in one {
+                assert!(!covers(entry, ip(other)), "{entry} covers {other}");
+            }
+        }
+        let range = "::ffff:10.50.0.0/112";
+        assert!(covers(range, ip("10.50.7.7")));
+        for other in &one[1..] {
+            assert!(!covers(range, ip(other)), "{range} covers {other}");
+        }
+        // A range of another form, or one that begins before the IPv4 address
+        // does, says nothing that is certain.
+        for entry in [
+            "::ffff:10.50.0.0/95",
+            "::ffff:10.50.0.0/24",
+            "::10.50.0.0/112",
+            "::ffff:0:10.50.0.0/112",
+            "64:ff9b::/96",
+            "64:ff9b::/32",
+            "64:ff9b:1::10.50.0.0/112",
+            "2002:a32::/32",
+            "2002::/16",
+            "2002:a32:5::/15",
+        ] {
+            assert!(Network::parse(entry).is_none(), "{entry}");
+            assert!(OutboundPolicy::with_allowed(&[entry]).is_err(), "{entry}");
+        }
+        // Networks of IPv6 itself are what they were.
+        let local = "64:ff9b:1::/48";
+        assert!(covers(local, ip("64:ff9b:1:a00:0:500::")));
+        assert!(!covers(local, ip("10.0.0.5")));
+        assert!(covers("::/0", ip("fd12::1")) && !covers("::/0", ip("10.0.0.5")));
+    }
+
+    /// A tenant's own list opens its hosts, never the installation's networks
+    /// (its public addresses included), and without those named, nothing.
+    #[test]
+    fn a_tenants_list_never_opens_the_installations_networks() {
+        let own = |n: &[&str]| {
+            n.iter()
+                .filter_map(|n| Network::parse(n))
+                .collect::<Vec<_>>()
+        };
+        let listed = ["10.0.0.0/8", "db.example", "not a host:80"];
+        let p = OutboundPolicy::of_tenant(&listed, &own(&["10.0.0.0/16", "203.0.113.0/24"]));
+        let ip = |ip: &str| ip.parse::<IpAddr>().unwrap();
+        assert!(p.check_ip(ip("10.50.1.2")).is_ok());
+        for ours in [
+            "10.0.3.4",
+            "::ffff:10.0.3.4",
+            "2002:a00:304::1",
+            "203.0.113.9",
+            "169.254.169.254",
+        ] {
+            assert!(p.check_ip(ip(ours)).is_err(), "{ours}");
+            assert!(p.check_resolved("db.example", ip(ours)).is_err(), "{ours}");
+        }
+        assert!(p.host_allowed("db.example"));
+        let refusal = p.check_url("http://192.168.1.1/").unwrap_err().to_string();
+        assert!(
+            refusal.contains("ask support") && !refusal.contains("BRUTOR_"),
+            "{refusal}"
+        );
+        let nothing = OutboundPolicy::of_tenant(&listed, &[]);
+        assert!(nothing.check_ip(ip("10.50.1.2")).is_err() && !nothing.host_allowed("db.example"));
+    }
+
+    /// Work keeps its policy where it is spawned with [`spawn`], in a body that
+    /// is made later, and nowhere else.
+    #[tokio::test]
+    async fn work_runs_under_the_policy_it_was_begun_under() {
+        use http_body_util::BodyExt as _;
+        let own = Arc::new(OutboundPolicy::of_tenant(
+            &["10.50.0.0/16"],
+            &[Network::parse("10.0.0.0/16").unwrap()],
+        ));
+        let asks = || check_url("http://10.50.1.2/").is_ok();
+        assert!(!asks());
+        let (here, carried, lost, body) = under(Some(own.clone()), async {
+            let body = axum::body::Body::from_stream(futures::stream::once(async move {
+                Ok::<_, std::io::Error>(asks().to_string())
+            }));
+            let response = body_under(of_this_work(), axum::response::Response::new(body));
+            (
+                asks(),
+                spawn(async move { asks() }).await.unwrap(),
+                tokio::spawn(async move { asks() }).await.unwrap(),
+                response.into_body(),
+            )
+        })
+        .await;
+        assert!(here && carried && !lost);
+        assert_eq!(body.collect().await.unwrap().to_bytes(), "true");
+        assert!(sync_under(Some(own), asks) && !asks());
+    }
+
+    /// A tenant without a list, as nearly every one is, may not reach a public
+    /// address of the installation's own networks: not before a stream, not
+    /// while its body is made, and not in work that is spawned.
+    #[tokio::test]
+    async fn an_empty_list_keeps_the_installations_public_addresses_closed() {
+        use http_body_util::BodyExt as _;
+        let own =
+            OutboundPolicy::of_tenant::<&str>(&[], &[Network::parse("203.0.113.0/24").unwrap()]);
+        let refused = || check_url("http://203.0.113.9/").is_err();
+        let elsewhere = || check_url("http://198.51.100.9/").is_ok();
+        let (before, spawned, body) = under(Some(Arc::new(own)), async {
+            let body = axum::body::Body::from_stream(futures::stream::once(async move {
+                Ok::<_, std::io::Error>(format!("{} {}", refused(), elsewhere()))
+            }));
+            let response = body_under(of_this_work(), axum::response::Response::new(body));
+            (
+                refused() && elsewhere(),
+                spawn(async move { refused() && elsewhere() })
+                    .await
+                    .unwrap(),
+                response.into_body(),
+            )
+        })
+        .await;
+        assert!(before, "before the stream");
+        assert!(spawned, "in spawned work");
+        let body = body.collect().await.unwrap().to_bytes();
+        assert_eq!(body, "true true", "in the body");
     }
 
     #[test]
@@ -1149,7 +2305,7 @@ mod tests {
         ] {
             let ip: IpAddr = ip.parse().unwrap();
             assert!(everything.check_ip(ip).is_err(), "{ip}");
-            assert!(strict().check_ip_of_allowed_host(ip).is_err(), "{ip}");
+            assert!(strict().check_resolved("ollama", ip).is_err(), "{ip}");
         }
         let text = everything
             .check_url("http://169.254.169.254/latest/meta-data/")
@@ -1190,7 +2346,7 @@ mod tests {
                 Err(REASON_METADATA),
                 "{ip} is a platform metadata address"
             );
-            assert!(strict().check_ip_of_allowed_host(ip).is_err(), "{ip}");
+            assert!(strict().check_resolved("ollama", ip).is_err(), "{ip}");
         }
         let default = OutboundPolicy::default();
         for ip in ["64:ff9b:1::a00:5", "64:ff9b:1::7f00:1", "64:ff9b:1:ab::1"] {
@@ -1250,7 +2406,7 @@ mod tests {
         ] {
             let ip: IpAddr = ip.parse().unwrap();
             assert!(everything.check_ip(ip).is_err(), "{ip} is never allowed");
-            assert!(strict().check_ip_of_allowed_host(ip).is_err(), "{ip}");
+            assert!(strict().check_resolved("ollama", ip).is_err(), "{ip}");
         }
         // Any other Teredo address: not public.
         for ip in [

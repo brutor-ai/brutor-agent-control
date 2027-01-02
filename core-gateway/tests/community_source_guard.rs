@@ -176,7 +176,7 @@ fn community_code_names_no_enterprise_only_table() {
     // list itself is pinned to it by `tests/edition_guard_contract.rs`).
     assert_eq!(
         ENTERPRISE_ONLY_TABLES.len(),
-        52,
+        68,
         "the Enterprise-only tables"
     );
     let mut offenders = Vec::new();

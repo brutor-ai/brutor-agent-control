@@ -143,6 +143,12 @@ pub fn control_plane_root() -> Option<std::path::PathBuf> {
     roots::tree("control-plane")
 }
 
+/// The edition records of the repository, which are in no package: the
+/// contract of the Cloud's tables among them.
+pub fn edition_records() -> Option<std::path::PathBuf> {
+    roots::tree("edition-records")
+}
+
 /// The root of the Enterprise workspace, where this run has one
 /// (`tests/support/roots.rs`): `None` in a Community tree alone.
 pub fn enterprise_root() -> Option<&'static std::path::Path> {
@@ -485,6 +491,34 @@ pub async fn make_ai_system_in_stage(pool: &PgPool, id: &str, kind: Option<&str>
     .await
     .expect("make_ai_system");
     assert_eq!(made.rows_affected(), 1, "make_ai_system: no group {id}");
+}
+
+/// Takes the keys and triggers off `table` that hold its links to one tenant
+/// (`app/database/tenant_links.py` of the Control Plane): for a test of what
+/// the gateway makes of a row that points across two tenants all the same.
+pub async fn take_links_across_tenants(pool: &PgPool, table: &str) {
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT conname::text FROM pg_constraint \
+          WHERE contype = 'f' AND conrelid = to_regclass($1) AND confrelid <> 'tenants'::regclass",
+    )
+    .bind(table)
+    .fetch_all(pool)
+    .await
+    .expect("the keys of the table");
+    for key in keys {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} DROP CONSTRAINT {key}"
+        )))
+        .execute(pool)
+        .await
+        .expect("drop a key");
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {table} DISABLE TRIGGER USER"
+    )))
+    .execute(pool)
+    .await
+    .expect("disable the triggers");
 }
 
 /// Insert a fact extractor of the AI System `group_id`: the values read out
@@ -990,7 +1024,7 @@ pub async fn seed_routing_group(
         "INSERT INTO llm_routing_group \
          (id, tenant_id, name, mode, enabled) \
          VALUES ($1, $2, $1, $3, true) \
-         ON CONFLICT (id) DO NOTHING",
+         ON CONFLICT (tenant_id, id) DO NOTHING",
     )
     .bind(group_id)
     .bind(tenant_id)
@@ -999,9 +1033,9 @@ pub async fn seed_routing_group(
     .await
     .expect("seed_routing_group");
 
-    // Virtual llm_model row — id mirrors gateway-control's `rg-<id>`
-    // convention so the portal can dispatch directly to the routing
-    // group via the same model-id path it uses for real models.
+    // Virtual llm_model row, so the portal can dispatch directly to the
+    // routing group via the same model-id path it uses for real models. The
+    // Control Plane gives it an id of its own; this one can be said in a test.
     let virtual_id = format!("rg-{group_id}");
     sqlx::query(
         "INSERT INTO llm_model \
@@ -2785,6 +2819,45 @@ pub async fn clear_skill_for_distribution(pool: &PgPool, skill_id: &str) {
     .await
     .expect("clear_skill_for_distribution");
     assert_eq!(done.rows_affected(), 1, "{skill_id} has a content hash");
+}
+
+/// The next `works` reads of a key's own group work and each one after them
+/// fails in the database: the statement of
+/// `usage::resolve_target_group_checked`, which the identity policy's read has
+/// too. Every other read of `resource_groups` works. A test goes through
+/// `works` from 0, so that each read is once the first to fail. Call it before
+/// each request, and send the request to a state of its own (the policy's
+/// read is cached).
+pub async fn break_the_reads_of_a_keys_group(pool: &PgPool, works: i64) {
+    let planted: bool =
+        sqlx::query_scalar("SELECT to_regclass('resource_groups_behind') IS NOT NULL")
+            .fetch_one(pool)
+            .await
+            .expect("whether it is planted");
+    if !planted {
+        for sql in [
+            "ALTER TABLE resource_groups RENAME TO resource_groups_behind",
+            "CREATE SEQUENCE group_reads_left INCREMENT -1 MINVALUE -1000000 MAXVALUE 1000000 START 1",
+            "CREATE FUNCTION fail_the_group_read() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $f$ \
+             BEGIN \
+               IF current_query() LIKE '%AS group_type FROM resource_groups WHERE id = $1 \
+AND tenant_id = $2 AND is_active = true' AND nextval('group_reads_left') < 1 THEN \
+                 RAISE EXCEPTION 'planted: the group cannot be read'; \
+               END IF; \
+               RETURN true; \
+             END $f$",
+            "CREATE VIEW resource_groups AS SELECT * FROM resource_groups_behind \
+             WHERE fail_the_group_read()",
+        ] {
+            sqlx::query(sql).execute(pool).await.expect(sql);
+        }
+    }
+    // The next value handed out is `works` itself.
+    sqlx::query("SELECT setval('group_reads_left', $1, false)")
+        .bind(works)
+        .execute(pool)
+        .await
+        .expect("count from the start");
 }
 
 /// Switch the tenant's MCP Skills extension (Beta) on or off.

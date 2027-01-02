@@ -221,6 +221,12 @@ fn assemble(
             state.clone(),
             state.maintenance_cache.clone(),
         ))
+        // Where the tenant's settings may lead, for all of the request. Next
+        // to the tenant layer, inside it: it reads the resolved tenant.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::services::tenant_limits::serve_as_its_tenant,
+        ))
         .layer(middleware::tenant::TenantLayer::new(state.clone()))
         // Every 401, the tenant layer's included, answers its own RFC 6750
         // challenge: the refusal's sentence in `error_description`, or no
@@ -264,9 +270,17 @@ fn assemble(
         .layer(axum::middleware::from_fn(
             middleware::request_memo::scope_request_memos,
         ))
-        .with_state(state);
+        .with_state(state.clone());
 
-    Ok(app)
+    // Before every layer above: whose the address of a request is, where
+    // addresses belong to tenants (`services::address`). Elsewhere nothing
+    // stands here.
+    Ok(match &state.addresses {
+        Some(addresses) => {
+            crate::services::address::in_front_of(app, addresses.clone(), state.clone())
+        }
+        None => app,
+    })
 }
 
 /// The Prometheus metrics application. Served on its own listener

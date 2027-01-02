@@ -279,6 +279,10 @@ CHAIN_EXCLUDED_COLUMNS: Dict[str, str] = {
     "rag_context_tokens": "Metering",
     "rag_top_similarity_score": "Metering",
     "rag_retrieval_duration_ms": "Metering",
+    # What the tenant's plan counted the call as, and when: outside the sealed
+    # content, NULL where nobody counts.
+    "plan_count": "Metering",
+    "plan_counted_at": "Metering",
     "llm_streaming": "RequestShape",
     "llm_temperature": "RequestShape",
     "llm_max_tokens": "RequestShape",

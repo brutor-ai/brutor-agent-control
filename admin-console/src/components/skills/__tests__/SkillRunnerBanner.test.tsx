@@ -67,6 +67,20 @@ describe('SkillRunnerBanner', () => {
         expect(screen.queryByTestId('skill-runner-banner')).toBeNull();
     });
 
+    it('ready with a scanner that does not work: a warning that names it and says why', async () => {
+        const scanners = [
+            { id: 'cisco-skill-scanner', state: 'broken', detail: 'It ends without a report.', checked_at: null },
+            { id: 'skillspector', state: 'works', detail: 'It scanned.', checked_at: null },
+        ];
+        gatewayClient.getSkillRunnerStatus.mockResolvedValue(status({ state: 'ready', detail: '', scanners }));
+        render(<SkillRunnerBanner />);
+        const banner = await screen.findByTestId('skill-runner-banner-scanners');
+        expect(banner).toHaveTextContent('A skill scanner does not work here');
+        expect(banner).toHaveTextContent('cisco-skill-scanner: It ends without a report.');
+        expect(banner).not.toHaveTextContent('skillspector');
+        expect(screen.queryByTestId('skill-runner-banner')).toBeNull();
+    });
+
     it('a failed fetch says so in a warning and does not throw', async () => {
         gatewayClient.getSkillRunnerStatus.mockRejectedValue(new Error('boom'));
         render(<SkillRunnerBanner />);

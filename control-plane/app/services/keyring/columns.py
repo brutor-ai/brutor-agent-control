@@ -81,6 +81,9 @@ class SealedColumn:
     context: Optional[Callable[[Dict[str, Optional[str]]], bytes]] = field(default=None, compare=False)
     #: Who writes it, for the reader of this list.
     writer: str = "control"
+    #: The MCP Registry's own table, not this schema's
+    #: (`app/database/registry_tables.py`): walked where it is there.
+    of_the_registry: bool = False
 
     @property
     def name(self) -> str:
@@ -120,6 +123,14 @@ SEALED_COLUMNS: Tuple[SealedColumn, ...] = (
     # MCP server and registry credentials.
     SealedColumn("mcp_servers", "auth_token", "id"),
     SealedColumn("mcp_registry_configs", "auth_token", "id"),
+    # The same of the installation's own MCP Registry (Enterprise), which seals
+    # and opens them. A row of the installation's part carries the empty
+    # string as its tenant and is bound to that.
+    SealedColumn("mcp_registry_connections", "auth_token", "id", writer="mcp-registry", of_the_registry=True),
+    # The key of a prepared whole export (Enterprise, provisioned tenants).
+    SealedColumn("whole_exports", "sealed_key", "id"),
+    # What somebody typed who forgot a password, until the mail loop has looked for the account (Enterprise, the same).
+    SealedColumn("admin_invitations", "sealed_name", "id"),
     # OAuth: client secrets of the IdP clients, tokens.
     SealedColumn("oauth_app_clients", "encrypted_client_secret", "id"),
     SealedColumn("oauth_cimd_clients", "idp_client_secret_encrypted", "id", writer="core"),

@@ -25,6 +25,7 @@ import MediaLimitsForm, { MediaMode, MEDIA_MODE_META } from './MediaLimitsForm';
 import { errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import { withoutRefused } from '../../../lib/refusedSettings';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     group: ResourceGroup;
@@ -144,7 +145,7 @@ const GroupMediaLimitsTab: React.FC<Props> = ({ group, onUpdate }) => {
             <MediaLimitsForm mode={mode} value={limits} onChange={handleFormChange} />
 
             <div className="flex gap-2 pt-3 border-t border-default">
-                <button
+                <RoleButton needs="resourcegroup:update"
                     type="button"
                     onClick={asyncHandler(handleSave, 'click')}
                     disabled={!hasChanges || saving}
@@ -152,7 +153,7 @@ const GroupMediaLimitsTab: React.FC<Props> = ({ group, onUpdate }) => {
                 >
                     <Save className="w-3.5 h-3.5" />
                     {saving ? 'Saving…' : 'Save'}
-                </button>
+                </RoleButton>
                 <button
                     type="button"
                     onClick={asyncHandler(loadLimits, 'click')}

@@ -178,6 +178,11 @@ const TESTED: &[&str] = &[
     "BRUTOR_SKILL_RUNNER_SANDBOX_TIMEOUT_SECS",
     "BRUTOR_SKILL_RUNNER_TRUSTED_TIMEOUT_SECS",
     "BRUTOR_OUTBOUND_ALLOW_HOSTS",
+    // The installation's list (`outbound_policy::list_settings`, part of the
+    // start's checks): refused below; their effect is
+    // `tests/integration/allowed_addresses.rs`'s.
+    "BRUTOR_OUTBOUND_LIST_LIMITS",
+    "BRUTOR_OUTBOUND_OWN_SERVICES",
     // The egress proxy (`outbound_policy::egress_from`, part of the start's
     // checks): `the_egress_proxy_settings_are_read_and_refused_at_start`
     // below; their effect is `tests/egress_proxy.rs`'s.
@@ -792,6 +797,9 @@ fn a_value_the_gateway_cannot_use_is_refused_and_never_replaced_by_a_default() {
         ("BRUTOR_OUTBOUND_ALLOW_HOSTS", "mcp.internal:8080"),
         ("BRUTOR_OUTBOUND_ALLOW_HOSTS", "10.0.0.0/33"),
         ("BRUTOR_OUTBOUND_ALLOW_HOSTS", "http://mcp.internal"),
+        ("BRUTOR_OUTBOUND_LIST_LIMITS", "10.0.0.0/33"),
+        ("BRUTOR_OUTBOUND_LIST_LIMITS", "*.corp.example:443"),
+        ("BRUTOR_OUTBOUND_OWN_SERVICES", "redis://redis:6379"),
         // Keys.
         ("BRUTOR_AUDIT_SIGNING_KEY", "not-a-key"),
         ("BRUTOR_AUDIT_SIGNING_KEY", &SEED[..62]),

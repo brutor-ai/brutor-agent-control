@@ -96,6 +96,8 @@ def become_enterprise_process() -> None:
     import licence_harness
 
     licence_harness.install_session_licence_once()
+    # Its places that name no tenant, each with its reason (`tests/tenant_query_guard.py`).
+    import tenant_query_places_enterprise  # noqa: F401
 
 
 def _enterprise_factory() -> Callable[..., Any]:

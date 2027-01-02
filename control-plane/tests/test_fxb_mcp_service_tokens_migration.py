@@ -79,7 +79,7 @@ class TestModel:
         assert indexes["ix_mcp_servers_service_oauth_client"] == ["service_oauth_client_id"]
 
     def test_the_client_is_required_for_the_auth_type_and_refused_for_any_other(self):
-        checks = {c.name: str(c.sqltext) for c in MCPServer.__table__.constraints if c.name}
+        checks = {c.name: str(c.sqltext) for c in MCPServer.__table__.constraints if hasattr(c, "sqltext")}
         rule = checks["ck_mcp_servers_service_oauth_client"]
         assert f"COALESCE(auth_type, 'none') = '{AUTH_TYPE}'" in rule
         assert "service_oauth_client_id IS NOT NULL" in rule
@@ -246,14 +246,15 @@ class TestOnPostgres:
         assert not _refused(engine, lambda c: _server(c, "mcp-cc", AUTH_TYPE, "oac-1"))
 
     def test_any_other_auth_type_refuses_a_service_client(self, engine):
+        assert not _refused(engine, lambda c: _client(c, "oac-other"))
         for auth_type in ("none", "bearer", "oauth", None):
-            assert _refused(engine, lambda c, a=auth_type: _server(c, f"mcp-{a}", a, "oac-1")), auth_type
+            assert _refused(engine, lambda c, a=auth_type: _server(c, f"mcp-{a}", a, "oac-other")), auth_type
             assert not _refused(engine, lambda c, a=auth_type: _server(c, f"mcp-{a}", a)), auth_type
 
     def test_switching_away_must_clear_the_client(self, engine):
         from sqlalchemy import text
 
-        assert not _refused(engine, lambda c: _server(c, "mcp-switch", AUTH_TYPE, "oac-1"))
+        assert not _refused(engine, lambda c: (_client(c, "oac-switch"), _server(c, "mcp-switch", AUTH_TYPE, "oac-switch")))
         assert _refused(engine, lambda c: c.execute(text(
             "UPDATE mcp_servers SET auth_type = 'bearer' WHERE id = 'mcp-switch'")))
         assert not _refused(engine, lambda c: c.execute(text(

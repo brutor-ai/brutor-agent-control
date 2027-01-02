@@ -32,6 +32,7 @@ import { errorMessage } from '../../lib/narrow';
 import type { TenantAdminSession } from '../../lib/gatewayApi/adminUsers';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { Pagination } from '../ui/Pagination';
+import { RoleButton } from '../common/RoleButton';
 
 type Session = TenantAdminSession;
 
@@ -260,7 +261,7 @@ const TenantAdminSessions: React.FC = () => {
                                     </td>
                                     <td className="px-4 py-2 text-right">
                                         {s.is_active ? (
-                                            <button
+                                            <RoleButton needs="admin:user:update"
                                                 onClick={asyncHandler(() => handleRevoke(s), 'click')}
                                                 disabled={revokingId === s.id}
                                                 className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-md border border-red-300 text-red-700 hover:bg-red-50 disabled:opacity-50"
@@ -271,7 +272,7 @@ const TenantAdminSessions: React.FC = () => {
                                                     <X className="w-3 h-3" />
                                                 )}
                                                 Revoke
-                                            </button>
+                                            </RoleButton>
                                         ) : (
                                             <span className="inline-flex items-center gap-1 text-xs text-muted">
                                                 <Check className="w-3 h-3" />

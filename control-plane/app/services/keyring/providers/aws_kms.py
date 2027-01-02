@@ -77,8 +77,14 @@ class AwsKms:
     def _call(self, key_ref: str, operation: str, **kwargs) -> dict:
         from botocore.exceptions import BotoCoreError, ClientError, NoRegionError
 
+        from app.services.outbound_policy import as_ourselves
+
         try:
-            return getattr(self._client(key_ref), operation)(**kwargs)
+            client = self._client(key_ref)
+            endpoint = getattr(getattr(client, "meta", None), "endpoint_url", None)
+            # The installation's own keys: a tenant that binds the key service's host does not stop them.
+            with as_ourselves(*([endpoint] if isinstance(endpoint, str) else [])):
+                return getattr(client, operation)(**kwargs)
         except ClientError as e:
             error = e.response.get("Error", {})
             code, message = error.get("Code", "unknown"), error.get("Message", "")

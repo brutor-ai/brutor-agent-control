@@ -70,6 +70,13 @@ pub const FORWARDED_HEADERS: &[&str] = &[
     "x-forwarded-client-cert",
 ];
 
+/// Takes `X-Forwarded-Host` off a request. No peer's word for the host is
+/// ever taken, a trusted proxy's included; where the host decides whose
+/// request it is, the header is gone before anything can read it.
+pub fn drop_forwarded_host(headers: &mut HeaderMap) {
+    headers.remove("x-forwarded-host");
+}
+
 /// The least time between two Assurance Inbox raises for one tenant, per
 /// process (the item counts its occurrences; the metric counts each one).
 pub const INBOX_INTERVAL: Duration = Duration::from_secs(300);

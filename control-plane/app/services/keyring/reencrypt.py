@@ -37,7 +37,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 
 from sqlalchemy import text
 
-from app.database import stored_json
+from app.database import registry_tables, stored_json
 from app.services.keyring import audit, envelope, places
 from app.services.keyring.columns import SEALED_COLUMNS, SealedColumn, Shape
 from app.services.keyring.errors import KeyringError
@@ -236,6 +236,10 @@ def _replace_sql(column: SealedColumn) -> str:
 
 def pages(engine, column: SealedColumn, page_size: int = PAGE_SIZE):
     """Every row of `column` holding a value: `(key, value, context row)`."""
+    if column.of_the_registry:
+        with engine.connect() as connection:
+            if not registry_tables.present(connection):
+                return
     after: Optional[str] = None
     while True:
         with engine.connect() as connection:

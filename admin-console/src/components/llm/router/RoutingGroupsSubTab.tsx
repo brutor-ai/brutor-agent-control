@@ -40,6 +40,7 @@ import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import { useConfigOwnership } from '../../../hooks/useConfigOwnership';
 import { ManagedAsCodeBadge } from '../../common/ManagedAsCode';
 import { useManagedEditGuard } from '../../../hooks/useManagedEditGuard';
+import { RoleButton } from '../../common/RoleButton';
 
 // Helper function to get health status icon and color
 const getHealthStatusDisplay = (model: any) => {
@@ -503,13 +504,13 @@ const RoutingGroupsSubTab: React.FC<RoutingGroupsPanelProps> = ({ onRefresh, onF
                             <span>Guide</span>
                         </button>
 
-                        <button
+                        <RoleButton needs="llm:router:update"
                             onClick={handleCreate}
                             className="flex items-center space-x-2 px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 transition-colors"
                         >
                             <Plus className="w-4 h-4" />
                             <span>Create Routing Group</span>
-                        </button>
+                        </RoleButton>
                     </div>
                 </div>
 
@@ -556,13 +557,13 @@ const RoutingGroupsSubTab: React.FC<RoutingGroupsPanelProps> = ({ onRefresh, onF
                             }
                         </p>
                         {!searchTerm && filterEnabled === 'all' && (
-                            <button
+                            <RoleButton needs="llm:router:update"
                                 onClick={handleCreate}
                                 className="inline-flex items-center space-x-2 px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 transition-colors"
                             >
                                 <Plus className="w-4 h-4" />
                                 <span>Create Routing Group</span>
-                            </button>
+                            </RoleButton>
                         )}
                     </div>
                 ) : (
@@ -670,13 +671,13 @@ const RoutingGroupsSubTab: React.FC<RoutingGroupsPanelProps> = ({ onRefresh, onF
                                                     >
                                                         <Edit2 className="w-3.5 h-3.5" />
                                                     </button>
-                                                    <button
+                                                    <RoleButton needs="llm:router:delete"
                                                         onClick={(e) => { e.stopPropagation(); managed.guard(ownership.ownerOf(group.id), 'delete', () => handleDelete(group)); }}
                                                         className="p-1.5 text-muted hover:text-red-600 hover:bg-red-50 rounded transition-colors"
                                                         title="Delete routing group"
                                                     >
                                                         <Trash2 className="w-3.5 h-3.5" />
-                                                    </button>
+                                                    </RoleButton>
                                                 </div>
                                             </td>
                                         </tr>

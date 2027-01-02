@@ -165,6 +165,7 @@ class MCPCatalogEntry(Base):
             "slug",
             unique=True,
             postgresql_where=text("tenant_id IS NULL"),
+            sqlite_where=text("tenant_id IS NULL"),
         ),
 
         # Filter by source (system vs custom)

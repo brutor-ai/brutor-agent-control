@@ -30,6 +30,7 @@ import LLModelStatsModal from './LLModelStatsModal';
 import GroupTreeDisplay from '../../common/GroupTreeDisplay.tsx';
 import { ManagedAsCodeBadge } from '../../common/ManagedAsCode';
 import type { OwnedResource } from '../../../lib/configOwnership';
+import { RoleButton } from '../../common/RoleButton';
 
 interface LLModelCardProps {
     model: LLModelConfig;
@@ -137,7 +138,7 @@ const LLModelCard: React.FC<LLModelCardProps> = ({
 
                                         <div className="border-t border-default my-1" />
 
-                                        <button
+                                        <RoleButton needs="ai:model:update"
                                             onClick={() => {
                                                 onToggleEnabled(!model.enabled);
                                                 setShowMenu(false);
@@ -155,7 +156,7 @@ const LLModelCard: React.FC<LLModelCardProps> = ({
                                                     <span>Enable</span>
                                                 </>
                                             )}
-                                        </button>
+                                        </RoleButton>
 
                                         <button
                                             onClick={() => {
@@ -179,7 +180,7 @@ const LLModelCard: React.FC<LLModelCardProps> = ({
                                             <span>Edit</span>
                                         </button>
 
-                                        <button
+                                        <RoleButton needs="ai:model:create"
                                             onClick={() => {
                                                 onCopy();
                                                 setShowMenu(false);
@@ -188,7 +189,7 @@ const LLModelCard: React.FC<LLModelCardProps> = ({
                                         >
                                             <Copy className="w-4 h-4" />
                                             <span>Copy</span>
-                                        </button>
+                                        </RoleButton>
 
                                         {(model.provider === 'huggingface' || model.api_url?.includes('huggingface.co') || model.tags?.includes('huggingface')) && (
                                             <button
@@ -205,7 +206,7 @@ const LLModelCard: React.FC<LLModelCardProps> = ({
 
                                         <div className="border-t border-default my-1" />
 
-                                        <button
+                                        <RoleButton needs="ai:model:delete"
                                             onClick={() => {
                                                 onDelete();
                                                 setShowMenu(false);
@@ -214,7 +215,7 @@ const LLModelCard: React.FC<LLModelCardProps> = ({
                                         >
                                             <Trash2 className="w-4 h-4" />
                                             <span>Delete</span>
-                                        </button>
+                                        </RoleButton>
                                     </div>
                                 </>
                             )}

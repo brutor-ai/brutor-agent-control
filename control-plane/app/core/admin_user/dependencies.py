@@ -28,6 +28,7 @@ from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.composition.principals import PRINCIPALS
 from app.middleware.trusted_proxies import client_ip
+from app.services.tenant import address
 
 # The two ways an administrator's session is presented, as the OpenAPI
 # document states them: a bearer token, or the Admin Console's cookie
@@ -179,7 +180,11 @@ def get_current_admin(
         result = auth_service.verify_claims(claims, db) if claims else None
         session_kind = ClientKind.CONSOLE.value
 
-    if not result:
+    # A credential of another address than this one is as good as none, and
+    # answered like one nobody knows.
+    if not result or not address.admits(
+        installation_wide=is_platform_wide(result[2]), tenant_id=getattr(result[0], "tenant_id", None)
+    ):
         raise Refusal(401, SESSION_ENDED, "Invalid or expired token: sign in again.", headers=refused_headers)
 
     if found.is_cookie:
@@ -391,6 +396,24 @@ def is_installation_operator(admin_type) -> bool:
     if PRINCIPALS.get(admin_type) is None:
         return False
     return is_platform_wide(admin_type) or not PRINCIPALS.has_platform_wide()
+
+
+#: In the scope of a request: the tenant a platform-wide administrator makes it
+#: for, by that tenant's leave, and is shown what the tenant is.
+FOR_ONE_TENANT = "brutor.for_one_tenant"
+
+
+def made_for_tenant(request: Request) -> Optional[str]:
+    """The tenant in whose name a platform-wide administrator makes the
+    request, or None: it is made in nobody's."""
+    return request.scope.get(FOR_ONE_TENANT)
+
+
+def sees_installation(request: Request, admin_type) -> bool:
+    """Whether an answer that is a tenant's own has the installation's part in
+    it too (its databases, its replicas, what no tenant owns): for who operates
+    the installation, unless the request is made in a tenant's name."""
+    return is_installation_operator(admin_type) and made_for_tenant(request) is None
 
 
 def installation_standing(admin_type) -> Dict[str, bool]:

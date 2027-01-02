@@ -29,8 +29,8 @@ use brutor_gateway_core::services::cache::ResourceCache;
 
 use super::common;
 
-const T: &str = "t-accept";
-const SVC: &str = "sys-svc";
+pub(crate) const T: &str = "t-accept";
+pub(crate) const SVC: &str = "sys-svc";
 const ROOT: &str = "sys-root";
 const STRANGER: &str = "sys-stranger";
 const PLAIN: &str = "grp-plain";
@@ -41,14 +41,14 @@ async fn seed_system(pool: &PgPool, id: &str) {
     common::seed_ai_system(pool, id, T, Some("agent")).await;
 }
 
-struct Keys {
-    root: String,
-    stranger: String,
-    plain: String,
+pub(crate) struct Keys {
+    pub(crate) root: String,
+    pub(crate) stranger: String,
+    pub(crate) plain: String,
 }
 
 /// The service enforces (or not) and lists only `sys-root`.
-async fn topology(pool: &PgPool, upstream: &str, enforce: bool) -> Keys {
+pub(crate) async fn topology(pool: &PgPool, upstream: &str, enforce: bool) -> Keys {
     common::seed_tenant(pool, T).await;
     for sys in [SVC, ROOT, STRANGER] {
         seed_system(pool, sys).await;
@@ -117,7 +117,7 @@ async fn topology(pool: &PgPool, upstream: &str, enforce: bool) -> Keys {
     }
 }
 
-async fn service(reply: Value) -> MockServer {
+pub(crate) async fn service(reply: Value) -> MockServer {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(reply))
@@ -136,7 +136,7 @@ fn a2a_app(state: &SharedState) -> axum::Router {
         .with_state(state.clone())
 }
 
-fn outbound(key: &str) -> Request<Body> {
+pub(crate) fn outbound(key: &str) -> Request<Body> {
     common::build_post_request(
         "/v1/proxy/a2a/outbound",
         json!({"target_card_id": CARD, "capability": "echo", "message": {"text": "hi"}}),
@@ -185,7 +185,7 @@ async fn assert_refusals_name_the_card(pool: &PgPool) {
     }
 }
 
-async fn hits(upstream: &MockServer) -> usize {
+pub(crate) async fn hits(upstream: &MockServer) -> usize {
     upstream.received_requests().await.map_or(0, |r| r.len())
 }
 

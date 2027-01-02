@@ -97,7 +97,7 @@ def _refused(r):
 
 def _get(h, cls, key, field):
     with h.Factory() as s:
-        return getattr(s.get(cls, key), field)
+        return getattr(s.query(cls).filter_by(id=key).one(), field)
 
 
 # --- members ------------------------------------------------------------------
@@ -189,7 +189,7 @@ def test_a_groups_list_does_not_name_a_row_the_forwarder_drops(h, field):
         assert _get(h, LLMRoutingGroup, "rg-chat", field) is None
         _refused(h.client.patch(f"{url}/rg-chat", json={field: ["llm-gpt", ROWS[mid][1]]}, headers=h.headers()))
     with h.Factory() as s:
-        assert s.get(LLMRoutingGroup, "new") is None
+        assert s.query(LLMRoutingGroup).filter_by(id="new").first() is None
     r = h.client.patch(f"{url}/rg-chat", json={field: ["llm-nova", "rg-embed", "llm-gpt"]}, headers=h.headers())
     assert r.status_code == 200, r.text
     assert _get(h, LLMRoutingGroup, "rg-chat", field) == ["llm-nova", "rg-embed", "llm-gpt"]

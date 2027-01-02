@@ -27,6 +27,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from app.core.logging_system import BrutorLogger
+from app.services.tenant import address
 
 if TYPE_CHECKING:
     from app.services.config_manager import ConfigManager
@@ -91,7 +92,9 @@ class CORSMiddleware(BaseHTTPMiddleware):
         self.allowed_origins: List[str] = list(config_manager.get_cors_origins())
 
     def is_allowed(self, origin: Optional[str]) -> bool:
-        return bool(origin) and origin in self.allowed_origins
+        # An address of a tenant's own has one origin, its own.
+        allowed = self.allowed_origins if address.current() is None else address.origins()
+        return bool(origin) and origin in allowed
 
     def _cors_headers(self, origin: str) -> dict:
         return {

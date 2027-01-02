@@ -53,6 +53,7 @@
 //!   authority).
 //! * A distrust of the trust domain discards its caches with its bundles.
 
+use crate::services::outbound_policy::{self, PolicyClient};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -664,8 +665,9 @@ struct Inner {
     crls: DashMap<(String, String, Vec<u8>), CrlEntry>,
     /// The OCSP responders asked, per provider.
     responders: DashMap<(String, String), ()>,
-    /// One fetch per URL at a time.
-    flights: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// One fetch per provider and URL at a time: a URL that two tenants use
+    /// is waited for by nobody on the other's account.
+    flights: DashMap<(String, String), Arc<tokio::sync::Mutex<()>>>,
     /// Certificates' revocation facts, by (certificate, issuer) SHA-256.
     facts: moka::sync::Cache<([u8; 32], [u8; 32]), Option<Arc<Facts>>>,
 }
@@ -691,32 +693,30 @@ enum Verdict {
     Unavailable,
 }
 
-fn ocsp_client() -> Option<&'static reqwest::Client> {
-    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            crate::services::outbound_policy::client_builder()
+fn ocsp_client() -> Option<reqwest::Client> {
+    static CLIENT: PolicyClient = PolicyClient::new(
+        crate::services::tenant_networks::Purpose::Identity,
+        |builder| {
+            builder
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(OCSP_TIMEOUT)
                 .connect_timeout(OCSP_TIMEOUT)
-                .build()
-                .ok()
-        })
-        .as_ref()
+        },
+    );
+    CLIENT.get().ok()
 }
 
-fn crl_client() -> Option<&'static reqwest::Client> {
-    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            crate::services::outbound_policy::client_builder()
+fn crl_client() -> Option<reqwest::Client> {
+    static CLIENT: PolicyClient = PolicyClient::new(
+        crate::services::tenant_networks::Purpose::Identity,
+        |builder| {
+            builder
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(CRL_TIMEOUT)
                 .connect_timeout(CRL_TIMEOUT)
-                .build()
-                .ok()
-        })
-        .as_ref()
+        },
+    );
+    CLIENT.get().ok()
 }
 
 /// Read a response of at most `limit` bytes.
@@ -751,6 +751,12 @@ fn policy_allows(url: &str) -> bool {
             false
         }
     }
+}
+
+/// Runs a fetch from an address that a certificate names. Whoever connects to
+/// us shows the certificate, so the address does not lead into a private network.
+async fn as_a_certificate_says<F: Future>(fetch: F) -> F::Output {
+    outbound_policy::under(outbound_policy::following(None), fetch).await
 }
 
 async fn fetch_ocsp(url: &str, request: Vec<u8>) -> Result<Vec<u8>, StatusError> {
@@ -836,6 +842,9 @@ impl Revocation {
         self.inner
             .crls
             .retain(|(idp, _, _), _| idp != idp_server_id);
+        self.inner
+            .flights
+            .retain(|(idp, _), _| idp != idp_server_id);
         self.record_sizes();
     }
 
@@ -974,7 +983,7 @@ impl Revocation {
                 continue;
             }
             self.inner.responders.insert(fail_key.clone(), ());
-            let flight = self.flight(url);
+            let flight = self.flight(idp, url);
             let _one = flight.lock().await;
             // Another request may have fetched it meanwhile.
             if let Some(answer) = self.inner.ocsp.get(&key)
@@ -985,7 +994,7 @@ impl Revocation {
             let Some(request) = ocsp_request(facts) else {
                 continue;
             };
-            let result = match fetch_ocsp(url, request).await {
+            let result = match as_a_certificate_says(fetch_ocsp(url, request)).await {
                 Ok(body) => validate_ocsp(&body, facts, UtcDateTime::now()),
                 Err(e) => Err(e),
             };
@@ -1023,10 +1032,10 @@ impl Revocation {
         (None, unknown)
     }
 
-    fn flight(&self, url: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn flight(&self, idp: &str, url: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.inner
             .flights
-            .entry(url.to_string())
+            .entry((idp.to_string(), url.to_string()))
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
@@ -1085,7 +1094,7 @@ impl Revocation {
         None
     }
 
-    /// Fetch and validate a CRL (one fetch per URL at a time), store it or
+    /// Fetch and validate a CRL (one fetch per provider and URL at a time), store it or
     /// the failure. A request that waited for another's fetch takes its
     /// result (`refresh` false); the background refresh always fetches.
     async fn load_crl(
@@ -1095,7 +1104,7 @@ impl Revocation {
         key: &(String, String, Vec<u8>),
         refresh: bool,
     ) -> Option<Arc<ValidCrl>> {
-        let flight = self.flight(url);
+        let flight = self.flight(&key.0, url);
         let _one = flight.lock().await;
         let now = UtcDateTime::now();
         if !refresh
@@ -1104,7 +1113,7 @@ impl Revocation {
         {
             return Some(crl);
         }
-        let result = match fetch_crl(url).await {
+        let result = match as_a_certificate_says(fetch_crl(url)).await {
             Ok(body) => validate_crl(&body, url, issuer, UtcDateTime::now()),
             Err(e) => Err(e),
         };
@@ -1160,9 +1169,13 @@ impl Revocation {
         let this = self.clone();
         let url = url.to_string();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
+            let fetch = async move {
                 this.load_crl(&url, &issuer, &key, true).await;
-            });
+            };
+            runtime.spawn(outbound_policy::under(
+                outbound_policy::of_this_work(),
+                fetch,
+            ));
         }
     }
 

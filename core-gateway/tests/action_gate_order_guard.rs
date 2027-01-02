@@ -736,8 +736,8 @@ fn the_admission_rule_catches_an_admission_before_dispatch() {
     let community = roots::tree("community").expect("the Community tree");
     let gate = fs::read_to_string(community.join(GATE)).unwrap();
     let early = gate.replacen(
-        "        Ok(checked) => {\n            progress.checked = Some(checked);",
-        "        Ok(checked) => {\n            let _ = run_controls::admit_step(input.state, checked, todo!()).await;",
+        "    progress.checked = Some(checked);\n",
+        "    let _ = run_controls::admit_step(input.state, checked, todo!()).await;\n",
         1,
     );
     assert_ne!(early, gate, "the plant applies");

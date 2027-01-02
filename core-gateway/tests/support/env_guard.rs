@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 use brutor_gateway_core::env_registry::{self, Registry};
 
 pub const SENTINEL: &str = "value-that-must-never-be-printed";
-/// How long the binary gets to refuse its environment and exit.
-pub const START_DEADLINE: Duration = Duration::from_secs(30);
+/// How long the binary gets to refuse its environment and exit: more than an
+/// accepted one waits for a database that is not there.
+pub const START_DEADLINE: Duration = Duration::from_secs(90);
 pub const TABLE_BEGIN: &str = "<!-- env-registry:begin (generated from src/env_vars.rs) -->";
 pub const TABLE_END: &str = "<!-- env-registry:end -->";
 pub fn files_under(path: &Path, out: &mut Vec<PathBuf>) {
@@ -480,7 +481,20 @@ pub fn print_env_prints_the_registry_and_no_value(binary: &str, registry: &Regis
     assert_eq!(json["schema_version"], env_registry::SCHEMA_VERSION);
     assert_eq!(json["service"], registry.service);
     let variables = json["variables"].as_array().unwrap();
-    assert_eq!(variables.len(), registry.vars.len());
+    // But for those of the installation Brutor operates, which nothing that
+    // is generated names.
+    let published = registry
+        .vars
+        .iter()
+        .filter(|var| var.edition != env_registry::Edition::Cloud);
+    assert_eq!(variables.len(), published.count());
+    for var in registry.vars {
+        assert!(
+            var.edition != env_registry::Edition::Cloud || !printed.contains(var.name),
+            "{} is printed",
+            var.name
+        );
+    }
     for variable in variables {
         let object = variable.as_object().unwrap();
         let keys: Vec<&str> = object.keys().map(String::as_str).collect();

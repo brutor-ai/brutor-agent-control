@@ -315,6 +315,8 @@ describe('the template, as the entrypoint and the Vite servers render it', { tim
                 { BRUTOR_CONTROL_PLANE_PUBLIC_URL: 'http://10.0.0.5:8080' },
                 { ...settings, controlPlaneUrl: 'http://10.0.0.5:8080' },
             ],
+            // Served with its Control Plane at one address.
+            [{ BRUTOR_CONTROL_PLANE_PUBLIC_URL: '/' }, { ...settings, controlPlaneUrl: '/' }],
         ];
         for (const [env, values] of cases) {
             expect({ env, headers: headersOf(rendered(env)) }).toEqual({ env, headers: headersOf(render(template, placeholders(values))) });

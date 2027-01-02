@@ -175,13 +175,13 @@ pub(crate) struct Route {
     /// The route module, for the completeness check.
     module: &'static str,
     /// Where `src/app.rs` mounts the module's router.
-    mount: &'static str,
+    pub(crate) mount: &'static str,
     /// The path as the module's router declares it.
-    path: &'static str,
+    pub(crate) path: &'static str,
     pub(crate) method: &'static str,
-    send: Send,
+    pub(crate) send: Send,
     /// The query string the route's extractors require (empty: none).
-    query: &'static str,
+    pub(crate) query: &'static str,
 }
 
 pub(crate) const fn r(
@@ -1297,6 +1297,81 @@ pub(crate) const ROUTES: &[Route] = &[
             r#"{"tenant_id":"tenant-matrix","group_id":"rg-matrix","attachment_id":"a","context":{}}"#,
         ),
     ),
+    r(
+        "tenant_data_internal.rs",
+        "/v1/internal/tenant-data",
+        "/files/count",
+        "POST",
+        Send::Json(r#"{"tenant_id":"tenant-matrix"}"#),
+    ),
+    r(
+        "tenant_data_internal.rs",
+        "/v1/internal/tenant-data",
+        "/files/delete",
+        "POST",
+        Send::Json(r#"{"tenant_id":"tenant-matrix"}"#),
+    ),
+    r(
+        "tenant_data_internal.rs",
+        "/v1/internal/tenant-data",
+        "/files/delete-keys",
+        "POST",
+        Send::Json(r#"{"tenant_id":"tenant-matrix","keys":["x"]}"#),
+    ),
+    r(
+        "tenant_data_internal.rs",
+        "/v1/internal/tenant-data",
+        "/provider-objects/delete",
+        "POST",
+        Send::Json(r#"{"tenant_id":"tenant-matrix"}"#),
+    ),
+    r(
+        "tenant_export_internal.rs",
+        "/v1/internal/tenant-data",
+        "/files/list",
+        "POST",
+        Send::Json(r#"{"tenant_id":"tenant-matrix"}"#),
+    ),
+    r(
+        "tenant_export_internal.rs",
+        "/v1/internal/tenant-data",
+        "/files/read",
+        "POST",
+        Send::Json(
+            r#"{"tenant_id":"tenant-matrix","key":"tenant-matrix/image/2026/12/file_matrix01.png","length":1}"#,
+        ),
+    ),
+    r(
+        "tenant_export_internal.rs",
+        "/v1/internal/tenant-data",
+        "/exports/piece",
+        "PUT",
+        Send::Json(r#"{}"#),
+    )
+    .with_query("tenant_id=tenant-matrix&key=tenant-matrix/export/2026/12/exp_matrix01.bin"),
+    r(
+        "tenant_export_internal.rs",
+        "/v1/internal/tenant-data",
+        "/exports/read",
+        "POST",
+        Send::Json(
+            r#"{"tenant_id":"tenant-matrix","key":"tenant-matrix/export/2026/12/exp_matrix01.bin"}"#,
+        ),
+    ),
+    r(
+        "tenant_export_internal.rs",
+        "/v1/internal/tenant-data",
+        "/exports/count",
+        "POST",
+        Send::Json(r#"{"tenant_id":"tenant-matrix"}"#),
+    ),
+    r(
+        "tenant_export_internal.rs",
+        "/v1/internal/tenant-data",
+        "/exports/delete",
+        "POST",
+        Send::Json(r#"{"tenant_id":"tenant-matrix"}"#),
+    ),
     r("portal_auth.rs", "/v1/portal/auth", "/session", "GET", NONE),
     r(
         "portal_auth.rs",
@@ -1347,6 +1422,14 @@ pub(crate) const ROUTES: &[Route] = &[
     // new rows alone.
     // The MCP servers a credential may use (`brutor mcp available`).
     r("mcp.rs", "/v1/proxy/mcp", "/", "GET", NONE),
+    // The copies of skills on a computer (`brutor skills check`).
+    r(
+        "skills.rs",
+        "/v1/proxy/skills",
+        "/check",
+        "POST",
+        Send::Json(r#"{"skills":[]}"#),
+    ),
 ];
 
 /// Route modules whose routes are not part of `app::router`: `/metrics` is
@@ -2682,6 +2765,7 @@ pub(crate) const MOUNTED_BY_AN_EXTENSION: &[(&str, &str)] = &[
     ("/v1/runtime-hooks", "/v1"),
     ("/v1/internal/runtime-hooks", "/v1/internal"),
     ("/v1/internal/runtime-hooks/acs", "/v1/internal"),
+    ("/v1/internal/tenant-data", "/v1/internal"),
     // Merged with its path whole (the row's mount is empty).
     ("/v1/internal/prompt-cache", "/v1/internal"),
 ];
@@ -3797,10 +3881,16 @@ async fn seed_foreign_shared_key(pool: &PgPool) -> String {
 
 /// Routes that act for no one tenant (`service_auth::require_service_principal`
 /// with no tenant: the audit chains, the evidence service, the control
-/// plane's approval decision). The request's `X-Tenant-ID` is not what a key
+/// plane's approval decision, what it asks for when it deletes a tenant,
+/// which may not be there any more). The request's `X-Tenant-ID` is not what a key
 /// is held to there; the route admits the platform service key and an
 /// administrator, and answers every tenant's key 403.
-const SYSTEM_SCOPED_MOUNTS: &[&str] = &["/v1/audit/", "/v1/evidence/", "/v1/internal/approvals/"];
+const SYSTEM_SCOPED_MOUNTS: &[&str] = &[
+    "/v1/audit/",
+    "/v1/evidence/",
+    "/v1/internal/approvals/",
+    "/v1/internal/tenant-data/",
+];
 
 /// And the health probes: without a credential they answer the status; a
 /// credential asks for the detail, which the platform service key or a

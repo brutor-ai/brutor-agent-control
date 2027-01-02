@@ -45,7 +45,7 @@ const SESSION = {
 };
 
 const enrollmentRequired = () =>
-    Object.assign(new Error('2FA_ENROLLMENT_REQUIRED'), { tenant_display_name: 'Acme Corp' });
+    Object.assign(new Error('2FA_ENROLLMENT_REQUIRED'), { tenant_display_name: 'Acme Corp', enroll_with: ['passkey', 'totp'] });
 
 export const setField = (ph: string, value: string) => fireEvent.change(screen.getByPlaceholderText(ph), { target: { value } });
 
@@ -82,9 +82,9 @@ export function describeEnrollmentAtSignIn({ auth, gatewayClient }: EnrollmentMo
 
         it('shows the enrolment step, says why, and starts setup (with the second-step cookie)', async () => {
             reach();
-            expect(await screen.findByAltText('2FA QR Code')).toHaveAttribute('src', QR.qr_code);
+            expect(await screen.findByAltText('QR code for your authenticator app. The key below says the same.')).toHaveAttribute('src', QR.qr_code);
             expect(screen.getByText(QR.secret)).toBeInTheDocument();
-            expect(screen.getByText(/requires two-factor authentication/i)).toBeInTheDocument();
+            expect(screen.getByText(/asks every administrator for more than a password/i)).toBeInTheDocument();
             expect(gatewayClient.startTwoFactorEnrollment).toHaveBeenCalledTimes(1);
             expect(gatewayClient.startTwoFactorEnrollment).toHaveBeenCalledWith();
             // No session, and not mistaken for the code challenge of an enrolled admin.
@@ -95,7 +95,7 @@ export function describeEnrollmentAtSignIn({ auth, gatewayClient }: EnrollmentMo
 
         it('verifies the code, shows the recovery codes once, and only then signs in', async () => {
             reach();
-            await screen.findByAltText('2FA QR Code');
+            await screen.findByAltText('QR code for your authenticator app. The key below says the same.');
             expect(verify()).toBeDisabled();
             setField('000000', '123456');
             fireEvent.click(verify());
@@ -116,12 +116,12 @@ export function describeEnrollmentAtSignIn({ auth, gatewayClient }: EnrollmentMo
         it('a rejected code is reported, enables nothing here and does not sign in', async () => {
             gatewayClient.completeTwoFactorEnrollment.mockRejectedValue(new Error('Invalid 2FA code'));
             reach();
-            await screen.findByAltText('2FA QR Code');
+            await screen.findByAltText('QR code for your authenticator app. The key below says the same.');
             setField('000000', '000000');
             fireEvent.click(verify());
 
             expect(await screen.findByText('Invalid 2FA code')).toBeInTheDocument();
-            expect(screen.getByAltText('2FA QR Code')).toBeInTheDocument();
+            expect(screen.getByAltText('QR code for your authenticator app. The key below says the same.')).toBeInTheDocument();
             expect(screen.queryByText(/won't be shown again/)).toBeNull();
             expect(auth.complete2FALogin).not.toHaveBeenCalled();
         });
@@ -129,7 +129,7 @@ export function describeEnrollmentAtSignIn({ auth, gatewayClient }: EnrollmentMo
         it('a response without a session is reported and does not sign in', async () => {
             gatewayClient.completeTwoFactorEnrollment.mockResolvedValue({ recovery_codes: ['A1B2-C3D4-E5F6'] });
             reach();
-            await screen.findByAltText('2FA QR Code');
+            await screen.findByAltText('QR code for your authenticator app. The key below says the same.');
             setField('000000', '123456');
             fireEvent.click(verify());
 
@@ -144,7 +144,7 @@ export function describeEnrollmentAtSignIn({ auth, gatewayClient }: EnrollmentMo
             );
             reach();
             expect(await screen.findByText(/ran out. Please sign in again/)).toBeInTheDocument();
-            expect(screen.queryByAltText('2FA QR Code')).toBeNull();
+            expect(screen.queryByAltText('QR code for your authenticator app. The key below says the same.')).toBeNull();
 
             fireEvent.click(screen.getByRole('button', { name: /Back to (sign in|login)/ }));
             expect(screen.getByPlaceholderText('Enter your password')).toBeInTheDocument();
@@ -157,7 +157,7 @@ export function describeEnrollmentAtSignIn({ auth, gatewayClient }: EnrollmentMo
             gatewayClient.startTwoFactorEnrollment.mockRejectedValue(accountLocked('deactivated'));
             reach();
             expect(await screen.findByText('This account is deactivated. An administrator must reactivate it.')).toBeInTheDocument();
-            expect(screen.queryByAltText('2FA QR Code')).toBeNull();
+            expect(screen.queryByAltText('QR code for your authenticator app. The key below says the same.')).toBeNull();
             expect(auth.complete2FALogin).not.toHaveBeenCalled();
         });
 
@@ -165,7 +165,7 @@ export function describeEnrollmentAtSignIn({ auth, gatewayClient }: EnrollmentMo
             gatewayClient.startTwoFactorEnrollment.mockRejectedValue(tooManySignIns('rate_limited', 30));
             reach();
             expect(await screen.findByText('Too many sign-in attempts from this address. Try again in 30 seconds.')).toBeInTheDocument();
-            expect(screen.queryByAltText('2FA QR Code')).toBeNull();
+            expect(screen.queryByAltText('QR code for your authenticator app. The key below says the same.')).toBeNull();
             expect(auth.complete2FALogin).not.toHaveBeenCalled();
         });
 
@@ -175,7 +175,7 @@ export function describeEnrollmentAtSignIn({ auth, gatewayClient }: EnrollmentMo
                 accountLocked('deactivated', 'Other words.'),
             );
             reach();
-            await screen.findByAltText('2FA QR Code');
+            await screen.findByAltText('QR code for your authenticator app. The key below says the same.');
             setField('000000', '123456');
             fireEvent.click(verify());
 
@@ -186,7 +186,7 @@ export function describeEnrollmentAtSignIn({ auth, gatewayClient }: EnrollmentMo
 
         it('Back returns to the password form without signing in', async () => {
             reach();
-            await screen.findByAltText('2FA QR Code');
+            await screen.findByAltText('QR code for your authenticator app. The key below says the same.');
             fireEvent.click(screen.getByRole('button', { name: /Back to (sign in|login)/ }));
             expect(screen.getByPlaceholderText('Enter your password')).toBeInTheDocument();
             expect(gatewayClient.completeTwoFactorEnrollment).not.toHaveBeenCalled();
@@ -205,7 +205,7 @@ export function describeOneSetupPerEnrolment({ gatewayClient }: EnrollmentMocks,
             render(<StrictMode>{form()}</StrictMode>);
             signIn();
 
-            await screen.findByAltText('2FA QR Code');
+            await screen.findByAltText('QR code for your authenticator app. The key below says the same.');
             await new Promise((resolve) => setTimeout(resolve, 50));
             expect(gatewayClient.startTwoFactorEnrollment).toHaveBeenCalledTimes(1);
         });

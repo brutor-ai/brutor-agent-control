@@ -22,6 +22,8 @@
 //!      present; `exp - iat` positive and at most the ceiling: 3600 s, or the
 //!      IdP's own `max_token_lifetime_s` when lower (an `entra` token at the
 //!      token exchange: 86400 s).
+//!      Where tenants have an address each, `aud` has to be the tenant's own
+//!      too, whatever the IdP accepts (`services::workload_audience`).
 //!   4. Per kind: an `entra` token is accepted only by the token exchange
 //!      ([`Purpose::Exchange`]); a `spiffe` token's `sub` is a SPIFFE ID with
 //!      a path in the IdP's trust domain.
@@ -67,7 +69,9 @@ use serde_json::{Map, Value};
 use sqlx::PgPool;
 
 use crate::mtls::bundles::{BundleRefusal, KidRefusal, TrustBundles};
+use crate::services::outbound_policy::PolicyClient;
 use crate::services::verified_token_cache::{self, Principal};
+use crate::services::workload_audience;
 
 /// How long a fetched JWKS is trusted before re-fetch.
 const JWKS_TTL: Duration = Duration::from_secs(300);
@@ -449,36 +453,16 @@ const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The shared HTTP client for JWKS fetches: the outbound policy's (the
 /// `jwks_uri` is tenant-configured), bounded in time.
-static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+static HTTP: PolicyClient = PolicyClient::new(
+    crate::services::tenant_networks::Purpose::Identity,
+    |builder| builder.timeout(JWKS_FETCH_TIMEOUT),
+);
 
 /// Build the JWKS client. The gateway calls this at start, and a client that
 /// cannot be built refuses the start; it is never replaced by a default
 /// client, which has neither the destination checks nor the timeout.
 pub fn init_jwks_client() -> Result<(), reqwest::Error> {
-    http().map(drop)
-}
-
-/// The JWKS client, built on first use where the start did not build it (a
-/// test state). `Err`: it cannot be built, and no JWKS is fetched.
-fn http() -> Result<&'static reqwest::Client, reqwest::Error> {
-    install(&HTTP, || {
-        crate::services::outbound_policy::client_builder()
-            .timeout(JWKS_FETCH_TIMEOUT)
-            .build()
-    })
-}
-
-/// `slot`'s client, building it with `build` the first time. A build that
-/// fails leaves the slot empty and is the answer: nothing stands in for it.
-fn install(
-    slot: &'static OnceLock<reqwest::Client>,
-    build: impl FnOnce() -> Result<reqwest::Client, reqwest::Error>,
-) -> Result<&'static reqwest::Client, reqwest::Error> {
-    if let Some(client) = slot.get() {
-        return Ok(client);
-    }
-    let client = build()?;
-    Ok(slot.get_or_init(|| client))
+    HTTP.shared().map(drop)
 }
 
 /// The unverified payload of a JWT, without validating the signature. Used
@@ -540,9 +524,14 @@ pub async fn verify_for_use(
     purpose: Purpose,
     client_ip: Option<&str>,
 ) -> Outcome {
-    if let Some(Principal::Workload { agent, exp }) =
+    if let Some(Principal::Workload { agent, exp, kind }) =
         verified_token_cache::get(tenant_id, token, purpose)
     {
+        // Whose an address is can change while the entry is kept.
+        let claims = peek_payload(token).unwrap_or_default();
+        if workload_audience::misfit(kind, claims.get("aud")).is_some() {
+            return Outcome::NotVerifiable;
+        }
         // A token of a provider with sources is served from the cache only
         // while its bundles authenticate: a distrust or a stale bundle
         // refuses it from that instant, not at the entry's expiry.
@@ -568,9 +557,11 @@ pub async fn verify_for_use(
         may_refetch: true,
         bundles,
     };
-    let outcome = verify(db, tenant_id, token, run).await.outcome;
-    match &outcome {
-        Outcome::Agent { agent, exp } => verified_token_cache::insert(
+    let found = verify(db, tenant_id, token, run).await;
+    let kind = found.idp.as_ref().and_then(|idp| idp.kind);
+    let outcome = found.outcome;
+    match (&outcome, kind) {
+        (Outcome::Agent { agent, exp }, Some(kind)) => verified_token_cache::insert(
             &ticket,
             token,
             purpose,
@@ -581,9 +572,10 @@ pub async fn verify_for_use(
             Principal::Workload {
                 agent: (**agent).clone(),
                 exp: *exp,
+                kind,
             },
         ),
-        Outcome::ClaimsMismatch { agent_id } => {
+        (Outcome::ClaimsMismatch { agent_id }, _) => {
             use crate::services::refused_agent_credential as refused;
             refused::record(refused::Refused {
                 credential: refused::Credential::WorkloadToken,
@@ -1131,6 +1123,16 @@ async fn verify_claims(
     signed: Signed,
 ) -> Outcome {
     let Signed { idp, kind, claims } = signed;
+    // Made for another tenant: before anything the caller is told a reason of.
+    if let Some(misfit) = workload_audience::misfit(kind, claims.get("aud")) {
+        report.fail("audience", || {
+            format!(
+                "the token's audience is {}: {misfit}",
+                shown(claims.get("aud"))
+            )
+        });
+        return Outcome::NotVerifiable;
+    }
     // A token its issuer bound to a key or a certificate (RFC 7800 `cnf`,
     // RFC 8705 `x5t#S256`, RFC 9449 `jkt`; an empty one counts) is never
     // a bearer here: the gateway cannot check that possession, and accepting
@@ -1306,6 +1308,12 @@ async fn verify_claims(
     report.pass("agent", || agent_name.clone());
 
     // required_claims
+    if !workload_audience::directory_pinned(kind, pinned.as_ref(), &claims) {
+        report.fail("required_claims", || {
+            "the agent identity has to pin the directory (tid) of its Microsoft Entra issuer".into()
+        });
+        return Outcome::ClaimsMismatch { agent_id };
+    }
     if let Some(pinned) = pinned.filter(|p| !p.is_null()) {
         if let Err(misfit) = claims_fit(&pinned, &claims) {
             report.fail("required_claims", || misfit);
@@ -1460,7 +1468,8 @@ async fn get_jwks(idp_server_id: &str, jwks_uri: &str, force: bool) -> Result<Jw
         ));
     }
     let fetched = async {
-        let client = http()
+        let client = HTTP
+            .get()
             .map_err(|e| format!("the key set client cannot be built ({})", fetch_error(&e)))?;
         let resp = client
             .get(jwks_uri)
@@ -1508,24 +1517,8 @@ fn fetch_error(err: &reqwest::Error) -> String {
 mod tests {
     use super::*;
 
-    /// A JWKS client that cannot be built is the answer, and the slot stays
-    /// empty: no default client (no destination checks, no timeout) stands
-    /// in for it.
     #[test]
-    fn a_client_that_cannot_be_built_is_refused_not_replaced() {
-        static SLOT: OnceLock<reqwest::Client> = OnceLock::new();
-        let unbuildable = || {
-            crate::services::outbound_policy::client_builder()
-                .max_tls_version(reqwest::tls::Version::TLS_1_1)
-                .build()
-        };
-        assert!(install(&SLOT, unbuildable).is_err());
-        assert!(SLOT.get().is_none(), "nothing stands in for it");
-        assert!(
-            install(&SLOT, || crate::services::outbound_policy::client_builder()
-                .build())
-            .is_ok()
-        );
+    fn the_gateways_own_client_builds() {
         assert!(
             init_jwks_client().is_ok(),
             "the gateway's own client builds"

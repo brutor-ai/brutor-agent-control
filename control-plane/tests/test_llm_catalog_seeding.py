@@ -463,3 +463,26 @@ class TestFreshTenantDefaults:
         assert "gpt-6-luna" in enabled
         judge = db.get(LLModel, tenant.default_judge_model_id)
         assert judge is not None and judge.model_name == "gpt-5.2"
+
+
+class TestWhatANewTenantIsGiven:
+    """Only models that can answer for it."""
+
+    def _names(self, db, monkeypatch, *, day=date(2026, 12, 28), cloud=False):
+        from app.services import outbound_policy
+        from app.services.llm import availability
+
+        monkeypatch.setattr(availability, "_today", lambda: day)
+        monkeypatch.setattr(outbound_policy, "tenants_have_their_own", lambda: cloud)
+        return set(create_llm_models(db, "t1", "group-t1-default", BrutorLogger("test")))
+
+    def test_an_installation_of_its_own_may_have_ollama_on_its_machine(self, db, monkeypatch):
+        assert {"nomic-embed-text", "tts-1"} <= self._names(db, monkeypatch)
+
+    def test_no_model_at_localhost_where_tenants_share_the_installation(self, db, monkeypatch):
+        names = self._names(db, monkeypatch, cloud=True)
+        assert "nomic-embed-text" not in names
+        assert "text-embedding-3-small" in names
+
+    def test_no_model_that_its_provider_has_retired(self, db, monkeypatch):
+        assert "tts-1" not in self._names(db, monkeypatch, day=date(2027, 1, 6))

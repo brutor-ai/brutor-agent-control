@@ -37,8 +37,8 @@
 //!   names it. In
 //!   `src/mtls/svid.rs` the verification asks `authenticates` (rules 10a,
 //!   10) before the chain and `certificate_status` (rules 12a to 12d) after
-//!   it, and reads no authority any other way (`.union(`, `.merged(`,
-//!   `.jwt_authorities(`); the gateway's `certificate_status` asks the deny
+//!   it, and reads no authority any other way (`.union(`, `.anchors_of(`,
+//!   `.merged(`, `.jwt_authorities(`); the gateway's `certificate_status` asks the deny
 //!   list before revocation. The merged authorities are read only in
 //!   `src/mtls/bundles.rs`.
 //! * **(g) The bundle signals.** The `identity:trust_bundle_` fingerprints
@@ -161,6 +161,9 @@ const NO_CLIENT_AUTH: &[&str] = &["with_no_client_auth", "allow_unauthenticated"
 const CLIENTS_WITHOUT_CERTIFICATE: &[(&str, &str)] = &[
     ("src/mtls/bundle_fetch.rs", "fn spiffe_client("),
     ("src/services/extra_ca.rs", "fn egress_tls_with("),
+    // reqwest's clients of a tenant with private networks: only who is
+    // believed as the server is the gateway's own.
+    ("src/services/extra_ca.rs", "fn by_host("),
 ];
 /// What a listed client function must build.
 const CLIENT_CONFIG: &str = "ClientConfig";
@@ -256,7 +259,7 @@ const TRUST_QUESTIONS: &[&str] = &[
     ".certificate_status(",
 ];
 /// (f) Ways to read authorities other than `authenticates`.
-const AUTHORITY_READS: &[&str] = &[".union(", ".merged(", ".jwt_authorities("];
+const AUTHORITY_READS: &[&str] = &[".union(", ".anchors_of(", ".merged(", ".jwt_authorities("];
 /// (g)
 const SIGNAL_FINGERPRINTS: &[&str] = &["identity:trust_bundle_"];
 /// (h)
@@ -686,6 +689,7 @@ fn the_guard_sees_the_trust_shapes_it_forbids() {
     // svid.rs reading the union or the merge directly.
     for line in [
         "    let anchors = trust.union().authorities.clone();",
+        "    let anchors = trust.anchors_of(tenant, now);",
         "    let m = idp.merged(now);",
     ] {
         assert_eq!(
@@ -750,7 +754,9 @@ fn the_guard_sees_the_trust_shapes_it_forbids() {
     // TLS client alone.
     let spiffe = "fn spiffe_client(v: V) -> C { let c = rustls::ClientConfig::builder().dangerous().with_no_client_auth(); c }\nfn other() {}\n";
     let egress = "fn egress_tls_with(e: E) -> T { rustls::ClientConfig::builder().with_root_certificates(r).with_no_client_auth() }\n";
+    let by_host = "fn by_host(b: B) -> B { let c = rustls::ClientConfig::builder().dangerous().with_no_client_auth(); b.use_preconfigured_tls(c) }\n";
     let both = |spiffe: &str, egress: &str| {
+        let egress = format!("{egress}{by_host}");
         vec![
             (
                 CLIENTS_WITHOUT_CERTIFICATE[0].0.to_string(),
@@ -758,7 +764,7 @@ fn the_guard_sees_the_trust_shapes_it_forbids() {
             ),
             (
                 CLIENTS_WITHOUT_CERTIFICATE[1].0.to_string(),
-                production(egress),
+                production(&egress),
             ),
         ]
     };
@@ -774,7 +780,7 @@ fn the_guard_sees_the_trust_shapes_it_forbids() {
     let (_, problems) = without_client_exceptions(&both("fn fetch() {}\n", egress));
     assert_eq!(problems.len(), 1);
     let (_, problems) = without_client_exceptions(&plant(CLIENTS_WITHOUT_CERTIFICATE[0].0, spiffe));
-    assert_eq!(problems.len(), 1);
+    assert_eq!(problems.len(), 2, "both functions of the file");
     // A named function that builds a listener, or no client configuration.
     for listener in [
         "fn egress_tls_with(e: E) -> T { rustls::ServerConfig::builder().with_no_client_auth() }\n",

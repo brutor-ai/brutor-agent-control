@@ -11,8 +11,7 @@ from typing import Optional, Union
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 from sqlalchemy.orm import Session
 
-from app.api.v1.models.admin.gateway_config import AIHealthCheckSettings, MCPHealthCheckSettings, \
-    HealthCheckConfigResponse, UpdateHealthCheckConfigRequest
+from app.api.v1.models.admin.gateway_config import HealthCheckConfigResponse, UpdateHealthCheckConfigRequest
 from app.constants.tenant import TenantResourceTypes
 from app.database.models import TenantAdmin, HealthCheckConfig
 from app.core.logging_system import BrutorLogger
@@ -360,27 +359,9 @@ def create_gateway_config_admin_router(logger: Optional[BrutorLogger] = None) ->
         admin_id = admin.id
 
         try:
-            defaults = HealthCheckConfig.get_default_config()
-
-            return HealthCheckConfigResponse(
-                id='default',
-                tenant_id=tenant_id,
-                mcp_settings=MCPHealthCheckSettings(
-                    enabled=defaults['mcp_enabled'],
-                    interval_seconds=defaults['mcp_interval_seconds'],
-                    pause_when_inactive=defaults['mcp_pause_when_inactive'],
-                ),
-                ai_settings=AIHealthCheckSettings(
-                    enabled=defaults['ai_enabled'],
-                    interval_seconds=defaults['ai_interval_seconds'],
-                    failure_threshold=defaults['ai_failure_threshold'],
-                    pause_when_inactive=defaults['ai_pause_when_inactive'],
-                ),
-                created_at=None,
-                updated_at=None,
-                created_by=None,
-                updated_by=None
-            )
+            # A row that is not saved: what a new tenant gets, in the words of every other answer here.
+            defaults = HealthCheckConfig(id="default", tenant_id=tenant_id, **HealthCheckConfig.get_default_config())
+            return HealthCheckConfigResponse(**defaults.to_dict())
 
         except Exception as e:
             logger.error(f"Error fetching default health check config: {e}", exc_info=True)

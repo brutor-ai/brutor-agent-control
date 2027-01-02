@@ -24,6 +24,7 @@ Agent Skills: author, validate, import, export, publish, and choose the version 
 | [`brutor skills scans`](#brutor-skills-scans) | A version's scan evidence, newest first: scanner, status, highest severity, findings. |
 | [`brutor skills distribution`](#brutor-skills-distribution) | Show, or switch on or off, a version's standard distribution to the callers who may use it. |
 | [`brutor skills available`](#brutor-skills-available) | The skills your runtime key may install: what the gateway's standard distribution serves it. |
+| [`brutor skills check`](#brutor-skills-check) | Compare the skills on this computer with the approved versions (reads only; exit 9 when one is not approved). |
 | [`brutor skills install`](#brutor-skills-install) | Install a skill into a local tool's skills directory, as the gateway serves it to your runtime key. |
 | [`brutor skills update`](#brutor-skills-update) | Install again each skill installed here whose served content changed (a new active version). |
 | [`brutor skills uninstall`](#brutor-skills-uninstall) | Remove a skill `brutor skills install` wrote. |
@@ -325,6 +326,28 @@ brutor skills available [OPTIONS]
 
 **Writes:** [`AvailableSkillList`](/cli/output-kinds/available-skill-list/)<br />
 **[Exit codes](/cli/output-and-exit-codes/#exit-codes):** `0` ok, `1` unexpected, `2` usage, `3` not_authenticated, `4` permission_denied, `5` not_found, `6` conflict, `11` unavailable, `12` not_available, `130` interrupted
+
+## `brutor skills check`
+
+Compare the skills on this computer with the approved versions (reads only; exit 9 when one is not approved).
+
+```text
+brutor skills check [OPTIONS]
+```
+
+| Flag | Value | What it does |
+|---|---|---|
+| `--tool` | `claude-code`, `codex`, `cursor`, `vscode`, `gemini`, `agents` | Only the directories this tool reads (repeatable; default: every tool's). May be given more than once. |
+| `--dir` | `<DIR>` | Look in DIR, a directory of skills or one skill (repeatable; without --tool, only there). May be given more than once. |
+
+**Writes:** [`SkillCheck`](/cli/output-kinds/skill-check/)<br />
+**[Exit codes](/cli/output-and-exit-codes/#exit-codes):** `0` ok, `1` unexpected, `2` usage, `3` not_authenticated, `4` permission_denied, `7` refused, `9` gate_failed, `11` unavailable, `12` not_available, `13` incomplete, `130` interrupted
+
+API operations it calls:
+
+| Operation | What it is | Documented refusals |
+|---|---|---|
+| `POST /v1/proxy/skills/check` | Check copies of skills on the caller's computer | `400` More than 100 copies, or a name or digest that is not one; `401` Authentication required; `403` Agent Skills or skill discovery is off for this caller; `503` The approved skills could not be read |
 
 ## `brutor skills install`
 

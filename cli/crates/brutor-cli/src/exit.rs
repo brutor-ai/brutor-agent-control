@@ -41,13 +41,15 @@ pub enum Exit {
     Unavailable = 11,
     /// Not available here: the feature is not on this server or not licensed.
     NotAvailable = 12,
+    /// A check that could not look at everything (`skills check`), and found nothing wrong in the rest.
+    Incomplete = 13,
     /// Interrupted (SIGINT).
     Interrupted = 130,
 }
 
 impl Exit {
     /// Every exit code, in numeric order.
-    pub const ALL: [Exit; 14] = [
+    pub const ALL: [Exit; 15] = [
         Exit::Ok,
         Exit::Unexpected,
         Exit::Usage,
@@ -61,6 +63,7 @@ impl Exit {
         Exit::Pending,
         Exit::Unavailable,
         Exit::NotAvailable,
+        Exit::Incomplete,
         Exit::Interrupted,
     ];
 
@@ -81,20 +84,27 @@ impl Exit {
 
     /// The codes a command may end with after writing its document, a
     /// verdict a script branches on: a report of what the server left alone
-    /// (6) or refused (7), changes (8), a failed gate (9), pending (10).
+    /// (6) or refused (7), changes (8), a failed gate (9), pending (10), a check
+    /// that could not look at everything (13).
     pub const VERDICTS: &'static [Exit] = &[
         Exit::Conflict,
         Exit::Refused,
         Exit::Changes,
         Exit::GateFailed,
         Exit::Pending,
+        Exit::Incomplete,
     ];
 
     /// Whether this code is one of [`Exit::VERDICTS`].
     pub const fn is_verdict(self) -> bool {
         matches!(
             self,
-            Exit::Conflict | Exit::Refused | Exit::Changes | Exit::GateFailed | Exit::Pending
+            Exit::Conflict
+                | Exit::Refused
+                | Exit::Changes
+                | Exit::GateFailed
+                | Exit::Pending
+                | Exit::Incomplete
         )
     }
 
@@ -124,6 +134,7 @@ impl Exit {
             Exit::Pending => "pending",
             Exit::Unavailable => "unavailable",
             Exit::NotAvailable => "not_available",
+            Exit::Incomplete => "incomplete",
             Exit::Interrupted => "interrupted",
         }
     }
@@ -151,7 +162,7 @@ impl Exit {
             }
             Exit::Changes => "`diff --exit-code`: there are changes",
             Exit::GateFailed => {
-                "Gate failed: the assurance gate, `lifecycle --check` with missing requirements, evidence that does not verify, a `doctor` check, or a `models probe` of a model that is not healthy"
+                "Gate failed: the assurance gate, `lifecycle --check` with missing requirements, evidence that does not verify, a `doctor` check, a `models probe` of a model that is not healthy, or a skill on this computer that is not an approved one (`skills check`)"
             }
             Exit::Pending => {
                 "Accepted but pending: admission, a scan, a backtest, or `--wait` timed out before completion"
@@ -161,6 +172,9 @@ impl Exit {
             }
             Exit::NotAvailable => {
                 "Not available here: the feature is not on this server or not licensed, or the server lacks the operation (405, 501)"
+            }
+            Exit::Incomplete => {
+                "Incomplete: `skills check` could not look at every skill, and found nothing wrong in the rest"
             }
             Exit::Interrupted => "Interrupted (SIGINT, Ctrl-C)",
         }
@@ -218,11 +232,11 @@ mod tests {
     #[test]
     fn the_codes_are_the_documented_ones() {
         let codes: Vec<u8> = Exit::ALL.iter().map(|e| e.code()).collect();
-        assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 130]);
+        assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 130]);
         for e in Exit::ALL {
             assert_eq!(Exit::from_code(e.code()), Some(e));
         }
-        assert_eq!(Exit::from_code(13), None);
+        assert_eq!(Exit::from_code(14), None);
     }
 
     #[test]

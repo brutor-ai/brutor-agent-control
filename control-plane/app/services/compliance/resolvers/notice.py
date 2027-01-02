@@ -79,7 +79,7 @@ def conversation_outcomes(ctx: ResolverContext) -> List[Dict[str, Any]]:
                        upper(p.custom_metadata->>'conversation_handle') AS handle,
                        p.id, p.timestamp, p.record_id, a.seq, p.resource_group_id
                   FROM proxy_logs p
-                  LEFT JOIN action_records a ON a.record_id = p.record_id
+                  LEFT JOIN action_records a ON a.record_id = p.record_id AND a.tenant_id = p.tenant_id
                  WHERE p.tenant_id = :t AND p.timestamp >= :ws AND p.timestamp < :we
                    AND p.custom_metadata->>'conversation_handle' IS NOT NULL
                  ORDER BY upper(p.custom_metadata->>'conversation_handle'), p.resource_group_id,

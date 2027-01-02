@@ -30,5 +30,8 @@ spiffe-helper's own image carries one static binary and no shell, so no
 container health check could run in it. `tls-helper/Dockerfile` copies that
 binary, from the image pinned above, onto the Python image the sample agent
 is built on (pinned by digest too), with `tls-helper/healthcheck.py`: healthy
-once the three files are written, the certificate is valid and spiffe-helper
-reports itself ready. The gateway starts only then.
+once the three files are written, the certificate is valid with more than a
+third of its life left, and spiffe-helper reports itself ready. The gateway
+starts only then, and its own health check runs the same script (`--gateway`):
+the helper stops with the SPIRE Agent's container, and a stopped container
+reports nothing.

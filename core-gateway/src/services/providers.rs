@@ -815,7 +815,7 @@ pub async fn authorize(
     if !crate::services::azure_entra::applies(model) {
         return Ok(());
     }
-    crate::services::azure_entra::ensure_token(client.token_client(), model)
+    crate::services::azure_entra::ensure_token(&client.token_client(), model)
         .await
         .map_err(|(error_type, reason)| DispatchRefusal { error_type, reason })
 }

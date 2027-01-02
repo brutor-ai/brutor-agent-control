@@ -5,13 +5,13 @@
 // cli/api-coverage.yaml. Do not edit: change the API or the ledger, then
 // regenerate (cli/scripts/regen-api.sh runs the whole order).
 
-#![doc = " The runtime client, generated from `core-gateway/tests/fixtures/openapi_snapshot.json` (SHA-256 of its canonical text without `info.version`: `c4b9d73463e8f41bdb7c7edbff31e26b1e133f680830bc4c938c72fa906d1667`)."]
+#![doc = " The runtime client, generated from `core-gateway/tests/fixtures/openapi_snapshot.json` (SHA-256 of its canonical text without `info.version`: `868826988a6983ad3c75576b46939579ff8736b7466ff98083f2140818bfb384`)."]
 #[doc = r" The recorded document this module is generated from, from the repository root."]
 pub const DOCUMENT: &str = "core-gateway/tests/fixtures/openapi_snapshot.json";
 #[doc = r" The digest a server reports on `/version` for the document it serves;"]
 #[doc = r" equal when the server serves this document."]
 pub const DOCUMENT_SHA256: &str =
-    "c4b9d73463e8f41bdb7c7edbff31e26b1e133f680830bc4c938c72fa906d1667";
+    "868826988a6983ad3c75576b46939579ff8736b7466ff98083f2140818bfb384";
 #[doc = r" The bound operations' descriptors."]
 pub mod operations {
     #[doc = " `GET /health`."]
@@ -65,6 +65,15 @@ pub mod operations {
         }),
         marked_idempotent: false,
     };
+    #[doc = " `POST /v1/proxy/skills/check`."]
+    pub const POST_PROXY_SKILLS_CHECK: crate::Operation = crate::Operation {
+        method: crate::Method::Post,
+        path: "/v1/proxy/skills/check",
+        success: &[200u16],
+        refusals: &[400u16, 401u16, 403u16, 503u16],
+        pagination: None,
+        marked_idempotent: true,
+    };
     #[doc = " `POST /v1/runs`."]
     pub const POST_RUNS: crate::Operation = crate::Operation {
         method: crate::Method::Post,
@@ -94,12 +103,13 @@ pub mod operations {
     };
 }
 #[doc = r" Every bound operation, ordered by path and method."]
-pub const OPERATIONS: [&crate::Operation; 8usize] = [
+pub const OPERATIONS: [&crate::Operation; 9usize] = [
     &operations::GET_HEALTH,
     &operations::GET_READY,
     &operations::GET_AUTH_INFO,
     &operations::GET_PROXY_LLM_MODELS,
     &operations::GET_PROXY_MCP,
+    &operations::POST_PROXY_SKILLS_CHECK,
     &operations::POST_RUNS,
     &operations::POST_RUNS_ROOT_TASK_ID_END,
     &operations::GET_VERSION,
@@ -441,6 +451,63 @@ pub mod types {
         pub terminal_state: ::std::string::String,
         pub total_cost_usd: f64,
     }
+    #[doc = "The copies to check."]
+    #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+    pub struct SkillCheckRequest {
+        #[doc = "At most 100."]
+        pub skills: ::std::vec::Vec<SkillCopy>,
+    }
+    #[doc = "The answers."]
+    #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+    pub struct SkillCheckResponse {
+        #[doc = "One per copy, in the order they were sent."]
+        pub skills: ::std::vec::Vec<SkillCopyState>,
+    }
+    #[doc = "A copy of a skill on the caller's computer: a name and digests, never\ncontent or a path."]
+    #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+    pub struct SkillCopy {
+        #[doc = "The portable bundle digest of its files: `sha256:<hex>`."]
+        pub digest: ::std::string::String,
+        #[doc = "The skill's name. Left out where the copy states no valid one."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub name: ::std::option::Option<::std::string::String>,
+        #[doc = "The SHA-256 of its `brutor.skill.yaml`, which the bundle digest does\nnot cover, when it has one: `sha256:<hex>`."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub settings_digest: ::std::option::Option<::std::string::String>,
+    }
+    #[doc = "What a copy is to this caller."]
+    #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+    pub struct SkillCopyState {
+        #[doc = "The version the name reaches for this caller's group."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub current_version: ::std::option::Option<::std::string::String>,
+        #[doc = "`changed`: the current version's files, where this caller may be\nhanded them."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub files: ::std::option::Option<::std::vec::Vec<SkillFileDigest>>,
+        #[doc = "The version that was imported from exactly these files. The import\nwrites the frontmatter of SKILL.md anew, so they are not the version's\nown: what is approved is the version."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub original_of: ::std::option::Option<::std::string::String>,
+        #[doc = "Why it is blocked or revoked. Null where this caller's group does not\nhave the skill."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub reason: ::std::option::Option<::std::string::String>,
+        #[doc = "`changed`: the files are a version's own, and `brutor.skill.yaml` is not."]
+        pub settings_changed: bool,
+        #[doc = "`approved`, `older`, `changed`, `blocked`, `revoked`, `not_cleared` or\n`unknown` (not approved for this caller)."]
+        pub state: ::std::string::String,
+        #[doc = "The version whose files these are."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub version: ::std::option::Option<::std::string::String>,
+    }
+    #[doc = "A file of a skill version."]
+    #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+    pub struct SkillFileDigest {
+        #[doc = "`sha256:<hex>` of its bytes."]
+        pub digest: ::std::string::String,
+        #[doc = "Its path in the skill's directory."]
+        pub path: ::std::string::String,
+        #[doc = "Its size in bytes."]
+        pub size: i64,
+    }
     #[doc = "What the gateway is: its version, its edition, its API and its\ncapabilities."]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct VersionResponse {
@@ -585,6 +652,23 @@ impl<T: crate::Transport> Client<T> {
             "application/json",
         );
         request.query = crate::support::pairs(OP, query)?;
+        let response = crate::support::send(&self.transport, request).await?;
+        crate::support::decode_json(OP, response)
+    }
+    #[doc = " `POST /v1/proxy/skills/check`: Check copies of skills on the caller's computer."]
+    #[doc = ""]
+    #[doc = " Bound for `brutor skills check`."]
+    pub async fn post_proxy_skills_check(
+        &self,
+        body: &types::SkillCheckRequest,
+    ) -> ::std::result::Result<types::SkillCheckResponse, crate::Error> {
+        const OP: &crate::Operation = &operations::POST_PROXY_SKILLS_CHECK;
+        let mut request = crate::Request::new(
+            OP,
+            ::std::string::String::from("/v1/proxy/skills/check"),
+            "application/json",
+        );
+        request.body = crate::support::json_body(OP, body)?;
         let response = crate::support::send(&self.transport, request).await?;
         crate::support::decode_json(OP, response)
     }

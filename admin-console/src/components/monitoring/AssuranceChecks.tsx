@@ -50,6 +50,7 @@ import {
 import toast from 'react-hot-toast';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { RoleButton } from '../common/RoleButton';
 
 const fmtTime = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : '—');
 
@@ -363,14 +364,14 @@ export default function AssuranceChecks({ focusReviewCheckId }: AssuranceChecksP
               >
                 <RefreshCw className="w-4 h-4" />
               </button>
-              <button
+              <RoleButton needs="assurance_check:manage"
                 type="button"
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-primary-600 text-white hover:bg-primary-700"
                 onClick={() => setShowForm(true)}
                 data-testid="new-check"
               >
                 <Plus className="w-3.5 h-3.5" /> New check
-              </button>
+              </RoleButton>
             </div>
           </div>
 
@@ -413,7 +414,7 @@ export default function AssuranceChecks({ focusReviewCheckId }: AssuranceChecksP
                         approved: {check.approved_by}
                       </span>
                     )}
-                    <button
+                    <RoleButton needs="assurance_check:manage"
                       type="button"
                       disabled={busy === check.id}
                       className={`px-2 py-0.5 text-[11px] font-medium rounded-full ${
@@ -428,7 +429,7 @@ export default function AssuranceChecks({ focusReviewCheckId }: AssuranceChecksP
                       data-testid="check-enabled-toggle"
                     >
                       {check.enabled ? 'Enabled' : 'Disabled'}
-                    </button>
+                    </RoleButton>
                   </div>
 
                   {expanded === check.id && (
@@ -462,13 +463,13 @@ export default function AssuranceChecks({ focusReviewCheckId }: AssuranceChecksP
                             Backtest 7 days
                           </button>
                         )}
-                        <button
+                        <RoleButton needs="assurance_check:manage"
                           type="button"
                           className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded-lg border border-default text-red-600 hover:bg-surface"
                           onClick={() => void remove(check)}
                         >
                           <Trash2 className="w-3.5 h-3.5" /> Delete
-                        </button>
+                        </RoleButton>
                       </div>
                       {backtest && (
                         <div
@@ -576,7 +577,7 @@ export default function AssuranceChecks({ focusReviewCheckId }: AssuranceChecksP
                     onChange={(e) => setAssistQuestion(e.target.value)}
                     data-testid="assist-question"
                   />
-                  <button
+                  <RoleButton needs="assurance_check:manage"
                     type="button"
                     disabled={assistBusy}
                     className="px-2.5 py-1.5 text-xs rounded-lg border border-default hover:bg-surface-raised"
@@ -584,7 +585,7 @@ export default function AssuranceChecks({ focusReviewCheckId }: AssuranceChecksP
                     data-testid="assist-run"
                   >
                     {assistBusy ? 'Proposing…' : 'Propose spec'}
-                  </button>
+                  </RoleButton>
                 </div>
                 {assistNote && (
                   <p className="text-xs text-secondary" data-testid="assist-note">
@@ -671,14 +672,14 @@ export default function AssuranceChecks({ focusReviewCheckId }: AssuranceChecksP
                     />
                   )}
                   <div className="flex items-center gap-2 mt-2">
-                    <button
+                    <RoleButton needs="assurance_check:manage"
                       type="button"
                       className="px-2 py-1 text-xs rounded-lg border border-default hover:bg-surface-raised"
                       onClick={() => void runCompile()}
                       data-testid="compile-run"
                     >
                       Compile-check
-                    </button>
+                    </RoleButton>
                     {compile && (
                       <span
                         className={`text-xs ${compile.ok ? 'text-green-700' : 'text-red-600'}`}
@@ -816,14 +817,14 @@ export default function AssuranceChecks({ focusReviewCheckId }: AssuranceChecksP
                 >
                   Cancel
                 </button>
-                <button
+                <RoleButton needs="assurance_check:manage"
                   type="button"
                   className="inline-flex items-center gap-1 px-3 py-1.5 text-sm font-medium rounded-lg bg-primary-600 text-white hover:bg-primary-700"
                   onClick={() => void submit()}
                   data-testid="create-check"
                 >
                   <CheckCircle className="w-4 h-4" /> Create check
-                </button>
+                </RoleButton>
               </div>
               <p className="text-[11px] text-secondary">
                 Checks are created disabled. Backtest first, then enable —

@@ -59,6 +59,15 @@ function Write-CloudRangesSources {
     Write-Host "apply to this download. $($script:CloudRangesScript) -NoCloudRanges starts without it."
 }
 
+# docker compose for the steps below. With the mTLS override in COMPOSE_FILE
+# the project is whole only with the spire profile (the gateway depends on a
+# service of it): without it Compose refuses every command.
+function Invoke-CloudRangesCompose {
+    $flags = @()
+    if ("$env:COMPOSE_FILE" -match '(^|[;:])docker-compose\.mtls\.yml([;:]|$)') { $flags = @('--profile', 'spire') }
+    & docker compose @flags @args
+}
+
 # The egress proxy's credentials as a file for the run, when there are any:
 # its path, '' when there are none, $null when Compose cannot say. The value
 # is the one Compose substitutes (the shell's variable, else the line in
@@ -66,7 +75,7 @@ function Write-CloudRangesSources {
 # package folder, which Docker can always mount (the stack mounts
 # cloud-ip-ranges\ from it), and only you can read it.
 function New-CloudRangesCredentialsFile {
-    $environment = @(docker compose config --environment)
+    $environment = @(Invoke-CloudRangesCompose config --environment)
     if ($LASTEXITCODE -ne 0) {
         Write-Host 'ERROR: Docker Compose could not say whether the egress proxy has credentials (above).' -ForegroundColor Red
         return $null
@@ -94,12 +103,12 @@ function New-CloudRangesCredentialsFile {
 # What the project has: 'container <id>', 'volume <name>' and 'network <name>'
 # lines, or $null when Docker cannot say (and then nothing is removed).
 function Get-CloudRangesProjectState {
-    $config = @(docker compose config --no-interpolate)
+    $config = @(Invoke-CloudRangesCompose config --no-interpolate)
     if ($LASTEXITCODE -ne 0) { return $null }
     $project = $config | Where-Object { $_.StartsWith('name: ') } | Select-Object -First 1
     if (-not $project -or $project.Length -eq 6) { return $null }
     $project = $project.Substring(6)
-    $containers = @(docker compose --profile cloud-ip-ranges ps -a -q)
+    $containers = @(Invoke-CloudRangesCompose --profile cloud-ip-ranges ps -a -q)
     if ($LASTEXITCODE -ne 0) { return $null }
     $volumes = @(docker volume ls -q --filter "label=com.docker.compose.project=$project")
     if ($LASTEXITCODE -ne 0) { return $null }
@@ -148,7 +157,7 @@ function Invoke-CloudRangesFetch {
     $ok = $false
     try {
         # Out-Host: what the download prints is shown, not returned with the result.
-        docker compose --profile cloud-ip-ranges run --rm @mount cloud-ip-ranges @command | Out-Host
+        Invoke-CloudRangesCompose --profile cloud-ip-ranges run --rm @mount cloud-ip-ranges @command | Out-Host
         $ok = ($LASTEXITCODE -eq 0)
     }
     finally {

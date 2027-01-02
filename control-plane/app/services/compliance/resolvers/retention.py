@@ -43,7 +43,8 @@ from app.services.compliance.resolvers._base import (
 )
 from app.services.compliance.resolvers.records import chain_reports
 from app.services.compliance.retention_floors import compose, system_floor
-from app.services.data_retention.policy import effective_policy
+from app.services.data_retention.policy import effective_policy, under_ceiling
+from app.services.tenant import plan as tenant_plan
 
 SCOPE_DOCUMENTATION = "documentation"
 
@@ -111,7 +112,8 @@ def retention_floor(ctx: ResolverContext, spec: EvidenceSpec) -> Outcome:
         return Outcome(NOT_EVALUABLE, detail="Tenant not found.")
     policy = effective_policy(tenant)
     sf = system_floor(ctx.db, tenant, ctx.system, ctx.profile)
-    effective = compose(policy, max(sf.floor_days or 0, 0) or None)
+    effective = under_ceiling(
+        compose(policy, max(sf.floor_days or 0, 0) or None), tenant_plan.log_days(ctx.db, tenant.id))
     log_days = effective.log_days if effective else None
     run_days = effective.run_days if effective else None
     facts: Dict[str, Any] = {

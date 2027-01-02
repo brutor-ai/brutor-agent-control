@@ -387,6 +387,13 @@ fn landlock(spec: &InitSpec, root_absent: Option<&str>) -> Result<Confined, Stri
             .add_rule(PathBeneath::new(fd, device))
             .map_err(|e| format!("landlock {}: {e}", path.display()))?;
     }
+    for path in &spec.facts {
+        // Absent in the private root when it could not be copied.
+        let Ok(fd) = PathFd::new(path) else { continue };
+        created = created
+            .add_rule(PathBeneath::new(fd, AccessFs::ReadFile))
+            .map_err(|e| format!("landlock {}: {e}", path.display()))?;
+    }
     for own in spec.scratch.iter().chain(spec.home.iter()) {
         let fd = PathFd::new(own).map_err(|e| format!("landlock {}: {e}", own.display()))?;
         created = created
@@ -1115,13 +1122,37 @@ fn private_root(spec: &InitSpec, p: &Probes, landlock_on: bool) -> Result<(), St
             }
         }
     }
+    // The processor's description: copies, never written, and nothing else
+    // of /proc or /sys beside them or on the way to them.
+    for fact in &spec.facts {
+        if std::fs::symlink_metadata(fact).is_ok() {
+            every_reach_refused(fact, Reach::ReadOnly)?;
+        }
+        for parent in fact.ancestors().skip(1) {
+            if parent == std::path::Path::new("/") {
+                break;
+            }
+            // Not there (no copy was made), or Landlock refuses listing it.
+            let Ok(entries) = std::fs::read_dir(parent) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !spec.facts.iter().any(|f| f.starts_with(&path)) {
+                    return Err(format!("{} is visible in the root", path.display()));
+                }
+            }
+        }
+    }
     // The root itself holds only the way to the system paths, the device
-    // files and the run's directories: no old root left behind.
+    // files, the processor's description and the run's directories: no old
+    // root left behind.
     let reached: Vec<&std::path::Path> = own
         .iter()
         .map(|p| p.as_path())
         .chain(spec.read_exec.iter().map(|p| p.as_path()))
         .chain(spec.devices.iter().map(|p| p.as_path()))
+        .chain(spec.facts.iter().map(|p| p.as_path()))
         .collect();
     match std::fs::read_dir("/") {
         Ok(entries) => {

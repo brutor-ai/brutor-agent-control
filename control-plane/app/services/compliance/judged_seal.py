@@ -262,7 +262,7 @@ def inbox_fingerprint(check_id: str) -> str:
     return f"{INBOX_CATEGORY}:judged:{check_id}"
 
 
-def backlog(db: Session, check_id: str) -> Dict[str, Dict[str, int]]:
+def backlog(db: Session, check: AssuranceCheck) -> Dict[str, Dict[str, int]]:
     """`{kind: {state: n}}` of what is not sealed of one check."""
     from sqlalchemy import func
 
@@ -270,7 +270,8 @@ def backlog(db: Session, check_id: str) -> Dict[str, Dict[str, int]]:
     for kind, model in KINDS:
         rows = (
             db.query(model.seal_state, func.count(model.id))
-            .filter(model.check_id == check_id, model.seal_state.in_(SEAL_STATES_UNSEALED))
+            .filter(model.tenant_id == check.tenant_id, model.check_id == check.id,
+                    model.seal_state.in_(SEAL_STATES_UNSEALED))
             .group_by(model.seal_state)
             .all()
         )
@@ -323,7 +324,7 @@ def alert(
     if not closed and error == core_client.ERROR_EVIDENCE_DISABLED and programme_off(db, check.tenant_id):
         return None
     db.flush()
-    counts = backlog(db, check.id)
+    counts = backlog(db, check)
     inbox = inbox or AssuranceInboxService()
     item = inbox.raise_item(
         db,
@@ -368,7 +369,7 @@ def clear_if_sealed(db: Session, check: AssuranceCheck, *, inbox=None) -> bool:
         )
         .all()
     )
-    if not items or backlog(db, check.id):
+    if not items or backlog(db, check):
         return False
     inbox = inbox or AssuranceInboxService()
     for item in items:

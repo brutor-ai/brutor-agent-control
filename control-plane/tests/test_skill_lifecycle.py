@@ -38,7 +38,6 @@ import pytest
 from sqlalchemy import text
 
 from app.api.v1.endpoints.admin import agent_skills as agent_skills_endpoints
-from app.api.v1.endpoints.admin import agent_skills_lifecycle as lifecycle_endpoints
 from app.api.v1.endpoints.admin.agent_skills import create_agent_skills_admin_router
 from app.api.v1.endpoints.admin.agent_skills_lifecycle import create_agent_skills_lifecycle_router
 
@@ -88,7 +87,6 @@ def published(monkeypatch):
         return True
 
     monkeypatch.setattr(agent_skills_endpoints, "invalidate_proxy_cache", record)
-    monkeypatch.setattr(lifecycle_endpoints, "invalidate_proxy_cache", record)
     monkeypatch.setattr(skill_admin, "invalidate_proxy_cache", record)
     return calls
 

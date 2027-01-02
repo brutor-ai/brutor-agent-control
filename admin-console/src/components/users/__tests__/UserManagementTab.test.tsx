@@ -13,6 +13,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup } from '@testing-library/react';
 
+vi.mock('../../../hooks/useAuth', async () => (await import('../../../test/auth/everyPermission')).everyPermissionModule());
 vi.mock('../EndUsersListTab', () => ({ default: () => <div>panel: end users</div> }));
 vi.mock('../EndUserGroupsTab', () => ({ default: () => <div>panel: groups</div> }));
 vi.mock('../TenantAdminProfile', () => ({ default: () => <div>panel: profile</div> }));

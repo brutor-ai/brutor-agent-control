@@ -294,7 +294,7 @@ pub fn pop_capabilities_of(pop: &crate::services::dpop::PopServices, tenant_id: 
     json!({
         "dpop": dpop,
         "mtls_listener": mtls_listener,
-        "mtls_public_url": pop.mtls_public_url(),
+        "mtls_public_url": crate::services::address::mtls_url(pop.mtls_public_url()),
         "proxy_listener": pop.proxy_listener(),
         "forwarded_client_cert": mode.as_str(),
         "forwarded_self_test": state.as_str(),
@@ -430,6 +430,30 @@ async fn verify_certificate(
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
         Err(unavailable) => refusal(StatusCode::SERVICE_UNAVAILABLE, unavailable),
     }
+}
+
+/// The `acting_group` check of a group the agent is a member of: failed while
+/// nothing may act in it (`TenantGate::holds_group`), as its calls are.
+async fn acts_in(
+    state: &crate::services::AppState,
+    tenant_id: &str,
+    group: &str,
+    name: Option<&str>,
+) -> Result<Check, &'static str> {
+    let held = state
+        .tenant_gate
+        .holds_group(&state.db, tenant_id, group)
+        .await
+        .map_err(|_| "the acting group could not be read")?;
+    let acts = format!("acts in {}", name.unwrap_or(group));
+    Ok(match held {
+        None => entry("acting_group", CheckStatus::Pass, acts),
+        Some(block) => entry(
+            "acting_group",
+            CheckStatus::Fail,
+            format!("{}: {acts}. {}", block.code, block.message),
+        ),
+    })
 }
 
 /// One check's entry.
@@ -669,11 +693,7 @@ async fn certificate_report(
     .await
     .map_err(|_| "the acting group could not be read")?;
     report["acting_group"] = json!({"id": group, "name": name});
-    checks.push(entry(
-        "acting_group",
-        CheckStatus::Pass,
-        format!("acts in {}", name.as_deref().unwrap_or(&group)),
-    ));
+    checks.push(acts_in(state, tenant_id, &group, name.as_deref()).await?);
 
     // policy
     let Some(credential) = Credential::x509_svid(&identity.spiffe_id, &identity.leaf_sha256) else {
@@ -889,11 +909,7 @@ async fn verify_report(
                     .await
                     .map_err(|_| "the acting group could not be read")?;
                     acting_group_json = json!({"id": group, "name": name});
-                    checks.push(Check {
-                        check: "acting_group",
-                        status: CheckStatus::Pass,
-                        detail: format!("acts in {}", name.as_deref().unwrap_or(&group)),
-                    });
+                    checks.push(acts_in(state, tenant_id, &group, name.as_deref()).await?);
                     let auth = context_of(tenant_id, agent, &group);
                     match crate::services::identity_policy::policy_for_call(state, &auth).await {
                         Ok(call) => {
@@ -1069,6 +1085,16 @@ async fn aws_verification(
     };
 
     let server_id = match idp {
+        Some((Some(server_id), true))
+            if !crate::services::workload_audience::own_server_id(&server_id) =>
+        {
+            fail(
+                &mut found,
+                "idp",
+                format!("the server id {server_id} is not the host of your own gateway"),
+            );
+            return Ok(found);
+        }
         Some((Some(server_id), true)) => {
             pass(&mut found, "idp", format!("AWS IAM, server id {server_id}"));
             server_id

@@ -176,6 +176,58 @@ impl std::error::Error for PatternTaken {}
 #[derive(Clone, Debug)]
 pub struct TenantPaths {
     rules: Vec<(PathPattern, TenantRule)>,
+    /// The prefixes whose next segment is a tenant's id.
+    of_tenant: Vec<&'static str>,
+    /// Whether a path serves somebody it knows nothing of, most specific
+    /// first; a path without an entry asks for a credential.
+    strangers: Vec<(PathPattern, bool)>,
+}
+
+/// The paths of the Community Edition that name a tenant in their next
+/// segment.
+const COMMUNITY_OF_TENANT: &[&str] = &[
+    "/a2a/",
+    "/.well-known/agent-card/",
+    "/.well-known/a2a-jwks/",
+    "/.well-known/brutor-token-keys/",
+    // The first segment of the file's key; the signature covers it.
+    "/v1/media/",
+    "/v1/evidence/logs/",
+    "/v1/evidence/keys/",
+];
+
+/// The paths of the Community Edition that serve strangers: documents, and
+/// the OAuth facade, whose client has no credential yet.
+const COMMUNITY_STRANGERS: &[(PathPattern, bool)] = &[
+    (PathPattern::Prefix("/.well-known/"), true),
+    (
+        PathPattern::PrefixSuffix("/v1/proxy/mcp/", "/.well-known/oauth-protected-resource"),
+        true,
+    ),
+    (
+        PathPattern::PrefixSuffix("/v1/proxy/vmcp/", "/.well-known/oauth-protected-resource"),
+        true,
+    ),
+    (PathPattern::Exact("/v1/auth/info"), true),
+    (PathPattern::Prefix("/v1/assets/"), true),
+    (PathPattern::Prefix("/v1/media/"), true),
+    (PathPattern::Prefix("/v1/proxy/oauth/"), true),
+    // A code or a refresh token proves whose it is.
+    (
+        PathPattern::PrefixSuffix("/v1/proxy/oauth/", "/token"),
+        false,
+    ),
+];
+
+/// The segment of `path` after `prefix`, decoded as the router decodes it (a
+/// tenant spelt another way is the same tenant). `None` for another path, an
+/// empty segment, and one no id can be.
+pub fn first_segment(path: &str, prefix: &str) -> Option<String> {
+    path.strip_prefix(prefix)
+        .and_then(|rest| rest.split('/').next())
+        .and_then(crate::services::trusted_proxies::percent_decode_strict)
+        // Postgres has no NUL in a text; no id has a control character.
+        .filter(|segment| !segment.is_empty() && !segment.contains(char::is_control))
 }
 
 /// The paths of the Community Edition.
@@ -351,7 +403,12 @@ const COMMUNITY: &[(PathPattern, TenantRule)] = &[
 impl TenantPaths {
     /// The Community Edition's paths: what `AppState::new` holds.
     pub fn community() -> Self {
-        let mut paths = Self { rules: Vec::new() };
+        let mut paths = Self {
+            rules: Vec::new(),
+            of_tenant: COMMUNITY_OF_TENANT.to_vec(),
+            strangers: Vec::new(),
+        };
+        paths.register_strangers(COMMUNITY_STRANGERS);
         for (pattern, rule) in COMMUNITY {
             // The table above names no pattern twice (a unit test holds it
             // to that); a duplicate would be dropped here, never override.
@@ -372,6 +429,41 @@ impl TenantPaths {
             .partition_point(|(p, _)| p.rank() < pattern.rank());
         self.rules.insert(at, (pattern, rule));
         Ok(())
+    }
+
+    /// An extension's paths that serve strangers (`true`), or that do not
+    /// below one that does.
+    pub fn register_strangers(&mut self, paths: &[(PathPattern, bool)]) {
+        self.strangers.extend_from_slice(paths);
+        self.strangers.sort_by_key(|(pattern, _)| pattern.rank());
+    }
+
+    /// Whether `path` serves somebody it knows nothing of. A route that does
+    /// not asks for a credential, and `auth::authenticate_request` or the
+    /// route itself (`tenant_gate::judge_caller`) asks the tenant gate once
+    /// that has proved right.
+    pub fn serves_strangers(&self, path: &str) -> bool {
+        self.strangers
+            .iter()
+            .find(|(pattern, _)| pattern.matches(path))
+            .is_some_and(|(_, serves)| *serves)
+    }
+
+    /// An extension's paths that start with `prefix` name a tenant in
+    /// their next segment.
+    pub fn register_segment_of_tenant(&mut self, prefix: &'static str) {
+        self.of_tenant.push(prefix);
+    }
+
+    /// The tenant a path names in the segment registered for it, and where
+    /// in the path that is.
+    pub fn tenant_segment(&self, path: &str) -> Option<(std::ops::Range<usize>, String)> {
+        self.of_tenant.iter().find_map(|prefix| {
+            let named = first_segment(path, prefix)?;
+            let rest = path.strip_prefix(prefix)?;
+            let end = prefix.len() + rest.find('/').unwrap_or(rest.len());
+            Some((prefix.len()..end, named))
+        })
     }
 
     /// The rule somebody registered for this path, with its pattern; `None`
@@ -456,6 +548,51 @@ mod tests {
         }
     }
 
+    // -- the tenant in a path, and strangers ----------------------------------
+
+    #[test]
+    fn the_tenant_in_a_path_is_found_where_it_stands() {
+        let paths = TenantPaths::community();
+        for (path, named) in [
+            ("/a2a/ten-1/card/message:send", "ten-1"),
+            ("/.well-known/agent-card/ten-1/card", "ten-1"),
+            ("/.well-known/a2a-jwks/ten-1", "ten-1"),
+            ("/.well-known/brutor-token-keys/%74en-1", "%74en-1"),
+            ("/v1/media/self/images/2026/x.png", "self"),
+            ("/v1/evidence/keys/ten-1/rotate", "ten-1"),
+        ] {
+            let (at, tenant) = paths.tenant_segment(path).expect(path);
+            assert_eq!(&path[at], named, "{path}");
+            assert!(["ten-1", "self"].contains(&tenant.as_str()), "{path}");
+        }
+        for path in [
+            "/health",
+            "/v1/assets/icons/x",
+            "/a2a/",
+            "/a2a",
+            "/v1/media/",
+        ] {
+            assert_eq!(paths.tenant_segment(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_path_nobody_listed_asks_for_a_credential() {
+        let paths = TenantPaths::community();
+        for (path, strangers) in [
+            ("/.well-known/a2a-jwks/ten-1", true),
+            ("/v1/proxy/oauth/s/i/authorize", true),
+            // The more specific entry wins.
+            ("/v1/proxy/oauth/s/i/token", false),
+            ("/v1/proxy/mcp/s/.well-known/oauth-protected-resource", true),
+            ("/v1/proxy/mcp/s", false),
+            ("/v1/new", false),
+            ("", false),
+        ] {
+            assert_eq!(paths.serves_strangers(path), strangers, "{path}");
+        }
+    }
+
     // -- which rule wins ------------------------------------------------------
 
     #[test]
@@ -482,7 +619,11 @@ mod tests {
         let mut order: Vec<usize> = (0..entries.len()).collect();
         let mut orders = 0;
         permute(&mut order, 0, &mut |order| {
-            let mut paths = TenantPaths { rules: Vec::new() };
+            let mut paths = TenantPaths {
+                rules: Vec::new(),
+                of_tenant: Vec::new(),
+                strangers: Vec::new(),
+            };
             for i in order {
                 paths.register(entries[*i].0, entries[*i].1).expect("once");
             }

@@ -20,7 +20,8 @@
 use std::sync::{Arc, Mutex};
 
 use brutor_gateway_core::services::skill_scan_worker::{
-    self as w, MAX_ATTEMPTS, Processed, SCAN_AUDIENCE, ScanRunner, ScanStatus, ScanWorker,
+    self as w, MAX_ATTEMPTS, Processed, SCAN_AUDIENCE, SCHEDULED, SCHEDULED_WAITS_SECS, ScanRunner,
+    ScanStatus, ScanWorker, tenants_with_due,
 };
 use brutor_gateway_core::services::tenant_gate::NoTenantGate;
 use serde_json::{Value, json};
@@ -242,6 +243,33 @@ async fn queue(
     .execute(pool)
     .await
     .expect("queue a scan");
+    id
+}
+
+/// Queue a scan as the Control Plane's rescan sweep does, `waited_secs` ago.
+async fn queue_scheduled(
+    pool: &PgPool,
+    tenant: &str,
+    skill: &str,
+    hash: &str,
+    waited_secs: i64,
+) -> String {
+    let id = format!("sq-{}", ulid::Ulid::new());
+    sqlx::query(
+        "INSERT INTO agent_skill_scan_requests (id, tenant_id, skill_id, content_hash, scanner_id, \
+         scanner_version, status, trigger, requested_by, attempts, next_attempt_at, deadline_at, created_at) \
+         VALUES ($1, $2, $3, $4, 'cisco-skill-scanner', '2.3.2', 'queued', 'scheduled', 'system:skill-rescan', 0, \
+                 now() - make_interval(secs => $5), now() + interval '2 hours', \
+                 now() - make_interval(secs => $5))",
+    )
+    .bind(&id)
+    .bind(tenant)
+    .bind(skill)
+    .bind(hash)
+    .bind(waited_secs as f64)
+    .execute(pool)
+    .await
+    .expect("queue a scheduled scan");
     id
 }
 
@@ -617,4 +645,76 @@ async fn a_queued_scan_waits_while_its_tenant_may_not_work(pool: PgPool) {
         w.run_once().await.unwrap(),
         [settled(ScanStatus::Clean, None)]
     );
+}
+
+/// A scan that somebody asked for goes before a scheduled one, of its own
+/// tenant and of another, however long the scheduled one was due; the
+/// scheduled one runs when nobody waits, and its evidence says what it was.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_scan_somebody_asked_for_goes_before_a_scheduled_one(pool: PgPool) {
+    let mut scheduled = Vec::new();
+    for (tenant, skill) in [(T, "skl-old"), (T2, "skl-old-2")] {
+        let hash = published_skill(&pool, tenant, skill).await;
+        scheduled.push(queue_scheduled(&pool, tenant, skill, &hash, 600).await);
+    }
+    let hash = published_skill(&pool, T, "skl-asked").await;
+    let asked = queue(&pool, T, "skl-asked", &hash, "cisco-skill-scanner", 900).await;
+    let (server, _) = runner(Mode::Clean).await;
+    let w = worker(&pool, &server.uri());
+
+    assert_eq!(
+        tenants_with_due(&pool, &NoTenantGate).await.unwrap(),
+        [T],
+        "the other tenant has only a scheduled scan"
+    );
+    let first = w.claim(5).await.unwrap();
+    assert_eq!(first.iter().map(|c| &c.id).collect::<Vec<_>>(), [&asked]);
+    for c in &first {
+        w.process(c).await.unwrap();
+    }
+    assert_eq!(w.run_once().await.unwrap().len(), 2);
+    for id in &scheduled {
+        assert_eq!(request(&pool, id).await.status, "done");
+    }
+    let trigger: String = sqlx::query_scalar(
+        "SELECT trigger FROM agent_skill_scan_evidence WHERE scan_request_id = $1",
+    )
+    .bind(&scheduled[0])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(trigger, SCHEDULED);
+}
+
+/// A tenant that keeps asking delays the scheduled scans and never prevents
+/// them, and a scan that may not run (its tenant is suspended) delays nothing.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_scheduled_scan_waits_only_so_long_and_for_no_held_tenant(pool: PgPool) {
+    let hash = published_skill(&pool, T2, "skl-old").await;
+    let long = SCHEDULED_WAITS_SECS + 60;
+    let waited = queue_scheduled(&pool, T2, "skl-old", &hash, long).await;
+    let hash = published_skill(&pool, T, "skl-asked").await;
+    queue(&pool, T, "skl-asked", &hash, "cisco-skill-scanner", 900).await;
+    let w = worker(&pool, "http://127.0.0.1:1");
+    let both = w.claim(5).await.unwrap();
+    assert_eq!(both.len(), 2);
+    assert!(both.iter().any(|c| c.id == waited));
+
+    let hash = published_skill(&pool, T2, "skl-new").await;
+    let new = queue_scheduled(&pool, T2, "skl-new", &hash, 0).await;
+    let hash = published_skill(&pool, T, "skl-held").await;
+    queue(&pool, T, "skl-held", &hash, "cisco-skill-scanner", 900).await;
+    assert!(
+        w.claim(5).await.unwrap().iter().all(|c| c.id != new),
+        "somebody's scan is due"
+    );
+    let hash = published_skill(&pool, T, "skl-held-2").await;
+    queue(&pool, T, "skl-held-2", &hash, "cisco-skill-scanner", 900).await;
+    sqlx::query("UPDATE tenants SET suspended = true WHERE id = $1")
+        .bind(T)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let going = w.claim(5).await.unwrap();
+    assert_eq!(going.iter().map(|c| &c.id).collect::<Vec<_>>(), [&new]);
 }

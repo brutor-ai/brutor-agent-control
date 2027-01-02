@@ -17,6 +17,7 @@ import {
     Wrench
 } from 'lucide-react';
 import { MCPCatalogEntry } from '../../../lib/mcpCatalogTypes';
+import { RoleButton } from '../../common/RoleButton';
 
 interface MCPCatalogEntryDetailProps {
     entry: MCPCatalogEntry;
@@ -69,13 +70,13 @@ const MCPCatalogEntryDetail: React.FC<MCPCatalogEntryDetailProps> = ({ entry, on
                 ) : (
                     <div />
                 )}
-                <button
+                <RoleButton needs="mcp:catalog:import"
                     onClick={() => onImport(entry)}
                     className="flex items-center space-x-2 px-4 py-2 bg-primary-500 hover:bg-primary-600 text-white rounded-md transition-colors text-sm"
                 >
                     <Download className="w-4 h-4" />
                     <span>Import to Servers</span>
-                </button>
+                </RoleButton>
             </div>
 
             {/* Scrollable content */}

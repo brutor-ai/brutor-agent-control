@@ -177,3 +177,10 @@ describe('a tenant quota that is full (429)', () => {
         expect(quotaRefusalText({ detail: { error: 'something_else', limit: 'max_llm_models' } })).toBeNull();
     });
 });
+
+describe('the days of logs of a plan', () => {
+    it('asks for fewer days, and for nothing to be removed', () => {
+        const text = quotaRefusalText({ detail: { code: 'plan_limit_reached', message: 'x', limit: 'max_log_days', maximum: 30, field: 'data_retention.log_days' } });
+        expect(text).toBe('Your plan keeps logs for 30 days at most. Nothing was changed. Choose 30 days or fewer, or a larger plan.');
+    });
+});

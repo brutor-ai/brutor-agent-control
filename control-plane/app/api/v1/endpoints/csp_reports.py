@@ -29,7 +29,7 @@ from app.core.operation_permissions import PUBLIC
 from app.core import validation_errors
 from app.core.logging_system import BrutorLogger
 from app.core.refusal import Refusal
-from app.env_vars import BRUTOR_CORS_ORIGINS
+from app.services.tenant import address
 from app.middleware import rate_limit
 
 REPORT_PATH = "/csp-reports"
@@ -77,7 +77,7 @@ def _violation(report: Dict[str, Any], *, legacy: bool) -> Optional[Dict[str, An
     of a page of a listed origin."""
     get = (lambda a, b: report.get(a)) if legacy else (lambda a, b: report.get(b))
     document = _text(get("document-uri", "documentURL"), 2048)
-    if not document or _origin(document) not in BRUTOR_CORS_ORIGINS.items():
+    if not document or _origin(document) not in address.origins():
         return None
     directive = _text(get("effective-directive", "effectiveDirective")) or _text(report.get("violated-directive"))
     if not directive:

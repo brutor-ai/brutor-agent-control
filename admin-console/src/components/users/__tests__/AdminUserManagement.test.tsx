@@ -40,6 +40,8 @@ vi.mock('../../../hooks/useGateway', () => ({ useGateway: () => gateway }));
 vi.mock('../../../hooks/useAuth', () => ({ useAuth: () => auth }));
 vi.mock('../../common/ConfirmationDialog', () => ({ useConfirm: () => confirm }));
 
+import { SlotProvider } from '../../../app/SlotProvider';
+import type { AdminInvitationsSlotItem } from '../../../app/slots';
 import AdminUserManagement from '../AdminUserManagement';
 
 const ALICE = {
@@ -69,8 +71,9 @@ const BOB = {
     last_login: '2026-06-01T10:00:00Z',
 };
 const ROLES = [
-    { id: 'r-admin', name: 'Tenant Admin', is_system: true, permission_count: 40 },
-    { id: 'r-view', name: 'Viewer', is_system: false, permission_count: 3 },
+    { id: 'r-admin', name: 'Tenant Admin', is_system: true, for_administrators: true, permission_count: 40 },
+    { id: 'r-view', name: 'Viewer', is_system: false, for_administrators: true, permission_count: 3 },
+    { id: 'r-user', name: 'Tenant User', is_system: true, for_administrators: false, permission_count: 2 },
 ];
 
 const click = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }));
@@ -136,6 +139,45 @@ describe('AdminUserManagement', () => {
 
             expect(await screen.findByText('no permission')).toBeInTheDocument();
             expect(screen.getByText(/No admin users found/)).toBeInTheDocument();
+        });
+    });
+
+    describe('where administrators are invited', () => {
+        const item = (here: boolean): AdminInvitationsSlotItem => ({
+            id: 'x',
+            isHere: () => here,
+            Button: ({ onOpen }) => <button onClick={onOpen}>Invite</button>,
+            PasswordButton: ({ user, onOpen }) => <button onClick={onOpen}>{`link for ${user.username}`}</button>,
+            Panel: ({ inviting, onClose, roles, passwordOf, onPasswordClosed }) => (passwordOf ? <button onClick={onPasswordClosed}>{`asked for ${passwordOf.username}`}</button> : inviting ? <button onClick={onClose}>{`form with ${roles.length} roles`}</button> : <p>no form</p>),
+        });
+        const renderWith = async (here: boolean) => {
+            render(<SlotProvider slots={{ 'admin-users.invitations': [item(here)] }}><AdminUserManagement /></SlotProvider>);
+            await screen.findByText('alice');
+        };
+
+        it('has their button and form in place of its own, and nowhere a password', async () => {
+            await renderWith(true);
+            expect(screen.queryByRole('button', { name: 'Create Admin User' })).not.toBeInTheDocument();
+            expect(screen.getByText('no form')).toBeInTheDocument();
+            click('Invite');
+            fireEvent.click(screen.getByText(`form with ${ROLES.length} roles`));
+            expect(screen.getByText('no form')).toBeInTheDocument();
+            expect(document.querySelector('input[type="password"]')).toBeNull();
+        });
+
+        it('has a link for a new password on every row, and the panel is told whose', async () => {
+            await renderWith(true);
+            click('link for bob');
+            click('asked for bob');
+            expect(screen.getByText('no form')).toBeInTheDocument();
+        });
+
+        it('is as ever where nobody is invited', async () => {
+            await renderWith(false);
+            expect(screen.queryByRole('button', { name: /link for/ })).not.toBeInTheDocument();
+            expect(screen.queryByText('no form')).not.toBeInTheDocument();
+            click('Create Admin User');
+            expect(document.querySelectorAll('input[type="password"]')).toHaveLength(2);
         });
     });
 
@@ -357,6 +399,7 @@ describe('AdminUserManagement', () => {
             await renderLoaded();
             fireEvent.click(inRow('alice', 'Change Role'));
             expect(screen.getByRole('combobox')).toHaveValue('r-admin');
+            expect(screen.queryByRole('option', { name: /Tenant User/ })).toBeNull();
 
             fireEvent.change(screen.getByRole('combobox'), { target: { value: 'r-view' } });
             fireEvent.click(submitRole());

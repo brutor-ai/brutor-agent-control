@@ -43,6 +43,7 @@ use super::{
     metric, new_shape, profiles, stats,
 };
 use crate::services::db_errors::DbResultExt;
+use crate::services::tenant_gate::{TenantGate, Work, held_by_gate_sql};
 
 /// Observation window — how much recent behaviour is compared against the
 /// baseline. Shorter than the baseline window on purpose: a change has to
@@ -113,10 +114,26 @@ LEFT JOIN LATERAL (
 WHERE UPPER(rg.group_type::text) = 'AI_SYSTEM'
   AND rg.is_active = true
   AND COALESCE(rg.baseline_opt_out, false) = false
+  AND NOT {held}
 "#;
 
-pub async fn load_candidates(db: &PgPool, window_days: i64) -> Vec<DriftCandidate> {
-    match sqlx::query_as::<_, DriftCandidate>(CANDIDATES_SQL)
+/// The AI Systems to compare, but those of a tenant whose work the gate holds
+/// and those a plan holds back.
+pub async fn load_candidates(
+    db: &PgPool,
+    gate: &dyn TenantGate,
+    window_days: i64,
+) -> Vec<DriftCandidate> {
+    let sql = CANDIDATES_SQL.replace(
+        "{held}",
+        &format!(
+            "({} OR {})",
+            held_by_gate_sql(gate, Work::Start, "rg.tenant_id"),
+            crate::services::plan_pause::held_sql("rg.id", None)
+        ),
+    );
+    // The text is built from constants only; every value is bound.
+    match sqlx::query_as::<_, DriftCandidate>(sqlx::AssertSqlSafe(sql))
         .bind(window_days as i32)
         .fetch_all(db)
         .await
@@ -1008,9 +1025,9 @@ async fn system_display_name(db: &PgPool, tenant_id: &str, id: &str) -> String {
 }
 
 /// Sweep every watched AI System.
-pub async fn sweep(db: &PgPool) -> SweepOutcome {
+pub async fn sweep(db: &PgPool, gate: &dyn TenantGate) -> SweepOutcome {
     let now = UtcDateTime::now();
-    let candidates = load_candidates(db, super::BASELINE_WINDOW_DAYS).await;
+    let candidates = load_candidates(db, gate, super::BASELINE_WINDOW_DAYS).await;
     let mut outcome = SweepOutcome {
         checked: candidates.len(),
         ..Default::default()
@@ -1027,6 +1044,7 @@ pub async fn sweep(db: &PgPool) -> SweepOutcome {
 /// Background loop.
 pub async fn run_drift_loop(
     db: PgPool,
+    gate: std::sync::Arc<dyn TenantGate>,
     interval_secs: u64,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
@@ -1053,10 +1071,10 @@ pub async fn run_drift_loop(
                     tracing::warn!(error = %e, "drift beacon write failed");
                 }
 
-                let outcome = sweep(&db).await;
+                let outcome = sweep(&db, gate.as_ref()).await;
                 // On the same tick: cross-run record reach.
                 let (rules, reach_findings) =
-                    crate::services::record_reach::sweep(&db, UtcDateTime::now()).await;
+                    crate::services::record_reach::sweep(&db, gate.as_ref(), UtcDateTime::now()).await;
                 if reach_findings > 0 {
                     tracing::info!(rules, reach_findings, "reach sweep raised findings");
                 }

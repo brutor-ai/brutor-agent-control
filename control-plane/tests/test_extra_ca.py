@@ -146,6 +146,22 @@ async def _ping(url: str) -> bool:
         await client.aclose()
 
 
+@pytest.mark.parametrize("url", ["redis://127.0.0.1:1/0", "unix:///no/such/socket"])
+def test_a_redis_without_tls_is_asked_as_without_the_ca(monkeypatch, tmp_path, url):
+    """redis-py takes certificates for rediss:// only: with any other URL each
+    command failed with a TypeError, and the Control Plane ran on with its
+    rate limits per process and its caches never told."""
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    path = tmp_path / "ca.pem"
+    path.write_bytes(b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n")
+    monkeypatch.setenv("BRUTOR_EXTRA_CA_FILE", str(path))
+    with pytest.raises(RedisConnectionError):
+        redis_client.sync_from_url(url).ping()
+    with pytest.raises(RedisConnectionError):
+        asyncio.run(redis_client.from_url(url).ping())
+
+
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
 def test_the_redis_client_trusts_the_tls_valkey_by_the_installation_ca_only(monkeypatch, case):
     tls = tls_fixture.fixture()

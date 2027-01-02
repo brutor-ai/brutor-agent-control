@@ -31,6 +31,8 @@ import type {
     ServiceAccountDetail,
     ServiceAccountList,
 } from '../../lib/gatewayApi/adminUsers';
+import { useCopy } from '../../hooks/useCopy';
+import { CopyRefused } from '../common/CopyRefused';
 
 export const SERVICE_ACCOUNT_READ = 'service_account:read';
 export const SERVICE_ACCOUNT_MANAGE = 'service_account:manage';
@@ -106,6 +108,7 @@ const ServiceAccounts: React.FC = () => {
         permissions: [],
     });
     const [issued, setIssued] = useState<IssuedServiceAccountToken | null>(null);
+    const copying = useCopy();
     const [busy, setBusy] = useState(false);
 
     /** Read the list again (after a change); a failure is the caller's to show. */
@@ -369,18 +372,19 @@ const ServiceAccounts: React.FC = () => {
                             <p className="text-sm font-medium text-amber-800 dark:text-amber-300">
                                 Copy the token now: it is not shown again. Send it as <code>Authorization: Bearer &lt;token&gt;</code>.
                             </p>
-                            <code className="block break-all text-sm text-default">{issued.token}</code>
+                            <code className="block break-all text-sm text-default select-all">{issued.token}</code>
                             <div className="flex gap-2">
                                 <button
-                                    onClick={() => runUserAction(navigator.clipboard.writeText(issued.token), 'copy token')}
+                                    onClick={() => copying.copy(issued.token)}
                                     className="flex items-center gap-1 px-3 py-1.5 text-sm border border-strong rounded-md hover:bg-surface-alt text-secondary"
                                 >
-                                    <Copy className="w-3.5 h-3.5" /> Copy token
+                                    <Copy className="w-3.5 h-3.5" /> {copying.said === 'copied' ? 'Copied' : 'Copy token'}
                                 </button>
                                 <button onClick={() => setIssued(null)} className="px-3 py-1.5 text-sm bg-primary-600 text-white rounded-md hover:bg-primary-700">
                                     I've saved it
                                 </button>
                             </div>
+                            <CopyRefused said={copying.said} what="the token" />
                         </div>
                     )}
 

@@ -1698,13 +1698,32 @@ async fn check_step(input: &GateInput<'_>, progress: &mut Progress) -> StepResul
         // The same verdicts on the state as it stands; nothing recorded.
         None => run_controls::peek(input.state, run_step_of(input, run, kind)).await,
     };
-    match checked {
-        Ok(checked) => {
-            progress.checked = Some(checked);
-            Ok(())
-        }
-        Err(refusal) => Err(Stop::refused(GateRefusal::Run(refusal))),
+    let checked = checked.map_err(|refusal| Stop::refused(GateRefusal::Run(refusal)))?;
+    if let Some(proof) = input.enforcing() {
+        count_call(input, proof).await?;
     }
+    progress.checked = Some(checked);
+    Ok(())
+}
+
+/// The step is a governed call: the tenant's plan counts it, before anything
+/// is asked or done for it (`services::governed_calls`). What an extension
+/// reports or asks about is no call of the gateway's, and neither is a look
+/// ahead.
+async fn count_call(input: &GateInput<'_>, _: Enforcing) -> StepResult {
+    if input.pass != Pass::Execute || matches!(input.surface, GateSurface::Extension(_)) {
+        return Ok(());
+    }
+    let counted = crate::services::governed_calls::admit(
+        input.state,
+        input.auth.auth(),
+        input.tenant_id,
+        input.group_id,
+        input.surface,
+    );
+    counted
+        .await
+        .map_err(|block| Stop::refused(GateRefusal::Run(RunRefusal::PlanCalls(Box::new(block)))))
 }
 
 /// The run step's skill activations (`skill_activation::assess`): a

@@ -25,6 +25,7 @@
  * extension half composed would be a console nobody described.
  */
 
+import { DEVICE_PATH } from '../lib/deviceSignIn';
 import { GatewayApiClient } from '../lib/gatewayApiClient';
 import { installApiModules, type ApiModuleSpec } from '../lib/gatewayApi/modules';
 import { NAV_SECTIONS, type NavChild, type NavItem, type NavLeaf, type NavSection } from './navigation';
@@ -75,6 +76,9 @@ export type NavPlacement =
           readonly entry: NavChild;
       };
 
+/** A section of an extension's own. `after`: the label of the section it follows; without one it comes last. */
+export type ContributedSection = NavSection & { readonly after?: string };
+
 /** What one extension contributes. Every field but the first two may be absent. */
 export interface AdminExtension {
     /** Unique, stable name. */
@@ -83,8 +87,8 @@ export interface AdminExtension {
     readonly interfaceVersion: number;
     /** Screens, resolved after the built-in ones. */
     readonly screens?: readonly ScreenRoute[];
-    /** Navigation sections, shown after the built-in ones. */
-    readonly navigation?: readonly NavSection[];
+    /** Navigation sections, shown after the built-in ones, or after the one they name. */
+    readonly navigation?: readonly ContributedSection[];
     /** Navigation entries placed inside the sections that are there, applied in order after `navigation`. */
     readonly navPlacements?: readonly NavPlacement[];
     /** Slot items, appended to each slot's built-in items. */
@@ -260,6 +264,8 @@ export function composeAdmin(extensions: readonly AdminExtension[] = []): AdminC
     const slots: { [K in SlotName]?: SlotRegistry[K] } = { ...BUILTIN_SLOTS };
     const apiModules: ApiModuleSpec[] = [];
     const apiModuleNames = new Set<string>();
+    // Of the screens, beside the pages for visitors and the CLI's sign-in, which are asked first.
+    const addresses = new Set([DEVICE_PATH.replace(/^\//, ''), ...extensions.flatMap((ext) => (ext.slots?.['app.visitor-pages'] ?? []).map((page) => page.path))]);
 
     for (const ext of extensions) {
         for (const screen of ext.screens ?? []) {
@@ -271,17 +277,26 @@ export function composeAdmin(extensions: readonly AdminExtension[] = []): AdminC
             for (const prefix of screen.prefixes ?? []) {
                 if (claimedPrefixes.has(prefix)) refuse(ext.name, `deep-link prefix already claimed by a screen: ${prefix}`);
             }
+            if (screen.address !== undefined) {
+                if (!/^[a-z][a-z-]*$/.test(screen.address) || !screen.ids?.length) refuse(ext.name, `not the address of a screen: ${screen.address}`);
+                if (addresses.has(screen.address)) refuse(ext.name, `address already taken: ${screen.address}`);
+                addresses.add(screen.address);
+            }
             screenNames.add(screen.name);
             screen.ids?.forEach((id) => claimedIds.add(id));
             screen.prefixes?.forEach((p) => claimedPrefixes.add(p));
             screens.push(screen);
         }
-        for (const section of ext.navigation ?? []) {
+        for (const contributed of ext.navigation ?? []) {
+            const { after, ...placed } = contributed;
+            const section: NavSection = after === undefined ? contributed : placed;
             for (const id of navIds([section])) {
                 if (takenNavIds.has(id)) refuse(ext.name, `navigation id already taken: ${id}`);
                 takenNavIds.add(id);
             }
-            navSections.push(placing ? copyNavigation([section])[0] : section);
+            const before = after === undefined ? navSections.length - 1 : navSections.findIndex(({ label }) => label === after);
+            if (after !== undefined && before < 0) refuse(ext.name, `navigation section ${section.label} names an unknown section: ${after}`);
+            navSections.splice(before + 1, 0, placing ? copyNavigation([section])[0] : section);
         }
         for (const placement of ext.navPlacements ?? []) {
             for (const id of navIds([{ label: null, items: [placement.entry] }])) {

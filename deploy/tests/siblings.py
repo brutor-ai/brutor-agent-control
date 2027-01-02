@@ -94,6 +94,7 @@ TOOLS = {
     "sh": ("sh", "-c", "true"),
     "python3": ("python3", "--version"),
     "git": ("git", "--version"),
+    "pwsh": ("pwsh", "-NoProfile", "-Command", "exit 0"),
     "docker compose": ("docker", "compose", "version"),
 }
 

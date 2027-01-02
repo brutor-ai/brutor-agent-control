@@ -76,6 +76,16 @@ describe('AuditLogViewer', () => {
         vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     });
 
+    it("names the operator's staff, who have no account of the tenant", async () => {
+        mockSearchAdminAuditLogs.mockResolvedValue({
+            logs: [{ ...logs(['s']).logs[0], admin_id: null, details: { staff: 'Sam Staff (sam)' } }, { ...logs(['n']).logs[0], admin_id: null, details: {} }],
+        });
+        mockFetchAdminAuditFacets.mockResolvedValue({ facets: {} });
+        render(<AuditLogViewer isLive={false} />);
+        expect(await screen.findByText('Brutor: Sam Staff (sam)')).toBeInTheDocument();
+        expect(screen.getAllByText(/^Brutor:/)).toHaveLength(1);
+    });
+
     afterEach(() => {
         cleanup();
         vi.restoreAllMocks();

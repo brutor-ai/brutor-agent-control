@@ -462,7 +462,9 @@ const CardTile: React.FC<{
                         <div className="text-[11px] text-muted">
                             {hasRuns && (
                                 <>
-                                    {card.runs.toLocaleString()} run{card.runs === 1 ? '' : 's'}
+                                    {card.runs === 0 && card.spend - observed > 0
+                                        ? 'no finished run yet'
+                                        : `${card.runs.toLocaleString()} run${card.runs === 1 ? '' : 's'}`}
                                 </>
                             )}
                             {metricPrefs.tokens && (
@@ -573,7 +575,7 @@ const CardTile: React.FC<{
 
                 {/* Actions */}
                 {!isPseudo && (
-                    <div className="flex items-center gap-3 pt-1 border-t border-default">
+                    <div className="flex items-center gap-3 pt-1 border-t border-default whitespace-nowrap">
                         <span className="text-xs text-primary-600 dark:text-primary-400 inline-flex items-center gap-1">
                             {card.is_group
                                 ? 'Drill down'
@@ -598,7 +600,7 @@ const CardTile: React.FC<{
                             }}
                         >
                             <TrendingUp className="w-3 h-3" />
-                            Usage details
+                            Usage
                         </button>
                         <button
                             type="button"
@@ -863,7 +865,7 @@ export const MissionControlDashboard: React.FC<MissionControlDashboardProps> = (
             }
             // "Open system" means the AI Systems drilldown (Signals first),
             // not the resource-group form — the RG detail stays reachable
-            // via "Usage details" and the drilldown's own header button.
+            // via "Usage" and the drilldown's own header button.
             setActiveTab?.(`ai-systems:${card.id}:signals`);
         },
         [setActiveTab],
@@ -1146,7 +1148,7 @@ export const MissionControlDashboard: React.FC<MissionControlDashboardProps> = (
                     {searching ? 'No groups match your search.' : 'No resource groups at this level.'}
                 </div>
             ) : (
-                <div className="grid gap-4 grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                <div className="grid gap-4 grid-cols-[repeat(auto-fill,minmax(max(min(16rem,100%),calc((100%-3rem)/4-1px)),1fr))]">
                     {cards.map((card) => (
                         <CardTile
                             metricPrefs={metricPrefs}

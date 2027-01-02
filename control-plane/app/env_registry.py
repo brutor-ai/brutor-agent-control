@@ -184,6 +184,15 @@ class EnvVar:
     normalize: Optional[Callable[[str], str]] = None
     # A further rule: what the value must be, when it is not; else None.
     check: Optional[Callable[[str], Optional[str]]] = None
+    # Left out of everything generated from the registry (`.env.example`, the
+    # tables of the READMEs, `--print-env`): a setting of an installation
+    # Brutor operates itself. It is read, checked and refused as any other.
+    published: bool = True
+    # A URL of the installation's own infrastructure (its database, its
+    # internal services): no address an administrator allows in the Admin
+    # Console opens it (`app/services/own_services.py`). Not the address of
+    # what an administrator may name, nor a public one of the installation.
+    own_service: bool = False
     # An empty value means "unset" even for a type that otherwise refuses
     # one: for a variable whose empty value is a way to switch it off.
     empty_unsets: bool = False
@@ -322,6 +331,10 @@ class View:
     def find(self, name: str) -> Optional[EnvVar]:
         return next((var for var in self.vars if var.name == name), None)
 
+    def published(self) -> Tuple[EnvVar, ...]:
+        """The variables the generated documents list."""
+        return tuple(var for var in self.vars if var.published)
+
     def problems(
         self,
         environment: Optional[Mapping[str, str]] = None,
@@ -421,7 +434,7 @@ class View:
                     "example": var.example,
                     "accepted": var.accepted,
                 }
-                for var in self.vars
+                for var in self.published()
             ],
         }
 
@@ -441,7 +454,7 @@ class View:
             "# Copy to .env and fill in the required values: cp .env.example .env",
             "# The service loads .env from its working directory at start.",
         ]
-        for var in self.vars:
+        for var in self.published():
             out.append("")
             out += [f"# {line}" for line in _wrap(var.description)]
             if var.required:
@@ -474,7 +487,7 @@ class View:
             "| Variable | Type | Default | Edition | Description | Accepted | Example |",
             "|---|---|---|---|---|---|---|",
         ]
-        for var in self.vars:
+        for var in self.published():
             if only is not None and not only(var):
                 continue
             if var.required:
@@ -517,6 +530,10 @@ class Registry:
         """Whether the Enterprise Edition's variables have joined: the
         process has loaded the Enterprise package."""
         return any(var.edition == ENTERPRISE for var in self._vars.values())
+
+    def own_services(self) -> List[EnvVar]:
+        """The variables that name a service of the installation's own."""
+        return [var for var in self._vars.values() if var.own_service]
 
     def view(self, enterprise: bool) -> View:
         """The variables of the Community Edition, or of the Enterprise

@@ -59,6 +59,7 @@ import {
 } from '../../lib/aiSystemTypes';
 import { runBackground } from '../../lib/asyncSafe';
 import { errorKind } from '../../lib/narrow';
+import { RoleButton } from '../common/RoleButton';
 
 interface ResponsePolicyPanelProps {
     aiSystemId: string;
@@ -255,14 +256,14 @@ export function ResponsePolicyPanel({ aiSystemId }: ResponsePolicyPanelProps) {
             ))}
 
             {!adding ? (
-                <button
+                <RoleButton needs="resourcegroup:update"
                     type="button"
                     onClick={() => setAdding(true)}
                     className="px-3 py-1.5 text-sm bg-primary-600 hover:bg-primary-700 text-white rounded-lg"
                     data-testid="add-policy"
                 >
                     Add a response policy
-                </button>
+                </RoleButton>
             ) : (
                 <div
                     className="bg-surface border border-default rounded-lg p-4 space-y-3"
@@ -369,7 +370,7 @@ export function ResponsePolicyPanel({ aiSystemId }: ResponsePolicyPanelProps) {
                     {preview && <PreviewBlock preview={preview} />}
 
                     <div className="flex gap-2">
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             type="button"
                             disabled={
                                 busy === 'arm' ||
@@ -382,7 +383,7 @@ export function ResponsePolicyPanel({ aiSystemId }: ResponsePolicyPanelProps) {
                             data-testid="arm-button"
                         >
                             Arm this policy
-                        </button>
+                        </RoleButton>
                         <button
                             type="button"
                             onClick={() => {

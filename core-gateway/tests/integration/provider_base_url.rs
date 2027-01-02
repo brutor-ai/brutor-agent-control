@@ -29,7 +29,7 @@ use serde_json::json;
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
-use wiremock::matchers::method;
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use brutor_gateway_core::config::AppConfig;
@@ -406,6 +406,38 @@ async fn a_row_of_a_known_provider_goes_to_its_own_base(pool: PgPool) {
                 .all(|l| l.starts_with("CONNECT api.mistral.ai:443")),
         "{seen:?}"
     );
+}
+
+/// A provider an administrator made ("New Provider" in the console): the
+/// gateway needs no adapter for it. A model of it with an `api_url` is called
+/// there, with the model's own credential, in the OpenAI shape.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_model_of_a_made_provider_is_called_at_its_own_address(pool: PgPool) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header(
+            "authorization",
+            format!("Bearer {CREDENTIAL}").as_str(),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(crate::model_fallback::chat_fixture("from my own server")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let key = seed_row_without_api_url(&pool, PROVIDER, "chat").await;
+    sqlx::query("UPDATE llm_model SET api_url = $2 WHERE id = $1")
+        .bind(MODEL)
+        .bind(format!("{}/v1", server.uri()))
+        .execute(&pool)
+        .await
+        .expect("api_url");
+    let state = common::build_test_state(pool);
+    let (status, body) = Surface::Chat.call(&state, &key).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("from my own server"), "{body}");
 }
 
 /// A fallback candidate with no destination, behind a requested model that

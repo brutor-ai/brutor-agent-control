@@ -268,6 +268,7 @@ def record_approved_versions(
     current = (
         db.query(AgentIdentityApprovalHistory)
         .filter(
+            AgentIdentityApprovalHistory.tenant_id == agent.tenant_id,
             AgentIdentityApprovalHistory.agent_id == agent.id,
             AgentIdentityApprovalHistory.valid_to.is_(None),
         )

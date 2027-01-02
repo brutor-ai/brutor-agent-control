@@ -40,6 +40,7 @@ from app.constants.approval_window import (
     PLATFORM_REMINDER_PERCENT,
     effective_percent,
 )
+from app.services.tenant import standing
 
 log = logging.getLogger("brutor-approval-reminders")
 
@@ -221,7 +222,7 @@ def sweep(db: Session, *, now: Optional[datetime] = None) -> int:
 
     now = now or datetime.now(timezone.utc)
     candidates = (
-        db.query(ToolApprovalRequest)
+        standing.working(db.query(ToolApprovalRequest), ToolApprovalRequest.tenant_id, standing.NOTIFY)
         .filter(
             ToolApprovalRequest.status == approval_status.PENDING,
             ToolApprovalRequest.expires_at > now,

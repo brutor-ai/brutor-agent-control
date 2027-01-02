@@ -24,6 +24,7 @@ from sqlalchemy.orm import relationship
 import bcrypt
 
 from app.database import Base
+from app.constants.tenant import TenantDefaultRole
 from app.core import audit_attribution
 from app.core.admin_user import lockout, session_kinds
 
@@ -202,6 +203,12 @@ class TenantRole(Base):
 
     def __repr__(self) -> str:
         return f"<TenantRole(id='{self.id}', tenant_id='{self.tenant_id}', name='{self.name}', is_system={self.is_system})>"
+
+    @property
+    def for_administrators(self) -> bool:
+        """Whether an administrator can have it. The built-in Tenant User is
+        for people of the Portal; a tenant's own role may be called anything."""
+        return not (self.is_system and self.name == TenantDefaultRole.END_USER.value)
 
     def get_permissions(self) -> List[str]:
         """Get list of permission strings for this role"""
@@ -463,6 +470,13 @@ def _session_kind_columns():
     )
 
 
+def _second_factor_column() -> Column:
+    return Column(
+        String(16), nullable=True,
+        comment="What the sign-in proved beside the password: passkey, totp, recovery_code; NULL: nothing",
+    )
+
+
 def _session_kind_check(table: str) -> CheckConstraint:
     return CheckConstraint(session_kinds.kind_check(), name=f"ck_{table}_kind")
 
@@ -506,6 +520,7 @@ class SystemAdminSession(Base):
 
     # The session's kind (`app/core/admin_user/session_kinds.py`)
     kind, scope, client, host_label = _session_kind_columns()
+    second_factor = _second_factor_column()
 
     # Relationships
     admin = relationship("SystemAdmin", back_populates="sessions")
@@ -588,6 +603,10 @@ class TenantAdminSession(Base):
 
     # The session's kind (`app/core/admin_user/session_kinds.py`)
     kind, scope, client, host_label = _session_kind_columns()
+    second_factor = _second_factor_column()
+    second_factor_at = Column(
+        DateTime(timezone=True), nullable=True,
+        comment="When the person last showed a second factor again in this session, for what needs one of now")
 
     # Relationships
     admin = relationship("TenantAdmin", back_populates="sessions")

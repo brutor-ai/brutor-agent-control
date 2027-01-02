@@ -264,6 +264,12 @@ class Permission(enum.Enum):
     KEYRING_READ = "keyring:read"
     KEYRING_MANAGE = "keyring:manage"
 
+    # The private addresses that MCP servers, models, agents and the like may
+    # be at, allowed while the installation runs. One list for every tenant:
+    # the endpoints also require the installation's operator.
+    ALLOWED_ADDRESS_READ = "allowed_address:read"
+    ALLOWED_ADDRESS_MANAGE = "allowed_address:manage"
+
     # System Administration
     SYSTEM_ADMIN = "system:admin"
 
@@ -422,7 +428,8 @@ PERMISSION_DESCRIPTIONS = {
         "published version a name reaches: select the active version, pin a group"
     ),
     Permission.AGENT_SKILL_ADMISSION_MANAGE: (
-        "Change the Agent Skill admission policy and grant or revoke its exceptions"
+        "Change the Agent Skill admission policy, grant or revoke its exceptions, and (with "
+        "agent_skill:update) put skills and repositories on the block list; lift its entries"
     ),
 
     # AI/LLM Models
@@ -554,6 +561,11 @@ PERMISSION_DESCRIPTIONS = {
     Permission.KEYRING_MANAGE: (
         "Rotate the installation keyring: stage, activate and retire key versions, and run the "
         "re-encryption job (the installation's operator only)"
+    ),
+    Permission.ALLOWED_ADDRESS_READ: "View the private addresses allowed for the whole installation",
+    Permission.ALLOWED_ADDRESS_MANAGE: (
+        "Allow private addresses for the whole installation, take them back, and ask what the policy says of one "
+        "(the installation's operator only)"
     ),
     Permission.SYSTEM_ADMIN: "Complete system administration access (super admin only)",
     Permission.PLATFORM_CATALOG_MANAGE: "Manage the installation's global model and MCP catalogs (single-tenant installations)",
@@ -724,6 +736,8 @@ PERMISSION_READ_ONLY = {
     Permission.COMPLIANCE_MANAGE: False,
     Permission.KEYRING_READ: True,
     Permission.KEYRING_MANAGE: False,
+    Permission.ALLOWED_ADDRESS_READ: True,
+    Permission.ALLOWED_ADDRESS_MANAGE: False,
     Permission.SYSTEM_ADMIN: False,
     Permission.PLATFORM_CATALOG_MANAGE: False,
     Permission.SYSTEM_READ: True,

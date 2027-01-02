@@ -106,6 +106,31 @@ export function presetGuideUrl(kind: WorkloadKind): string {
 }
 
 // ---------------------------------------------------------------------------
+// A tenant with an address of its own
+// ---------------------------------------------------------------------------
+
+/**
+ * What the outside identities of a tenant have to be made for, where the
+ * tenant has an address of its own. The Control Plane fills it in and takes
+ * nothing else; the gateway checks it again on every use.
+ */
+export interface OwnAudience {
+    /** The audience to configure: the address of the tenant's gateway. */
+    audience: string;
+    /** Every address that is accepted, those of earlier names among them. */
+    accepted: string[];
+    /** The server id an AWS caller signs. */
+    awsServerId: string;
+    /** Where an agent connects that shows its certificate. */
+    certificateAddress: string;
+}
+
+/** Whether tokens of `kind` name an address: Microsoft Entra names an application, and AWS has no token. */
+export function namesAnAddress(kind: WorkloadKind): boolean {
+    return kind !== 'entra' && kind !== 'aws_iam';
+}
+
+// ---------------------------------------------------------------------------
 // Pre-fills
 // ---------------------------------------------------------------------------
 
@@ -183,15 +208,20 @@ function isHttpsUrl(value: string): boolean {
     return URL.canParse(value) && new URL(value).protocol === 'https:';
 }
 
-/** What a provider of `kind` lacks, per field. Empty: nothing the console can see. */
-export function presetFieldProblems(kind: WorkloadKind | null, fields: PresetFields): Partial<Record<PresetField, string>> {
+/**
+ * What a provider of `kind` lacks, per field. Empty: nothing the console can
+ * see. `atOwnAddress`: the tenant has an address of its own, and the Control
+ * Plane fills in what is made of it.
+ */
+export function presetFieldProblems(kind: WorkloadKind | null, fields: PresetFields, atOwnAddress = false): Partial<Record<PresetField, string>> {
     if (kind === null) return {};
     const problems: Partial<Record<PresetField, string>> = {};
     const preset = WORKLOAD_PRESETS[kind];
     const issuer = (fields.issuer ?? '').trim();
 
     if (preset.needsServerId) {
-        if (!AWS_SERVER_ID_PATTERN.test((fields.aws_server_id ?? '').trim())) {
+        const serverId = (fields.aws_server_id ?? '').trim();
+        if (!(atOwnAddress && serverId === '') && !AWS_SERVER_ID_PATTERN.test(serverId)) {
             problems.aws_server_id = 'A server id of 3 to 255 letters, digits and . _ : / -, starting with a letter or digit. Generate one.';
         }
         return problems;
@@ -209,7 +239,11 @@ export function presetFieldProblems(kind: WorkloadKind | null, fields: PresetFie
     if (preset.needsTrustDomain && !TRUST_DOMAIN_PATTERN.test(fields.spiffe_trust_domain ?? '')) {
         problems.spiffe_trust_domain = 'The trust domain: lower-case letters, digits, dots, dashes and underscores, as in example.org.';
     }
-    if ((fields.workload_audiences ?? []).length === 0) problems.workload_audiences = 'A workload issuer needs at least one accepted audience.';
+    if ((fields.workload_audiences ?? []).length === 0 && !(atOwnAddress && namesAnAddress(kind))) {
+        problems.workload_audiences = atOwnAddress
+            ? 'Write the Application (client) ID of the application you registered for Brutor.'
+            : 'A workload issuer needs at least one accepted audience.';
+    }
     const lifetime = fields.max_token_lifetime_s;
     if (lifetime !== null && lifetime !== undefined && preset.lifetimeMax !== null && (!Number.isInteger(lifetime) || lifetime < MIN_LIFETIME_CEILING_S || lifetime > preset.lifetimeMax)) {
         problems.max_token_lifetime_s = `Between ${MIN_LIFETIME_CEILING_S} and ${preset.lifetimeMax} seconds, or empty for the default.`;
@@ -442,8 +476,12 @@ export function identityRefusalSentence(refusal: ServerRefusal): string {
         }
         case 'aws_server_id_exists':
             return 'Another AWS IAM provider of this tenant has this server id. Generate a new one.';
-        case 'idp_preset_invalid':
-            return `The provider does not fit its kind: ${getString(context, 'field') ?? 'a field'} (${getString(context, 'problem') ?? 'invalid'}).${refusal.message ? ` ${refusal.message}` : ''}`;
+        case 'idp_preset_invalid': {
+            const problem = getString(context, 'problem');
+            // The message mostly repeats the problem, which is said once.
+            const more = refusal.message && !(problem && refusal.message.includes(problem)) ? ` ${refusal.message}` : '';
+            return `The provider does not fit its kind: ${getString(context, 'field') ?? 'a field'} (${problem ?? 'invalid'}).${more}`;
+        }
         case 'verify_token_core_unavailable':
             return 'The gateway could not be reached to verify the token. Try again when it is running.';
         default:

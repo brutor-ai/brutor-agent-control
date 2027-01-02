@@ -5,8 +5,8 @@
     "enterprise": "enterprise/brutor_enterprise/permissions.py (class EnterprisePermission)"
   },
   "source_sha256": {
-    "community": "7b64add96decc1134c629bdc936ce319ba32b41646ff427f690aaaa826a4d8df",
-    "enterprise": "e595602682d40eed4c030b046bf0ce5f0745ed3c4afa23a668c31430ea6c7fa6"
+    "community": "a91ef67f6fa0cffbe3018c299663440df60514ed9bc73b27bb50e5eb98ad20d9",
+    "enterprise": "29ca6c0acebbb526ffdf5448f28503450c0ffa596022dd1aacd2048158a32937"
   },
   "community": [
     "guardrail:read",
@@ -145,6 +145,8 @@
     "compliance:manage",
     "keyring:read",
     "keyring:manage",
+    "allowed_address:read",
+    "allowed_address:manage",
     "system:admin",
     "platform:catalog:manage",
     "system:read",
@@ -194,6 +196,9 @@
     "enduser:mfa:reset",
     "runtime_hooks:read",
     "runtime_hooks:manage",
-    "acs:manage"
+    "acs:manage",
+    "private_network:read",
+    "private_network:manage",
+    "private_network:enrol"
   ]
 }

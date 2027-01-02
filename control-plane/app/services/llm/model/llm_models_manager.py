@@ -1326,9 +1326,6 @@ class LLModelsManager:
             self.logger.debug("Testing LLM connection via proxy", context={
                 "model_id": model.id,
                 "model_name": model.model_name,
-                # Slug for the log; relationship may be unloaded
-                # if the caller passed a freshly-constructed model
-                # (e.g. the test-connection path).
                 "provider": model.provider.key if model.provider else None,
             })
 
@@ -1791,6 +1788,11 @@ class LLModelsManager:
             "allowed_fails": model.allowed_fails,
             "cooldown_time": model.cooldown_time,
             "enabled": model.enabled,
+            # The tenant's own limits and policy of the model. The console
+            # saves what it was shown: left out here, an edit of anything
+            # else would store them empty.
+            "tenant_limits": model.tenant_limits,
+            "tenant_governance": model.tenant_governance,
             # Provenance — 'manual' (operator-added) vs 'import' (discovered via
             # Traffic Data Import; observability-only until promoted).
             "source": getattr(model, "source", "manual"),

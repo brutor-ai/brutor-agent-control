@@ -185,17 +185,13 @@ describe('SystemConnectionsPane', () => {
         expect(btn.getAttribute('title')).toMatch(/system:operate/);
     });
 
-    it('offers no recycle to an administrator who does not operate the installation, and says whose it is', async () => {
+    it('tells an administrator who does not operate the installation whose the pools are, and asks nothing', async () => {
         mockUser = { is_installation_operator: false };
         grant(['system:operate']);
-        mockListPools.mockResolvedValueOnce(POOLS_FIXTURE);
-
         render(<SystemConnectionsPane />);
-
-        expect(await screen.findByTestId('system-connections-card-postgres')).toBeInTheDocument();
-        expect(screen.queryByTestId('system-connections-recycle-postgres')).toBeNull();
-        expect(screen.queryByTestId('system-connections-recycle-redis')).toBeNull();
-        expect(screen.getByText(/recycling one is for the system administrator/)).toBeInTheDocument();
+        expect(screen.getByTestId('system-connections-operator-only')).toHaveTextContent('for the system administrator');
+        await new Promise((done) => { setTimeout(done, 0); });
+        expect(mockListPools).not.toHaveBeenCalled();
     });
 
     it('recycles postgres and surfaces the result', async () => {

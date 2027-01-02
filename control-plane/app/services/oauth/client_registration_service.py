@@ -92,7 +92,7 @@ class DynamicClientRegistrationService:
         })
 
         # POST to registration endpoint
-        async with outbound_async_client(timeout=30.0) as client:
+        async with outbound_async_client(timeout=30.0, purpose="identity") as client:
             response = await client.post(
                 idp.registration_endpoint,
                 json=metadata,

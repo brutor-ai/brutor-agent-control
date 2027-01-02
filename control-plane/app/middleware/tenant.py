@@ -8,19 +8,34 @@ FastAPI middleware for automatic tenant context injection
 
 
 import asyncio
+import contextvars
+from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import Request, HTTPException, status
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response, JSONResponse
-from typing import Callable
+from typing import Any, Callable
 
 from app.constants.tenant import TenantDefault
 from app.constants.http import HttpHeaders
 from app.database import get_db
+from app.services.tenant import address, standing
 from app.services.tenant.tenant_service import TenantContext, TenantService
 from app.core.logging_system import BrutorLogger
 
 logger = BrutorLogger("tenant_middleware")
+
+
+# The threads that find out whose a request is. Their own, and not the event
+# loop's: those run the schedulers' ticks, and a few that wait for a slow
+# address would keep every request of every tenant waiting.
+_RESOLVERS = ThreadPoolExecutor(max_workers=16, thread_name_prefix="tenant-of-request")
+
+
+async def _resolving(find: Callable[..., Any], *args: Any) -> Any:
+    """`asyncio.to_thread` on those threads."""
+    context = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(_RESOLVERS, lambda: context.run(find, *args))
 
 
 class TenantMiddleware(BaseHTTPMiddleware):
@@ -35,6 +50,10 @@ class TenantMiddleware(BaseHTTPMiddleware):
     4. Validates tenant is active
     5. Sets tenant context for the request
     6. Adds tenant info to request.state for easy access
+
+    Where tenants have an address each (`app/services/tenant/address.py`), the
+    address has decided before this runs, and the header says the same. There
+    is no default tenant then, and no answer names the tenant.
     """
 
     # Paths that don't require tenant context (public endpoints)
@@ -116,7 +135,7 @@ class TenantMiddleware(BaseHTTPMiddleware):
         # TenantContext propagates into the downstream handler.
         tenant_id_header = request.headers.get(HttpHeaders.X_TENANT_ID.value)
         try:
-            db, tenant_id, tenant_source, tenant = await asyncio.to_thread(
+            db, tenant_id, tenant_source, tenant = await _resolving(
                 self._resolve_tenant_blocking, request, tenant_id_header, credential_only
             )
             if tenant_id is None:
@@ -171,8 +190,9 @@ class TenantMiddleware(BaseHTTPMiddleware):
             response = await call_next(request)
 
             # Add tenant header to response (for debugging/tracking)
-            response.headers[HttpHeaders.X_TENANT_ID.value] = tenant_id
-            response.headers[HttpHeaders.X_TENANT_SOURCE.value] = tenant_source
+            if address.current() is None:
+                response.headers[HttpHeaders.X_TENANT_ID.value] = tenant_id
+                response.headers[HttpHeaders.X_TENANT_SOURCE.value] = tenant_source
 
             return response
         finally:
@@ -183,7 +203,7 @@ class TenantMiddleware(BaseHTTPMiddleware):
 
     async def _dispatch_header_only(self, request: Request, call_next: Callable) -> Response:
         tenant_id = request.headers.get(HttpHeaders.X_TENANT_ID.value)
-        if tenant_id and await asyncio.to_thread(self._active_tenant, tenant_id):
+        if tenant_id and await _resolving(self._active_tenant, tenant_id):
             TenantContext.set_tenant_id(tenant_id)
             request.state.tenant_id = tenant_id
             request.state.tenant_source = "header"
@@ -237,8 +257,16 @@ class TenantMiddleware(BaseHTTPMiddleware):
             except Exception as e:
                 logger.debug(f"Could not extract tenant from request: {e}")
 
-            if not tenant_id and credential_only:
+            # An address that is no tenant's, and nobody named one: the
+            # installation's own people, before they have chosen a tenant.
+            no_default = address.current() is not None and not tenant_id_header
+            if not tenant_id and (credential_only or no_default):
                 return db, None, None, None
+
+            # What the standing of the credential's tenant allows on this
+            # route. Not asked for a tenant that is only named below.
+            if tenant_id:
+                standing.of_request(db, tenant_id, request)
 
             # PRIORITY 2: X-Tenant-ID header, only when no credential named one
             if not tenant_id and tenant_id_header:
@@ -252,6 +280,13 @@ class TenantMiddleware(BaseHTTPMiddleware):
                 default_tenant = TenantService.get_or_create_default_tenant(db)
                 tenant_id = default_tenant.id
                 tenant_source = TenantDefault.ID.value
+
+            # The address's own tenant, for a caller who has shown nothing yet:
+            # a sign-in asks for its standing itself, once it has proved right,
+            # and a stranger learns nothing of it.
+            here = address.current()
+            if tenant_source == "header" and here is not None and here.tenant_id:
+                return db, tenant_id, tenant_source, None
 
             # Validate tenant exists and is active. `None` means the read
             # model vouched for it within the last few seconds (no query).

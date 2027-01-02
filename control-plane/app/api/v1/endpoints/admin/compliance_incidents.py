@@ -49,6 +49,7 @@ from app.database.models.compliance_incident import (
     ComplianceIncidentEvent,
 )
 from app.database.models.resource_mixins import actor_name
+from app.database.tenant_rows import of_tenant
 from app.services.compliance import incidents as svc
 
 # ---------------------------------------------------------------------------
@@ -216,8 +217,8 @@ def create_compliance_incidents_router(logger: BrutorLogger) -> APIRouter:
     router = APIRouter(prefix="/admin/compliance/incidents", tags=["Compliance Incidents"])
 
     def _load(db: Session, tenant: str, incident_id: str) -> ComplianceIncident:
-        row = db.get(ComplianceIncident, incident_id)
-        if row is None or row.tenant_id != tenant:
+        row = of_tenant(db, ComplianceIncident, tenant, incident_id)
+        if row is None:
             raise HTTPException(status_code=404, detail="Incident not found")
         return row
 

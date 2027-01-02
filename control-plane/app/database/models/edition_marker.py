@@ -45,6 +45,15 @@ class EditionMarker(Base):
         String(50), nullable=False, comment="Application version of the last start"
     )
 
+    cloud_mode_at = Column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment=(
+            "When the control plane first started here with tenants' plans in force (set once); "
+            "from then on it starts in no other way. NULL: never"
+        ),
+    )
+
     __table_args__ = (
         CheckConstraint("id = 1", name="ck_edition_marker_single_row"),
         {"comment": "Present when the Enterprise Edition has started on this database"},

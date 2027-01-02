@@ -41,6 +41,7 @@ import type {
 import { errorMessage } from '../../lib/narrow';
 import { mcpToolServersOf } from '../../lib/grantConstraints';
 import { DataScopeToolField } from './DataScopeToolField';
+import { RoleButton } from '../common/RoleButton';
 
 interface DataScopePanelProps {
     aiSystemId: string;
@@ -462,7 +463,7 @@ export function DataScopePanel({ aiSystemId }: DataScopePanelProps) {
                     ))}
 
                     <div className="flex items-center gap-2">
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             type="button"
                             disabled={busy === 'save'}
                             onClick={() => void save()}
@@ -470,7 +471,7 @@ export function DataScopePanel({ aiSystemId }: DataScopePanelProps) {
                             data-testid="data-scope-save"
                         >
                             Save data scope
-                        </button>
+                        </RoleButton>
                         {saved && (
                             <span className="text-xs text-green-700" data-testid="data-scope-saved">
                                 Saved — the gateway applies it within 30 seconds.
@@ -714,7 +715,7 @@ function ReachRules({
             ))}
 
             {!adding ? (
-                <button
+                <RoleButton needs="resourcegroup:update"
                     type="button"
                     disabled={keyNames.length === 0}
                     title={keyNames.length === 0 ? 'Save a data scope with at least one key first' : undefined}
@@ -723,7 +724,7 @@ function ReachRules({
                     data-testid="reach-add"
                 >
                     Add a reach limit
-                </button>
+                </RoleButton>
             ) : (
                 <div className="bg-surface border border-default rounded-lg p-3 space-y-3" data-testid="reach-form">
                     <div className="flex flex-wrap gap-3">

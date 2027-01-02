@@ -109,6 +109,7 @@ import { HumanApprovalLegend, HumanApprovalMark } from './HumanApprovalMark';
 import { DeleteDependencyDialog, DependencyDialog } from './DependencyDialog';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { RoleButton } from '../common/RoleButton';
 
 interface CompositionTabProps {
   aiSystemId: string;
@@ -417,14 +418,14 @@ export function CompositionTab({
               <LayoutList className="h-3.5 w-3.5" /> List
             </ViewButton>
           </div>
-          <button
+          <RoleButton needs="resourcegroup:update"
             type="button"
             onClick={() => setDialog({ kind: 'declare', prefill: null })}
             className="flex items-center gap-1.5 rounded-lg border border-strong px-3 py-1.5 text-sm hover:bg-surface-hover"
             data-testid="composition-declare"
           >
             <Plus className="h-4 w-4" /> Declare dependency
-          </button>
+          </RoleButton>
           <button
             type="button"
             onClick={load}
@@ -1075,18 +1076,18 @@ function NodeActionsRow({
   return (
     <div className="mt-1 flex gap-2">
       {declareTarget && (
-        <button
+        <RoleButton needs="resourcegroup:update"
           type="button"
           onClick={() => actions.declare(declareTarget)}
           className="flex items-center gap-1 rounded border border-amber-400 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-50"
           data-testid={`declare-${node.key}`}
         >
           <Plus className="h-3 w-3" /> Declare
-        </button>
+        </RoleButton>
       )}
       {edge && (
         <>
-          <button
+          <RoleButton needs="resourcegroup:update"
             type="button"
             onClick={() => actions.edit(edge)}
             className="flex items-center gap-1 text-[11px] text-secondary hover:text-default"
@@ -1094,8 +1095,8 @@ function NodeActionsRow({
             aria-label={`Edit dependency on ${node.label}`}
           >
             <Pencil className="h-3 w-3" /> Edit
-          </button>
-          <button
+          </RoleButton>
+          <RoleButton needs="resourcegroup:update"
             type="button"
             onClick={() => actions.remove(edge)}
             className="flex items-center gap-1 text-[11px] text-secondary hover:text-red-700"
@@ -1103,7 +1104,7 @@ function NodeActionsRow({
             aria-label={`Remove dependency on ${node.label}`}
           >
             <Trash2 className="h-3 w-3" /> Remove
-          </button>
+          </RoleButton>
         </>
       )}
     </div>

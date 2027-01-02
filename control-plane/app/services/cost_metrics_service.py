@@ -256,7 +256,7 @@ class CostMetricsService:
     # Names
     # ------------------------------------------------------------------ #
     @staticmethod
-    def _group_names(db: Session, rows: Iterable[_Row]) -> Dict[str, str]:
+    def _group_names(db: Session, tenant_id: str, rows: Iterable[_Row]) -> Dict[str, str]:
         ids = {r.group_id for r in rows if r.group_id}
         names: Dict[str, str] = {}
         for r in rows:
@@ -265,7 +265,7 @@ class CostMetricsService:
         if ids:
             for gid, disp, name in (
                 db.query(ResourceGroup.id, ResourceGroup.display_name, ResourceGroup.name)
-                .filter(ResourceGroup.id.in_(sorted(ids)))
+                .filter(ResourceGroup.tenant_id == tenant_id, ResourceGroup.id.in_(sorted(ids)))
                 .all()
             ):
                 # The group's current name wins over the name a row carried.
@@ -273,12 +273,13 @@ class CostMetricsService:
         return names
 
     @staticmethod
-    def _user_names(db: Session, keys: Iterable[Any]) -> Dict[Any, str]:
+    def _user_names(db: Session, tenant_id: str, keys: Iterable[Any]) -> Dict[Any, str]:
         ids = [k for k in keys if isinstance(k, int)]
         out: Dict[Any, str] = {}
         if ids:
             for uid, username, email in (
-                db.query(EndUser.id, EndUser.username, EndUser.email).filter(EndUser.id.in_(ids)).all()
+                db.query(EndUser.id, EndUser.username, EndUser.email)
+                .filter(EndUser.tenant_id == tenant_id, EndUser.id.in_(ids)).all()
             ):
                 out[uid] = username or email
         return out
@@ -371,9 +372,9 @@ class CostMetricsService:
         rows = [r for r in every if _plane_wants(plane, r.plane)]
 
         dims = {name: self._dimension(rows, key) for name, key in self._DIMENSIONS.items()}
-        group_names = self._group_names(db, rows)
+        group_names = self._group_names(db, tenant_id, rows)
         top_users = self._top(dims["by_user"], top_n)
-        user_names = self._user_names(db, [k for k, _ in top_users])
+        user_names = self._user_names(db, tenant_id, [k for k, _ in top_users])
 
         def _entry(k: Any, v: Dict[str, Any], name: Optional[str] = None) -> Dict[str, Any]:
             e = {"key": k, "cost": float(v["cost"]), "tokens": int(v["tokens"]), "requests": int(v["requests"])}
@@ -540,7 +541,7 @@ class CostMetricsService:
 
         names: Dict[str, str] = {}
         if dimension == "team" and top_keys:
-            names = self._group_names(db, [r for r in rows if r.group_id in top_keys])
+            names = self._group_names(db, tenant_id, [r for r in rows if r.group_id in top_keys])
 
         return {
             "dimension": dimension,
@@ -739,7 +740,7 @@ class CostMetricsService:
             agg["calls"] += r.calls
             agg["failed"] += r.failed
             agg["unpriced"] += r.unpriced
-        group_names = self._group_names(db, rows)
+        group_names = self._group_names(db, tenant_id, rows)
 
         for key in sorted(grouped, key=lambda k: tuple("" if v is None else str(v) for v in k)):
             day, plane_of, kind, provider, model, target_id, target_name, item, gid, cur, unit, rate = key

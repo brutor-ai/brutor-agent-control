@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from app.core.operation_permissions import credential
 from app.core.sync_bridge import block_on
 from app.constants.tenant import TenantResourceTypes
+from app.services.tenant import address, mails
 from app.services.tenant.tenant_service import TenantService
 from app.database import get_db
 from app.database.models.admin import TenantAdmin
@@ -334,8 +335,10 @@ def create_end_user_router(
         )
         db.commit()
 
-        # Send welcome email
-        if req.send_welcome_email and req.email:
+        # Send welcome email. The account is there either way: where the
+        # tenant's mails are used up, the answer says that none was sent.
+        held = mails.may_send(effective_tenant_id) if req.send_welcome_email and req.email else None
+        if req.send_welcome_email and req.email and held is None:
             try:
                 from app.services.email import EmailService
                 email_svc = EmailService()
@@ -347,18 +350,19 @@ def create_end_user_router(
                 # SECURITY: never email the plaintext password. The admin set
                 # it and shares it with the user out-of-band; the welcome email
                 # only confirms the account (see EmailService.send_welcome_email).
-                block_on(email_svc.send_welcome_email(
+                sent = block_on(email_svc.send_welcome_email(
                     to_email=req.email,
                     username=req.username,
                     display_name=req.display_name or req.username,
                     tenant_name=tenant_name,
                     tenant_id=effective_tenant_id,
                 ))
-                logger.info(f"Welcome email sent to {req.email}", context={
-                    "admin_id": admin_id, "user_id": str(user.id)
-                })
+                if sent:
+                    logger.info("Welcome email sent", context={
+                        "admin_id": admin_id, "user_id": str(user.id)
+                    })
             except Exception as e:
-                logger.error(f"Failed to send welcome email: {e}", context={
+                logger.error(f"Failed to send welcome email: {type(e).__name__}", context={
                     "admin_id": admin_id, "user_id": str(user.id)
                 })
                 # Non-blocking — user is already created
@@ -367,7 +371,8 @@ def create_end_user_router(
             "success": True,
             "user": user.to_dict(),
             "groups_added": groups_added,
-            "welcome_email_sent": req.send_welcome_email and bool(req.email),
+            "welcome_email_sent": req.send_welcome_email and bool(req.email) and held is None,
+            **({"welcome_email_held": held.message} if held is not None else {}),
         }
 
     # ── Get End User Details ──────────────────────────────────────
@@ -1144,7 +1149,7 @@ def create_end_user_router(
         from fastapi.responses import Response
 
         user = db.query(EndUser).filter(EndUser.id == user_id).first()
-        if not user or not user.photo_data or not photo_token_ok(user.photo_hash, h):
+        if not user or not user.photo_data or not photo_token_ok(user.photo_hash, h) or not address.shows(user.tenant_id):
             raise HTTPException(404, "Photo not found")
 
         # ETag conditional request

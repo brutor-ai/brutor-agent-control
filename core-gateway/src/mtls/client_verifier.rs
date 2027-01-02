@@ -13,6 +13,9 @@
 //! 3. the deny list: a leaf every tenant with a provider for its trust
 //!    domain denies fails the handshake.
 //!
+//! At the address of one tenant ([`super::by_tenant`]) the anchors are that
+//! tenant's and so is the deny list ([`UnionClientVerifier::of_tenant`]).
+//!
 //! A client certificate is mandatory, and the `CertificateRequest` carries
 //! no CA names (tenants' authorities are nobody else's business). Passing
 //! the handshake proves possession of the key of a certificate that chains
@@ -30,8 +33,9 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, RootCertStore};
 
 use super::bundles::Generation;
+use super::denials::x5t_s256;
 use super::svid::crypto_provider;
-use super::{CertificateTrust, HandshakeLimits, UnionAnchors};
+use super::{CertificateTrust, HandshakeLimits, TenantAnchors, UnionAnchors};
 
 /// Why a handshake's client certificate was refused, as the metric labels
 /// it.
@@ -91,10 +95,13 @@ pub(crate) fn webpki_verifier(
         .ok()
 }
 
-/// The mTLS handshake's verifier over the union anchors of one generation.
+/// The mTLS handshake's verifier over the union anchors of one generation, or
+/// over the anchors of one tenant.
 pub struct UnionClientVerifier {
     limits: HandshakeLimits,
     generation: Generation,
+    /// Whose anchors they are; `None`: everybody's.
+    tenant_id: Option<String>,
     inner: Option<Arc<dyn ClientCertVerifier>>,
     trust: Arc<dyn CertificateTrust>,
     provider: Arc<CryptoProvider>,
@@ -125,6 +132,35 @@ impl UnionClientVerifier {
         Self {
             limits,
             generation: union.generation,
+            tenant_id: None,
+            inner,
+            trust,
+            provider,
+        }
+    }
+
+    /// The verifier at the address of `tenant_id`, over its own `anchors`.
+    /// With no authority every handshake fails.
+    pub fn of_tenant(
+        tenant_id: &str,
+        anchors: &TenantAnchors,
+        trust: Arc<dyn CertificateTrust>,
+        limits: HandshakeLimits,
+    ) -> Self {
+        let provider = crypto_provider();
+        let inner = webpki_verifier(
+            anchors.authorities().map(|a| a.anchor().clone()),
+            provider.clone(),
+        );
+        Self {
+            limits,
+            generation: anchors
+                .generations
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(Generation(0)),
+            tenant_id: Some(tenant_id.to_string()),
             inner,
             trust,
             provider,
@@ -155,7 +191,11 @@ impl UnionClientVerifier {
         inner
             .verify_client_cert(end_entity, intermediates, now)
             .map_err(|_| HandshakeRefusal::Untrusted)?;
-        if self.trust.denied_at_handshake(end_entity) {
+        let denied = match &self.tenant_id {
+            Some(tenant_id) => self.trust.denies(tenant_id, &x5t_s256(end_entity)),
+            None => self.trust.denied_at_handshake(end_entity),
+        };
+        if denied {
             return Err(HandshakeRefusal::Denied);
         }
         Ok(())

@@ -40,6 +40,7 @@ import ServerHealthBadge from '../../ServerHealthBadge';
 import { ManagedAsCodeBadge } from '../../../common/ManagedAsCode';
 import type { OwnedResource } from '../../../../lib/configOwnership';
 import { MAX_CONCURRENT_REQUESTS_DEFAULT, MAX_CONCURRENT_REQUESTS_LABEL } from '../../../../lib/mcpServerConcurrency';
+import { RoleButton } from '../../../common/RoleButton';
 
 interface ServerRowProps {
     server: {
@@ -466,7 +467,7 @@ const ServerRow: React.FC<ServerRowProps> = ({
                                     <Edit className="w-4 h-4" />
                                     <span>Edit</span>
                                 </button>
-                                <button
+                                <RoleButton needs="mcp:server:update"
                                     onClick={() => { setShowMenu(false); onToggle(); }}
                                     disabled={loading}
                                     className={`w-full flex items-center space-x-2 px-4 py-2 text-sm hover:bg-surface-alt disabled:opacity-50 ${
@@ -475,7 +476,7 @@ const ServerRow: React.FC<ServerRowProps> = ({
                                 >
                                     {server.enabled ? <PowerOff className="w-4 h-4" /> : <Power className="w-4 h-4" />}
                                     <span>{server.enabled ? 'Disable' : 'Enable'}</span>
-                                </button>
+                                </RoleButton>
                                 {onHealthCheck && (
                                     <button
                                         onClick={() => { setShowMenu(false); runBackground(onHealthCheck(server.id), 'health check'); }}
@@ -486,7 +487,7 @@ const ServerRow: React.FC<ServerRowProps> = ({
                                     </button>
                                 )}
                                 {onRefreshCapabilities && (
-                                    <button
+                                    <RoleButton needs="mcp:server:update"
                                         onClick={() => { setShowMenu(false); runBackground(onRefreshCapabilities(server.id), 'refresh capabilities'); }}
                                         disabled={loading}
                                         title="Re-fetch tools/list from the upstream MCP server"
@@ -494,7 +495,7 @@ const ServerRow: React.FC<ServerRowProps> = ({
                                     >
                                         <RefreshCw className="w-4 h-4" />
                                         <span>Refresh Capabilities</span>
-                                    </button>
+                                    </RoleButton>
                                 )}
                                 <button
                                     onClick={() => { setShowMenu(false); setShowEndpoint(true); }}
@@ -504,14 +505,14 @@ const ServerRow: React.FC<ServerRowProps> = ({
                                     <span>Endpoint Info</span>
                                 </button>
                                 <div className="border-t border-default my-1" />
-                                <button
+                                <RoleButton needs="mcp:server:delete"
                                     onClick={() => { setShowMenu(false); onDelete(); }}
                                     disabled={loading}
                                     className="w-full flex items-center space-x-2 px-4 py-2 text-sm text-red-600 hover:bg-red-50 disabled:opacity-50"
                                 >
                                     <Trash2 className="w-4 h-4" />
                                     <span>Delete</span>
-                                </button>
+                                </RoleButton>
                             </div>,
                             document.body
                         )}

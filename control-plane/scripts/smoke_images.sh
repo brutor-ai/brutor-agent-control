@@ -167,6 +167,16 @@ start() {  # image name database, then extra -e arguments; prints the host port
     printf '%s\n' "${mapping##*:}"
 }
 
+# An administrator of a new installation has a second factor. The smoke test is
+# the person: it sets up an authenticator app (deploy/e2e/person.py), whose
+# secret is kept in a folder of its own.
+PERSON="$(cd "$(dirname "$0")/../../deploy/e2e" && pwd)/person.py"
+AUTHENTICATORS="$(mktemp -d)"
+person_token() {  # port kind username password container ; prints the session's token, else fails
+    printf '%s\n' "$4" | python3 "$PERSON" sign-in --base "http://127.0.0.1:$1" --kind "$2" --username "$3" \
+        --keep "$AUTHENTICATORS/$5.$2"
+}
+
 token_of() {  # port path json-body ; prints the token of a 200 answer that has one, else fails
     local body
     body="$(curl -s --max-time 20 -X POST "http://127.0.0.1:$1$2" -H 'Content-Type: application/json' -d "$3" || true)"
@@ -293,9 +303,14 @@ smoke_community() {
     if [ "$tables" -gt 100 ]; then ok "created its schema ($tables tables)"; else fail "schema has $tables tables"; fi
 
     local token
-    if token="$(token_of "$port" /v1/admin/users/tenant/login \
-        "$(python3 -c 'import json,sys; print(json.dumps({"username":"admin","password":sys.argv[1],"tenant_id":"default"}))' "$TENANT_ADMIN_PASSWORD")")"; then
-        ok "the tenant administrator signs in with the configured password"
+    if sign_in "$port" /v1/admin/users/tenant/login \
+        "$(python3 -c 'import json,sys; print(json.dumps({"username":"admin","password":sys.argv[1],"tenant_id":"default"}))' "$TENANT_ADMIN_PASSWORD")"; then
+        fail "a password alone opens a session on a new installation"
+    else
+        ok "a password alone opens no session"
+    fi
+    if token="$(person_token "$port" tenant admin "$TENANT_ADMIN_PASSWORD" "$name")"; then
+        ok "the tenant administrator signs in with the configured password and an authenticator app"
     else
         fail "the tenant administrator cannot sign in with the configured password"
     fi
@@ -383,9 +398,8 @@ smoke_enterprise() {
         return
     fi
     local token
-    if token="$(token_of "$port" /v1/admin/users/system/login \
-        "$(python3 -c 'import json,sys; print(json.dumps({"username":"sysadmin","password":sys.argv[1]}))' "$BRUTOR_SYSTEM_ADMIN_PASSWORD")")"; then
-        ok "the system administrator signs in with the configured password"
+    if token="$(person_token "$port" system sysadmin "$BRUTOR_SYSTEM_ADMIN_PASSWORD" "$name")"; then
+        ok "the system administrator signs in with the configured password and an authenticator app"
     else
         fail "the system administrator cannot sign in with the configured password"
     fi

@@ -19,6 +19,7 @@ use sqlx::PgPool;
 use brutor_gateway_core::services::liveness::{detector, evaluate, load_candidates, mode, sweep};
 
 use super::common;
+use brutor_gateway_core::services::tenant_gate::NoTenantGate;
 
 async fn seed_system(pool: &PgPool, tenant: &str, id: &str, kind: &str) {
     common::seed_ai_system(pool, id, tenant, Some(kind)).await;
@@ -89,7 +90,7 @@ async fn a_system_with_no_runs_still_appears_as_a_candidate(pool: PgPool) {
     seed_expectation(&pool, t, "live-1", "sys", mode::CONTINUOUS, 3600, 300, 1).await;
     // Deliberately no runs at all.
 
-    let candidates = load_candidates(&pool).await;
+    let candidates = load_candidates(&pool, &NoTenantGate).await;
     let mine: Vec<_> = candidates.iter().filter(|c| c.tenant_id == t).collect();
 
     assert_eq!(
@@ -114,7 +115,7 @@ async fn window_facts_are_scoped_to_the_configured_window(pool: PgPool) {
     // Outside the 1h window — counted for `has_ever_run` but not the window.
     seed_run(&pool, t, "r-old", "sys", 99_999, "completed").await;
 
-    let c = load_candidates(&pool)
+    let c = load_candidates(&pool, &NoTenantGate)
         .await
         .into_iter()
         .find(|c| c.tenant_id == t)
@@ -148,7 +149,7 @@ async fn on_demand_and_disabled_systems_are_not_loaded(pool: PgPool) {
         .await
         .unwrap();
 
-    let mine: Vec<_> = load_candidates(&pool)
+    let mine: Vec<_> = load_candidates(&pool, &NoTenantGate)
         .await
         .into_iter()
         .filter(|c| c.tenant_id == t)
@@ -170,7 +171,7 @@ async fn inactive_systems_are_not_loaded(pool: PgPool) {
         .await
         .unwrap();
 
-    let mine: Vec<_> = load_candidates(&pool)
+    let mine: Vec<_> = load_candidates(&pool, &NoTenantGate)
         .await
         .into_iter()
         .filter(|c| c.tenant_id == t)
@@ -194,7 +195,7 @@ async fn silent_system_raises_an_alert(pool: PgPool) {
     // Ran once, hours ago, then stopped.
     seed_run(&pool, t, "r-1", "sys", 20_000, "completed").await;
 
-    let outcome = sweep(&pool).await;
+    let outcome = sweep(&pool, &NoTenantGate).await;
     assert!(outcome.findings >= 1);
 
     let alert: (String, String, String) = sqlx::query_as(
@@ -219,7 +220,7 @@ async fn a_healthy_system_raises_nothing_but_is_still_stamped(pool: PgPool) {
     seed_expectation(&pool, t, "live-1", "sys", mode::CONTINUOUS, 3600, 300, 1).await;
     seed_run(&pool, t, "r-1", "sys", 30, "completed").await;
 
-    let outcome = sweep(&pool).await;
+    let outcome = sweep(&pool, &NoTenantGate).await;
     assert_eq!(outcome.findings, 0);
 
     let (alerts,): (i64,) =
@@ -248,7 +249,7 @@ async fn a_never_run_system_is_not_alerted(pool: PgPool) {
     seed_system(&pool, t, "sys", "agent").await;
     seed_expectation(&pool, t, "live-1", "sys", mode::CONTINUOUS, 3600, 300, 1).await;
 
-    let outcome = sweep(&pool).await;
+    let outcome = sweep(&pool, &NoTenantGate).await;
     assert_eq!(
         outcome.findings, 0,
         "registering a system before wiring it up must not page anyone"
@@ -263,10 +264,10 @@ async fn cooldown_prevents_re_alerting_on_the_next_tick(pool: PgPool) {
     seed_expectation(&pool, t, "live-1", "sys", mode::CONTINUOUS, 3600, 300, 1).await;
     seed_run(&pool, t, "r-1", "sys", 20_000, "completed").await;
 
-    let first = sweep(&pool).await;
+    let first = sweep(&pool, &NoTenantGate).await;
     assert_eq!(first.alerted, 1);
 
-    let second = sweep(&pool).await;
+    let second = sweep(&pool, &NoTenantGate).await;
     assert_eq!(
         second.alerted, 0,
         "a system silent for a week must not produce an alert every tick"
@@ -285,7 +286,7 @@ async fn hard_fail_cliff_is_detected_end_to_end(pool: PgPool) {
     }
     seed_run(&pool, t, "ok", "sys", 70, "completed").await;
 
-    let outcome = sweep(&pool).await;
+    let outcome = sweep(&pool, &NoTenantGate).await;
     assert_eq!(outcome.alerted, 1);
 
     let (code,): (String,) =
@@ -310,7 +311,7 @@ async fn stall_is_detected_end_to_end(pool: PgPool) {
         seed_run(&pool, t, &format!("c{i}"), "sys", 80 + i, "completed").await;
     }
 
-    let outcome = sweep(&pool).await;
+    let outcome = sweep(&pool, &NoTenantGate).await;
     assert_eq!(outcome.alerted, 1);
     let (code,): (String,) =
         sqlx::query_as("SELECT error_code FROM system_alerts WHERE tenant_id = $1 LIMIT 1")
@@ -334,7 +335,7 @@ async fn the_sweep_is_tenant_scoped(pool: PgPool) {
     seed_run(&pool, t1, "r-a", "sys-a", 20_000, "completed").await;
     seed_run(&pool, t2, "r-b", "sys-b", 30, "completed").await;
 
-    sweep(&pool).await;
+    sweep(&pool, &NoTenantGate).await;
 
     let (a,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM system_alerts WHERE tenant_id = $1 AND category = 'ai_system_liveness'",
@@ -365,7 +366,7 @@ async fn the_new_alert_category_is_accepted_by_the_database(pool: PgPool) {
     seed_expectation(&pool, t, "live-1", "sys", mode::SCHEDULED, 3600, 300, 1).await;
     seed_run(&pool, t, "r-1", "sys", 50_000, "completed").await;
 
-    let outcome = sweep(&pool).await;
+    let outcome = sweep(&pool, &NoTenantGate).await;
     assert_eq!(
         outcome.alerted, 1,
         "the ai_system_liveness category must be permitted by the CHECK"
@@ -384,7 +385,7 @@ async fn loaded_candidate_evaluates_the_same_way_as_the_unit_tests(pool: PgPool)
     seed_expectation(&pool, t, "live-1", "sys", mode::SCHEDULED, 3600, 300, 1).await;
     seed_run(&pool, t, "r-1", "sys", 50_000, "completed").await;
 
-    let c = load_candidates(&pool)
+    let c = load_candidates(&pool, &NoTenantGate)
         .await
         .into_iter()
         .find(|c| c.tenant_id == t)

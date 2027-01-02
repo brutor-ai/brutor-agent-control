@@ -72,6 +72,7 @@ from app.database.models.idp_server import IdPServer
 from app.database.models.mcp_server import BEARER_AUTH_TYPE, SERVICE_TOKEN_AUTH_TYPE, MCPServer
 from app.database.models.oauth_app_client import OAuthAppClient
 from app.database.models.server_config import ServerConfig
+from app.database.tenant_rows import of_tenant
 from app.services import currency_rates, mcp_servers, server_configs
 from app.services.pricing import mcp_pricing
 from app.api.v1.models.admin.governance_documents import McpGovernanceDocument
@@ -94,6 +95,7 @@ from app.services.config_as_code.kinds.base import (
     stored_value,
 )
 from app.services.mcp.server import server_token, service_client
+from app.services.tenant import outgoing
 
 #: A stored token that does not open with this control plane's key.
 UNREADABLE = "unreadable"
@@ -334,7 +336,7 @@ class MCPServerKind(KindHandler):
             if entry.oauth_client_ref is not None:
                 client_id = _by_name(ctx, OAuthAppClient, entry.oauth_client_ref.name, "OAuth app client", document,
                                      f"{path}.oauthClientRef", problems)
-                client = ctx.db.get(OAuthAppClient, client_id) if client_id else None
+                client = of_tenant(ctx.db, OAuthAppClient, ctx.tenant_id, client_id) if client_id else None
                 if client is not None and idp and client.idp_id and client.idp_id != idp:
                     problems.append(Problem(document, f"{path}.oauthClientRef", "the OAuth client's identity "
                                             "provider is not the server's: select an OAuth client that uses the same "
@@ -542,10 +544,13 @@ class MCPServerKind(KindHandler):
 
         try:
             server_token.open_token(ctx.encryption_service, server)
-            discovered = block_on(ctx.mcp_server_manager.discover_capabilities(
-                server=server, db=ctx.db, out_poison_findings=[], metadata_review=None,
-                reviewer=getattr(ctx.admin, "id", None), out_review={},
-            ))
+            with outgoing.place() as refused:
+                if refused is not None:
+                    return done("failed", f"the server's tools were not read: {refused}", "too_many_outside_calls")
+                discovered = block_on(ctx.mcp_server_manager.discover_capabilities(
+                    server=server, db=ctx.db, out_poison_findings=[], metadata_review=None,
+                    reviewer=getattr(ctx.admin, "id", None), out_review={},
+                ))
             ctx.db.commit()
         except server_token.TokenUnreadable as e:
             ctx.db.rollback()

@@ -46,6 +46,7 @@ import { errorMessage } from '../../lib/narrow';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { RoleButton } from '../common/RoleButton';
 
 interface JudgeModelRow {
     id: string;
@@ -274,13 +275,13 @@ const SemanticPoliciesTab: React.FC = () => {
                     >
                         <RefreshCw className={`w-5 h-5 ${loading ? 'animate-spin' : ''}`} />
                     </button>
-                    <button
+                    <RoleButton needs="semantic_policy:write"
                         onClick={() => { setEditing(null); setFormOpen(true); }}
                         className="flex items-center space-x-2 px-4 py-2 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors"
                     >
                         <Plus className="w-4 h-4" />
                         <span>New Policy</span>
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 
@@ -361,13 +362,13 @@ const SemanticPoliciesTab: React.FC = () => {
                                 Create your first semantic policy to govern by intent — block PII
                                 exfiltration, prompt injection, or off-policy requests with a plain-English rule.
                             </p>
-                            <button
+                            <RoleButton needs="semantic_policy:write"
                                 onClick={() => { setEditing(null); setFormOpen(true); }}
                                 className="inline-flex items-center space-x-2 px-5 py-2.5 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors"
                             >
                                 <Plus className="w-4 h-4" />
                                 <span>Create First Policy</span>
-                            </button>
+                            </RoleButton>
                         </>
                     ) : (
                         <>
@@ -441,7 +442,7 @@ const SemanticPoliciesTab: React.FC = () => {
 
                                     {/* Mode (click to toggle) */}
                                     <td className="px-6 py-4 whitespace-nowrap">
-                                        <button
+                                        <RoleButton needs="semantic_policy:write"
                                             onClick={() => managed.guard(ownership.ownerOf(p.id), 'edit', asyncHandler(() => toggleMode(p), 'click'))}
                                             title="Click to toggle shadow / enforce"
                                             className={`inline-flex items-center px-2 py-0.5 text-xs font-semibold rounded-full transition-colors ${
@@ -451,7 +452,7 @@ const SemanticPoliciesTab: React.FC = () => {
                                             }`}
                                         >
                                             {p.mode}
-                                        </button>
+                                        </RoleButton>
                                     </td>
 
                                     {/* Action */}
@@ -481,13 +482,13 @@ const SemanticPoliciesTab: React.FC = () => {
                                             >
                                                 <Edit className="w-4 h-4" />
                                             </button>
-                                            <button
+                                            <RoleButton needs="semantic_policy:write"
                                                 onClick={() => managed.guard(ownership.ownerOf(p.id), 'delete', () => { setDeleteTarget(p); setDeleteError(null); })}
                                                 className="p-1.5 text-muted hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
                                                 title="Delete policy"
                                             >
                                                 <Trash2 className="w-4 h-4" />
-                                            </button>
+                                            </RoleButton>
                                         </div>
                                     </td>
                                 </tr>

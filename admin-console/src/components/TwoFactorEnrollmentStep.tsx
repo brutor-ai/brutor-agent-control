@@ -4,31 +4,36 @@
  */
 
 /**
- * Enrolment in 2FA at sign-in.
+ * Setting up a second factor at sign-in.
  *
- * The tenant's two-factor policy requires 2FA and this admin has none, so the
- * password was answered with a temp token instead of a session. This step
- * spends it: the control plane generates a secret (QR code), a code from the
- * authenticator app is verified, and the answer to that carries the session
- * and the recovery codes.
+ * Administrators must have one and this one has none, so the password was
+ * answered with a token for this step (a cookie) instead of a session. A
+ * passkey is offered first, and an authenticator app where that does not work
+ * or is preferred; either ends in the session and the recovery codes. The same
+ * step comes after a code where the organization takes passkeys only: then a
+ * passkey is all there is, and the old recovery codes go on.
  *
  * The recovery codes are returned once. They are shown here BEFORE the session
  * is handed to the caller: installing a session unmounts the sign-in form,
  * and the codes would never be seen.
  */
 
-import React, { useEffect, useRef, useState } from 'react';
-import { AlertCircle, Loader, ShieldCheck } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Loader, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { signInRefusalMessage } from '../lib/accountLock';
 import { errorMessage } from '../lib/narrow';
 import { asyncHandler, runBackground } from '../lib/asyncSafe';
+import { createPasskey, whyNoPasskeysHere } from '../lib/passkey';
 import type { TwoFactorEnrollmentSession, TwoFactorEnrollmentSetup } from '../lib/gatewayApi/auth';
+import { AboutPasskeys, AddPasskeyForm, Note, PLAIN, Problem } from './users/PasskeyPieces';
 import { RecoveryCodesPanel, TwoFactorQrStep } from './users/TwoFactorPieces';
 
 interface TwoFactorEnrollmentStepProps {
-    /** Whose policy it is, when the sign-in answer said. */
+    /** Whose rule it is, when the sign-in answer said. */
     tenantName?: string;
+    /** What can be set up, best first; none said: an app. */
+    enrollWith?: string[];
     /** Label of the way back to the password form. */
     backLabel: string;
     /** The enrolment is complete and the recovery codes were shown. */
@@ -38,24 +43,32 @@ interface TwoFactorEnrollmentStepProps {
 
 const TwoFactorEnrollmentStep: React.FC<TwoFactorEnrollmentStepProps> = ({
     tenantName,
+    enrollWith = ['totp'],
     backLabel,
     onSignedIn,
     onBack,
 }) => {
     const { gatewayClient } = useAuth();
+    const passkeys = enrollWith.includes('passkey');
+    const app = enrollWith.includes('totp');
+    const notHere = whyNoPasskeysHere();
+    const [withApp, setWithApp] = useState(!passkeys || (app && notHere !== null));
     const [setup, setSetup] = useState<TwoFactorEnrollmentSetup | null>(null);
     const [session, setSession] = useState<TwoFactorEnrollmentSession | null>(null);
     const [code, setCode] = useState('');
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
+    const heading = useRef<HTMLHeadingElement>(null);
     // One setup per enrolment step (the second step's token is the cookie
     // the sign-in set): every call replaces the pending secret, so a second
     // one (React runs effects twice in development) would invalidate the QR
     // code already on screen.
     const started = useRef(false);
 
+    useEffect(() => { heading.current?.focus(); }, [withApp, session]);
+
     useEffect(() => {
-        if (started.current) return;
+        if (!withApp || started.current) return;
         started.current = true;
         runBackground(
             gatewayClient
@@ -66,51 +79,59 @@ const TwoFactorEnrollmentStep: React.FC<TwoFactorEnrollmentStepProps> = ({
                 ),
             'start 2FA enrolment',
         );
-    }, [gatewayClient]);
+    }, [gatewayClient, withApp]);
+
+    const accept = useCallback((answer: TwoFactorEnrollmentSession) => {
+        if (typeof answer?.csrf_token !== 'string') {
+            throw new Error('The sign-in did not complete. Please sign in again.');
+        }
+        if ((answer.recovery_codes ?? []).length === 0) onSignedIn(answer);
+        else setSession(answer);
+    }, [onSignedIn]);
 
     const verify = async () => {
         setError('');
         setLoading(true);
         try {
-            const resp = await gatewayClient.completeTwoFactorEnrollment(code);
-            if (typeof resp?.csrf_token === 'string') {
-                setSession(resp);
-            } else {
-                setError('The sign-in did not complete. Please sign in again.');
-            }
+            accept(await gatewayClient.completeTwoFactorEnrollment(code));
         } catch (e) {
             setError(signInRefusalMessage(e) ?? errorMessage(e, 'Invalid code. Try again.'));
         } finally {
             setLoading(false);
         }
     };
+    const addPasskey = async (name: string) => {
+        const credential = await createPasskey(await gatewayClient.askToEnrollPasskey());
+        accept(await gatewayClient.enrollPasskey(name, credential));
+    };
+
+    const who = tenantName || 'Your organization';
+    const back = (
+        <button type="button" onClick={onBack} className="text-sm text-muted hover:text-secondary underline">{backLabel}</button>
+    );
 
     return (
         <div className="space-y-4" data-testid="two-factor-enrollment">
             <div className="text-center">
-                <div className="flex items-center gap-2 text-primary-600 justify-center mb-2">
-                    <ShieldCheck className="w-5 h-5" />
-                    <h2 className="text-lg font-semibold text-secondary">Set up two-factor authentication</h2>
-                </div>
+                <h2 ref={heading} tabIndex={-1} className="flex items-center justify-center gap-2 mb-2 text-lg font-semibold text-secondary focus:outline-none">
+                    <ShieldCheck className="w-5 h-5 text-primary-600" aria-hidden="true" />
+                    {session ? 'Keep your recovery codes' : withApp ? 'Set up an authenticator app' : 'Add a passkey'}
+                </h2>
                 {!session && (
-                    <p className="text-sm text-muted">
-                        {tenantName ? `${tenantName} requires` : 'Your organization requires'} two-factor
-                        authentication for administrators. Set it up now to finish signing in.
+                    <p className="text-sm text-secondary">
+                        {!app
+                            ? `The administrators of ${tenantName || 'your organization'} use passkeys only. Add one now, and from then on you sign in with it.`
+                            : `Passwords are stolen every day. So ${who === 'Your organization' ? 'your organization' : who} asks every administrator for more than a password. Set it up once, now.`}
                     </p>
                 )}
             </div>
 
-            {error && (
-                <div className="flex items-center space-x-2 p-3 bg-red-50 border border-red-200 rounded-md">
-                    <AlertCircle className="h-4 w-4 text-red-600 flex-shrink-0" />
-                    <span className="text-sm text-red-700">{error}</span>
-                </div>
-            )}
+            {error && <Problem>{error}</Problem>}
 
             {session ? (
                 <>
                     <p className="text-sm text-secondary text-center">
-                        Two-factor authentication is on. From now on you sign in with your password and a code.
+                        {withApp ? 'From now on you sign in with your password and a code.' : 'From now on you sign in with your passkey.'}
                     </p>
                     <RecoveryCodesPanel
                         codes={session.recovery_codes ?? []}
@@ -118,27 +139,49 @@ const TwoFactorEnrollmentStep: React.FC<TwoFactorEnrollmentStepProps> = ({
                         doneLabel="Continue to the console"
                     />
                 </>
-            ) : setup ? (
-                <TwoFactorQrStep
-                    qr={setup}
-                    code={code}
-                    onCodeChange={(value) => { setCode(value); if (error) setError(''); }}
-                    onVerify={asyncHandler(verify, 'verify 2FA enrolment')}
-                    onCancel={onBack}
-                    loading={loading}
-                    cancelLabel={backLabel}
-                />
+            ) : !withApp ? (
+                <>
+                    <AboutPasskeys />
+                    <AddPasskeyForm onAdd={addPasskey} aside={back} />
+                    {app && (
+                        <section className="space-y-2 border-t border-default pt-4">
+                            <h3 className="text-sm font-semibold text-default">If that does not work for you</h3>
+                            <p className="text-sm text-secondary">
+                                Use an authenticator app: you type your password and a code from your phone each time. You can add a passkey later.
+                            </p>
+                            <button type="button" className={PLAIN} onClick={() => { setError(''); setWithApp(true); }}>Use an authenticator app</button>
+                        </section>
+                    )}
+                </>
             ) : (
-                <div className="space-y-4 text-center">
-                    {!error && (
-                        <div className="flex items-center justify-center gap-2 text-muted text-sm">
-                            <Loader className="w-4 h-4 animate-spin" /> Preparing your QR code...
+                <>
+                    {passkeys && notHere !== null && <Note>{notHere}</Note>}
+                    {setup ? (
+                        <TwoFactorQrStep
+                            qr={setup}
+                            code={code}
+                            onCodeChange={(value) => { setCode(value); if (error) setError(''); }}
+                            onVerify={asyncHandler(verify, 'verify 2FA enrolment')}
+                            onCancel={onBack}
+                            loading={loading}
+                            cancelLabel={backLabel}
+                        />
+                    ) : (
+                        <div className="space-y-4 text-center">
+                            {!error && (
+                                <div role="status" className="flex items-center justify-center gap-2 text-muted text-sm">
+                                    <Loader className="w-4 h-4 animate-spin" aria-hidden="true" /> Preparing your QR code...
+                                </div>
+                            )}
+                            {back}
                         </div>
                     )}
-                    <button type="button" onClick={onBack} className="text-sm text-muted hover:text-secondary">
-                        {backLabel}
-                    </button>
-                </div>
+                    {passkeys && notHere === null && (
+                        <button type="button" className="text-sm text-muted hover:text-secondary underline" onClick={() => { setError(''); setWithApp(false); }}>
+                            Add a passkey instead
+                        </button>
+                    )}
+                </>
             )}
         </div>
     );

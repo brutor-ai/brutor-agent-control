@@ -20,6 +20,7 @@ import { AlertTriangle, Loader2, Puzzle } from 'lucide-react';
 import { useGateway } from '../../hooks/useGateway';
 import { errorMessage, getBoolean } from '../../lib/narrow';
 import { MCP_EXTENSION_HELP } from '../../lib/skillDistribution';
+import { RoleFields } from '../common/RoleFields';
 
 interface Props {
     /** The tenant record as the Control Plane answered it. */
@@ -58,15 +59,17 @@ const TenantSkillsMcpExtensionPanel: React.FC<Props> = ({ tenant, onSaved }) => 
                 <h4 className="text-sm font-semibold text-default">MCP Skills extension</h4>
                 <span className="px-1.5 py-0.5 text-[10px] font-semibold uppercase rounded bg-amber-100 text-amber-800" data-testid="tenant-skills-mcp-beta">Beta</span>
                 <label className="inline-flex items-center gap-2 text-sm cursor-pointer">
-                    <input
-                        type="checkbox"
-                        role="switch"
-                        aria-checked={enabled}
-                        checked={enabled}
-                        disabled={saving}
-                        onChange={(e) => void save(e.target.checked)}
-                        data-testid="tenant-skills-mcp-switch"
-                    />
+                    <RoleFields needs="gateway:config:update">
+                        <input
+                            type="checkbox"
+                            role="switch"
+                            aria-checked={enabled}
+                            checked={enabled}
+                            disabled={saving}
+                            onChange={(e) => void save(e.target.checked)}
+                            data-testid="tenant-skills-mcp-switch"
+                        />
+                    </RoleFields>
                     <span data-testid="tenant-skills-mcp-state">{enabled ? 'On' : 'Off'}</span>
                 </label>
                 {saving && <Loader2 className="w-4 h-4 text-primary-600 animate-spin" />}

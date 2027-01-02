@@ -8,7 +8,7 @@
 #
 # Every value this file needs is in .env. A package downloaded from brutor.ai
 # has its secrets already filled in; from a clone of the source repository,
-# run ./docker-start.sh (or .\docker-start.ps1) once and it fills in the empty ones.
+# run ./docker-start.sh (or .\docker-start.bat) once and it fills in the empty ones.
 #
 # Everything is published on the loopback address only. BIND_ADDRESS in .env
 # opens the three user-facing ports (the Admin Console, the control plane and
@@ -109,7 +109,7 @@ services:
   # Plane's own crypto, on a host that may have no openssl.
   # ---------------------------------------------------------------------------
   install-ca:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.37}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.38}
     restart: "no"
     user: "0"
     entrypoint:
@@ -211,7 +211,7 @@ services:
   # and seeds the default tenant and its administrator on the first start.
   # ---------------------------------------------------------------------------
   control-plane:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.37}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.38}
     restart: unless-stopped
     # Gunicorn lets the requests in progress finish for 30 seconds
     # (graceful_timeout in gunicorn.conf.py).
@@ -254,12 +254,18 @@ services:
       # Forwarded headers are trusted from no one (no proxy in this package);
       # behind a reverse proxy, set BRUTOR_TRUSTED_PROXIES in .env.
       BRUTOR_TRUSTED_PROXIES: ${BRUTOR_TRUSTED_PROXIES:-}
-      BRUTOR_VERSION: ${BRUTOR_VERSION:-0.11.37}
+      BRUTOR_VERSION: ${BRUTOR_VERSION:-0.11.38}
       # The same entries of .env as the core gateway's below (spire-oidc and
       # spire-server are added to the allow-list for both: see the spire
       # profile).
       BRUTOR_EMBEDDING_MODEL: ${BRUTOR_EMBEDDING_MODEL:-text-embedding-3-small}
       BRUTOR_OUTBOUND_ALLOW_HOSTS: ${BRUTOR_OUTBOUND_ALLOW_HOSTS-witness},spire-oidc,spire-server
+      # Private addresses the administrator allows in the Admin Console while
+      # the package runs (Settings, Private addresses): a lock, outer limits, and
+      # the package's own services, which no entry there opens (.env).
+      BRUTOR_OUTBOUND_LIST_LOCK_ENABLED: ${BRUTOR_OUTBOUND_LIST_LOCK_ENABLED:-false}
+      BRUTOR_OUTBOUND_LIST_LIMITS: ${BRUTOR_OUTBOUND_LIST_LIMITS:-}
+      BRUTOR_OUTBOUND_OWN_SERVICES: postgres,redis,control-plane,core,skill-runner,admin-console,witness,spire-server,spire-oidc,${BRUTOR_OUTBOUND_OWN_SERVICES:-}
       # The egress proxy for administrator destinations, when outbound traffic
       # must go through one (see .env): an https destination goes through it,
       # judged by the outbound policy first; the installation's own services
@@ -315,7 +321,7 @@ services:
   # is off unless BRUTOR_METRICS_ENABLED=true. It is not published here.
   # ---------------------------------------------------------------------------
   core:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.37}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.38}
     restart: unless-stopped
     # How long a stop may take: the gateway is told the same value below. It
     # lets the calls in progress finish for all but the last 30 seconds and
@@ -353,6 +359,9 @@ services:
       # SPIRE Server, whose bundle endpoint (https://spire-server:8444) gives
       # the trust bundle that verifies that profile's workload credentials.
       BRUTOR_OUTBOUND_ALLOW_HOSTS: ${BRUTOR_OUTBOUND_ALLOW_HOSTS-witness},spire-oidc,spire-server
+      # The same as the control plane's.
+      BRUTOR_OUTBOUND_LIST_LIMITS: ${BRUTOR_OUTBOUND_LIST_LIMITS:-}
+      BRUTOR_OUTBOUND_OWN_SERVICES: postgres,redis,control-plane,core,skill-runner,admin-console,witness,spire-server,spire-oidc,${BRUTOR_OUTBOUND_OWN_SERVICES:-}
       # The egress proxy for administrator destinations, when outbound traffic
       # must go through one (see .env): an https destination goes through it,
       # judged by the outbound policy first; the installation's own services
@@ -470,7 +479,7 @@ services:
   # proxy, the trust file), so it goes out the way the gateway does.
   # ---------------------------------------------------------------------------
   cloud-ip-ranges:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.37}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.38}
     profiles:
       - cloud-ip-ranges
     restart: "no"
@@ -522,7 +531,7 @@ services:
   # https://docs.brutor.ai/agent-skills/sandbox/#internet-access.
   # ---------------------------------------------------------------------------
   skill-runner:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-skill-runner:${BRUTOR_VERSION:-0.11.37}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-skill-runner:${BRUTOR_VERSION:-0.11.38}
     restart: unless-stopped
     # A script in progress finishes: at most its own time limit (120 seconds),
     # and a margin.
@@ -596,7 +605,7 @@ services:
   # control plane pinned.
   # ---------------------------------------------------------------------------
   witness:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-witness:${BRUTOR_VERSION:-0.11.37}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-witness:${BRUTOR_VERSION:-0.11.38}
     restart: unless-stopped
     environment:
       CAPSULE_ANCHOR_SIGNING_KEY: ${BRUTOR_WITNESS_SIGNING_KEY:?BRUTOR_WITNESS_SIGNING_KEY is empty in .env. Run ./docker-start.sh once, or set it (openssl rand -hex 32)}
@@ -633,7 +642,7 @@ services:
   # URLs below are the ones your browser uses, not Compose service names.
   # ---------------------------------------------------------------------------
   admin-console:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-admin-console:${BRUTOR_VERSION:-0.11.37}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-admin-console:${BRUTOR_VERSION:-0.11.38}
     restart: unless-stopped
     environment:
       # The control plane: every call the console makes goes there. It
@@ -662,7 +671,7 @@ services:
   # ===========================================================================
   # Optional: workload identity with SPIRE (profile spire).
   #
-  #   ./docker-start.sh --with-spire        (.\docker-start.ps1 -WithSpire on Windows)
+  #   ./docker-start.sh --with-spire        (.\docker-start.bat -WithSpire on Windows)
   #
   # A SPIRE Server for the trust domain brutor.local, its OIDC Discovery
   # Provider, a SPIRE Agent and a sample agent that authenticates to the core
@@ -717,12 +726,13 @@ services:
     networks:
       - brutor-network
 
-  # Publishes the server's JWT signing keys; the gateway reads them at
-  # https://spire-oidc:8443/keys. TLS only, with the certificate and key the
-  # install-ca job signs for it (spire-oidc-tls, read-only; the provider
-  # reloads them when they are renewed). Not published on this machine. The
-  # image carries no shell and no health probe of its own: Compose reports
-  # it running, and the gateway's fetch of its keys is the real check.
+  # Publishes the server's JWT signing keys and the discovery document, for
+  # other relying parties; the gateway takes the bundle from the SPIRE Server
+  # instead (https://spire-server:8444). TLS only, with the certificate and
+  # key the install-ca job signs for it (spire-oidc-tls, read-only; the
+  # provider reloads them when they are renewed). Not published on this
+  # machine. The image carries no shell and no health probe of its own:
+  # Compose reports it running and nothing more.
   spire-oidc:
     image: ghcr.io/spiffe/oidc-discovery-provider:1.15.5@sha256:8889641f0eaec84bb42ea1445dff71c0a6a2cfd2a3cfbbee63d17578aaaec7fc
     profiles: ["spire"]
@@ -751,12 +761,14 @@ services:
     image: ghcr.io/spiffe/spire-agent:1.15.5@sha256:3652c732b0f0d36f4dd78394230a1b1cd0ddcc29548a46c67a996b1a78c14481
     profiles: ["spire"]
     restart: unless-stopped
-    command: ["-config", "/opt/spire/conf/agent/agent.conf", "-joinToken", "${SPIRE_JOIN_TOKEN:-}"]
+    command: ["-config", "/opt/spire/conf/agent/agent.conf", "-joinTokenFile", "/run/spire/join-token"]
     configs:
       - source: spire-agent-conf
         target: /opt/spire/conf/agent/agent.conf
       - source: spire-trust-bundle
         target: /run/spire/bundle/bundle.pem
+      - source: spire-join-token
+        target: /run/spire/join-token
     volumes:
       - spire-agent-data:/var/lib/spire/agent
       - spire-agent-socket:/tmp/spire-agent/public
@@ -831,6 +843,12 @@ configs:
   # Written by the start script (spire/runtime/ is not part of the package).
   spire-trust-bundle:
     file: ./spire/runtime/bundle.pem
+  # The agent's join token, for its first start only: the start script writes
+  # it and puts the word `used` in its place once the agent has attested. A
+  # file, never a command line: every process in the agent's process namespace
+  # can read that.
+  spire-join-token:
+    file: ./spire/runtime/join-token
 
 networks:
   # A fixed name, not prefixed with the project, so that containers started

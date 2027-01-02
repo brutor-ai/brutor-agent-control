@@ -83,6 +83,7 @@ from app.core.logging_system import BrutorLogger
 from app.database import get_db
 from app.services import llm_providers
 from app.services.cache_invalidation import invalidate_proxy_cache
+from app.services.tenant import address
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.database.models.llm_model import LLModel
 from app.database.models.llm_provider import LlmProvider
@@ -471,7 +472,7 @@ def create_llm_providers_router(
             .filter(LlmProvider.id == provider_id)
             .first()
         )
-        if row is None or row.icon_data is None:
+        if row is None or row.icon_data is None or not address.shows(row.tenant_id):
             raise HTTPException(
                 status_code=404,
                 detail="Provider icon not found",

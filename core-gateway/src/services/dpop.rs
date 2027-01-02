@@ -335,11 +335,16 @@ impl PopServices {
     /// The `htu` base of a request on `listener`: the public URL agents use
     /// to reach it. The plain and the proxy listener: the gateway's public
     /// URL (agents address the proxy's public URL); the mTLS listener: its
-    /// own. `None`: no base is known (every proof there is refused).
-    pub fn htu_base(&self, listener: Listener) -> Option<&str> {
+    /// own. `None`: no base is known (every proof there is refused). At a
+    /// tenant's own address, the address the request was sent to
+    /// (`services::address`).
+    pub fn htu_base(&self, listener: Listener) -> Option<std::borrow::Cow<'_, str>> {
+        if let Some(received) = crate::services::address::received() {
+            return Some(received.into());
+        }
         match listener {
-            Listener::Plain | Listener::Proxy => Some(&self.public_url),
-            Listener::Mtls => self.mtls_public_url.as_deref(),
+            Listener::Plain | Listener::Proxy => Some(self.public_url.as_str().into()),
+            Listener::Mtls => self.mtls_public_url.as_deref().map(Into::into),
         }
     }
 

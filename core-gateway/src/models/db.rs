@@ -1679,6 +1679,11 @@ pub struct ProxyLogInsert {
     /// CHECK.
     #[serde(default)]
     pub run_policy_decisions: Option<serde_json::Value>,
+    /// How many governed calls of the tenant's plan the row stands for, below
+    /// zero for test calls, and when they were counted. Written ONLY by
+    /// `governed_calls::mark`; outside the hash chain. NULL: not counted.
+    pub plan_count: Option<i32>,
+    pub plan_counted_at: Option<UtcDateTime>,
     /// The same decisions as records, for the writer's
     /// `run_policy_decisions` rows: not a column of `proxy_logs` (spooled
     /// with the row). Set only with the sealed column, by

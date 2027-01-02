@@ -41,7 +41,10 @@ from app.core.admin_user.dependencies import (
 )
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.services.usage_limit_enforcer import UsageLimitEnforcer
+from app.composition.features import PORTAL
 from app.services.cache_invalidation import invalidate_proxy_cache
+from app.services.model_binding_defaults import require_portal_choice
+from app.services.tenant import plan as tenant_plan
 from app.services import mcp_exec_limits
 from app.services.platform_service_key import refuse_change_of_platform_key, revoke_key_value
 from app.core.logging_system import BrutorLogger
@@ -2582,6 +2585,11 @@ def create_resource_groups_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Resource group '{group_id}' not found"
                 )
+            require_portal_choice(
+                db, admin_tenant_id, group,
+                db.query(LLModel).filter(LLModel.id == body.llm_model_id, LLModel.tenant_id == admin_tenant_id).first(),
+                body.portal_visible, request=request, admin=admin, admin_type=admin_type,
+            )
             result = groups_service.add_model(request, db, admin, admin_type, admin_tenant_id, group, body, audit, logger)
             return result
         except HTTPException:
@@ -3987,6 +3995,9 @@ def create_resource_groups_router(
             ).first()
             if not group:
                 raise HTTPException(status_code=404, detail=f"Group '{group_id}' not found")
+            # The whole route is a choice for the Portal's model picker.
+            tenant_plan.require(db, admin_tenant_id, PORTAL, what="portal_visible", request=request, admin=admin,
+                                admin_type=admin_type)
             result = groups_service.set_model_portal_visibility(request, db, admin, admin_type, admin_tenant_id, group, model_id, body, audit, logger)
             return result
         except HTTPException:
@@ -5625,7 +5636,7 @@ def create_resource_groups_router(
                     detail=f"User with ID '{user_id}' is not a member of group '{group.name}'"
                 )
 
-            user = db.query(EndUser).filter_by(id=user_id).first()
+            user = db.query(EndUser).filter_by(id=user_id, tenant_id=admin_tenant_id).first()
             username = user.username if user else str(user_id)
 
             # Gather resource names before removing membership

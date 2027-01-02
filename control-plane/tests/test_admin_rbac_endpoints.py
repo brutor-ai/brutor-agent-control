@@ -40,6 +40,9 @@ from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
 from app.core.logging_system import BrutorLogger
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.database import Base, get_db
+from app.database.models.admin_mfa import AdminRecoveryCode
+from app.database.models.admin_passkey import AdminPasskey
+from app.database.models.platform_settings import PlatformSettings
 from app.database.models.admin import (
     SystemAdmin,
     SystemAdminAuditLog,
@@ -69,7 +72,7 @@ REQUIRED_TABLES = [
     TenantAdmin.__table__,
     EndUser.__table__,
     SystemAdminSession.__table__,
-    TenantAdminSession.__table__,
+    TenantAdminSession.__table__, AdminPasskey.__table__, AdminRecoveryCode.__table__, PlatformSettings.__table__,
     SystemAdminAuditLog.__table__,
     TenantAdminAuditLog.__table__,
     IssuerSigningKey.__table__,
@@ -1016,6 +1019,50 @@ class TestPermissionsAndSessions:
             "/v1/admin/users/me", headers=harness.bearer(bob_token)
         )
         assert r2.status_code == 401
+
+
+class TestTheRoleOfThePortalsPeople:
+    """The built-in Tenant User is no administrator's: it is refused when an
+    administrator is made and when a role is assigned, and the list says so."""
+
+    def _tenant_user(self, harness, *, is_system=True) -> str:
+        s = harness.new_session()
+        try:
+            role = TenantRole(id=f"role-{uuid.uuid4().hex[:8]}", tenant_id="t1", name="Tenant User", is_system=is_system)
+            s.add(role)
+            s.commit()
+            return role.id
+        finally:
+            s.close()
+
+    def test_it_is_refused_for_a_new_administrator_and_for_one_who_is_there(self, harness):
+        role_id, headers = self._tenant_user(harness), harness.bearer(harness.login_manager())
+        made = harness.client.post("/v1/admin/users/tenant", headers=headers, json={
+            "username": "newbie", "email": "newbie@t1.example", "password": "Secret123!", "tenant_id": "t1", "role_id": role_id})
+        bob = harness.create_tenant_admin("t1", "bob", "bob@t1.example")
+        given = harness.client.patch(f"/v1/admin/users/tenant/{bob}/role", headers=headers, json={"role_id": role_id})
+        for answer in (made, given):
+            assert answer.status_code == 422, answer.text
+            assert "role_not_for_administrators" in answer.text and "Portal" in answer.text
+        s = harness.new_session()
+        try:
+            assert s.query(TenantAdmin).filter_by(username="newbie").first() is None
+            assert s.query(TenantAdmin).filter_by(id=bob).one().role_id != role_id
+        finally:
+            s.close()
+
+    def test_the_answers_say_which_role_an_administrator_can_have(self, harness):
+        role_id, headers = self._tenant_user(harness), harness.bearer(harness.login_manager())
+        listed = harness.client.get("/v1/admin/users/roles", headers=headers).json()["roles"]
+        assert {one["name"]: one["for_administrators"] for one in listed} == {"Tenant Admin": True, "Tenant User": False}
+        assert harness.client.get(f"/v1/admin/users/roles/{role_id}", headers=headers).json()["for_administrators"] is False
+
+    def test_a_role_of_the_tenants_own_with_that_name_is_like_any_other(self, harness):
+        role_id = self._tenant_user(harness, is_system=False)
+        bob = harness.create_tenant_admin("t1", "bob", "bob@t1.example")
+        r = harness.client.patch(f"/v1/admin/users/tenant/{bob}/role", headers=harness.bearer(harness.login_manager()),
+                                 json={"role_id": role_id})
+        assert r.status_code == 200, r.text
 
 
 class TestAnAdminCannotRaiseTheirOwnPermissions:

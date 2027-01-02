@@ -16,6 +16,7 @@ from app.core.logging_system import BrutorLogger
 from app.database.models.llm_model import LLModel
 from app.database.models.llm_provider import LlmProvider
 from app.database.models.llm_routing_group import LLMRoutingGroup
+from app.services import routing_groups
 from app.services.llm.router.llm_router_service import LLMRouterService
 from tests.admin_endpoint_harness import build_admin_harness, throwaway_pg_database
 
@@ -51,22 +52,32 @@ def _group(h, tenant="t1", **over) -> str:
     return gid
 
 
-def _row(h, gid):
+def _row(h, gid, tenant="t1"):
     s = h.Factory()
     try:
-        g = s.get(LLMRoutingGroup, gid)
+        g = s.get(LLMRoutingGroup, (tenant, gid))
         return None if g is None else {"name": g.name, "tenant_id": g.tenant_id, "enabled": g.enabled, "rpm": g.rpm_limit}
     finally:
         s.close()
 
 
-def _virtual(h, gid):
+def _virtual(h, gid, tenant="t1"):
     s = h.Factory()
     try:
-        v = s.get(LLModel, f"rg-{gid}")
+        v = s.query(LLModel).filter_by(tenant_id=tenant, routing_group_id=gid, mode="routing").one_or_none()
         return None if v is None else {"name": v.name, "enabled": v.enabled, "tenant_id": v.tenant_id, "mode": v.mode}
     finally:
         s.close()
+
+
+class _Nothing:
+    """A query that finds no row."""
+
+    def filter(self, *_a):
+        return self
+
+    def first(self):
+        return None
 
 
 class TestIsolation:
@@ -93,13 +104,40 @@ class TestIsolation:
         ids = {g["id"] for g in r.json()["routing_groups"]}
         assert mine in ids and theirs not in ids
 
-    def test_a_group_id_taken_in_another_tenant_cannot_be_reused(self, h):
-        gid = _group(h, "t2")
-        r = h.client.post(
-            f"{BASE}/routing-groups", json={"id": gid, "name": "x", "mode": "chat"}, headers=h.headers("t1")
-        )
-        assert r.status_code in (400, 409), r.text
-        assert _row(h, gid)["tenant_id"] == "t2"
+    def test_two_tenants_have_a_group_of_one_id_and_each_reaches_its_own(self, h):
+        """The caller types the id: another tenant's is neither told nor taken."""
+        gid = _group(h, "t2", name="theirs", rpm_limit=7)
+        assert _group(h, "t1", id=gid, name="ours", rpm_limit=5) == gid
+        url = f"{BASE}/routing-groups/{gid}"
+        assert h.client.post(f"{BASE}/routing-groups", json={"id": gid, "name": "x", "mode": "chat"},
+                             headers=h.headers("t1")).status_code == 409  # one within the tenant
+        for tenant, name in (("t1", "ours"), ("t2", "theirs")):
+            assert h.client.get(url, headers=h.headers(tenant)).json()["name"] == name
+            listed = h.client.get(f"{BASE}/routing-groups", headers=h.headers(tenant)).text
+            assert name in listed and {"ours": "theirs", "theirs": "ours"}[name] not in listed
+        with h.Factory() as s:  # a member each, and the model's own relationship
+            for tenant in ("t1", "t2"):
+                s.query(LLModel).filter_by(id=f"member-{tenant}").update({"routing_group_id": gid})
+            s.commit()
+            for tenant, name in (("t1", "ours"), ("t2", "theirs")):
+                assert s.get(LLModel, f"member-{tenant}").routing_group.name == name
+                assert {m.tenant_id for m in s.get(LLMRoutingGroup, (tenant, gid)).models} == {tenant}
+        for tenant in ("t1", "t2"):
+            mapped = h.client.put(f"{url}/tiers", headers=h.headers(tenant),
+                                  json={"tiers": [{"tier": "simple", "llm_model_id": f"member-{tenant}"}]})
+            assert mapped.status_code == 200, mapped.text
+        before = _row(h, gid, "t2"), _virtual(h, gid, "t2")
+        assert h.client.patch(url, json={"name": "changed", "rpm_limit": 9}, headers=h.headers("t1")).status_code == 200
+        assert (_row(h, gid, "t2"), _virtual(h, gid, "t2")) == before
+        assert h.client.delete(url, headers=h.headers("t1")).status_code in (200, 204)
+        assert _row(h, gid) is None and _virtual(h, gid) is None
+        assert "member-t2" in h.client.get(f"{url}/tiers", headers=h.headers("t2")).text
+        assert (_row(h, gid, "t2"), _virtual(h, gid, "t2")) == before
+        with h.Factory() as s:
+            assert s.get(LLModel, "member-t2").routing_group_id == gid
+            assert s.get(LLModel, "member-t1").routing_group_id is None
+            s.query(LLModel).filter_by(id="member-t2").update({"routing_group_id": None})
+            s.commit()
 
     def test_deployments_do_not_cross_tenants(self, h):
         r = h.client.get(f"{BASE}/deployments", headers=h.headers("t1"))
@@ -139,6 +177,94 @@ class TestCrud:
         gid = _group(h)
         r = h.client.post(f"{BASE}/routing-groups", json={"id": gid, "name": "y", "mode": "chat"}, headers=h.headers("t1"))
         assert r.status_code in (400, 409), r.text
+
+    def test_a_name_in_use_is_a_409_and_nothing_is_created(self, h):
+        """The model that stands for the group carries its name, and a model's name is one within the tenant."""
+        gid = _group(h, name="Pool of one name")
+        r = h.client.post(f"{BASE}/routing-groups", json={"id": f"{gid}-b", "name": "Pool of one name", "mode": "chat"},
+                          headers=h.headers("t1"))
+        assert r.status_code == 409, r.text
+        assert r.json()["detail"] == ("A routing group with the name 'Pool of one name' already exists. "
+                                      "Choose another name.")
+        assert _row(h, f"{gid}-b") is None and _virtual(h, f"{gid}-b") is None
+        assert _row(h, gid)["name"] == "Pool of one name"
+
+    def test_a_rename_to_a_name_in_use_is_a_409_and_changes_nothing(self, h):
+        first, second = _group(h, name="First pool"), _group(h, name="Second pool", rpm_limit=3)
+        url = f"{BASE}/routing-groups/{second}"
+        before = _row(h, second), _virtual(h, second)
+        r = h.client.patch(url, json={"name": "First pool", "rpm_limit": 9}, headers=h.headers("t1"))
+        assert r.status_code == 409, r.text
+        assert r.json()["detail"] == "A routing group with the name 'First pool' already exists. Choose another name."
+        assert (_row(h, second), _virtual(h, second)) == before
+        # Its own name again, and a change that names none, are no conflict.
+        for change in ({"name": "Second pool"}, {"rpm_limit": 4}):
+            assert h.client.patch(url, json=change, headers=h.headers("t1")).status_code == 200
+        # A name that became free can be taken.
+        assert h.client.patch(f"{BASE}/routing-groups/{first}", json={"name": "Moved on"},
+                              headers=h.headers("t1")).status_code == 200
+        assert h.client.patch(url, json={"name": "First pool"}, headers=h.headers("t1")).status_code == 200
+
+    def test_the_name_of_another_tenants_group_is_free_and_not_told(self, h):
+        theirs = _group(h, "t2", name="Their pool")
+        before = _row(h, theirs), _virtual(h, theirs, "t2")
+        ours = _group(h, "t1", name="Their pool")
+        other = _group(h, "t1", name="Something else")
+        _group(h, "t2", name="Their other pool")
+        r = h.client.patch(f"{BASE}/routing-groups/{other}", json={"name": "Their other pool"}, headers=h.headers("t1"))
+        assert r.status_code == 200, r.text
+        assert (_row(h, theirs), _virtual(h, theirs, "t2")) == before
+        # The refusal inside the tenant names nothing of the other one.
+        r = h.client.post(f"{BASE}/routing-groups", json={"id": f"{ours}-b", "name": "Their pool", "mode": "chat"},
+                          headers=h.headers("t1"))
+        assert r.status_code == 409, r.text
+        assert theirs not in r.text and "t2" not in r.text and "tenant" not in r.text
+
+    def test_a_model_that_has_the_groups_name_in_the_model_list_is_a_409(self, h):
+        def seed(s):
+            s.add(LLModel(id="squatter", tenant_id="t1", provider_id="prov-t1", name="[Routing Group] Taken by a model",
+                          model_name="gpt", mode="chat", enabled=True))
+
+        h.seed(seed)
+        gid = _group(h)
+        said = ("A model with the name '[Routing Group] Taken by a model' already exists, and the routing group would "
+                "have that name in the model list. Choose another name.")
+        for r in (h.client.post(f"{BASE}/routing-groups", json={"id": f"{gid}-b", "name": "Taken by a model", "mode": "chat"},
+                                headers=h.headers("t1")),
+                  h.client.patch(f"{BASE}/routing-groups/{gid}", json={"name": "Taken by a model"}, headers=h.headers("t1"))):
+            assert r.status_code == 409, r.text
+            assert r.json()["detail"] == said
+
+    @pytest.mark.parametrize("rename", [False, True], ids=["create", "rename"])
+    def test_two_at_once_one_wins_and_the_other_is_a_409(self, h, monkeypatch, rename):
+        """The other save commits between this one's look and its write: the database refuses the name."""
+        first, second = _group(h, name=f"early {rename}"), _group(h)
+        monkeypatch.setattr(routing_groups, "_require_free_name", lambda *a, **k: None)
+        if rename:
+            r = h.client.patch(f"{BASE}/routing-groups/{second}", json={"name": f"early {rename}"}, headers=h.headers("t1"))
+        else:
+            r = h.client.post(f"{BASE}/routing-groups", json={"id": f"{first}-b", "name": f"early {rename}", "mode": "chat"},
+                              headers=h.headers("t1"))
+        assert r.status_code == 409, r.text
+        assert r.json()["detail"] == f"The name 'early {rename}' is in use. Choose another name."
+        assert _row(h, f"{first}-b") is None and _row(h, second)["name"] == second
+
+    def test_two_at_once_with_one_id_one_wins_and_the_other_is_a_409(self, h, monkeypatch):
+        """The same for the id: the look of the other save sees no group yet."""
+        gid = _group(h)
+        create = LLMRouterService.create_routing_group
+
+        async def as_if_not_seen(self, db, tenant_id, group_data):
+            query = db.query
+            with monkeypatch.context() as m:
+                m.setattr(db, "query", lambda *a: _Nothing() if a == (LLMRoutingGroup,) else query(*a))
+                return await create(self, db, tenant_id, group_data)
+
+        monkeypatch.setattr(LLMRouterService, "create_routing_group", as_if_not_seen)
+        r = h.client.post(f"{BASE}/routing-groups", json={"id": gid, "name": "Another name", "mode": "chat"},
+                          headers=h.headers("t1"))
+        assert r.status_code == 409 and r.json()["detail"] == f"Routing group {gid} already exists", r.text
+        assert _row(h, gid)["name"] == gid
 
     def test_update_reaches_the_virtual_model(self, h):
         gid = _group(h)
@@ -278,7 +404,7 @@ class TestStreamTimeout:
     def _stored(self, h, gid):
         s = h.Factory()
         try:
-            return s.get(LLMRoutingGroup, gid).stream_timeout
+            return s.get(LLMRoutingGroup, ("t1", gid)).stream_timeout
         finally:
             s.close()
 
@@ -337,7 +463,7 @@ def test_create_saves_every_field_it_accepts(h):
     gid = _group(h, **sent)
     s = h.Factory()
     try:
-        g = s.get(LLMRoutingGroup, gid)
+        g = s.get(LLMRoutingGroup, ("t1", gid))
         stored = {k: getattr(g, k) for k in sent}
     finally:
         s.close()

@@ -285,7 +285,7 @@ PROSE: Dict[str, Dict[str, str]] = {
             "`high_impact` is a high-risk AI System everywhere the platform decides one, the same "
             "as an EU AI Act `high` or `unacceptable` tier: the lifecycle gate's floor, the identity "
             "policy's high-risk floors, the evidence options' default, the assurance findings' "
-            "severities ([what high risk changes](/ai-systems/identity-policy/#the-high-risk-floor)).\n\n"
+            "severities ([what high risk changes](/getting-started/authentication/identity-policy/#the-high-risk-floor)).\n\n"
             "Not catalogued: the Art 35(1) fundamental-rights impact assessment (a duty to "
             "endeavour, not a mandatory duty) and the Art 32 safety duties (frontier-model duties). "
             "The Korean text on law.go.kr is authoritative; English excerpts are from KLRI's "

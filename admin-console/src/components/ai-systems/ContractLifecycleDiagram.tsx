@@ -28,7 +28,7 @@
  * out by the width they are given, never an SVG with its own stylesheet.
  */
 
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Check, ChevronDown, ChevronRight, HelpCircle, X } from 'lucide-react';
 
 import { type ComplianceFrameworks, isHighRiskTier } from '../../lib/aiAssetTypes';
@@ -75,6 +75,9 @@ interface StageDiagramProps {
     onAction?: (requirementKey: string, toStage: string) => void;
     /** The action currently in flight, so its button reads as such. */
     busy?: string;
+    /** What stands in place of a requirement's button when pressing it could
+     *  only be refused (the minter cannot approve their own contract). */
+    instead?: Record<string, ReactNode>;
 }
 
 export function StageDiagram({
@@ -84,6 +87,7 @@ export function StageDiagram({
     frameworks,
     onAction,
     busy,
+    instead,
 }: StageDiagramProps) {
     const forward = forwardTransition(currentStage, transitions);
     const backward = backwardTransition(currentStage, transitions);
@@ -94,6 +98,8 @@ export function StageDiagram({
     const liveByKey = new Map<string, GateRequirement>(
         (forward?.requirements ?? []).map((r) => [r.key, r]),
     );
+    const open = (key: string) => liveByKey.get(key)?.satisfied === false;
+    const approvalComesLast = open('approver_recorded') && open('workload_identity_enforced');
     return (
         <div data-testid="stage-diagram">
             <RailDiagram
@@ -167,21 +173,24 @@ export function StageDiagram({
                         {forward.requirements.map((r) => (
                             <li
                                 key={r.key}
-                                className="flex items-center gap-2 text-xs flex-wrap"
+                                className="flex items-start gap-2 text-xs"
                                 data-testid={`gate-req-${r.key}`}
                             >
                                 {r.satisfied ? (
-                                    <Check className="w-3.5 h-3.5 text-green-600 shrink-0" />
+                                    <Check className="w-3.5 h-3.5 mt-0.5 text-green-600 shrink-0" />
                                 ) : (
-                                    <X className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                    <X className="w-3.5 h-3.5 mt-0.5 text-amber-600 shrink-0" />
                                 )}
+                                {/* The words wrap beside their mark, never under it. */}
+                                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                                 <span className={r.satisfied ? 'text-muted' : 'text-default'}>
                                     {r.label}
                                     {!r.satisfied && r.detail && (
                                         <span className="text-muted"> — {r.detail}</span>
                                     )}
                                 </span>
-                                {!r.satisfied && onAction && GATE_ACTIONS[r.key] && (
+                                {!r.satisfied && instead?.[r.key]}
+                                {!r.satisfied && onAction && GATE_ACTIONS[r.key] && !instead?.[r.key] && (
                                     <button
                                         type="button"
                                         onClick={() => onAction(r.key, forward.to_stage)}
@@ -195,9 +204,16 @@ export function StageDiagram({
                                     </button>
                                 )}
                                 <OffendingCredentials requirement={r} testId={`offending-gate-${forward.to_stage}`} className="basis-full" />
+                                </div>
                             </li>
                         ))}
                     </ul>
+                    {approvalComesLast && (
+                        <p className="text-xs text-secondary" data-testid="gate-approval-last">
+                            Set up how the agents sign in first, and approve last: a change to the system
+                            after that needs a new contract and a new approval.
+                        </p>
+                    )}
                 </div>
             )}
 

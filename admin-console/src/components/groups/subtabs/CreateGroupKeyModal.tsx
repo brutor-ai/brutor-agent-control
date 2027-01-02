@@ -278,9 +278,6 @@ const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClos
                         <span className="font-medium text-default">{formatGroupLabel(group)}</span>
                     </div>
 
-                    {/* What a key proves, against workload identity. */}
-                    <KeyTradeOffs />
-
                     {/* Error Message */}
                     {(error || (accessMode === 'user' && usersFailure)) && (
                         <div className="bg-surface-alt border border-default rounded-lg p-3 flex items-start space-x-2">
@@ -293,11 +290,13 @@ const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClos
 
                     {/* Key Name */}
                     <div>
-                        <label className="block text-sm font-medium text-secondary mb-1">
+                        <label htmlFor="create-key-name" className="block text-sm font-medium text-secondary mb-1">
                             Key Name <span className="text-red-500">*</span>
                         </label>
                         <input
+                            id="create-key-name"
                             type="text"
+                            autoFocus
                             value={name}
                             onChange={(e) => setName(e.target.value)}
                             className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-primary-500"
@@ -308,6 +307,9 @@ const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClos
                             A descriptive name to identify this key
                         </p>
                     </div>
+
+                    {/* What a key proves, against workload identity. */}
+                    <KeyTradeOffs />
 
                     {/* Description */}
                     <div>

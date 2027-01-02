@@ -611,7 +611,7 @@ impl ResourceGroupCache {
             r#"SELECT DISTINCT m.id FROM llm_model m
                WHERE m.routing_group_id IN (
                    SELECT DISTINCT m2.routing_group_id FROM llm_model m2
-                   WHERE m2.id = ANY($1) AND m2.routing_group_id IS NOT NULL
+                   WHERE m2.id = ANY($1) AND m2.tenant_id = $2 AND m2.routing_group_id IS NOT NULL
                )
                AND m.tenant_id = $2 AND m.enabled = true"#,
         )

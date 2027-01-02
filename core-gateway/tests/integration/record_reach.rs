@@ -18,6 +18,7 @@ use brutor_gateway_core::services::encryption::keyring::{
 use brutor_gateway_core::services::{data_scope, record_reach};
 
 use crate::common;
+use brutor_gateway_core::services::tenant_gate::NoTenantGate;
 
 const T: &str = "tenant-reach";
 const SYS: &str = "sys-reach";
@@ -177,7 +178,7 @@ async fn twenty_five_in_scope_runs_by_one_requester_are_one_finding(pool: PgPool
         .await;
     }
 
-    let (rules, found) = record_reach::sweep(&pool, now).await;
+    let (rules, found) = record_reach::sweep(&pool, &NoTenantGate, now).await;
     assert_eq!((rules, found), (1, 1));
     let events = reach_events(&pool).await;
     assert_eq!(events.len(), 1, "the second requester is under the limit");
@@ -189,7 +190,7 @@ async fn twenty_five_in_scope_runs_by_one_requester_are_one_finding(pool: PgPool
     assert_eq!(evidence["root_task_ids"].as_array().unwrap().len(), 5);
 
     // Still open: the next tick is the same fact.
-    record_reach::sweep(&pool, now).await;
+    record_reach::sweep(&pool, &NoTenantGate, now).await;
     assert_eq!(reach_events(&pool).await.len(), 1);
 }
 
@@ -209,7 +210,7 @@ async fn refused_attempts_count_and_leaving_out_the_requester_does_not_escape(po
         )
         .await;
     }
-    record_reach::sweep(&pool, now).await;
+    record_reach::sweep(&pool, &NoTenantGate, now).await;
     let events = reach_events(&pool).await;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].2["group"], record_reach::UNDECLARED);
@@ -240,7 +241,7 @@ async fn accesses_outside_the_window_do_not_count_and_old_ones_are_pruned(pool: 
         now - SignedDuration::from_hours(1),
     )
     .await;
-    let (_, found) = record_reach::sweep(&pool, now).await;
+    let (_, found) = record_reach::sweep(&pool, &NoTenantGate, now).await;
     assert_eq!(found, 0);
     let (left,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM ai_system_record_access WHERE tenant_id = $1")
@@ -347,7 +348,7 @@ async fn a_record_reached_on_both_sides_of_a_rotation_is_one_record(pool: PgPool
         "each row cites the version that made it: {kids:?}"
     );
 
-    let (_, found) = record_reach::sweep(&pool, now).await;
+    let (_, found) = record_reach::sweep(&pool, &NoTenantGate, now).await;
     assert_eq!(
         found, 0,
         "two records, reached on both sides of the rotation"
@@ -369,7 +370,7 @@ async fn a_record_reached_on_both_sides_of_a_rotation_is_one_record(pool: PgPool
         now - SignedDuration::from_mins(5),
     )
     .await;
-    let (_, found) = record_reach::sweep(&pool, now).await;
+    let (_, found) = record_reach::sweep(&pool, &NoTenantGate, now).await;
     assert_eq!(found, 1);
     let events = reach_events(&pool).await;
     assert_eq!(events[0].2["distinct_records"], 3);

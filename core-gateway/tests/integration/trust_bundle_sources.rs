@@ -496,11 +496,15 @@ fn jwt_key(kid: &str) -> (jsonwebtoken::EncodingKey, serde_json::Value) {
 }
 
 fn jwt_svid(key: &jsonwebtoken::EncodingKey, kid: Option<&str>) -> String {
+    jwt_svid_for(key, kid, &["brutor"])
+}
+
+fn jwt_svid_for(key: &jsonwebtoken::EncodingKey, kid: Option<&str>, audience: &[&str]) -> String {
     let now = crate::common::db_now().unix_seconds();
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
     header.kid = kid.map(str::to_owned);
     let claims =
-        serde_json::json!({"sub": WORKLOAD, "aud": ["brutor"], "iat": now, "exp": now + 300});
+        serde_json::json!({"sub": WORKLOAD, "aud": audience, "iat": now, "exp": now + 300});
     jsonwebtoken::encode(&header, &claims, key).expect("signed")
 }
 
@@ -582,6 +586,67 @@ async fn jwt_svids_verify_against_the_bundles_jwt_authorities_only(pool: PgPool)
         verify(&pool, &replica.bundles, &token).await,
         Outcome::Refused("token_kid_conflict")
     ));
+}
+
+/// Where tenants have an address each, a JWT-SVID verified with the bundles
+/// has to be made for the tenant's own as any other token has.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_jwt_svid_of_a_bundle_is_for_the_tenants_own_address(pool: PgPool) {
+    use brutor_gateway_core::services::address::{Callers, Published, RequestAddress, at};
+    use brutor_gateway_core::services::workload_identity::Outcome;
+    const OWN: &str = "https://acme.gw.example";
+    const OTHER: &str = "https://bravo.gw.example";
+    let pki = Pki::new();
+    let root = Ca::root("root", P256, 30);
+    let (key, entry) = jwt_key("k1");
+    let (one, two) = two_endpoints(&pool, &pki, 1, 0).await;
+    one.serve(bundle_json(&[&root], std::slice::from_ref(&entry), None));
+    two.serve(bundle_json(&[&root], std::slice::from_ref(&entry), None));
+    seed_agent(&pool).await;
+    sqlx::query("UPDATE idp_servers SET workload_audiences = $1")
+        .bind(serde_json::json!([OWN, OTHER, "brutor"]))
+        .execute(&pool)
+        .await
+        .expect("audiences");
+    let replica = pki.replica("r1");
+    replica.sync(&pool).await;
+    let address = RequestAddress {
+        tenant_id: Some("tenant-a".into()),
+        callers: Callers::Tenants,
+        published: Some(std::sync::Arc::new(Published {
+            tenant_id: "tenant-a".into(),
+            gateway: OWN.into(),
+            mtls: "https://acme.mtls.example".into(),
+            live: vec![OWN.into(), "https://acme.mtls.example".into()],
+            gateway_hosts: vec!["acme.gw.example".into()],
+            applications: Vec::new(),
+            origins: Vec::new(),
+        })),
+        asked: None,
+        portal: None,
+        received: None,
+        nobodys: |_| Default::default(),
+        until: None,
+    };
+    for (audience, good) in [
+        (&[OWN][..], true),
+        (&[OTHER], false),
+        (&["brutor"], false),
+        (&[OWN, OTHER], false),
+    ] {
+        let token = jwt_svid_for(&key, Some("k1"), audience);
+        // Asked twice: the second time it may be known already.
+        for _ in 0..2 {
+            let outcome = at(address.clone(), verify(&pool, &replica.bundles, &token)).await;
+            let accepted = matches!(outcome, Outcome::Agent { .. });
+            assert_eq!(accepted, good, "{audience:?}: {outcome:?}");
+        }
+        // An installation with one address goes by its administrator's list.
+        assert!(matches!(
+            verify(&pool, &replica.bundles, &token).await,
+            Outcome::Agent { .. }
+        ));
+    }
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]

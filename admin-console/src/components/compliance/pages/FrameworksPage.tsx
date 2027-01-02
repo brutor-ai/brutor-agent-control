@@ -34,6 +34,7 @@ import { CompositeClassificationNote, ErrorNote, Loading, Section } from '../Com
 import { deadlineRulesText, NOT_LEGAL_ADVICE, windowFor, type WindowPreset } from '../complianceFormat';
 import { useFrameworkCatalog } from '../useFrameworkCatalog';
 import type { CompliancePageProps } from '../complianceSections';
+import { RoleFields } from '../../common/RoleFields';
 
 const KIND_CHIP: Record<string, string> = {
     regulation: 'bg-blue-100 text-blue-800',
@@ -147,18 +148,20 @@ export default function FrameworksPage({ framework, registry, refreshFrameworks 
                                 </td>
                                 <td className="px-4 py-3">
                                     <label className="inline-flex items-center gap-2 cursor-pointer">
-                                        <input
-                                            type="checkbox"
-                                            checked={f.enabled}
-                                            // Not offered: it cannot be switched on;
-                                            // one switched on earlier reads as off and can only stay off.
-                                            disabled={busy === f.id || !f.offered}
-                                            title={f.offered ? undefined : f.unavailable_reason ?? undefined}
-                                            onChange={(e) => void toggle(f.id, e.target.checked)}
-                                            className="h-4 w-4 rounded border-default"
-                                            data-testid={`framework-toggle-${f.id}`}
-                                            aria-label={`Enable ${f.title}`}
-                                        />
+                                        <RoleFields needs="compliance:manage">
+                                            <input
+                                                type="checkbox"
+                                                checked={f.enabled}
+                                                // Not offered: it cannot be switched on;
+                                                // one switched on earlier reads as off and can only stay off.
+                                                disabled={busy === f.id || !f.offered}
+                                                title={f.offered ? undefined : f.unavailable_reason ?? undefined}
+                                                onChange={(e) => void toggle(f.id, e.target.checked)}
+                                                className="h-4 w-4 rounded border-default"
+                                                data-testid={`framework-toggle-${f.id}`}
+                                                aria-label={`Enable ${f.title}`}
+                                            />
+                                        </RoleFields>
                                         <span className="text-xs text-secondary">{f.enabled ? 'on' : 'off'}</span>
                                     </label>
                                 </td>

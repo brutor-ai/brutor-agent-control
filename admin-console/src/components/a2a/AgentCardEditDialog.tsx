@@ -42,6 +42,7 @@ import {
     Coins,
 } from 'lucide-react';
 import AuditInfoTab from '../common/AuditInfoTab';
+import AddressReach from '../common/AddressReach';
 
 import { useGateway } from '../../hooks/useGateway';
 import FactSourceTrustToggle from '../common/FactSourceTrustToggle';
@@ -86,6 +87,7 @@ import { withoutRefused } from '../../lib/refusedSettings';
 import { TASK_PRICING_INVALID, pricingRefusalOf, type PricingRefusal } from '../../lib/declaredPrices';
 import { buildTaskTable, hasProblems, taskTableModel, withItems, type TaskTableModel } from '../../lib/priceTableModel';
 import TaskPricingEditor from './TaskPricingEditor';
+import { RoleButton } from '../common/RoleButton';
 
 // ─── Types + constants ──────────────────────────────────────────────────────
 
@@ -727,7 +729,7 @@ export const AgentCardEditDialog: React.FC<Props> = ({
                         >
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs="a2a:card:update"
                             onClick={asyncHandler(save, 'click')}
                             disabled={saving || timeoutProblem !== null || (taskPricingTouched && !taskPricingValid)}
                             title={timeoutProblem ?? (taskPricingTouched && !taskPricingValid ? 'A price on the Task pricing tab is not valid' : undefined)}
@@ -735,7 +737,7 @@ export const AgentCardEditDialog: React.FC<Props> = ({
                         >
                             {saving && <Loader className="w-3.5 h-3.5 animate-spin" />}
                             {isEdit ? 'Save Changes' : 'Create Card'}
-                        </button>
+                        </RoleButton>
                     </div>
                 </div>
             </div>
@@ -1016,6 +1018,7 @@ const InterfacesTab: React.FC<{
                     </div>
                 </div>
             ))}
+            <AddressReach urls={interfaces.map((iface) => iface.url)} />
             <button
                 onClick={add}
                 className="text-sm text-primary-600 hover:text-primary-800"

@@ -30,18 +30,21 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import httpx
 from app.services.outbound_http import outbound_async_client
 
+from app.constants.agent_skill_block_list import SOURCE_BLOCKED_CODE
 from app.core.logging_system import BrutorLogger
+from app.core.refusal import Refusal
 from app.database import SessionLocal
 from app.database.models.scheduler_runtime_state import (
     SCHEDULER_SKILL_SOURCE_SYNC,
 )
 from app.services.scheduler_leader import run_as_leader
 from app.services.tenant.tenant_work import held_tenants
+from app.services import agent_skill_block_list as block_list
 from app.services.skill_source_sync import credentials
 from app.services.skill_source_sync.credentials import (
     CredentialRefused,
@@ -66,6 +69,7 @@ from app.services.skill_source_sync.github_walker import (
     skill_dir_of,
     tree_size_of_skill,
 )
+from app.services.tenant import outgoing, standing
 
 
 log = logging.getLogger("brutor-skill-source-sync")
@@ -146,14 +150,17 @@ async def _run_due_sources() -> None:
     # rate limit for one sync. Gating the *selection* means only the
     # winning worker even attempts a claim; `run_as_leader` returns None
     # on a skipped tick, which falls through the empty check below.
-    due_ids = await asyncio.to_thread(
-        run_as_leader, SCHEDULER_SKILL_SOURCE_SYNC, _fetch_due_source_ids
+    due = await asyncio.to_thread(
+        run_as_leader, SCHEDULER_SKILL_SOURCE_SYNC, _fetch_due_sources
     )
-    if not due_ids:
+    if not due:
         log.debug("Skill source sync tick: no sources due")
         return
 
     sem = asyncio.Semaphore(MAX_CONCURRENT_SOURCES)
+    # One source of a tenant at a time: many repositories of one tenant, or a
+    # very large one, leave places to the others.
+    of_tenant: Dict[str, asyncio.Semaphore] = {tenant_id: asyncio.Semaphore(1) for _, tenant_id in due}
     # httpx.AsyncClient + connection-pool. One client per tick gives
     # GitHub's TCP/TLS overhead a chance to amortise across sibling
     # blob fetches; reopening per-source would be measurably slower.
@@ -164,18 +171,18 @@ async def _run_due_sources() -> None:
         # 403 without it.
         headers={"User-Agent": "brutor-skill-source-sync/1.0"},
     ) as client:
-        async def _bounded(source_id: str) -> None:
-            async with sem:
+        async def _bounded(source_id: str, tenant_id: str) -> None:
+            async with of_tenant[tenant_id], sem:
                 await _sync_one_source(client, source_id)
 
         await asyncio.gather(
-            *(_bounded(sid) for sid in due_ids),
+            *(_bounded(sid, tenant_id) for sid, tenant_id in due),
             return_exceptions=False,
         )
 
 
-def _fetch_due_source_ids() -> List[str]:
-    """Return IDs of all SkillSource rows that are due for a sync.
+def _fetch_due_sources() -> List[Tuple[str, str]]:
+    """Return the id and tenant of all SkillSource rows that are due for a sync.
 
     Rule (delegated to `SkillSource.is_due()` so the model owns the
     state machine): enabled AND not currently syncing AND elapsed-
@@ -195,7 +202,7 @@ def _fetch_due_source_ids() -> List[str]:
     db = SessionLocal()
     try:
         rows = (
-            db.query(SkillSource)
+            standing.working(db.query(SkillSource), SkillSource.tenant_id, standing.START_WORK)
             .filter(
                 SkillSource.enabled.is_(True),
                 SkillSource.status != SYNC_STATUS_SYNCING,
@@ -203,8 +210,11 @@ def _fetch_due_source_ids() -> List[str]:
             .all()
         )
         due = [r for r in rows if r.is_due(now)]
+        # A source of a blocked repository waits until the entry is lifted;
+        # the list of sources says so (`blocked`).
+        due = [r for r in due if block_list.source_block(db, r.tenant_id, r.repo_url) is None]
         held = held_tenants(db, (r.tenant_id for r in due))
-        return [r.id for r in due if r.tenant_id not in held]
+        return [(r.id, r.tenant_id) for r in due if r.tenant_id not in held]
     finally:
         db.close()
 
@@ -249,6 +259,8 @@ async def _sync_one_source(
                 credentials.refusal_for(e, credential.source, repository) + ". Nothing was read."
             ) from None
         credentials.check_for_sync(access, credential, repository)
+        if access.canonical_url:
+            await asyncio.to_thread(_refuse_blocked, claim.tenant_id, access.canonical_url)
         git_ref = claim.git_ref
         commit_sha, entries = await fetch_tree(
             client, owner, repo, git_ref, token
@@ -272,6 +284,7 @@ async def _sync_one_source(
 
         discovered_list = []
         refused: list = []
+        unread: list = []  # the download failed: nothing is known of the skill
         for skill_md_entry in skill_md_entries:
             try:
                 discovered = await _build_discovered_skill(
@@ -314,6 +327,7 @@ async def _sync_one_source(
                 from app.api.v1.endpoints.admin.skill_sources import refused_line
 
                 refused.append(refused_line(skill_md_entry.path, str(e)[:300], "skill_fetch_failed"))
+                unread.append(skill_md_entry.path)
                 _brutor_log.warning(
                     "skill_source_sync: refused one skill (download failed)",
                     context={
@@ -333,6 +347,7 @@ async def _sync_one_source(
             commit_sha,
             discovered_list,
             refused,
+            unread,
         )
 
     except GithubRateLimitedError as e:
@@ -380,6 +395,7 @@ async def _sync_one_source(
 
 @dataclass(frozen=True)
 class _Claim:
+    tenant_id: str
     repo_url: str
     git_ref: str
     subpath: Optional[str]
@@ -420,6 +436,11 @@ def _claim_source(source_id: str) -> Optional[_Claim]:
             # Either someone else has it OR is_due() lied to us.
             # Bail without touching the row.
             return None
+        block = block_list.source_block(db, row.tenant_id, row.repo_url)
+        if block is not None:
+            row.record_error(block.sentence)
+            db.commit()
+            return None
         row.begin_sync()
         db.commit()
         # Resolved here so the async path opens no session. The token
@@ -448,11 +469,28 @@ def _claim_source(source_id: str) -> Optional[_Claim]:
             )
             return None
         return _Claim(
+            tenant_id=row.tenant_id,
             repo_url=row.repo_url,
             git_ref=row.git_ref or "main",
             subpath=row.subpath,
             credential=credential,
         )
+    finally:
+        db.close()
+
+
+class RepositoryBlocked(GithubError):
+    """The repository is on the tenant's block list: nothing of it is written."""
+
+
+def _refuse_blocked(tenant_id: str, canonical_url: str) -> None:
+    """Raise `RepositoryBlocked` when the name GitHub gives the repository now
+    is on the block list (it was renamed or moved)."""
+    db = SessionLocal()
+    try:
+        block = block_list.source_block(db, tenant_id, canonical_url)
+        if block is not None:
+            raise RepositoryBlocked(f"{block.sentence} Nothing was read.")
     finally:
         db.close()
 
@@ -643,12 +681,41 @@ async def _build_discovered_skill(
     )
 
 
+class NotInRepository(GithubError):
+    """The repository has no SKILL.md at the path asked for."""
+
+
+async def read_one_skill(tenant_id: str, owner: str, repo: str, git_ref: str, path: str,
+                         credential: ResolvedCredential) -> tuple:
+    """(commit, `DiscoveredSkill`) of the skill whose SKILL.md is at `path`, read
+    under the rules a sync reads the repository by."""
+    repository = f"{owner}/{repo}"
+    async with outbound_async_client(
+        follow_redirects=True,
+        timeout=httpx.Timeout(30.0),
+        headers={"User-Agent": "brutor-skill-source-sync/1.0"},
+    ) as client:
+        try:
+            access = await credentials.fetch_repo_access(client, owner, repo, credential.token)
+        except (RepositoryNotVisible, CredentialRejected) as e:
+            raise CredentialRefused(credentials.refusal_for(e, credential.source, repository) + ".") from None
+        credentials.check_for_sync(access, credential, repository)
+        if access.canonical_url:
+            await asyncio.to_thread(_refuse_blocked, tenant_id, access.canonical_url)
+        commit_sha, entries = await fetch_tree(client, owner, repo, git_ref, credential.token)
+        entry = next((e for e in find_skill_md_paths(entries, None) if e.path == path), None)
+        if entry is None:
+            raise NotInRepository(path)
+        return commit_sha, await _build_discovered_skill(client, owner, repo, credential.token, entries, entry)
+
+
 def _ingest_and_finish(
     source_id: str,
     credential: ResolvedCredential,
     commit_sha: str,
     discovered_list: list,
     refused: Sequence[str] = (),
+    unread: Sequence[str] = (),
 ) -> None:
     """Call the existing `_ingest_discovered_skills` reconciler
     and then flip the row to `idle` with the discovered count."""
@@ -672,13 +739,21 @@ def _ingest_and_finish(
             discovered=discovered_list,
             removed_paths=[],
         )
-        summary = _ingest_discovered_skills(
-            db=db,
-            source=source,
-            payload=payload,
-            logger=_brutor_log,
-            refused=refused,
-        )
+        try:
+            summary = _ingest_discovered_skills(
+                db=db,
+                source=source,
+                payload=payload,
+                logger=_brutor_log,
+                refused=refused,
+                unread=unread,
+            )
+        except Refusal as refusal:
+            if refusal.detail["code"] != SOURCE_BLOCKED_CODE:
+                raise
+            # Blocked while the repository was being read.
+            db.rollback()
+            raise RepositoryBlocked(refusal.detail["message"]) from None
         # `_ingest_discovered_skills` commits internally. Now flip
         # the source row to idle.
         source.finish_sync(
@@ -785,7 +860,9 @@ def trigger_sync_now(source_id: str) -> asyncio.Task:
         ) as client:
             await _sync_one_source(client, source_id)
 
-    return asyncio.create_task(
+    task = asyncio.create_task(
         _run_one_off(),
         name=f"skill-source-sync-refresh-{source_id}",
     )
+    outgoing.goes_on(task)
+    return task

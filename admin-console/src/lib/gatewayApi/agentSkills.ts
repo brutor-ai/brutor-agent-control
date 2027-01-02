@@ -37,7 +37,7 @@ import { everyPage } from '../paging';
 
 /** The scan and scan-request routes' largest page. */
 const SKILL_SCANS_PAGE_MAX = 200;
-import type { ApiBodyExactly, ApiRequestBody } from '../api/controlPlaneTypes';
+import type { ApiBodyExactly, ApiRequestBody, ApiResponse } from '../api/controlPlaneTypes';
 import type { SkillPricingTable } from '../declaredPrices';
 import type {
     AdmissionDecision,
@@ -53,6 +53,19 @@ import type {
 } from '../skillAdmission';
 import type { DependencyInventory, InventoryResponse } from '../skillProvenance';
 import type { PinResult, RevokeResult, SelectionResult, SkillVersionsView } from '../skillLifecycle';
+import { BLOCK_LIST_PAGE, USE_PAGE } from '../skillBlockList';
+import type {
+    BlockAdded,
+    BlockLifted,
+    BlockList,
+    BlockPreview,
+    BlockRequest,
+    BlockState,
+    BlockTarget,
+    SkillUse,
+    SkillUseEntries,
+    UseBy,
+} from '../skillBlockList';
 import type { DistributionState } from '../skillDistribution';
 
 export class AgentSkillsApi extends GatewayApiBase {
@@ -623,6 +636,18 @@ export class AgentSkillsApi extends GatewayApiBase {
     }
 
     /**
+     * Make a new draft of a skill from what its repository holds now, and
+     * return it.
+     */
+    async createSkillVersionFromSource(sourceId: string, skillId: string): Promise<AgentSkillConfig> {
+        const made = await this.request<ApiResponse<'/v1/admin/skill-sources/{source_id}/versions', 'post'>>(
+            `/v1/admin/skill-sources/${sourceId}/versions`,
+            { method: 'POST', body: JSON.stringify({ skill_id: skillId } satisfies ApiRequestBody<'/v1/admin/skill-sources/{source_id}/versions', 'post'>) },
+        );
+        return this.getAgentSkill(made.skill_id);
+    }
+
+    /**
      * Test the source's stored credential against its repository again.
      * The answer is the source, with the credential shown valid or invalid.
      */
@@ -755,6 +780,46 @@ export class AgentSkillsApi extends GatewayApiBase {
             method: 'PUT',
             body: JSON.stringify(sent),
         });
+    }
+
+    // ============================================================================
+    // The block list, and who used a version
+    // ============================================================================
+
+    /** One page of the block list, the newest first. */
+    async listSkillBlocks(state: BlockState, offset = 0): Promise<BlockList> {
+        return this.request<BlockList>(
+            `/v1/admin/skill-admission/block-list?state=${state}&limit=${BLOCK_LIST_PAGE}&offset=${offset}`, { method: 'GET' });
+    }
+
+    /** What an entry would hold for. Writes nothing. */
+    async previewSkillBlock(target: BlockTarget): Promise<BlockPreview> {
+        const sent = target satisfies ApiRequestBody<'/v1/admin/skill-admission/block-list/preview', 'post'>;
+        return this.request<BlockPreview>('/v1/admin/skill-admission/block-list/preview', { method: 'POST', body: JSON.stringify(sent) });
+    }
+
+    /** Add an entry (or find the live one there is); revokes what it says. Needs agent_skill:admission:manage and agent_skill:update. */
+    async addSkillBlock(body: BlockRequest): Promise<BlockAdded> {
+        const sent = body satisfies ApiRequestBody<'/v1/admin/skill-admission/block-list', 'post'>;
+        return this.request<BlockAdded>('/v1/admin/skill-admission/block-list', { method: 'POST', body: JSON.stringify(sent) });
+    }
+
+    /** Lift an entry, with a reason. No revoked version comes back. */
+    async liftSkillBlock(entryId: string, reason: string): Promise<BlockLifted> {
+        const sent = { reason } satisfies ApiRequestBody<'/v1/admin/skill-admission/block-list/{entry_id}/lift', 'post'>;
+        return this.request<BlockLifted>(
+            `/v1/admin/skill-admission/block-list/${encodeURIComponent(entryId)}/lift`, { method: 'POST', body: JSON.stringify(sent) });
+    }
+
+    /** Counts, first and last use of a version, and how far back the records go. */
+    async getSkillUse(skillId: string): Promise<SkillUse> {
+        return this.request<SkillUse>(`/v1/admin/agent-skills/${encodeURIComponent(skillId)}/use`, { method: 'GET' });
+    }
+
+    /** One page of a version's uses by AI System, caller or run, the latest first. */
+    async listSkillUse(skillId: string, by: UseBy, offset = 0): Promise<SkillUseEntries> {
+        return this.request<SkillUseEntries>(
+            `/v1/admin/agent-skills/${encodeURIComponent(skillId)}/use/entries?by=${by}&limit=${USE_PAGE}&offset=${offset}`, { method: 'GET' });
     }
 
     /** The version's scan requests, newest first: queued, running and settled (`current`: only of its current content hash). */

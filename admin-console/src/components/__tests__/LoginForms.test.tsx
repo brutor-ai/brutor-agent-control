@@ -43,6 +43,7 @@ import { BUILTIN_SLOTS } from '../../app/builtinSlots';
 import { SlotProvider } from '../../app/SlotProvider';
 import { FAKE_SIGN_IN_SLOTS } from '../../test/fakeSignIn';
 import { accountLocked, tooManySignIns } from '../../test/accountLocked';
+import * as ownAddress from '../../app/ownAddress';
 
 const LoginForm = () => (
     <SlotProvider slots={{ ...BUILTIN_SLOTS, ...FAKE_SIGN_IN_SLOTS }}>
@@ -57,7 +58,7 @@ const CommunityLoginForm = () => (
     </SlotProvider>
 );
 
-const twoFactorRequired = () => new Error('2FA_REQUIRED');
+const twoFactorRequired = () => Object.assign(new Error('2FA_REQUIRED'), { second_factors: ['totp', 'recovery_code'], passkeys_at: [] });
 const set = (ph: string, value: string) => fireEvent.change(screen.getByPlaceholderText(ph), { target: { value } });
 
 beforeEach(() => {
@@ -307,5 +308,18 @@ describe('LoginForm, a sign-in item contributed', () => {
         expect(screen.getByRole('button', { name: /^Sign in as Tenant Admin/ })).toBeEnabled();
         set('Enter tenant ID', '   ');
         expect(screen.getByRole('button', { name: /^Sign in as Tenant Admin/ })).toBeDisabled();
+    });
+});
+
+describe('at the address of one tenant', () => {
+    beforeEach(() => vi.spyOn(ownAddress, 'addressIs').mockReturnValue('tenant'));
+
+    it('asks for no tenant and names none', async () => {
+        render(<LoginForm />);
+        expect(screen.queryByPlaceholderText('Enter tenant ID')).toBeNull();
+        set('Enter your username', 'ada');
+        set('Enter your password', 'secret');
+        fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+        await waitFor(() => expect(auth.login).toHaveBeenCalledWith('ada', 'secret', 'tenant', undefined));
     });
 });

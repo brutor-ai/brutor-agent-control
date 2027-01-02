@@ -263,6 +263,8 @@ class TestRetiredQuotas:
             "max_agent_identities",
             # live byte ceiling, reported alongside the resource quotas
             "media_storage_quota_bytes",
+            # what the MCP Registry enforces in the tenant's part of it
+            "max_registry_connections", "max_registry_servers", "max_registry_mirrored_servers",
         }
 
 

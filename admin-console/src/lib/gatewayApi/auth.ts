@@ -26,6 +26,9 @@ import {
     type PasswordSignInAnswer,
 } from './base';
 import type { ApiBodyExactly, ApiRequestBody } from '../api/controlPlaneTypes';
+import type { components } from '../generated/control-plane-api';
+import type { FreshProof, ProvedAct } from '../freshProof';
+import type { PasskeyAnswer } from '../passkey';
 import { withProofOfWork } from '../proofOfWork';
 
 /** What a device sign-in asks for, before the person decides. */
@@ -79,12 +82,14 @@ export interface TwoFactorLoginSession {
     session_expires_at?: string;
     [key: string]: unknown;
 }
-export interface TwoFactorStatus {
-    enabled: boolean;
-    verified_at?: string;
-    /** How many of the administrator's recovery codes are still unused. */
-    recovery_codes_remaining?: number;
-}
+/** How the signed-in administrator proves who they are, and what is asked of them. */
+export type TwoFactorStatus = components['schemas']['SecondFactorStatus'];
+
+type BrowserQuestion = components['schemas']['BrowserOptions'];
+export type Passkey = components['schemas']['Passkey'];
+export type PasskeyList = components['schemas']['PasskeyList'];
+export type PasskeysOnly = components['schemas']['PasskeysOnly'];
+
 export interface TwoFactorSetupSecret {
     qr_code: string;
     secret: string;
@@ -111,6 +116,29 @@ export interface TwoFactorEnrollmentSession {
     suspended?: boolean;
     suspension_reason?: string | null;
     recovery_codes: string[];
+}
+
+/** A refused step said in the Control Plane's own words. */
+async function inItsWords<Answer>(asked: Promise<Answer>): Promise<Answer> {
+    try {
+        return await asked;
+    } catch (error) {
+        throw withServerDetail(error);
+    }
+}
+
+interface AnsweredSession {
+    csrf_token?: string;
+    session_expires_at?: string;
+}
+
+/** Keep the session a sign-in step answered with, if it did, or throw what it was refused with. */
+async function signedInBy<Answer extends AnsweredSession>(
+    keep: (answer: AnsweredSession) => Promise<void>, asked: Promise<Answer>,
+): Promise<Answer> {
+    const answer = await inItsWords(asked);
+    if (typeof answer.csrf_token === 'string') await keep(answer);
+    return answer;
 }
 
 export class AuthApi extends GatewayApiBase {
@@ -221,8 +249,152 @@ export class AuthApi extends GatewayApiBase {
         return answer;
     }
 
+    // --- passkeys: signing in ---------------------------------------------------
+
     /**
-     * Whether the signed-in administrator has a second factor.
+     * What to ask the browser for a sign-in with a passkey alone: the same for everyone.
+     * POST /v1/admin/users/login/passkey/options
+     */
+    async askForSignInPasskey(): Promise<unknown> {
+        const answer = await inItsWords(this.request<BrowserQuestion>('/v1/admin/users/login/passkey/options', { method: 'POST', retries: 0 }));
+        return answer.options;
+    }
+
+    /**
+     * Sign in with what the browser answered. `adminType`: whose sign-in page
+     * this is; the passkey must be of that kind, and of `tenantId` when one was typed.
+     * POST /v1/admin/users/login/passkey
+     */
+    async signInWithPasskey(credential: PasskeyAnswer, adminType: string, tenantId?: string): Promise<TwoFactorLoginSession> {
+        const body = {
+            credential, admin_type: adminType, ...(tenantId ? { tenant_id: tenantId } : {}),
+        } satisfies ApiRequestBody<'/v1/admin/users/login/passkey', 'post'>;
+        return signedInBy((answer) => { this.holdAnsweredSession(answer); return this.confirmSessionKept(); }, this.request<TwoFactorLoginSession>('/v1/admin/users/login/passkey', {
+            method: 'POST', body: JSON.stringify(body), retries: 0,
+        }));
+    }
+
+    /**
+     * What to ask the browser at the second step, after the password.
+     * POST /v1/admin/users/login/2fa/passkey
+     */
+    async askForSecondStepPasskey(): Promise<unknown> {
+        const answer = await inItsWords(this.request<BrowserQuestion>('/v1/admin/users/login/2fa/passkey', {
+            method: 'POST', body: JSON.stringify({} satisfies ApiRequestBody<'/v1/admin/users/login/2fa/passkey', 'post'>), retries: 0,
+        }));
+        return answer.options;
+    }
+
+    /**
+     * The second step with a passkey.
+     * POST /v1/admin/users/login/2fa
+     */
+    async completeSignInWithPasskey(passkey: PasskeyAnswer): Promise<TwoFactorLoginSession> {
+        return signedInBy((answer) => { this.holdAnsweredSession(answer); return this.confirmSessionKept(); }, this.request<TwoFactorLoginSession>('/v1/admin/users/login/2fa', {
+            method: 'POST', body: JSON.stringify({ passkey } satisfies ApiRequestBody<'/v1/admin/users/login/2fa', 'post'>), retries: 0,
+        }));
+    }
+
+    /**
+     * What to ask the browser to make the passkey a sign-in requires.
+     * POST /v1/admin/users/login/2fa/enroll/passkey/options
+     */
+    async askToEnrollPasskey(): Promise<unknown> {
+        const answer = await inItsWords(this.request<BrowserQuestion>('/v1/admin/users/login/2fa/enroll/passkey/options', {
+            method: 'POST', body: JSON.stringify({} satisfies ApiRequestBody<'/v1/admin/users/login/2fa/enroll/passkey/options', 'post'>), retries: 0,
+        }));
+        return answer.options;
+    }
+
+    /**
+     * Add it, and be signed in. Carries the recovery codes (once), if they are the first.
+     * POST /v1/admin/users/login/2fa/enroll/passkey
+     */
+    async enrollPasskey(name: string, credential: PasskeyAnswer): Promise<TwoFactorEnrollmentSession> {
+        const body = { name, credential } satisfies ApiRequestBody<'/v1/admin/users/login/2fa/enroll/passkey', 'post'>;
+        return signedInBy((answer) => { this.holdAnsweredSession(answer); return this.confirmSessionKept(); }, this.request<TwoFactorEnrollmentSession>('/v1/admin/users/login/2fa/enroll/passkey', {
+            method: 'POST', body: JSON.stringify(body), retries: 0,
+        }));
+    }
+
+    // --- passkeys: the signed-in administrator's own ------------------------------
+
+    /**
+     * What to ask the browser for a proof that it is the person: good for `act` alone.
+     * POST /v1/admin/users/me/proof/passkey
+     */
+    async askForProof(act: ProvedAct, about?: string): Promise<unknown> {
+        const answer = await inItsWords(this.request<BrowserQuestion>('/v1/admin/users/me/proof/passkey', {
+            method: 'POST', body: JSON.stringify({ act, ...(about === undefined ? {} : { about }) } satisfies ApiRequestBody<'/v1/admin/users/me/proof/passkey', 'post'>), retries: 0,
+        }));
+        return answer.options;
+    }
+
+    /** GET /v1/admin/users/me/passkeys */
+    async listPasskeys(): Promise<PasskeyList> {
+        return this.request<PasskeyList>('/v1/admin/users/me/passkeys');
+    }
+
+    /**
+     * What to ask the browser to make a passkey. Takes a fresh proof.
+     * POST /v1/admin/users/me/passkeys/options
+     */
+    async askToAddPasskey(proof: FreshProof): Promise<unknown> {
+        const answer = await inItsWords(this.request<BrowserQuestion>('/v1/admin/users/me/passkeys/options', {
+            method: 'POST', body: JSON.stringify(proof satisfies ApiRequestBody<'/v1/admin/users/me/passkeys/options', 'post'>), retries: 0,
+        }));
+        return answer.options;
+    }
+
+    /**
+     * Add the one it made. Recovery codes come with the first second factor.
+     * POST /v1/admin/users/me/passkeys
+     */
+    async addPasskey(name: string, credential: PasskeyAnswer): Promise<components['schemas']['AddedPasskey']> {
+        return inItsWords(this.request<components['schemas']['AddedPasskey']>('/v1/admin/users/me/passkeys', {
+            method: 'POST', body: JSON.stringify({ name, credential } satisfies ApiRequestBody<'/v1/admin/users/me/passkeys', 'post'>), retries: 0,
+        }));
+    }
+
+    /** PATCH /v1/admin/users/me/passkeys/{passkey_id} */
+    async renamePasskey(id: string, name: string): Promise<Passkey> {
+        return this.request<Passkey>(`/v1/admin/users/me/passkeys/${encodeURIComponent(id)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ name } satisfies ApiRequestBody<'/v1/admin/users/me/passkeys/{passkey_id}', 'patch'>),
+        });
+    }
+
+    /**
+     * Remove one: every other session of the person ends. Takes a fresh proof.
+     * POST /v1/admin/users/me/passkeys/{passkey_id}/remove
+     */
+    async removePasskey(id: string, proof: FreshProof): Promise<PasskeyList> {
+        return inItsWords(this.request<PasskeyList>(`/v1/admin/users/me/passkeys/${encodeURIComponent(id)}/remove`, {
+            method: 'POST', body: JSON.stringify(proof satisfies ApiRequestBody<'/v1/admin/users/me/passkeys/{passkey_id}/remove', 'post'>), retries: 0,
+        }));
+    }
+
+    /** Whether the tenant's administrators use passkeys only. GET /v1/admin/tenants/current/passkeys-only */
+    async getPasskeysOnly(): Promise<PasskeysOnly> {
+        return this.request<PasskeysOnly>('/v1/admin/tenants/current/passkeys-only');
+    }
+
+    /** Switch it on, with a passkey as proof. PUT /v1/admin/tenants/current/passkeys-only */
+    async switchPasskeysOnlyOn(proof: FreshProof): Promise<PasskeysOnly> {
+        return inItsWords(this.request<PasskeysOnly>('/v1/admin/tenants/current/passkeys-only', {
+            method: 'PUT', body: JSON.stringify({ proof } satisfies ApiRequestBody<'/v1/admin/tenants/current/passkeys-only', 'put'>), retries: 0,
+        }));
+    }
+
+    /** Switch it off, with a passkey as proof. POST /v1/admin/tenants/current/passkeys-only/off */
+    async switchPasskeysOnlyOff(proof: FreshProof): Promise<PasskeysOnly> {
+        return inItsWords(this.request<PasskeysOnly>('/v1/admin/tenants/current/passkeys-only/off', {
+            method: 'POST', body: JSON.stringify({ proof } satisfies ApiRequestBody<'/v1/admin/tenants/current/passkeys-only/off', 'post'>), retries: 0,
+        }));
+    }
+
+    /**
+     * What second factors the signed-in administrator has, and must have.
      * GET /v1/admin/users/me/2fa/status
      */
     async getTwoFactorStatus(): Promise<TwoFactorStatus> {
@@ -230,11 +402,13 @@ export class AuthApi extends GatewayApiBase {
     }
 
     /**
-     * Have the Control Plane generate a TOTP secret for the signed-in administrator.
+     * Have the Control Plane generate a TOTP secret for the signed-in administrator. Takes a fresh proof.
      * POST /v1/admin/users/me/2fa/setup
      */
-    async startTwoFactorSetup(): Promise<TwoFactorSetupSecret> {
-        return this.request<TwoFactorSetupSecret>('/v1/admin/users/me/2fa/setup', { method: 'POST' });
+    async startTwoFactorSetup(proof: FreshProof): Promise<TwoFactorSetupSecret> {
+        return inItsWords(this.request<TwoFactorSetupSecret>('/v1/admin/users/me/2fa/setup', {
+            method: 'POST', body: JSON.stringify(proof satisfies ApiRequestBody<'/v1/admin/users/me/2fa/setup', 'post'>), retries: 0,
+        }));
     }
 
     /**
@@ -251,26 +425,24 @@ export class AuthApi extends GatewayApiBase {
 
     /**
      * Replace the signed-in administrator's recovery codes with new ones (the
-     * old ones, used or not, stop working). Takes a current code from the
-     * authenticator app. Answers with the new codes, returned this once.
+     * old ones, used or not, stop working). Takes a fresh proof. Answers with
+     * the new codes, returned this once.
      * POST /v1/admin/users/me/2fa/recovery-codes
      */
-    async regenerateRecoveryCodes(code: string): Promise<TwoFactorRecoveryCodes> {
-        return this.request<TwoFactorRecoveryCodes>('/v1/admin/users/me/2fa/recovery-codes', {
-            method: 'POST',
-            body: JSON.stringify({ code } satisfies ApiRequestBody<'/v1/admin/users/me/2fa/recovery-codes', 'post'>),
-        });
+    async regenerateRecoveryCodes(proof: FreshProof): Promise<TwoFactorRecoveryCodes> {
+        return inItsWords(this.request<TwoFactorRecoveryCodes>('/v1/admin/users/me/2fa/recovery-codes', {
+            method: 'POST', body: JSON.stringify(proof satisfies ApiRequestBody<'/v1/admin/users/me/2fa/recovery-codes', 'post'>), retries: 0,
+        }));
     }
 
     /**
-     * Switch the second factor of the signed-in administrator off.
+     * Remove the signed-in administrator's authenticator app. Takes a fresh proof.
      * POST /v1/admin/users/me/2fa/disable
      */
-    async disableTwoFactor(code: string): Promise<unknown> {
-        return this.request<unknown>('/v1/admin/users/me/2fa/disable', {
-            method: 'POST',
-            body: JSON.stringify({ code } satisfies ApiRequestBody<'/v1/admin/users/me/2fa/disable', 'post'>),
-        });
+    async disableTwoFactor(proof: FreshProof): Promise<unknown> {
+        return inItsWords(this.request<unknown>('/v1/admin/users/me/2fa/disable', {
+            method: 'POST', body: JSON.stringify(proof satisfies ApiRequestBody<'/v1/admin/users/me/2fa/disable', 'post'>), retries: 0,
+        }));
     }
 
     /**

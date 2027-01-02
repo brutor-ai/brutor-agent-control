@@ -59,13 +59,15 @@ class OAuthDiscoveryHelper:
 
     async def fetch_resource_metadata(
             self,
-            resource_metadata_url: str
+            resource_metadata_url: str,
+            named_by: str,
     ) -> Optional[Dict[str, Any]]:
         """
-        Fetch OAuth resource metadata from RFC 8707 endpoint
+        Fetch OAuth resource metadata from RFC 8707 endpoint. `named_by`: the
+        server whose answer has the URL.
         """
         try:
-            async with outbound_async_client(timeout=10.0) as client:
+            async with outbound_async_client(timeout=10.0, purpose="identity", answer_of=named_by) as client:
                 response = await client.get(resource_metadata_url)
                 response.raise_for_status()
 
@@ -112,7 +114,7 @@ class OAuthDiscoveryHelper:
 
         # Step 1: Try to fetch resource metadata (RFC 8707)
         if resource_metadata_url:
-            resource_metadata = await self.fetch_resource_metadata(resource_metadata_url)
+            resource_metadata = await self.fetch_resource_metadata(resource_metadata_url, base_url)
             if resource_metadata:
                 discovery_result["resource_metadata"] = resource_metadata
 
@@ -122,7 +124,7 @@ class OAuthDiscoveryHelper:
                     issuer = auth_servers[0]
 
                     # Try OIDC discovery using the issuer URL
-                    oidc_config = await self._try_oidc_discovery_with_issuer(issuer)
+                    oidc_config = await self._try_oidc_discovery_with_issuer(issuer, resource_metadata_url)
                     if oidc_config:
                         discovery_result["oidc_config"] = oidc_config
                         # Use issuer from OIDC config if available (more authoritative)
@@ -135,7 +137,7 @@ class OAuthDiscoveryHelper:
                 issuer = f"{parsed.scheme}://{parsed.netloc}"
 
                 # Try OIDC discovery with the base URL as issuer
-                oidc_config = await self._try_oidc_discovery_with_issuer(issuer)
+                oidc_config = await self._try_oidc_discovery_with_issuer(issuer, base_url)
                 if oidc_config:
                     discovery_result["oidc_config"] = oidc_config
                     issuer = oidc_config.get("issuer", issuer)
@@ -167,7 +169,7 @@ class OAuthDiscoveryHelper:
 
         return discovery_result if any(discovery_result.values()) else None
 
-    async def _try_oidc_discovery_with_issuer(self, issuer: str) -> Optional[Dict[str, Any]]:
+    async def _try_oidc_discovery_with_issuer(self, issuer: str, named_by: str) -> Optional[Dict[str, Any]]:
         """
         Try OIDC discovery using issuer URL
 
@@ -186,12 +188,12 @@ class OAuthDiscoveryHelper:
 
             self.logger.debug(f"Trying OIDC discovery at: {well_known_url}")
 
-            return await self._fetch_oidc_config(well_known_url)
+            return await self._fetch_oidc_config(well_known_url, named_by)
         except Exception as e:
             self.logger.debug(f"OIDC discovery failed for issuer {issuer}: {e}")
             return None
 
-    async def _fetch_oidc_config(self, well_known_url: str) -> Optional[Dict[str, Any]]:
+    async def _fetch_oidc_config(self, well_known_url: str, named_by: str) -> Optional[Dict[str, Any]]:
         """
         Fetch OIDC configuration from well-known URL
 
@@ -201,7 +203,7 @@ class OAuthDiscoveryHelper:
         self.logger.debug(f"Fetching OIDC config from: {well_known_url}")
 
         try:
-            async with outbound_async_client(timeout=10.0) as client:
+            async with outbound_async_client(timeout=10.0, purpose="identity", answer_of=named_by) as client:
                 response = await client.get(well_known_url)
                 response.raise_for_status()
                 config = response.json()

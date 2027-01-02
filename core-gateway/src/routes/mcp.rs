@@ -46,6 +46,7 @@
 //!
 //! [RFC 9728]: https://www.rfc-editor.org/rfc/rfc9728
 
+use crate::services::address;
 use crate::services::err_response::ErrResponse;
 use crate::services::mcp_limits::McpInFlight;
 use crate::services::retry::AttemptError;
@@ -1013,7 +1014,7 @@ async fn proxy_request(
             // Refused, and on the record: the call is never sent without the
             // credential the server requires.
             Err(refusal) => {
-                let response = refusal.response(&state.config.public_url);
+                let response = refusal.response(&address::asked_url(&state.config.public_url));
                 refusal_row(
                     &McpRowCtx {
                         record: None,
@@ -1648,7 +1649,7 @@ async fn proxy_request(
                 &input_text,
                 &guardrail_configs,
                 "mcp",
-                &state.http_client,
+                &state.http_client(crate::services::tenant_networks::Purpose::Guardrails),
             ))
             .await;
             // A redaction is written into the body before anything else
@@ -2312,9 +2313,12 @@ async fn proxy_request(
                                     Some(block) => {
                                         mcp_rate_limit_response(block, parsed.get("id"))
                                     }
-                                    None => refusal.canonical().unwrap_or_else(|| {
-                                        error_response(refusal.status(), &refusal.message())
-                                    }),
+                                    None => refusal
+                                        .of_the_plan(parsed.get("id"))
+                                        .or_else(|| refusal.canonical())
+                                        .unwrap_or_else(|| {
+                                            error_response(refusal.status(), &refusal.message())
+                                        }),
                                 }
                             }
                             GateRefusal::Grants(GrantRefusal::Denied(o)) => {
@@ -2672,7 +2676,7 @@ async fn proxy_request(
                 McpAnswer::Failed,
             ))
             .await;
-            let response = refusal.response(&state.config.public_url);
+            let response = refusal.response(&address::asked_url(&state.config.public_url));
             refusal_row(
                 &McpRowCtx {
                     record: Some(&dispatched.record),
@@ -2765,7 +2769,7 @@ async fn proxy_request(
         && (!super::oauth::has_capabilities(&server) || super::oauth::capabilities_expired(&server))
     {
         let db = state.db.clone();
-        let _http_client = state.http_client.clone();
+        let _http_client = state.http_client(crate::services::tenant_networks::Purpose::Mcp);
         let server_clone = server.clone();
         // Extract the OAuth token we just injected
         let oauth_token = upstream_headers
@@ -2891,7 +2895,7 @@ async fn proxy_request(
     // Boxed: this stage's temporaries live in its own frame.
     let retry_result = match Box::pin(async {
     std::ops::ControlFlow::Continue({
-        let http_client = &state.http_client;
+        let http_client = &state.http_client(crate::services::tenant_networks::Purpose::Mcp);
         let target = &target_url;
         let method_clone = upstream_method.clone();
         let headers_clone = upstream_headers.clone();
@@ -3464,7 +3468,7 @@ async fn proxy_request(
                         &resp_body,
                         &guardrail_configs,
                         "mcp",
-                        &state.http_client,
+                        &state.http_client(crate::services::tenant_networks::Purpose::Guardrails),
                     ),
                 )
                 .await
@@ -3708,7 +3712,7 @@ async fn proxy_request(
                                     &combined,
                                     &guardrail_configs,
                                     "mcp",
-                                    &state.http_client,
+                                    &state.http_client(crate::services::tenant_networks::Purpose::Guardrails),
                                 ))
                                 .await
                                 {
@@ -4383,7 +4387,7 @@ async fn handle_system_server(
                 &input_text,
                 &guardrail_configs,
                 "mcp",
-                &state.http_client,
+                &state.http_client(crate::services::tenant_networks::Purpose::Guardrails),
             ))
             .await;
             // The scanned text is `params` (a string, or its JSON text), so a
@@ -5057,9 +5061,12 @@ async fn handle_system_server(
                                     Json(system_tool_rate_limit_body(block, rpc_id.as_ref())),
                                 )
                                     .into_response(),
-                                None => refusal.canonical().unwrap_or_else(|| {
-                                    error_response(refusal.status(), &refusal.message())
-                                }),
+                                None => refusal
+                                    .of_the_plan(rpc_id.as_ref())
+                                    .or_else(|| refusal.canonical())
+                                    .unwrap_or_else(|| {
+                                        error_response(refusal.status(), &refusal.message())
+                                    }),
                             });
                         }
                         GateOutcome::Refused {
@@ -5733,9 +5740,12 @@ async fn handle_sse_stream(
     // tool result. The answer to a POSTed request is buffered and judged;
     // a long-lived listener GET carries no request and keeps streaming
     // unbuffered.
-    let guards_output =
-        crate::services::guardrails::output_judge(&guardrail_configs, "mcp", &state.http_client)
-            .is_some();
+    let guards_output = crate::services::guardrails::output_judge(
+        &guardrail_configs,
+        "mcp",
+        &state.http_client(crate::services::tenant_networks::Purpose::Guardrails),
+    )
+    .is_some();
     let needs_output_guard = is_mcp
         && is_success
         && log_mcp_method.is_some()
@@ -5810,6 +5820,9 @@ async fn handle_sse_stream(
     // Spawn a task that forwards chunks, accumulates the response body,
     // and writes proxy log + metric after the stream ends.
     let shutdown_token = state.shutdown_token.clone();
+    let open = state
+        .open_work
+        .hold(state.tenant_gate.everywhere(), &bg_tenant_id);
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(32);
     crate::services::audit_admission::spawn_in_call(async move {
         use futures::StreamExt;
@@ -5856,6 +5869,11 @@ async fn handle_sse_stream(
                 _ = shutdown_token.cancelled() => {
                     tracing::debug!("MCP SSE stream terminated by shutdown");
                     abandoned = true;
+                    break;
+                }
+                // The tenant was suspended or is being closed.
+                why = open.stopped() => {
+                    cut = Some(SseCut::TenantStopped(why));
                     break;
                 }
                 // The client hung up. Seen here, not only when a chunk is
@@ -5953,7 +5971,7 @@ async fn handle_sse_stream(
                 let (bytes, blocked, pii) = guard_sse_relay(
                     &filtered_data,
                     &bg_guardrail_configs,
-                    &bg_state.http_client,
+                    &bg_state.http_client(crate::services::tenant_networks::Purpose::Guardrails),
                     rpc_id.as_ref(),
                 )
                 .await;
@@ -6000,7 +6018,7 @@ async fn handle_sse_stream(
                 let (bytes, blocked, pii) = guard_sse_relay(
                     &filter_buffer,
                     &bg_guardrail_configs,
-                    &bg_state.http_client,
+                    &bg_state.http_client(crate::services::tenant_networks::Purpose::Guardrails),
                     rpc_id.as_ref(),
                 )
                 .await;
@@ -6115,6 +6133,9 @@ async fn handle_sse_stream(
             Some(SseCut::Payload(_)) => "payload_limit".to_string(),
             _ => crate::constants::proxy_subtype::SSE_STREAM.to_string(),
         });
+        if let Some(SseCut::TenantStopped(why)) = &cut {
+            log.error_type = Some(why.code.to_string());
+        }
         if let Some(r) = &attachment_refused {
             r.apply_to_row(&mut log);
         }
@@ -7287,7 +7308,7 @@ pub(crate) async fn root_vmcp_protected_resource(
 pub(crate) fn resource_metadata_url(state: &SharedState, kind: &str, id: &str) -> String {
     format!(
         "{}/{PROTECTED_RESOURCE_PATH}/v1/proxy/{kind}/{id}",
-        state.config.public_url.trim_end_matches('/')
+        address::asked_url(&state.config.public_url).trim_end_matches('/')
     )
 }
 
@@ -7324,7 +7345,7 @@ pub(crate) fn per_user_idp(server: &McpServer) -> Option<&str> {
 pub(crate) fn governed_url(state: &SharedState, kind: &str, id: &str) -> String {
     format!(
         "{}/v1/proxy/{kind}/{id}",
-        state.config.public_url.trim_end_matches('/')
+        address::asked_url(&state.config.public_url).trim_end_matches('/')
     )
 }
 
@@ -7361,7 +7382,7 @@ fn mcp_delegation(
 pub(crate) fn facade_url(state: &SharedState, server_id: &str, idp_id: &str) -> String {
     format!(
         "{}/v1/proxy/oauth/{server_id}/{idp_id}",
-        state.config.public_url.trim_end_matches('/')
+        address::asked_url(&state.config.public_url).trim_end_matches('/')
     )
 }
 
@@ -7804,11 +7825,14 @@ enum SseCut {
     Upstream(String),
     /// The call's deadline passed.
     Timeout,
+    /// The call's tenant was stopped (`services::open_work`).
+    TenantStopped(crate::services::tenant_gate::TenantBlock),
 }
 
 impl SseCut {
     fn status(&self) -> u16 {
         match self {
+            SseCut::TenantStopped(_) => 403,
             SseCut::Timeout => 504,
             _ => 502,
         }
@@ -7821,6 +7845,7 @@ impl SseCut {
             }
             SseCut::Upstream(e) => format!("The MCP server's answer broke off: {e}"),
             SseCut::Timeout => "MCP server timeout".to_string(),
+            SseCut::TenantStopped(why) => why.message.clone(),
         }
     }
 
@@ -7830,6 +7855,7 @@ impl SseCut {
             SseCut::Payload(limit) => {
                 crate::services::mcp_limits::payload_too_large_error(id, *limit)
             }
+            SseCut::TenantStopped(why) => why.rpc_error(id.cloned().unwrap_or(Value::Null)),
             SseCut::Upstream(_) | SseCut::Timeout => json!({
                 "jsonrpc": "2.0",
                 "id": id.cloned().unwrap_or(Value::Null),

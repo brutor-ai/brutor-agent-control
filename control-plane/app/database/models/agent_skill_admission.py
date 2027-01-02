@@ -20,10 +20,15 @@ version of it), and admission exceptions.
   scanner output. Append-only: the database refuses an
   update, and holds every digest to 64 lower-case hex characters
   (`app/database/skill_admission_ddl.py`, Postgres).
+* `agent_skill_rescan_results`: what each evidence row of a published
+  version meant for it, once per row (`agent_skill_admission/rescan.py`):
+  whether the version would still be admitted, and what was done (nothing,
+  an alert, the version switched off). Fixed once written
+  (`app/database/skill_rescan_ddl.py`, Postgres).
 * `agent_skill_admission_policies`: each version of a tenant's policy, the
   newest in force (none stored: the default, version 0). Append-only.
 * `agent_skill_admission_exceptions`: an administrator's waiver of one
-  scanner requirement for one content hash of one version, with a reason
+  scanner requirement, or one of the content check's, for one content hash of one version, with a reason
   and an expiry; revocable, otherwise fixed.
 
 Both editions (Community).
@@ -218,6 +223,32 @@ class AgentSkillScanEvidence(Base):
         }
 
 
+class AgentSkillRescanResult(Base):
+    __tablename__ = "agent_skill_rescan_results"
+    __table_args__ = (
+        UniqueConstraint("evidence_id", name="uq_skill_rescan_result_evidence"),
+        CheckConstraint("outcome IN ('passed','findings','failed','not_required','superseded')",
+                        name="ck_skill_rescan_result_outcome"),
+        CheckConstraint("action IN ('none','alerted','switched_off')", name="ck_skill_rescan_result_action"),
+        # Only findings switch a version off.
+        CheckConstraint("action <> 'switched_off' OR outcome = 'findings'", name="ck_skill_rescan_result_switched_off"),
+        Index("ix_skill_rescan_result_lookup", "tenant_id", "skill_id", "content_hash", "scanner_id"),
+    )
+
+    id = Column(String(255), primary_key=True, comment="skrr-<ULID>")
+    tenant_id = Column(String(255), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
+    skill_id = Column(String(255), ForeignKey("agent_skills.id", ondelete="CASCADE"), nullable=False,
+                      comment="The version (skill row) judged")
+    evidence_id = Column(String(255), ForeignKey("agent_skill_scan_evidence.id", ondelete="CASCADE"), nullable=False,
+                         comment="The evidence judged: once")
+    content_hash = Column(String(64), nullable=False, comment="The evidence's content hash")
+    scanner_id = Column(String(64), nullable=False)
+    outcome = Column(String(16), nullable=False)
+    action = Column(String(16), nullable=False)
+    policy_version = Column(Integer, nullable=False, comment="The admission policy it was judged under")
+    created_at = Column(DateTime(timezone=True), nullable=False)
+
+
 class AgentSkillAdmissionPolicy(Base):
     __tablename__ = "agent_skill_admission_policies"
     __table_args__ = (
@@ -237,7 +268,11 @@ class AgentSkillAdmissionPolicy(Base):
 class AgentSkillAdmissionException(Base):
     __tablename__ = "agent_skill_admission_exceptions"
     __table_args__ = (
-        CheckConstraint("kind IN ('findings','scanner_failure')", name="ck_skill_admission_exception_kind"),
+        CheckConstraint("kind IN ('findings','scanner_failure','commands_on_load','preapproved_shells')",
+                        name="ck_skill_admission_exception_kind"),
+        # The content check's kinds are its own, and it has no other.
+        CheckConstraint("(scanner_id = 'brutor-content-check') = (kind IN ('commands_on_load','preapproved_shells'))",
+                        name="ck_skill_admission_exception_subject"),
         CheckConstraint("expires_at > created_at", name="ck_skill_admission_exception_expiry"),
         CheckConstraint("length(trim(reason)) > 0", name="ck_skill_admission_exception_reason"),
         Index("ix_skill_admission_exception_lookup", "tenant_id", "skill_id", "content_hash", "scanner_id"),
@@ -247,7 +282,8 @@ class AgentSkillAdmissionException(Base):
     tenant_id = Column(String(255), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
     skill_id = Column(String(255), ForeignKey("agent_skills.id", ondelete="CASCADE"), nullable=False)
     content_hash = Column(String(64), nullable=False, comment="Waives only for exactly this content")
-    scanner_id = Column(String(64), nullable=False)
+    scanner_id = Column(String(64), nullable=False,
+                        comment="The scanner, or brutor-content-check for the content check")
     kind = Column(String(32), nullable=False)
     reason = Column(Text, nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=False)
@@ -274,9 +310,10 @@ class AgentSkillAdmissionException(Base):
         }
 
 
-from app.database import skill_scan_queue_ddl  # noqa: E402
+from app.database import skill_rescan_ddl, skill_scan_queue_ddl  # noqa: E402
 
 skill_scan_queue_ddl.install_on_create(Base.metadata)
+skill_rescan_ddl.install_on_create(Base.metadata)
 
 
 def _install_authorship() -> None:

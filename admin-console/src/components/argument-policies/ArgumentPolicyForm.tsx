@@ -31,6 +31,7 @@ import {
 } from 'lucide-react';
 import { useGateway } from '../../hooks/useGateway';
 import { useToast } from '../common/Toast';
+import { HeldControl, HeldFields } from '../common/HeldControl';
 import HierarchicalGroupSelector from '../common/HierarchicalGroupSelector';
 import { GroupHierarchyTree } from '../../lib/groupTypes';
 import type { MCPServerConfig } from '../../lib/types';
@@ -85,6 +86,8 @@ import { mcpToolTarget, mcpToolTargetParts } from '../../lib/grantConstraints';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import FormSectionButton from '../common/FormSectionButton';
+import { RoleButton } from '../common/RoleButton';
 
 
 // ============================================================================
@@ -104,6 +107,15 @@ const POLICY_SEVERITY_LABEL: Record<Severity, string> = {
 /** A stored severity as a policy's: one of the three, and deny for anything else. */
 function asPolicySeverity(stored: unknown): PolicySeverity {
     return stored === 'warn' || stored === 'approval_required' ? stored : 'deny';
+}
+
+/** What the group is called, anywhere in the tree. */
+function groupNameIn(tree: readonly GroupHierarchyTree[], id: string): string | undefined {
+    for (const group of tree) {
+        const name = group.id === id ? group.name : groupNameIn(group.children, id);
+        if (name !== undefined) return name;
+    }
+    return undefined;
 }
 
 /** The limits a stored analyzer config states, as their fields show them: '' for one it does not state. */
@@ -185,6 +197,8 @@ interface Props {
     save?: ArgumentPolicySave;
     /** The groups a new policy is bound to before any is picked. */
     defaultGroupIds?: readonly string[];
+    /** Why the policy cannot be changed: the form then shows it, and its Save says this. */
+    heldBecause?: string | null;
 }
 
 
@@ -318,7 +332,7 @@ const ComboField: React.FC<{
 // Form
 // ============================================================================
 
-const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurface, createSurfaces, fixedSurface, save, defaultGroupIds }) => {
+const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurface, createSurfaces, fixedSurface, save, defaultGroupIds, heldBecause = null }) => {
     const gateway = useGateway() as any;
     // The console's own routes, as the form calls them.
     const {
@@ -333,6 +347,7 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
     const toast = useToast();
 
     const isCreate = policy === null;
+    const held = heldBecause !== null;
 
     const [activeTab, setActiveTab] = useState<TabId>('general');
     const [saving, setSaving] = useState(false);
@@ -503,7 +518,7 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (storedApprovalMustChange) return;
+        if (held || storedApprovalMustChange) return;
         setServerError(null);
 
         if (!name.trim()) {
@@ -730,27 +745,6 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
         }
     };
 
-    // ====================================================================
-    // Left Sidebar NavItem (matches GuardrailForm / LLModelForm pattern)
-    // ====================================================================
-
-    const NavItem: React.FC<{ id: TabId; label: string; icon: React.ReactNode }> = ({
-        id, label, icon,
-    }) => (
-        <button
-            type="button"
-            onClick={() => setActiveTab(id)}
-            className={`flex items-center space-x-2.5 w-full px-3 py-2.5 text-sm font-medium rounded-lg transition-colors text-left ${
-                activeTab === id
-                    ? 'bg-primary-50 text-primary-700 border-l-3 border-primary-500'
-                    : 'text-secondary hover:text-default hover:bg-surface-alt'
-            }`}
-        >
-            {icon}
-            <span>{label}</span>
-        </button>
-    );
-
     const allowedPredicates = PREDICATES_BY_ANALYZER[analyzer];
 
     // ── Discovery-driven dropdown options ────────────────────────────
@@ -808,7 +802,7 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
                     <div className="flex items-center space-x-3">
                         <ShieldCheck className="w-6 h-6 text-primary-600" />
                         <h2 className="text-xl font-semibold text-default">
-                            {isCreate ? 'New Argument Policy' : `Edit Argument Policy — ${policy.name}`}
+                            {isCreate ? 'New Argument Policy' : `${held ? '' : 'Edit '}Argument Policy — ${policy.name}`}
                         </h2>
                     </div>
                     <button
@@ -824,10 +818,10 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
 
                     {/* Left Sidebar */}
                     <nav className="w-48 flex-shrink-0 border-r border-default bg-surface-alt py-3 px-2 space-y-0.5 overflow-y-auto">
-                        <NavItem id="general"  label="General"        icon={<FileText className="w-4 h-4" />} />
-                        <NavItem id="access"   label="Access Control" icon={<Users className="w-4 h-4" />} />
-                        <NavItem id="rules"    label="Rules"          icon={<Sliders className="w-4 h-4" />} />
-                        <NavItem id="advanced" label="Advanced"       icon={<Settings className="w-4 h-4" />} />
+                        <FormSectionButton id="general"  label="General"        icon={<FileText className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                        <FormSectionButton id="access"   label="Access Control" icon={<Users className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                        <FormSectionButton id="rules"    label="Rules"          icon={<Sliders className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                        <FormSectionButton id="advanced" label="Advanced"       icon={<Settings className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
                     </nav>
 
                     {/* Right Content */}
@@ -835,7 +829,7 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
                         <div className="p-6">
 
                             {/* Server Error */}
-                            {storedApprovalMustChange && (
+                            {storedApprovalMustChange && !held && (
                                 <div
                                     role="alert"
                                     data-testid="stored-approval-must-change"
@@ -863,6 +857,7 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
                                 </div>
                             )}
 
+                            <HeldFields held={held}>
                             {/* ─── GENERAL TAB ─── */}
                             {activeTab === 'general' && (
                                 <div className="space-y-4">
@@ -1092,7 +1087,14 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
                                             Resource Groups
                                         </label>
 
-                                        {groupsLoading ? (
+                                        {held ? (
+                                            <ul data-testid="argument-policy-groups" className="space-y-1 text-sm text-default">
+                                                {selectedGroupIds.length === 0 && <li className="text-muted">None: the policy applies to nothing.</li>}
+                                                {selectedGroupIds.map((id) => (
+                                                    <li key={id}>{policy?.groups?.find((group) => group.id === id)?.name ?? groupNameIn(groupTree, id) ?? id}</li>
+                                                ))}
+                                            </ul>
+                                        ) : groupsLoading ? (
                                             <div className="text-sm text-muted py-4 text-center">
                                                 Loading groups…
                                             </div>
@@ -1572,6 +1574,7 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
                                     )}
                                 </div>
                             )}
+                            </HeldFields>
 
                         </div>
                     </div>
@@ -1585,21 +1588,23 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
                         disabled={saving}
                         className="px-4 py-2 text-sm font-medium text-secondary bg-surface-raised hover:bg-surface-alt rounded-lg transition-colors disabled:opacity-50"
                     >
-                        Cancel
+                        {held ? 'Close' : 'Cancel'}
                     </button>
-                    <button
-                        type="submit"
-                        onClick={asyncHandler(handleSubmit, 'click')}
-                        disabled={saving || storedApprovalMustChange}
-                        className="flex items-center space-x-2 px-4 py-2 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors disabled:opacity-50"
-                    >
-                        {saving ? (
-                            <Loader2 className="w-4 h-4 animate-spin" />
-                        ) : (
-                            <Save className="w-4 h-4" />
-                        )}
-                        <span>{saving ? 'Saving…' : isCreate ? 'Create Policy' : 'Save Changes'}</span>
-                    </button>
+                    <HeldControl reason={heldBecause}>
+                        <RoleButton needs={isCreate ? 'argument_policy:create' : 'argument_policy:update'}
+                            type="submit"
+                            onClick={asyncHandler(handleSubmit, 'click')}
+                            disabled={saving || (storedApprovalMustChange && !held)}
+                            className="flex items-center space-x-2 px-4 py-2 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors disabled:opacity-50"
+                        >
+                            {saving ? (
+                                <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                                <Save className="w-4 h-4" />
+                            )}
+                            <span>{saving ? 'Saving…' : isCreate ? 'Create Policy' : 'Save Changes'}</span>
+                        </RoleButton>
+                    </HeldControl>
                 </div>
             </div>
         </div>

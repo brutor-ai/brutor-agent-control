@@ -17,12 +17,13 @@ from sqlalchemy.orm import Session
 from ulid import ULID
 
 from app.constants.agent_skill import SkillStatus
-from app.constants.agent_skill_admission import ExceptionKind, ScanTrigger
+from app.constants.agent_skill_admission import CONTENT_CHECK, CONTENT_CHECK_KINDS, ExceptionKind, ScanTrigger
 from app.database.models.agent_skill_admission import (
     AgentSkillAdmissionException,
     AgentSkillScanEvidence,
     AgentSkillScanRequest,
 )
+from app.services import agent_skill_block_list
 from app.services.agent_skill_admission import authorship, decision, policy, scan_queue
 
 
@@ -99,6 +100,7 @@ def publish(db: Session, skill, *, publisher: Iterable[str], published_by: str) 
     admitted. Raises `AdmissionRefused` (the caller's transaction is rolled
     back, so a draft stays a draft) or `ValueError` (the lifecycle's own
     refusal)."""
+    agent_skill_block_list.lock(db, skill.tenant_id)
     if skill.status == SkillStatus.DRAFT:
         errors = skill.validate_for_publishing()
         if errors:
@@ -107,7 +109,7 @@ def publish(db: Session, skill, *, publisher: Iterable[str], published_by: str) 
         skill.validation_errors = None
         skill.last_validated_at = datetime.now(timezone.utc)
         db.flush()
-        db.refresh(skill, ["content_hash", "content_manifest"])
+        db.refresh(skill, ["content_hash", "content_manifest", "bundle_digest"])
     if skill.status != SkillStatus.VALIDATED:
         skill.publish(published_by=published_by)  # the lifecycle's refusal
     d = decide(db, skill, publisher=publisher, publisher_label=published_by)
@@ -149,8 +151,10 @@ def grant_exception(db: Session, skill, *, scanner_id: str, kind: ExceptionKind,
     `max_exception_days`."""
     if not skill.content_hash:
         raise ExceptionRefused("skill_draft", "a draft has no content hash: validate it first")
-    if scanner_id not in scan_queue.SCANNERS:
+    if scanner_id != CONTENT_CHECK and scanner_id not in scan_queue.SCANNERS:
         raise ExceptionRefused("unknown_scanner", f"unknown scanner {scanner_id}")
+    if (scanner_id == CONTENT_CHECK) != (kind in CONTENT_CHECK_KINDS):
+        raise ExceptionRefused("kind_mismatch", f"{scanner_id} has no exception of the kind {kind.value}")
     if not reason or not reason.strip():
         raise ExceptionRefused("reason_required", "an exception needs a reason")
     now = datetime.now(timezone.utc)

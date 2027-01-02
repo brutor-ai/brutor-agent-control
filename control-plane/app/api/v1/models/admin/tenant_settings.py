@@ -16,6 +16,7 @@ from decimal import Decimal
 from typing import Any, Dict, Optional, Union
 
 from pydantic import ConfigDict, Field, StrictBool, model_validator
+from app.core.admin_user.fresh_proof import FreshProof
 from app.core.model_base import BrutorModel
 
 from app.api.v1.models.admin.identity_policy import IdentityPolicyDefaultModel
@@ -56,7 +57,15 @@ class TenantSettingsUpdate(BrutorModel):
             "`required_all`: the same, and Portal users too. A tenant administrator "
             "can set a value other than `optional` only when their own account has "
             "2FA (409 otherwise). Making the policy stricter signs out the people "
-            "it now covers who have no 2FA. Omit to leave unchanged."
+            "it now covers who have no 2FA; making it less strict takes `proof`. Omit to leave unchanged."
+        ),
+    )
+
+    proof: Optional[FreshProof] = Field(
+        None,
+        description=(
+            "Needed when `mfa_policy` becomes less strict: a proof of now that it is you (`act`: `change_policy`). "
+            "Not stored."
         ),
     )
 

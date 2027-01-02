@@ -39,6 +39,7 @@ import {
 
 import { useGateway } from '../../hooks/useGateway';
 import { useToast } from '../common/Toast';
+import AddressReach from '../common/AddressReach';
 import type {
     AgentCardDetailResponse,
     AgentCardDiscoverResponse,
@@ -46,6 +47,7 @@ import type {
 import { CardIcon } from './AgentCardImportModal';
 import { errorMessage } from '../../lib/narrow';
 import { asyncHandler } from '../../lib/asyncSafe';
+import { RoleButton } from '../common/RoleButton';
 
 interface Props {
     onClose: () => void;
@@ -240,8 +242,10 @@ const AgentCardCreateDialog: React.FC<Props> = ({ onClose, onCreated }) => {
                         />
                     </FormField>
 
+                    <AddressReach urls={[url]} />
+
                     {/* Connect button */}
-                    <button
+                    <RoleButton needs="a2a:card:import"
                         type="button"
                         onClick={asyncHandler(handleConnect, 'click')}
                         disabled={!canConnect}
@@ -272,7 +276,7 @@ const AgentCardCreateDialog: React.FC<Props> = ({ onClose, onCreated }) => {
                                 <span>Connect</span>
                             </span>
                         )}
-                    </button>
+                    </RoleButton>
 
                     {/* Connection result */}
                     {connectError && (
@@ -308,7 +312,7 @@ const AgentCardCreateDialog: React.FC<Props> = ({ onClose, onCreated }) => {
                         >
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs="a2a:card:import"
                             onClick={asyncHandler(handleCreate, 'click')}
                             disabled={!canCreate}
                             className={
@@ -331,7 +335,7 @@ const AgentCardCreateDialog: React.FC<Props> = ({ onClose, onCreated }) => {
                                 <Plus className="w-4 h-4" />
                             )}
                             <span>Create</span>
-                        </button>
+                        </RoleButton>
                     </div>
                 </div>
             </div>

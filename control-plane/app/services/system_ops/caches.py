@@ -59,6 +59,9 @@ from app.database.models.system_operation_log import (
 SEMANTIC_WINDOW_MINUTES = 60
 
 
+#: The layers in the order the page shows them.
+LAYERS = ("semantic", "policy", "group", "tool", "response")
+
 # Per-layer scope matrix. Treat as the wire
 # contract between control plane and UI scope-picker; new layers added
 # to the `CacheLayer` Literal must extend this map AND the gateway-core
@@ -89,11 +92,21 @@ LAYER_SCOPES: Dict[str, List[str]] = {
 }
 
 
+#: Of a layer whose counters are not the tenant's, to who does not operate the installation.
+NOT_THE_TENANTS = "Counted for the whole installation, not for one tenant. Flush works for your own entries."
+
+
 async def list_cache_stats(
     db: Session,
     tenant_id: str,
+    *,
+    installation: bool,
 ) -> List[Dict[str, Any]]:
     """Return one entry per cache layer for the Caches page.
+
+    The four in-process layers are counted over every tenant, by replicas that
+    are named: that is for who operates the installation (`installation`).
+    Anyone else is told so, and the replicas are not asked.
 
     The order matches `CacheLayer` Literal in system_ops.py so the UI
     can render the 5 cards in a predictable column flow without re-
@@ -114,6 +127,19 @@ async def list_cache_stats(
     semantic = _semantic_stats(db, tenant_id)
     last_flush_by_layer = _last_flush_per_layer(db, tenant_id)
 
+    if not installation:
+        return [
+            _row(
+                layer=layer,
+                hit_count=semantic["hit_count"] if layer == "semantic" else 0,
+                miss_count=semantic["miss_count"] if layer == "semantic" else 0,
+                item_count_approx=None,
+                last_flushed_at=last_flush_by_layer.get(layer),
+                detail=None if layer == "semantic" else NOT_THE_TENANTS,
+            )
+            for layer in LAYERS
+        ]
+
     # Fire the fan-out RPC for the 4 in-process layers. Wrapped in
     # try/except so a collector blow-up never breaks the whole
     # endpoint — operators still see the semantic card + last-flushed
@@ -133,7 +159,7 @@ async def list_cache_stats(
 
     rows: List[Dict[str, Any]] = []
 
-    for layer in ("semantic", "policy", "group", "tool", "response"):
+    for layer in LAYERS:
         if layer == "semantic":
             hit = semantic["hit_count"]
             miss = semantic["miss_count"]

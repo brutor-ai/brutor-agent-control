@@ -27,10 +27,16 @@
 //! `sslmode` and `sslrootcert`). The Enterprise Qdrant client (`QdrantGrpc`, in the
 //! Enterprise workspace) takes [`pem`] for its channel.
 
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
-use redis::{Client, RedisResult, TlsCertificates};
+use redis::{Client, ConnectionAddr, IntoConnectionInfo, RedisResult, TlsCertificates};
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::ServerName;
+
+use crate::services::tenant_networks::Authorities;
 
 /// Whether a PEM holds at least one certificate.
 pub fn holds_a_certificate(pem: &[u8]) -> bool {
@@ -138,6 +144,134 @@ impl crate::services::egress_proxy::ProxyTls for EgressTls {
     }
 }
 
+/// `builder`, which also believes the authorities of private networks, each for
+/// the servers of its own network and for no other host. Everything else is
+/// verified against the system's roots and the installation's extra ones, which
+/// are read once for all clients that are made here.
+pub fn by_host(
+    builder: reqwest::ClientBuilder,
+    authorities: Option<Arc<dyn Authorities>>,
+) -> reqwest::ClientBuilder {
+    crate::services::tls_crypto::ensure_crypto_provider();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = |roots: rustls::RootCertStore| {
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build()
+    };
+    let everybodys = match verifier(roots_with(&[])) {
+        Ok(verifier) => verifier,
+        Err(error) => {
+            // The builder's own roots are left, and no network's.
+            tracing::error!(%error, "no root certificate was found: no authority of a private network is believed");
+            return builder;
+        }
+    };
+    let networks = authorities
+        .iter()
+        .flat_map(|authorities| authorities.all())
+        .filter_map(|(number, pem)| Some((number, verifier(roots_with(&pem)).ok()?)))
+        .collect();
+    let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .expect("the provider's protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(ByHost {
+            everybodys,
+            networks,
+            authorities,
+        }))
+        .with_no_client_auth();
+    // What reqwest offers with a configuration of its own.
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    builder.use_preconfigured_tls(config)
+}
+
+/// The system's roots, the installation's extra ones and `more` (PEM).
+fn roots_with(more: &[u8]) -> rustls::RootCertStore {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+
+    static OURS: OnceLock<rustls::RootCertStore> = OnceLock::new();
+    let add = |roots: &mut rustls::RootCertStore, pem: &[u8]| {
+        for cert in CertificateDer::pem_slice_iter(pem).flatten() {
+            let _ = roots.add(cert);
+        }
+    };
+    let mut roots = OURS
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in rustls_native_certs::load_native_certs().certs {
+                let _ = roots.add(cert);
+            }
+            add(&mut roots, pem().unwrap_or_default());
+            roots
+        })
+        .clone();
+    add(&mut roots, more);
+    roots
+}
+
+/// Verifies a server by the authorities that are believed for its name.
+#[derive(Debug)]
+struct ByHost {
+    everybodys: Arc<WebPkiServerVerifier>,
+    networks: HashMap<usize, Arc<WebPkiServerVerifier>>,
+    authorities: Option<Arc<dyn Authorities>>,
+}
+
+impl std::fmt::Debug for dyn Authorities {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Authorities")
+    }
+}
+
+impl ServerCertVerifier for ByHost {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let host = match server_name {
+            ServerName::DnsName(name) => Some(name.as_ref().to_string()),
+            ServerName::IpAddress(ip) => Some(std::net::IpAddr::from(*ip).to_string()),
+            _ => None,
+        };
+        let of = self
+            .authorities
+            .as_ref()
+            .zip(host)
+            .and_then(|(authorities, host)| authorities.of(&host));
+        let verifier = of
+            .and_then(|number| self.networks.get(&number))
+            .unwrap_or(&self.everybodys);
+        verifier.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.everybodys.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.everybodys.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.everybodys.supported_verify_schemes()
+    }
+}
+
 /// The system's root certificates as PEM: the same roots a `rediss://`
 /// client trusts without an extra bundle.
 fn native_roots_pem() -> Vec<u8> {
@@ -156,9 +290,15 @@ fn native_roots_pem() -> Vec<u8> {
 }
 
 /// The Redis client for `url`, trusting `extra` besides the system's roots.
+/// Only a `rediss://` URL has a certificate to verify: with any other the
+/// library refuses a TLS configuration, and the gateway would not start.
 pub fn redis_client_with(url: &str, extra: Option<&[u8]>) -> RedisResult<Client> {
     crate::services::tls_crypto::ensure_crypto_provider();
-    match extra {
+    let tls = matches!(
+        url.into_connection_info()?.addr,
+        ConnectionAddr::TcpTls { .. }
+    );
+    match extra.filter(|_| tls) {
         None => Client::open(url),
         Some(pem) => {
             // redis' own root store replaces the system's: give it both.
@@ -243,6 +383,19 @@ mod tests {
             holds_a_certificate(&native),
             "no system root certificate was found"
         );
+    }
+
+    /// An installation whose Valkey speaks no TLS (`redis://`; the packages
+    /// have `rediss://`) can still name an extra root for the rest. The Redis
+    /// library refuses a TLS configuration for such a URL.
+    #[test]
+    fn a_redis_without_tls_opens_beside_an_extra_root() {
+        let extra = native_roots_pem();
+        for url in ["redis://valkey:6379/0", "rediss://valkey:6379/0"] {
+            let opened = redis_client_with(url, Some(&extra));
+            assert!(opened.is_ok(), "{url}: {:?}", opened.err());
+        }
+        assert!(redis_client_with("http://valkey:6379", Some(&extra)).is_err());
     }
 
     #[test]

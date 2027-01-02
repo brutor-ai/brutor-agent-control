@@ -13,6 +13,7 @@ import { errorKind, errorMessage } from '../../lib/narrow';
 import { inUseRefusalOf, type InUseRefusal } from '../../lib/inUseRefusal';
 import InUseList from '../common/InUseList';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
+import { RoleButton } from '../common/RoleButton';
 
 /**
  * Aliased to the generated schema instead of re-declared.
@@ -261,7 +262,7 @@ const RoleManagement: React.FC = () => {
                     <h2 className="text-2xl font-bold text-default">Roles & Permissions</h2>
                     <p className="text-secondary mt-1">Manage custom roles and their permissions</p>
                 </div>
-                <button
+                <RoleButton needs="roles:create"
                     onClick={() => {
                         setRoleForm({ name: '', description: '', permissions: [] });
                         setShowCreateRole(true);
@@ -270,7 +271,7 @@ const RoleManagement: React.FC = () => {
                 >
                     <Plus className="w-4 h-4" />
                     <span>Create Custom Role</span>
-                </button>
+                </RoleButton>
             </div>
 
             {/* Error Message */}
@@ -331,13 +332,13 @@ const RoleManagement: React.FC = () => {
                                     <Edit className="w-3 h-3" />
                                     <span>Edit</span>
                                 </button>
-                                <button
+                                <RoleButton needs="roles:delete"
                                     onClick={asyncHandler(() => handleDeleteRole(role.id, role.name), 'click')}
                                     className="flex-1 flex items-center justify-center space-x-1 px-3 py-2 text-sm bg-red-50 text-red-700 rounded hover:bg-red-100 min-h-0 min-w-0"
                                 >
                                     <Trash2 className="w-3 h-3" />
                                     <span>Delete</span>
-                                </button>
+                                </RoleButton>
                             </div>
                         )}
                     </div>
@@ -481,13 +482,13 @@ const RoleManagement: React.FC = () => {
                             >
                                 Cancel
                             </button>
-                            <button
+                            <RoleButton needs={showCreateRole ? 'roles:create' : 'roles:update'}
                                 onClick={asyncHandler(() => showCreateRole ? handleCreateRole() : handleUpdateRole(showEditRole!), 'click')}
                                 disabled={creating || updating || !roleForm.name.trim()}
                                 className="px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 disabled:opacity-50"
                             >
                                 {creating || updating ? 'Saving...' : showCreateRole ? 'Create Role' : 'Update Role'}
-                            </button>
+                            </RoleButton>
                         </div>
                     </div>
                 </div>

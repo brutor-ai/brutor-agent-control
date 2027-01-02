@@ -179,6 +179,14 @@ class VideoGenerationJob(Base):
         nullable=True,
         comment="When the gateway began sending the job to the provider (set before the call).",
     )
+    # The group the job was accepted in: a job that waits is held back with it
+    # (`services/plan_pause.rs`). NULL: accepted by an earlier release.
+    resource_group_id = Column(
+        String(255),
+        ForeignKey("resource_groups.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="The resource group the job was accepted in. NULL: not recorded, or the group is gone.",
+    )
     submit_input = Column(
         JSONB,
         nullable=True,

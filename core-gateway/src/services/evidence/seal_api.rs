@@ -66,6 +66,9 @@ pub const CONTEXT_ALLOWED: &[&str] = &[
     "state",
     "bundle_id",
     "contract_version",
+    // Whether the person who minted a contract version also approved it, on
+    // the record of its promotion.
+    "self_approved",
     "approval_request_id",
     "intervention_id",
     "tags",
@@ -479,6 +482,25 @@ mod tests {
         assert_eq!(rec["references"][0]["purpose"], "ai.brutor.declaration");
         assert_eq!(p.minted.surface, DEFAULT_SURFACE);
         assert_eq!(rec["system"], "ungoverned");
+    }
+
+    /// What `sealing_hooks.py::seal_epoch_boundary` sends for a contract
+    /// promotion: the record is sealed, and says who approved it.
+    #[test]
+    fn the_record_of_a_contract_promotion_is_admitted() {
+        for self_approved in ["true", "false"] {
+            let r = req(json!({
+                "record_type": "ai.brutor.epoch-boundary", "verdict": "epoch_boundary", "kind": "fyi",
+                "ai_system_id": "rg-sys",
+                "context": {"record_type": "ai.brutor.epoch-boundary", "contract_version": "3",
+                            "self_approved": self_approved},
+                "disposition": {"decision":"accept","approver":"human","human_disposed":true,"authority":"ctr-1"},
+            }));
+            let p = prepare(0, "t1", &r, None, now()).unwrap();
+            assert_eq!(p.minted.record["context"]["self_approved"], self_approved);
+            let v = brutor_evidence::verify(&p.minted.record, None);
+            assert!(v.ok, "{:?}", v.findings);
+        }
     }
 
     #[test]

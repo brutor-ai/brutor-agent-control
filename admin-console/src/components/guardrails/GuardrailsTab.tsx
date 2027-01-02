@@ -44,6 +44,7 @@ import {
 } from '../../lib/guardrailTypes';
 import { errorKind, errorMessage } from '../../lib/narrow';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
+import { RoleButton } from '../common/RoleButton';
 
 
 // ============================================================================
@@ -410,7 +411,7 @@ const GuardrailsTab: React.FC = () => {
                         <TestTube className="w-4 h-4" />
                         <span>Test Content</span>
                     </button>
-                    <button
+                    <RoleButton needs="guardrail:update"
                         onClick={() => setShowCreateForm(true)}
                         disabled={!checkSurfaces}
                         data-testid="guardrails-new-config"
@@ -418,7 +419,7 @@ const GuardrailsTab: React.FC = () => {
                     >
                         <Plus className="w-4 h-4" />
                         <span>New Config</span>
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 
@@ -472,14 +473,14 @@ const GuardrailsTab: React.FC = () => {
                                 Create your first guardrail configuration to enable content filtering
                                 and safety policies across LLM, MCP, Agent Skill and A2A v1.0 surfaces.
                             </p>
-                            <button
+                            <RoleButton needs="guardrail:update"
                                 onClick={() => setShowCreateForm(true)}
                                 disabled={!checkSurfaces}
                                 className="disabled:opacity-50 inline-flex items-center space-x-2 px-5 py-2.5 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors"
                             >
                                 <Plus className="w-4 h-4" />
                                 <span>Create First Config</span>
-                            </button>
+                            </RoleButton>
                         </>
                     ) : (
                         <>
@@ -616,7 +617,7 @@ const GuardrailsTab: React.FC = () => {
                                     {/* ── Actions ──── */}
                                     <td className="px-6 py-4 whitespace-nowrap text-right">
                                         <div className="flex items-center justify-end space-x-1">
-                                            <button
+                                            <RoleButton needs="guardrail:update"
                                                 onClick={() => managed.guard(ownership.ownerOf(config.id), 'edit', asyncHandler(() => handleToggleEnabled(config), 'click'))}
                                                 disabled={toggling}
                                                 className={`p-1.5 rounded-lg transition-colors disabled:opacity-50 ${
@@ -633,7 +634,7 @@ const GuardrailsTab: React.FC = () => {
                                                 ) : (
                                                     <ToggleLeft className="w-5 h-5" />
                                                 )}
-                                            </button>
+                                            </RoleButton>
                                             <button
                                                 onClick={() => {
                                                     setTestConfigId(config.id);
@@ -652,7 +653,7 @@ const GuardrailsTab: React.FC = () => {
                                             >
                                                 <Edit className="w-4 h-4" />
                                             </button>
-                                            <button
+                                            <RoleButton needs="guardrail:update"
                                                 onClick={() => managed.guard(ownership.ownerOf(config.id), 'delete', () => {
                                                     setDeleteTarget(config);
                                                     setDeleteError(null);
@@ -661,7 +662,7 @@ const GuardrailsTab: React.FC = () => {
                                                 title="Delete configuration"
                                             >
                                                 <Trash2 className="w-4 h-4" />
-                                            </button>
+                                            </RoleButton>
                                         </div>
                                     </td>
                                 </tr>

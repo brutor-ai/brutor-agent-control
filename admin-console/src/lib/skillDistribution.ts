@@ -11,7 +11,7 @@
  * Skills extension (Beta). Both editions (Community).
  */
 
-import { requirementLabel, SCAN_STATE_LABELS, type ScanState, type Tone } from './skillAdmission';
+import { SCAN_STATE_LABELS, unmetLabel, type ScanState, type Tone } from './skillAdmission';
 
 /** One unsatisfied requirement of a clearance, as the Control Plane stored it. */
 export interface ClearanceRefusal {
@@ -99,7 +99,7 @@ export function blockWords(code: string): string {
 /** One refused requirement of a clearance, in words. */
 export function refusalWords(r: ClearanceRefusal): string {
     const state = r.state in SCAN_STATE_LABELS ? SCAN_STATE_LABELS[r.state as ScanState] : r.state;
-    return `${requirementLabel(r.requirement)}: ${state}${r.detail ? ` (${r.detail})` : ''}`;
+    return `${unmetLabel(r.requirement)}: ${state}${r.detail ? ` (${r.detail})` : ''}`;
 }
 
 export interface ClearanceSummary {

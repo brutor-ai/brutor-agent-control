@@ -18,7 +18,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { NOT_SOURCE_DIRS, scanRoots, sourceName } from '../test/sourceRoots';
+import { enterpriseUnderTest, NOT_SOURCE_DIRS, scanRoots, sourceName } from '../test/sourceRoots';
 
 /** A browser-storage call whose key names a credential. */
 export const STORED_CREDENTIAL =
@@ -72,7 +72,11 @@ describe('no credential of the session in the page', () => {
 
     it('calls fetch only in the session transports', () => {
         const callers = files.filter(({ text }) => offending(text, FETCH_CALL).length > 0).map(({ name }) => name);
-        expect(callers.filter((name) => !TRANSPORTS.has(name))).toEqual([]);
+        // Asked before anybody has signed in, and without the cookie: whose the
+        // address is, and what an invitation is.
+        const visitors = ['app/ownAddress.ts', ...(enterpriseUnderTest() ? ['enterprise/src/features/multi_tenant/lib/invitation.ts'] : [])];
+        expect(callers.filter((name) => !TRANSPORTS.has(name)).sort()).toEqual(visitors);
+        for (const { text } of files.filter(({ name: file }) => visitors.includes(file))) expect(text).toContain("credentials: 'omit'");
     });
 
     it('the transports send the cookie and the CSRF token', () => {

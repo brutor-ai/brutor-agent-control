@@ -42,6 +42,7 @@ import A2AGovernanceForm, { A2AGovernance, type AllowListLevel } from './A2AGove
 import { errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import { governanceApprovalTimeoutProblem } from '../../../lib/approvalTimeout';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     group: ResourceGroup;
@@ -158,7 +159,7 @@ const GroupA2AGovernanceTab: React.FC<Props> = ({ group, onUpdate }) => {
                     <RotateCcw className="w-4 h-4" />
                     <span>Revert</span>
                 </button>
-                <button
+                <RoleButton needs="resourcegroup:update"
                     type="button"
                     onClick={asyncHandler(save, 'click')}
                     disabled={!dirty || saving || timeoutProblem !== null}
@@ -171,7 +172,7 @@ const GroupA2AGovernanceTab: React.FC<Props> = ({ group, onUpdate }) => {
                         <Save className="w-4 h-4" />
                     )}
                     <span>Save</span>
-                </button>
+                </RoleButton>
             </div>
         </div>
     );

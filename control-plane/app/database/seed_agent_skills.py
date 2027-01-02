@@ -3253,8 +3253,13 @@ def _get_asset_eval_review_html() -> str:
 
 def _publish_seeded_skill(db: Session, skill: AgentSkill) -> None:
     """Publish a seeded skill once all its files are written (a seeded skill
-    is created as a draft: only a draft's files can be added). Idempotent."""
+    is created as a draft: only a draft's files can be added). Idempotent.
+    One the tenant put on the block list stays a draft."""
     if skill.status == SkillStatus.DRAFT:
+        from app.services import agent_skill_block_list
+
+        if agent_skill_block_list.block_of_incoming(db, skill) is not None:
+            return
         skill.publish(published_by="system")
         db.flush()
 

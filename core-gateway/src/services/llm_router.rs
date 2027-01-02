@@ -256,7 +256,7 @@ pub fn open_model_credentials(model: &mut LlmModel, encryption: &EncryptionServi
 /// Decrypts the model's `api_key` field if it's encrypted (Fernet token).
 /// Route a "virtual" routing-group selector model to one of its
 /// member models. The control plane creates one `LlmModel` per
-/// routing group (id = `rg-<group_id>`, model_name = the group's
+/// routing group (an id of its own, model_name = the group's
 /// id, mode = "routing", api_key = NULL, provider = the synthetic
 /// `routing_group` provider) so admins can target the group as
 /// if it were any other model. Without this redirect, that
@@ -650,7 +650,7 @@ async fn select_from_routing_group(
     // It used to be taken as a `RouterState` counter at selection time and never
     // released, so the group wedged permanently after `max_parallel_requests`
     // lifetime requests. It is now enforced as an RAII slot in
-    // `usage::acquire_llm_concurrency` (keyed `llm:rg:{group_id}`), acquired once
+    // `usage::acquire_llm_concurrency` (keyed `llm:rg:{tenant_id}:{group_id}`), acquired once
     // the request is admitted and released on Drop — see the selected member's
     // `routed_via_group_id` stamp below, which the handler passes through.
 
@@ -880,7 +880,7 @@ pub async fn routing_limit_dims(
     for (scope, key, limit, measure, label, what) in [
         (
             "routing_group",
-            format!("brutor:rgl:{rg}:rpm"),
+            format!("brutor:rgl:{tenant_id}:{rg}:rpm"),
             g_rpm,
             Measure::One,
             "rpm",
@@ -891,7 +891,7 @@ pub async fn routing_limit_dims(
         ),
         (
             "routing_group",
-            format!("brutor:rgl:{rg}:tpm"),
+            format!("brutor:rgl:{tenant_id}:{rg}:tpm"),
             g_tpm,
             Measure::TotalTokens,
             "tpm",
@@ -1494,6 +1494,8 @@ async fn forward_chat_completion_impl(
             model = %model.model_name,
             "Cache hit for chat completion"
         );
+        // Answered from memory: the tenant's plan counts it like one sent.
+        crate::services::governed_calls::passed_on();
         return Ok((cached_resp, cached_status));
     }
 

@@ -215,6 +215,22 @@ impl AttemptError {
         }
     }
 
+    /// The outbound policy's refusal, when that is why nothing was sent: it
+    /// says nothing of the upstream, and another attempt gets the same answer.
+    pub fn refused_by_policy(&self) -> Option<&crate::services::outbound_policy::Denied> {
+        let AttemptError::Transport(err) = self else {
+            return None;
+        };
+        let mut cause: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+        while let Some(err) = cause {
+            if let Some(denied) = err.downcast_ref() {
+                return Some(denied);
+            }
+            cause = err.source();
+        }
+        None
+    }
+
     /// Whether no answer came in time.
     pub fn is_timeout(&self) -> bool {
         match self {
@@ -226,7 +242,7 @@ impl AttemptError {
 
 impl From<reqwest::Error> for AttemptError {
     fn from(err: reqwest::Error) -> Self {
-        AttemptError::Transport(err)
+        AttemptError::Transport(crate::services::outbound_policy::told(err))
     }
 }
 
@@ -472,6 +488,15 @@ where
                     );
                     tokio::time::sleep(backoff).await;
                 }
+            }
+            Err(err) if err.refused_by_policy().is_some() => {
+                // Not counted against the upstream: once its address is
+                // allowed, the next call reaches it.
+                let denied = err.refused_by_policy().map(ToString::to_string);
+                return Err(RetryError::AllRetriesExhausted {
+                    last_error: denied.unwrap_or_else(|| err.to_string()),
+                    attempts: attempt + 1,
+                });
             }
             Err(err) => {
                 // Idempotency-aware: a non-idempotent request retries only on
@@ -720,6 +745,37 @@ mod budget_and_jitter_tests {
                 call_count: AtomicU32::new(0),
             }
         }
+    }
+
+    /// What the outbound policy refuses is asked once, says so, and leaves the
+    /// breaker shut: after five such calls it was open for half a minute, also
+    /// when the address had been allowed meanwhile.
+    #[tokio::test]
+    async fn a_refusal_of_the_outbound_policy_is_no_failure_of_the_upstream() {
+        use crate::services::outbound_policy::{OutboundPolicy, client_builder_with};
+        let client = client_builder_with(OutboundPolicy::default())
+            .build()
+            .unwrap();
+        let circuit = CircuitBreakerRegistry::new();
+        let config = RetryConfig {
+            max_retries: 3,
+            ..Default::default()
+        };
+        for url in ["http://127.0.0.1:9/", "http://localhost:9/"].repeat(4) {
+            let asked = std::cell::Cell::new(0);
+            let answer = execute_with_retry(&config, &circuit, "s", || {
+                asked.set(asked.get() + 1);
+                let sent = client.get(url).send();
+                async { sent.await.map_err(AttemptError::from) }
+            })
+            .await;
+            let Err(RetryError::AllRetriesExhausted { last_error, .. }) = answer else {
+                panic!("{answer:?}");
+            };
+            assert!(last_error.contains("refused by policy"), "{last_error}");
+            assert_eq!(asked.get(), 1, "{url}");
+        }
+        assert!(circuit.check_allowed("s").is_ok());
     }
 
     #[tokio::test]

@@ -78,6 +78,7 @@ from app.database.models.resource_group import GroupType, ResourceGroup
 from app.services.compliance import sealing
 from app.services.compliance import offering
 from app.services.compliance.catalogs.base import ANCHOR_AWARE, ANCHOR_CLASSIFIED, Framework
+from app.services.tenant import standing
 
 SEVERITIES = ("low", "medium", "high", "critical")
 
@@ -799,7 +800,7 @@ def scan_deadlines(db: Session, *, now: Optional[datetime] = None, inbox=None) -
     inbox = inbox or AssuranceInboxService()
     raised = 0
     rows = (
-        db.query(ComplianceIncident)
+        standing.working(db.query(ComplianceIncident), ComplianceIncident.tenant_id, standing.START_WORK)
         .filter(ComplianceIncident.status.in_((INCIDENT_STATUS_OPEN, INCIDENT_STATUS_REPORTED)))
         .all()
     )

@@ -724,10 +724,12 @@ def attach_connections(
         return connection_status(traffic.get((kind, key or "")), signals, window_hours=window_hours)
 
     model_ids = ids("models")
-    models = {m.id: m for m in db.query(LLModel).filter(LLModel.id.in_(model_ids))} if model_ids else {}
+    models = {m.id: m for m in db.query(LLModel).filter(
+        LLModel.tenant_id == tenant_id, LLModel.id.in_(model_ids))} if model_ids else {}
     provider_ids = {m.provider_id for m in models.values() if m.provider_id}
     providers = (
-        {p.id: p for p in db.query(LlmProvider).filter(LlmProvider.id.in_(provider_ids))}
+        {p.id: p for p in db.query(LlmProvider).filter(
+            LlmProvider.tenant_id == tenant_id, LlmProvider.id.in_(provider_ids))}
         if provider_ids else {}
     )
     for r in resources.get("models", []):
@@ -743,7 +745,8 @@ def attach_connections(
     )
     server_ids = {c.mcp_server_id for c in configs.values() if c.mcp_server_id}
     servers = (
-        {s.id: s for s in db.query(MCPServer).filter(MCPServer.id.in_(server_ids))}
+        {s.id: s for s in db.query(MCPServer).filter(
+            MCPServer.tenant_id == tenant_id, MCPServer.id.in_(server_ids))}
         if server_ids else {}
     )
     for r in resources.get("mcp_servers", []):
@@ -753,7 +756,8 @@ def attach_connections(
 
     skill_ids = ids("skills")
     skills = (
-        {s.id: s for s in db.query(AgentSkill).filter(AgentSkill.id.in_(skill_ids))}
+        {s.id: s for s in db.query(AgentSkill).filter(
+            AgentSkill.tenant_id == tenant_id, AgentSkill.id.in_(skill_ids))}
         if skill_ids else {}
     )
     for r in resources.get("skills", []):
@@ -761,7 +765,8 @@ def attach_connections(
 
     kb_ids = ids("knowledge_bases")
     kbs = (
-        {k.id: k for k in db.query(KbCollection).filter(KbCollection.id.in_(kb_ids))}
+        {k.id: k for k in db.query(KbCollection).filter(
+            KbCollection.tenant_id == tenant_id, KbCollection.id.in_(kb_ids))}
         if kb_ids else {}
     )
     for r in resources.get("knowledge_bases", []):

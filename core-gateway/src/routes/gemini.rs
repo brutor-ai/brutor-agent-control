@@ -1403,9 +1403,13 @@ pub async fn forward_via_openai_surface(
 
             let mut stream_guard = crate::services::stream_guard::StreamGuard::new(
                 stream_guardrail_configs.into_vec(),
-                state_bg.http_client.clone(),
+                state_bg.http_client(crate::services::tenant_networks::Purpose::Guardrails),
             )
-            .for_run(tenant_bg.clone(), chain_bg.chain.root_task_id.to_string())
+            .for_run(
+                &state_bg,
+                tenant_bg.clone(),
+                chain_bg.chain.root_task_id.to_string(),
+            )
             .held(held_bg);
             let mut guardrail_blocked = false;
             let mut total_chunks = 0u32;
@@ -1434,6 +1438,11 @@ pub async fn forward_via_openai_surface(
             let byte_stream = passed.stream;
             futures::pin_mut!(byte_stream);
             'stream: while let Some(chunk_result) = byte_stream.next().await {
+                // The tenant was stopped while the stream was open.
+                if stream_guard.ended_with_tenant(&tx).await {
+                    guardrail_blocked = true;
+                    break 'stream;
+                }
                 match chunk_result {
                     Ok(bytes) => {
                         buffer.push_str(&String::from_utf8_lossy(&bytes));
@@ -2342,9 +2351,13 @@ pub(crate) async fn stream_generate_content(
         // Output-guardrail state machine for this stream.
         let mut stream_guard = crate::services::stream_guard::StreamGuard::new(
             stream_guardrail_configs.into_vec(),
-            state_bg.http_client.clone(),
+            state_bg.http_client(crate::services::tenant_networks::Purpose::Guardrails),
         )
-        .for_run(tenant_id_bg.clone(), call_chain_bg.root_task_id.to_string())
+        .for_run(
+            &state_bg,
+            tenant_id_bg.clone(),
+            call_chain_bg.root_task_id.to_string(),
+        )
         .held(held_bg);
         let mut guardrail_blocked = false;
         // Accumulate emitted `functionCall` parts across the stream so
@@ -2374,6 +2387,11 @@ pub(crate) async fn stream_generate_content(
         let byte_stream = passed.stream;
         futures::pin_mut!(byte_stream);
         'outer: while let Some(chunk_result) = byte_stream.next().await {
+            // The tenant was stopped while the stream was open.
+            if stream_guard.ended_with_tenant(&tx).await {
+                guardrail_blocked = true;
+                break 'outer;
+            }
             match chunk_result {
                 Ok(bytes) => {
                     total_response_bytes += bytes.len();

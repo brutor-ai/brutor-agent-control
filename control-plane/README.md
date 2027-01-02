@@ -37,7 +37,9 @@ python main.py --print-env        # every environment variable, as JSON
 
 `python main.py edition-reset` deletes the Enterprise Edition's data from a database Enterprise has used, so that the Community Edition can start on it (a Community start refuses such a database and says so). It is a dry run unless given `--confirm-delete-enterprise-data`.
 
-`python main.py admin-2fa-reset USERNAME [--tenant ID] --reason TEXT --witness NAME` is the operator's break glass for an administrator's second factor. It removes the secret and every recovery code, ends the administrator's sessions, leaves the password as it is, records the operator, the witness and the reason, and prints no secret.
+`python main.py automation-token NAME --reason TEXT [--minutes N] [--permission P ...]` issues a script a short-lived token of the admin API, as the service account NAME: administrators have a second factor, and a script has none.
+
+`python main.py admin-2fa-reset USERNAME [--tenant ID] --reason TEXT --witness NAME` is the operator's break glass for an administrator's second factor. It removes the authenticator app, the passkeys and every recovery code (`--end-passkeys-only` also lets the tenant's administrators use authenticator apps again), ends the administrator's sessions, leaves the password as it is, records the operator, the witness and the reason, and prints no secret.
 
 Wrong passwords never lock an administrator's account: after a few in a row the sending address waits before its next try, and the account's next sign-in solves a short proof of work (`app/core/admin_user/lockout.py`). `DELETE /v1/admin/users/tenant/{admin_id}/failed-sign-ins` forgets the count.
 
@@ -123,6 +125,9 @@ A start checks the environment before it does anything else and refuses it, one 
 | `BRUTOR_LOCAL_WITNESS_PINNED_KEY` | string | none | both | Public key of the local witness, pinned. Unset: the key is fetched from the witness when it is first registered. | 64 hexadecimal characters (an Ed25519 public key) | `3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29` |
 | `BRUTOR_LOCAL_WITNESS_OPERATOR` | string | `brutor-witness (this deployment, same operator)` | both | Who operates the local witness, as the witness list shows it. | text | `Example Corp platform team` |
 | `BRUTOR_OUTBOUND_ALLOW_HOSTS` | list | none | both | Outbound policy. Destinations of MCP servers, model endpoints, agents, IdPs, webhooks, registries and witnesses at a private address (loopback, RFC 1918, carrier-grade NAT, IPv6 unique-local, and a name that resolves to one) are refused unless listed here; link-local and cloud metadata addresses are refused whatever this says. A host name allows every address it resolves to, *.domain the domain and its subdomains, an address or CIDR range those addresses. The Core Gateway and KB Connector Sync read the same variable. | comma-separated host names, *.domain, IP addresses and CIDR ranges (no port, scheme or path) | `mcp.internal,*.corp.example,10.20.0.0/16,ollama` |
+| `BRUTOR_OUTBOUND_LIST_LOCK_ENABLED` | boolean | `false` | both | Outbound policy. true: nobody adds or changes an entry of Allowed addresses in the Admin Console or through the admin API; the list can only be read. Entries that are in it go on holding. false: the administrator of the installation (Enterprise Edition: the system administrator) allows a private address there while the installation runs, with no restart. | true or false | `true` |
+| `BRUTOR_OUTBOUND_LIST_LIMITS` | list | none | both | Outbound policy. The outer limits of Allowed addresses in the Admin Console: an entry there holds only inside one of these. An address or network inside a network named here, a host name or *.domain inside a name named here. Unset: no outer limit. It does not limit BRUTOR_OUTBOUND_ALLOW_HOSTS. Set the same value on the Control Plane, the Core Gateway, KB Connector Sync and the MCP Registry: each applies it itself. | comma-separated host names, *.domain, IP addresses and CIDR ranges (no port, scheme or path) | `10.20.0.0/16,*.corp.example` |
+| `BRUTOR_OUTBOUND_OWN_SERVICES` | list | none | both | Outbound policy. The installation's own services (database, Redis, object store, Qdrant, internal services) and networks, which no entry of Allowed addresses in the Admin Console ever opens. Each service knows the ones its own settings name; list here the others: those that only another service connects to, replicas, and the node and pod networks of a cluster. The download packages and the chart fill it in. Set the same value on the Control Plane, the Core Gateway, KB Connector Sync and the MCP Registry. | comma-separated host names, *.domain, IP addresses and CIDR ranges (no port, scheme or path) | `postgres,redis,minio,10.244.0.0/16` |
 | `BRUTOR_OUTBOUND_PROXY` | url | none | both | Egress proxy for administrator destinations (MCP servers, model providers, agents, IdPs, webhooks, registries, GitHub, Docker Hub, Hugging Face, the email provider, the S3 audit export, the Bedrock probe, the ECS deployment). Every https:// destination not in BRUTOR_OUTBOUND_NO_PROXY is reached through it with CONNECT, by name, after the outbound policy has judged every address the name resolves to; TLS runs end to end to the destination, so the proxy never sees plaintext. An http:// destination is always connected directly. The installation's own services (the Core Gateway, the local witness, Qdrant, the MCP Registry, Redis, the database) never use it. https:// means TLS to the proxy too, verified against the system's roots and BRUTOR_EXTRA_CA_FILE. Unset: every destination is connected directly. The environment's HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY are never used; the start is refused when one of them disagrees with this setting. The Core Gateway and the worker services read the same variable. | an http:// or https:// URL of the proxy: scheme, host and optional port only (no credentials, path, query or fragment) | `http://proxy.corp.example:3128` |
 | `BRUTOR_OUTBOUND_PROXY_CREDENTIALS_FILE` | path | none | both | File whose first line is username:password for the egress proxy (BRUTOR_OUTBOUND_PROXY), split at the first colon; the password may be empty. Sent only as Proxy-Authorization (Basic) on the CONNECT to the proxy, and never logged. The start is refused when it is set without BRUTOR_OUTBOUND_PROXY, cannot be read, or is not of that form. Unset: the proxy is asked without credentials. | a path to a file whose first line is username:password | `/run/secrets/brutor-proxy-credentials` |
 | `BRUTOR_OUTBOUND_NO_PROXY` | list | none | both | Administrator destinations connected directly although BRUTOR_OUTBOUND_PROXY is set (a model server or an AWS endpoint reached privately, for example), still under the outbound policy. Matched against the URL's host as written: a host name exactly (ignoring case and a trailing dot), *.domain the domain and its subdomains, an IP address or CIDR range an IP-literal host; names are not resolved for the match. The start is refused when it is set without BRUTOR_OUTBOUND_PROXY. | comma-separated host names, *.domain, IP addresses and CIDR ranges (no port, scheme, path or bare *) | `models.internal,*.corp.example,10.20.0.0/16` |
@@ -139,8 +144,17 @@ A start checks the environment before it does anything else and refuses it, one 
 | `BRUTOR_SKILL_SOURCE_PLATFORM_REPOS` | list | none | both | Public GitHub repositories a skill source may read with the platform token (BRUTOR_GITHUB_TOKEN), as owner/repo, matched whole and ignoring case. A listed repository is still read only while GitHub reports it public. Unset: the platform token serves no skill source. | comma-separated GitHub repository names, owner/repo | `anthropics/skills` |
 | `BRUTOR_SKILL_RUNNER_EGRESS_PRIVATE_NETWORKS` | list | none | both | The private destinations skills may reach: networks that are not public (RFC 1918, shared 100.64/10, link-local, unique-local fc00::/7, ...) as CIDRs, and the names that may resolve into them (db.corp.example, or *.svc.cluster.local for every name below). The same setting as the Skill Runner's, set to the same value on both. Unset: none. A tenant administrator saves a skill's egress rule for a private destination only inside it: a network rule whose non-public addresses all lie inside the declared networks, a private name only when it is declared. A cloud metadata address only when declared exactly (/32 or /128); loopback, unspecified, multicast and broadcast never. | comma-separated networks (&lt;address&gt;/&lt;prefix&gt;, host bits clear) and names (host.domain or *.domain, at least two labels) | `10.20.0.0/16,fd12:3456::/48,*.svc.cluster.local,git.corp.example` |
 | `BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED` | boolean | `false` | both | For an installation with a single administrator: let the person who minted an AI System's contract approve and promote it. Off: another person holding ai_system_contract:approve must (403 self_approval_refused). On: the approval is allowed and recorded as self-approved on the contract (self_approved), in its document, in the sealed promotion record and in the audit row, and the Admin Console shows it. An installation setting only: no tenant setting or API call changes it. A service account still never approves; step-up still applies. | true, false, 1, 0, yes, no, on, off | `true` |
-| `BRUTOR_RESEND_API_KEY` (secret) | string | none | both | API key of the Resend account the Control Plane sends email with (the welcome message of a new user, the notice that two-factor sign-in was switched on). Unset: no email is sent. | a Resend API key | `<a Resend API key>` |
+| `BRUTOR_MAIL_SENDER` | string | none | both | The mail service the Control Plane sends its email with (the welcome message of a new user, notices about a second factor and, in the Enterprise Edition, Portal sign-ups and the invitations of a customer's administrators): resend, with BRUTOR_RESEND_API_KEY, or ses (Amazon SES), with BRUTOR_SES_REGION and BRUTOR_SES_FROM_EMAIL. One service sends: the start is refused when a setting of the other is there too, and when one it needs is missing. Unset: resend when BRUTOR_RESEND_API_KEY is set, otherwise no email is sent. | resend or ses | `ses` |
+| `BRUTOR_RESEND_API_KEY` (secret) | string | none | both | API key of the Resend account the Control Plane sends email with. Unset: no email is sent, unless BRUTOR_MAIL_SENDER is ses. | a Resend API key | `<a Resend API key>` |
 | `BRUTOR_RESEND_FROM_EMAIL` | string | `noreply@brutor.ai` | both | Sender address of the email the Control Plane sends. A domain verified with Resend. | an email address | `noreply@example.com` |
+| `BRUTOR_SES_REGION` | string | none | both | The AWS region the Control Plane sends with, when BRUTOR_MAIL_SENDER is ses: the one the sending domain is verified in. The addresses of Amazon SES and of AWS STS follow from it (email.&lt;region&gt;.amazonaws.com, sts.&lt;region&gt;.amazonaws.com, port 443). The calls are signed with the role the hosting gives the process (IRSA, EKS Pod Identity or an ECS task role); a long-lived access key is never used, and without a role the start is refused. | an AWS region name | `eu-west-1` |
+| `BRUTOR_SES_FROM_EMAIL` | string | none | both | Sender address of the email the Control Plane sends with Amazon SES, at a domain that is verified in BRUTOR_SES_REGION. The name shown with it is Brutor AI. | an email address without a name | `noreply@example.com` |
+| `BRUTOR_SES_CONFIGURATION_SET` | string | none | both | The Amazon SES configuration set the email is sent with: it decides whether TLS is required and where bounces and complaints are reported. Unset: the default of the sending domain, if it has one. | the name of a configuration set | `agent-control` |
+| `AWS_ROLE_ARN` | string | none | both | Set by the platform, not by hand (IRSA on EKS): the role this process takes with the token of AWS_WEB_IDENTITY_TOKEN_FILE. Read for Amazon SES; the AWS SDK reads it itself. | the ARN of an IAM role | `arn:aws:iam::111122223333:role/agent-control` |
+| `AWS_WEB_IDENTITY_TOKEN_FILE` | path | none | both | Set by the platform, not by hand (IRSA on EKS): the file of the token AWS_ROLE_ARN is taken with. | a path to a file | `/var/run/secrets/eks.amazonaws.com/serviceaccount/token` |
+| `AWS_CONTAINER_CREDENTIALS_FULL_URI` | string | none | both | Set by the platform, not by hand (EKS Pod Identity): where the pod gets the keys of its role. Read for Amazon SES, which accepts the agent's own address only; the AWS SDK reads it itself. | the address of the EKS Pod Identity agent | `http://169.254.170.23/v1/credentials` |
+| `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` | path | none | both | Set by the platform, not by hand (EKS Pod Identity): the file of the token the pod shows its agent. | a path to a file | `/var/run/secrets/pods.eks.amazonaws.com/serviceaccount/eks-pod-identity-token` |
+| `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` | string | none | both | Set by the platform, not by hand (Amazon ECS): the path at 169.254.170.2 where a task gets the keys of its role. Read for Amazon SES; the AWS SDK reads it itself. | a path | `/v2/credentials/00000000-0000-0000-0000-000000000000` |
 | `GUNICORN_WORKERS` | integer | `2` | both | Advanced. Worker processes. The Control Plane serves administrators, not traffic: 2 is enough for most installations. Each worker has its own database pool. Every other Gunicorn setting is fixed. | a whole number, 1 or more | `4` |
 
 <!-- env-vars:end -->
@@ -180,6 +194,41 @@ scripts/smoke_images.sh --community control-community
 ```
 
 The Community image carries the Community dependencies only and runs `gunicorn app.app:create_app` on port 5050.
+
+### A new route, and other tenants' objects
+
+`tests/test_route_tenant_isolation_sweep.py` asks every route of the running application, as
+tenant A, about the objects of tenant B, in the edition under test. A route it has nothing to say
+about fails, and the message says what is missing:
+
+- **A new table** needs nothing: `tests/two_tenant_world.py` makes a row of it for both tenants.
+  When a constraint refuses that row, the table gets one entry in `ROW_VALUES`. The gateway's sweep
+  reads the same rows: `BRUTOR_WRITE_GATEWAY_WORLD=1 pytest tests/test_two_tenant_world.py` writes them.
+- **A new route** needs an entry in `tests/route_isolation_requests.py` (the Enterprise Edition's in
+  `enterprise/tests/route_isolation_enterprise.py`) when its schema does not say what a valid request
+  is, or when a field with the name of an id names no object of a tenant (with the reason).
+
+```bash
+pytest tests/test_route_tenant_isolation_sweep.py                    # SQLite, one process
+BRUTOR_ISOLATION_SWEEP_PART=1/4 pytest tests/test_route_tenant_isolation_sweep.py   # one of four parts
+BRUTOR_PG_TESTS=1 pytest tests/test_route_tenant_isolation_sweep.py  # Postgres: also the routes in its own SQL
+```
+
+### A query, a link, and other tenants' rows
+
+A test whose product code runs a query on a tenant's table without naming a tenant fails
+(`tests/tenant_query_guard.py`; which tables those are comes from the models).
+
+- **Write the tenant into the query.** `of_tenant(db, Model, tenant_id, id)` (`app/database/tenant_rows.py`) reads
+  one row by its id. What hangs on a row the session has read needs no more.
+- **A query for every tenant** (a worker, the start, the system administrator) goes into
+  `tests/tenant_query_places.py` with its reason (the Enterprise Edition's into
+  `enterprise/tests/tenant_query_places_enterprise.py`).
+- **The SQL of the Rust programs** is read from their source by the same rule
+  (`tests/test_rust_sql_holds_a_tenant.py`); the reasons are in `tests/rust_tenant_places.py`.
+- **A new foreign key to a tenant's row** needs a decision in `app/database/tenant_links.py` and a revision that
+  makes it, so that the database refuses a link across two tenants. A column with the name of an id and no foreign
+  key needs a reason in `tests/named_without_a_key.py`.
 
 ## Project layout
 

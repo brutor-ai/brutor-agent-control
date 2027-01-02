@@ -23,6 +23,8 @@ import type { ApiSendableBody } from '../../lib/api/controlPlaneTypes';
 import { errorKind, errorMessage } from '../../lib/narrow';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import NotInThisRelease from '../common/NotInThisRelease';
+import AddressReach from '../common/AddressReach';
+import { RoleButton } from '../common/RoleButton';
 
 /**
  * Aliased to the generated schema instead of re-declared.
@@ -259,13 +261,13 @@ const SearchConfigurationTab: React.FC = () => {
                                     className="flex-1 px-3 py-2 border border-strong rounded-lg text-sm focus:ring-2 focus:ring-primary/50 focus:border-primary min-h-0 min-w-0"
                                 />
                                 {config.api_key_configured && (
-                                    <button
+                                    <RoleButton needs="gateway:config:update"
                                         onClick={asyncHandler(handleClearApiKey, 'click')}
                                         className="p-2 text-red-500 hover:bg-red-50 rounded-lg transition-colors"
                                         title="Clear API key"
                                     >
                                         <Trash2 className="w-4 h-4" />
-                                    </button>
+                                    </RoleButton>
                                 )}
                             </div>
                             <p className="text-xs text-muted mt-1">
@@ -309,6 +311,7 @@ const SearchConfigurationTab: React.FC = () => {
                         <p className="text-xs text-muted mt-1">
                             Your self-hosted SearXNG instance URL
                         </p>
+                        <AddressReach className="mt-3" urls={[config.searxng_base_url]} />
                     </div>
                 )}
             </div>
@@ -399,14 +402,14 @@ const SearchConfigurationTab: React.FC = () => {
 
             {/* Save Button */}
             <div className="flex justify-end">
-                <button
+                <RoleButton needs="gateway:config:update"
                     onClick={asyncHandler(handleSave, 'click')}
                     disabled={saving}
                     className="flex items-center space-x-2 px-6 py-2.5 bg-primary text-white rounded-lg hover:bg-primary-700 disabled:opacity-50 transition-colors"
                 >
                     {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
                     <span>{saving ? 'Saving...' : 'Save Configuration'}</span>
-                </button>
+                </RoleButton>
             </div>
         </div>
     );

@@ -188,8 +188,14 @@ pass "$version, signature and checksum verified"
 
 # -- 3. sign in and apply ---------------------------------------------------------
 step "brutor login --password-stdin, then apply the Community sample"
-"$BRUTOR" --json login "$CP" --gateway "$GW" --password-stdin --username admin --insecure-file-storage \
-  <"$ADMIN_PASSWORD_FILE" >"$OUT/login.json" 2>"$OUT/login.err" || { cat "$OUT/login.err" >&2; fail "login"; }
+# The administrator of a new installation has a second factor: the run sets up
+# an authenticator app as a person does in the console (person.py).
+AUTHENTICATOR="$WORK/admin-authenticator"
+python3 "$HERE/person.py" sign-in --base "$CP" --username admin --keep "$AUTHENTICATOR" <"$ADMIN_PASSWORD_FILE" >/dev/null \
+  || fail "setting up the administrator's authenticator app"
+{ head -n 1 "$ADMIN_PASSWORD_FILE"; python3 "$HERE/person.py" code --keep "$AUTHENTICATOR"; } |
+  "$BRUTOR" --json login "$CP" --gateway "$GW" --password-stdin --otp-stdin --username admin --insecure-file-storage \
+  >"$OUT/login.json" 2>"$OUT/login.err" || { cat "$OUT/login.err" >&2; fail "login"; }
 jq -e '.kind == "Login"' "$OUT/login.json" >/dev/null || fail "login wrote no Login document"
 brutor_json whoami 0 whoami
 pass "signed in as $(field whoami '.user.username // .username // "admin"')"
@@ -386,7 +392,7 @@ if [ "${BRUTOR_E2E_AGENT_SESSION:-0}" = "1" ]; then
   ( umask 077; python3 - "$live" <<PY
 import json, sys
 json.dump({"control_plane": "$CP", "gateway": "$GW", "username": "admin",
-           "password_file": "$ADMIN_PASSWORD_FILE", "edition": "community", "binary": "$BRUTOR",
+           "password_file": "$ADMIN_PASSWORD_FILE", "authenticator_file": "$AUTHENTICATOR", "edition": "community", "binary": "$BRUTOR",
            "stack_dir": "$WORK/stack", "stub_model_key_file": None}, open(sys.argv[1], "w"))
 PY
   )

@@ -226,6 +226,8 @@ pub struct Dim {
     /// Arm this cooldown (key, seconds) when THIS dimension refuses — the
     /// throughput penalty box.
     pub cooldown_on_refuse: Option<(String, u64)>,
+    /// A counter that somebody has to found first ([`Dim::founded`]).
+    pub founded: bool,
 }
 
 impl Dim {
@@ -238,6 +240,7 @@ impl Dim {
             },
             measure,
             cooldown_on_refuse: None,
+            founded: false,
         }
     }
 
@@ -250,6 +253,7 @@ impl Dim {
             },
             measure,
             cooldown_on_refuse: None,
+            founded: false,
         }
     }
 
@@ -258,6 +262,7 @@ impl Dim {
             kind: DimKind::Cooldown { key },
             measure: Measure::One,
             cooldown_on_refuse: None,
+            founded: false,
         }
     }
 
@@ -266,6 +271,7 @@ impl Dim {
             kind: DimKind::Slot { key, max },
             measure: Measure::One,
             cooldown_on_refuse: None,
+            founded: false,
         }
     }
 
@@ -279,6 +285,7 @@ impl Dim {
             },
             measure: Measure::One,
             cooldown_on_refuse: None,
+            founded: false,
         }
     }
 
@@ -293,7 +300,17 @@ impl Dim {
             },
             measure: Measure::One,
             cooldown_on_refuse: None,
+            founded: false,
         }
+    }
+
+    /// A counter that is not there is not a counter at 0: it was lost, or
+    /// nobody has looked yet what was counted before. It refuses with
+    /// [`NOT_THERE`], and who asks founds it (`UsageState::found_counters`)
+    /// and asks again.
+    pub fn founded(mut self) -> Self {
+        self.founded = true;
+        self
     }
 
     pub fn arming(mut self, cooldown: Option<(String, u64)>) -> Self {
@@ -301,6 +318,9 @@ impl Dim {
         self
     }
 }
+
+/// The state a [`Dim::founded`] counter that is not there refuses at.
+pub const NOT_THERE: f64 = -1.0;
 
 /// What the request may consume, for the worst-case reservation.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -341,6 +361,15 @@ impl Shape {
             in_micros_per_token: 0.0,
             out_micros_per_token: 0.0,
             flat_micros: 0,
+        }
+    }
+
+    /// A request that is `n` of what is counted: its dimensions are
+    /// measured in [`Measure::InTokens`].
+    pub fn several(n: i64) -> Self {
+        Self {
+            in_tokens: n.max(0),
+            ..Self::count()
         }
     }
 
@@ -548,7 +577,9 @@ end
 for i, d in ipairs(s.dims) do
   local key = KEYS[d.ki]
   if d.t == 'c' then
-    local v = tonumber(redis.call('GET', key) or '0') or 0
+    local raw = redis.call('GET', key)
+    if d.fd == 1 and not raw then return {0, i, '-1', 0} end
+    local v = tonumber(raw or '0') or 0
     cur[i] = v
     local head = math.huge
     if d.lim >= 0 then head = d.lim - v end
@@ -901,6 +932,7 @@ impl Admission {
                 "t": t, "ki": i + 1, "lim": lim, "cap": cap, "rf": rf,
                 "base": base, "per": per, "ttl": ttl, "m": d.measure.code(),
                 "cd": cd, "cds": cds, "mem": member, "enter": i32::from(enter),
+                "fd": i32::from(d.founded),
             });
             if let DimKind::History {
                 epoch_key, spec, ..
@@ -1673,6 +1705,14 @@ pub(super) fn mem_admit(tx: &mut MemTx<'_>, adm: &Admission) -> Verdict {
     for (i, d) in adm.dims.iter().enumerate() {
         let (base, per) = lin[i];
         match &d.kind {
+            DimKind::Counter { key, .. } if d.founded && !tx.exists(key) => {
+                return Verdict::Refused {
+                    dim: i,
+                    current: NOT_THERE,
+                    retry_after_ms: 0,
+                    history: Vec::new(),
+                };
+            }
             DimKind::Counter { key, limit, .. } => {
                 let v = tx.get_int(key);
                 cur[i] = v as f64;

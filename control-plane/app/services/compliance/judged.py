@@ -92,6 +92,7 @@ from app.services.compliance.agreement import (  # noqa: E402
     AGREEMENT_WINDOW_DAYS,
     CALIBRATION_THRESHOLD as UNCALIBRATED_BELOW,
 )
+from app.services.tenant import standing
 STALLED_AFTER_DAYS = 14
 
 #: Weekly sample: a target size split across strata (judged result), with
@@ -975,7 +976,7 @@ def run_judged_cycle(db: Session, *, now: Optional[datetime] = None) -> Dict[str
     now = now or _now()
     stats = {"rubrics_frozen": 0, "reviews_queued": 0, "uncalibrated": 0, "stalled": 0}
     checks = (
-        db.query(AssuranceCheck)
+        standing.working(db.query(AssuranceCheck), AssuranceCheck.tenant_id, standing.START_WORK)
         .filter(AssuranceCheck.enabled.is_(True), AssuranceCheck.tier == CHECK_TIER_SEMANTIC)
         .all()
     )

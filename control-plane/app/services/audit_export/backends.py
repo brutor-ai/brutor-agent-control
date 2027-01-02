@@ -157,7 +157,7 @@ def send_s3(
     # boto3 lazy-import — see module docstring for rationale
     try:
         import boto3  # noqa: F401 — the s3 backend needs it (aws_client builds the client)
-        from app.services.outbound_aws import aws_client
+        from app.services.outbound_aws import tenant_aws_client
         from botocore.exceptions import (
             BotoCoreError,
             ClientError,
@@ -195,7 +195,7 @@ def send_s3(
     try:
         # The endpoint is an administrator's: the outbound policy judges every request's
         # host, the egress proxy carries it, and the installation's trust verifies it.
-        s3 = aws_client("s3", **client_kwargs)
+        s3 = tenant_aws_client("s3", purpose="exports", **client_kwargs)
         s3.put_object(**put_kwargs)
         return True, None
     except EndpointConnectionError as e:
@@ -282,7 +282,7 @@ def send_webhook(
         # Use a fresh client per call. Persistent connections would be
         # nice but the export interval is in minutes/hours, not
         # milliseconds — pooling buys nothing here.
-        with outbound_client(timeout=timeout_seconds) as client:
+        with outbound_client(timeout=timeout_seconds, purpose="exports") as client:
             resp = client.post(url, content=payload, headers=final_headers)
         if 200 <= resp.status_code < 300:
             return True, None
@@ -418,7 +418,7 @@ def send_splunk_hec(
         "Content-Type": "application/json",  # HEC ignores ndjson Content-Type
     }
     try:
-        with outbound_client(timeout=timeout_seconds) as client:
+        with outbound_client(timeout=timeout_seconds, purpose="exports") as client:
             resp = client.post(url, content=body, headers=headers)
         if 200 <= resp.status_code < 300:
             return True, None

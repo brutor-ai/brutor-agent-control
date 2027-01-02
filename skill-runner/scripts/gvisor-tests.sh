@@ -16,7 +16,7 @@
 #    build stage (the Dockerfile's Rust image, so the binaries match the
 #    image's C library), then run INSIDE the runner's image under runsc with
 #    the deployment's settings: user 10001, every capability dropped,
-#    no-new-privileges, read-only root, a tmpfs /tmp, and
+#    no-new-privileges, the packages' seccomp profile, read-only root, a tmpfs /tmp, and
 #    BRUTOR_TEST_SANDBOX_BACKEND=gvisor, BRUTOR_TEST_SANDBOX=required. The
 #    allowed-egress test reaches an HTTP server in another container on a
 #    private network.
@@ -72,7 +72,12 @@ docker run -d --name "$NET-web" --network "$NET" --entrypoint python3 "$IMAGE" \
 WEB=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$NET\").IPAddress}}" "$NET-web")
 [ -n "$WEB" ] || fail "no address for the HTTP server"
 
-hardened="--cap-drop ALL --security-opt no-new-privileges:true --read-only --user 10001:10001"
+# With the packages' seccomp profile, as the packages run it: gVisor holds a
+# container's profile from release 20261123.1 on, and Docker's default refuses
+# the sandbox's unshare there.
+PROFILE=$ROOT/deploy/compose/skill-runner-seccomp.json
+[ -f "$PROFILE" ] || fail "no seccomp profile at $PROFILE"
+hardened="--cap-drop ALL --security-opt no-new-privileges:true --security-opt seccomp=$PROFILE --read-only --user 10001:10001"
 
 echo "== the sandbox tests inside gVisor"
 # shellcheck disable=SC2086

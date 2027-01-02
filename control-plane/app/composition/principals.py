@@ -77,6 +77,7 @@ OPTIONAL_PARTS = (
     "verify_bearer",
     "bearer_tenant",
     "session_model",
+    "second_factor_rule",
 )
 
 
@@ -146,6 +147,10 @@ class PrincipalSpec:
     no principal's bearer prefix may overlap a session kind's opaque token
     prefix (`session_kinds.OPAQUE_PREFIXES`).
 
+    `second_factor_rule(db, admin)`: what one of my people has to prove
+    beside the password (`app/services/mfa/factors.Rule`). A principal whose
+    people sign in states it; automation has no second factor.
+
     `cli_password_sign_in`: the password sign-in (`client_kind: cli`) may
     issue my people a CLI session. False (the default, so a principal nobody
     decided for gets none): a CLI session of mine comes from the device
@@ -173,6 +178,7 @@ class PrincipalSpec:
     bearer_tenant: Optional[Callable[[Any, str], Optional[str]]] = None
     audit_channel: Optional[str] = None
     session_model: Optional[Callable[[], Any]] = None
+    second_factor_rule: Optional[Callable[[Any, Any], Any]] = None
     cli_password_sign_in: bool = False
 
 
@@ -327,6 +333,7 @@ TENANT_ADMIN = PrincipalSpec(
     complete_sign_in=tenant_principal.complete_sign_in,
     active_sessions=tenant_principal.active_sessions,
     session_model=tenant_principal.session_model,
+    second_factor_rule=tenant_principal.second_factor_rule,
     cli_password_sign_in=True,
 )
 

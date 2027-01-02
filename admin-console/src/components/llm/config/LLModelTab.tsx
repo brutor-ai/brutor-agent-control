@@ -33,6 +33,7 @@ import { saveFailure } from '../../../lib/validationErrors';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import { useSlot } from '../../../app/slots';
 import ReadFailureNotice from '../../common/ReadFailureNotice';
+import { RoleButton } from '../../common/RoleButton';
 
 interface LLModelTabProps {
     /**
@@ -613,13 +614,13 @@ const LLModelTab: React.FC<LLModelTabProps> = ({ initialFocusModelId = null }) =
                     </div>
 
                     {/* Right: Add New Model */}
-                    <button
+                    <RoleButton needs="ai:model:create"
                         onClick={() => setIsCreatingNew(true)}
                         className="flex items-center space-x-2 px-4 py-2 bg-primary-500 hover:bg-primary-600 text-white rounded-lg transition-colors text-sm font-medium"
                     >
                         <Plus className="w-4 h-4" />
                         <span>Add New Model</span>
-                    </button>
+                    </RoleButton>
                 </div>
 
                 <ReadFailureNotice compact failure={checkFailure} onRetry={asyncHandler(triggerManualCheck, 'health check')} />
@@ -666,7 +667,7 @@ const LLModelTab: React.FC<LLModelTabProps> = ({ initialFocusModelId = null }) =
                         {/* Divider */}
                         <div className="w-px h-4 bg-surface-inset" />
 
-                        <button
+                        <RoleButton needs="ai:model:test"
                             onClick={asyncHandler(async () => { await triggerManualCheck(); await loadModels(); }, 'click')}
                             disabled={isAutoChecking}
                             className="flex items-center space-x-1 px-2 py-1 text-xs font-medium bg-surface border border-strong rounded hover:bg-surface-alt transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
@@ -674,7 +675,7 @@ const LLModelTab: React.FC<LLModelTabProps> = ({ initialFocusModelId = null }) =
                         >
                             <RefreshCw className={`w-3 h-3 ${isAutoChecking ? 'animate-spin' : ''}`} />
                             <span>{isAutoChecking ? 'Checking...' : 'Check Now'}</span>
-                        </button>
+                        </RoleButton>
                         <button
                             onClick={() => setShowHealthHelp(true)}
                             className="flex items-center space-x-1 px-2 py-1 text-xs font-medium bg-surface border border-strong rounded hover:bg-surface-alt transition-colors"
@@ -792,13 +793,13 @@ const LLModelTab: React.FC<LLModelTabProps> = ({ initialFocusModelId = null }) =
                                         <FolderTree className="w-4 h-4" />
                                         <span>Browse Catalog</span>
                                     </button>
-                                    <button
+                                    <RoleButton needs="ai:model:create"
                                         onClick={() => setIsCreatingNew(true)}
                                         className="inline-flex items-center space-x-2 px-5 py-2.5 bg-primary-600 text-white rounded-lg hover:bg-primary-700 transition-colors shadow-sm"
                                     >
                                         <Plus className="w-5 h-5" />
                                         <span>Add New Model</span>
-                                    </button>
+                                    </RoleButton>
                                 </div>
                             </div>
                         </div>

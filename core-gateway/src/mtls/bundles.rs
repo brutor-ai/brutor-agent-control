@@ -61,9 +61,12 @@ use sqlx::PgPool;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use super::authority::{Authority, UnionAnchors};
+use super::authority::{Authority, TenantAnchors, UnionAnchors};
 use super::bundle_fetch::{self, BundleDocument, EndpointAuth, FetchError, JwtAuthority};
 use super::{CertRefusal, CertificateTrust, StatusCheck, TrustDomainProvider, VerifyingBundle};
+
+use crate::services::tenant_gate::{TenantGate, Work, held_by_gate_sql};
+use crate::services::tenant_limits::{self, TenantLimits};
 
 /// How often the configuration is read even without a notification.
 pub const SAFETY_POLL: Duration = Duration::from_secs(30);
@@ -1089,11 +1092,21 @@ type SourceRow = (
     UtcDateTime,
 );
 
-/// Read every provider with sources and their sources.
+/// Read every provider with sources and their sources. None of a tenant for
+/// which the gate says that nothing is finished either: its agents are
+/// refused, so nothing is fetched for them.
 pub async fn read_configuration(
     db: &PgPool,
+    gate: &dyn TenantGate,
 ) -> Result<Vec<(IdpConfig, Vec<SourceConfig>)>, sqlx::Error> {
-    let idps: Vec<IdpRow> = sqlx::query_as(IDPS_SQL).fetch_all(db).await?;
+    let sql = format!(
+        "{IDPS_SQL} AND NOT {}",
+        held_by_gate_sql(gate, Work::Finish, "i.tenant_id")
+    );
+    // The text is built from constants only.
+    let idps: Vec<IdpRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .fetch_all(db)
+        .await?;
     let sources: Vec<SourceRow> = sqlx::query_as(SOURCES_SQL).fetch_all(db).await?;
     let mut by_idp: HashMap<String, Vec<SourceConfig>> = HashMap::new();
     for (id, idp_server_id, kind, label, url, endpoint_spiffe_id, bootstrap_pem, pem, updated_at) in
@@ -1177,6 +1190,8 @@ struct Registry {
     idps: BTreeMap<String, IdpBundles>,
     /// (tenant, trust domain) → provider id.
     by_domain: HashMap<(String, String), String>,
+    /// tenant → its provider ids, in order.
+    by_tenant: HashMap<String, Vec<String>>,
     loaded: bool,
 }
 
@@ -1195,6 +1210,11 @@ impl Registry {
                 )
             })
             .collect();
+        self.by_tenant.clear();
+        for idp in self.idps.values() {
+            let of = self.by_tenant.entry(idp.config.tenant_id.clone());
+            of.or_default().push(idp.config.id.clone());
+        }
     }
 }
 
@@ -1255,6 +1275,8 @@ impl JwtAuthorities {
 pub struct TrustBundles {
     registry: RwLock<Registry>,
     union: ArcSwap<UnionAnchors>,
+    /// Every tenant has an address of its own ([`Self::only_by_tenant`]).
+    no_union: AtomicBool,
     /// The union's authorities as last built, to see a change.
     union_key: Mutex<Vec<[u8; 32]>>,
     /// The earliest instant (Unix seconds) a state can change by the clock
@@ -1276,6 +1298,9 @@ pub struct TrustBundles {
     fetcher: arc_swap::ArcSwapOption<bundle_fetch::Fetcher>,
     /// Test hook: notifications are dropped (the safety poll still runs).
     drop_notifications: AtomicBool,
+    /// Where each tenant's sources may lead (`services::tenant_limits`); not
+    /// set: wherever the process's policy allows.
+    limits: std::sync::OnceLock<Arc<dyn TenantLimits>>,
 }
 
 impl std::fmt::Debug for TrustBundles {
@@ -1311,6 +1336,7 @@ impl TrustBundles {
         Self {
             registry: RwLock::new(Registry::default()),
             union: ArcSwap::from_pointee(UnionAnchors::empty()),
+            no_union: AtomicBool::new(false),
             union_key: Mutex::new(Vec::new()),
             union_until: std::sync::atomic::AtomicI64::new(i64::MAX),
             jwt_seen: Mutex::new(HashMap::new()),
@@ -1321,12 +1347,21 @@ impl TrustBundles {
             changed: Notify::new(),
             fetcher: arc_swap::ArcSwapOption::empty(),
             drop_notifications: AtomicBool::new(false),
+            limits: std::sync::OnceLock::new(),
         }
     }
 
     /// Fetch endpoints with `fetcher` (a test's own web PKI).
     pub fn set_fetcher(&self, fetcher: bundle_fetch::Fetcher) {
         self.fetcher.store(Some(Arc::new(fetcher)));
+    }
+
+    /// From now on no set of everybody's authorities is made: each tenant has
+    /// an address of its own, and the handshake there asks for the tenant's
+    /// ([`CertificateTrust::anchors_of`]). The union trusts nobody.
+    pub fn only_by_tenant(&self) {
+        self.no_union.store(true, Ordering::Relaxed);
+        self.rebuild(UtcDateTime::now());
     }
 
     fn fetcher(&self) -> Arc<bundle_fetch::Fetcher> {
@@ -1517,8 +1552,12 @@ impl TrustBundles {
     /// One load: the configuration, the snapshots of new sources, the deny
     /// list. A read that fails keeps everything as it is (the next poll
     /// tries again).
-    pub async fn reload(&self, db: &PgPool) -> Result<Vec<Signal>, sqlx::Error> {
-        let configuration = read_configuration(db).await?;
+    pub async fn reload(
+        &self,
+        db: &PgPool,
+        gate: &dyn TenantGate,
+    ) -> Result<Vec<Signal>, sqlx::Error> {
+        let configuration = read_configuration(db, gate).await?;
         let (signals, fresh) = self.apply(configuration, UtcDateTime::now());
         if !fresh.is_empty() {
             let ids: Vec<String> = fresh.into_iter().map(|(_, s)| s).collect();
@@ -1547,6 +1586,7 @@ impl TrustBundles {
 
     /// Rebuild the union and look at what changed (states, JWT authorities).
     fn rebuild(&self, now: UtcDateTime) {
+        let no_union = self.no_union.load(Ordering::Relaxed);
         let registry = self.read();
         let mut authorities = Vec::new();
         let mut domains = 0;
@@ -1561,10 +1601,12 @@ impl TrustBundles {
             }
             let merged = idp.merged(now);
             if state.authenticates() {
-                if !merged.authorities.is_empty() {
-                    domains += 1;
+                if !no_union {
+                    if !merged.authorities.is_empty() {
+                        domains += 1;
+                    }
+                    authorities.extend(merged.authorities.iter().cloned());
                 }
-                authorities.extend(merged.authorities.iter().cloned());
                 jwt_now.insert(
                     id.clone(),
                     merged
@@ -1705,6 +1747,11 @@ impl TrustBundles {
         }
     }
 
+    /// Fetch each tenant's sources under the tenant's own outbound policy.
+    pub fn of_tenants(&self, limits: Arc<dyn TenantLimits>) {
+        let _ = self.limits.set(limits);
+    }
+
     /// Fetch every endpoint source due at `now` (at most 16 at once), apply
     /// the results that still belong to their source, and write the
     /// snapshots. The signals they raise.
@@ -1761,7 +1808,13 @@ impl TrustBundles {
             |(ticket, url, auth, verified_with, tenant_id)| {
                 let fetcher = fetcher.clone();
                 async move {
-                    let result = fetcher.fetch(&url, &auth, UtcDateTime::now()).await;
+                    let fetch = fetcher.fetch(&url, &auth, UtcDateTime::now());
+                    let result = match (self.limits.get(), db) {
+                        (Some(limits), Some(db)) => {
+                            tenant_limits::as_tenant(limits.as_ref(), db, &tenant_id, fetch).await
+                        }
+                        _ => fetch.await,
+                    };
                     (ticket, verified_with, tenant_id, result, UtcDateTime::now())
                 }
             },
@@ -2056,6 +2109,20 @@ impl CertificateTrust for TrustBundles {
         self.union.load_full()
     }
 
+    fn anchors_of(&self, tenant_id: &str, now: UtcDateTime) -> TenantAnchors {
+        let registry = self.read();
+        let mut anchors = TenantAnchors::default();
+        let own = registry.by_tenant.get(tenant_id).into_iter().flatten();
+        for idp in own.filter_map(|id| registry.idps.get(id)) {
+            if idp.state(now).authenticates() {
+                let merged = idp.merged(now);
+                anchors.generations.push(merged.generation);
+                anchors.bundles.push(merged.authorities.clone());
+            }
+        }
+        anchors
+    }
+
     fn certificate_status<'a>(
         &'a self,
         check: StatusCheck<'a>,
@@ -2108,13 +2175,19 @@ impl CertificateTrust for TrustBundles {
 /// run; signals raised. Returns at once (spawns).
 pub fn spawn(state: crate::services::SharedState) {
     let bundles = state.pop.bundles().clone();
+    bundles.of_tenants(state.tenant_limits.clone());
     let db = state.db.clone();
     let shutdown = state.shutdown_token.clone();
-    tokio::spawn(run(bundles, db, shutdown));
+    tokio::spawn(run(bundles, db, state.tenant_gate.clone(), shutdown));
 }
 
 /// The loop [`spawn`] starts.
-pub async fn run(bundles: Arc<TrustBundles>, db: PgPool, shutdown: CancellationToken) {
+pub async fn run(
+    bundles: Arc<TrustBundles>,
+    db: PgPool,
+    gate: Arc<dyn TenantGate>,
+    shutdown: CancellationToken,
+) {
     let mut poll = tokio::time::interval(SAFETY_POLL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut tick = tokio::time::interval(TICK);
@@ -2128,7 +2201,7 @@ pub async fn run(bundles: Arc<TrustBundles>, db: PgPool, shutdown: CancellationT
         };
         let mut signals = Vec::new();
         if load {
-            match bundles.reload(&db).await {
+            match bundles.reload(&db, gate.as_ref()).await {
                 Ok(s) => signals.extend(s),
                 Err(e) => {
                     tracing::warn!(error = %e, "trust bundles not read; the loaded ones stay in force")

@@ -11,13 +11,14 @@
  * that compares them all.
  *
  * `TradeOffList` takes any options. The identity policy editor shows the
- * credential levels (`LevelTradeOffs`), the API key dialog an API key
- * against workload identity (`KeyTradeOffs`), the identity provider form the
+ * credential levels (`LevelTradeOffs`), the identity provider form the
  * workload issuer kinds (`PresetTradeOffs`), an agent identity's credential
  * binding (`BindingTradeOffs`, compact: what each binding admits and what a
  * copy of a credential can then do, and how mutual TLS and DPoP differ). The rows of the levels are in
  * `lib/identityPolicy.ts`; what each option is like beyond them is here, so
- * every place shows one text per option.
+ * every list shows one text per option. The API key dialog, where there is a
+ * key to name first, answers four short questions of an API key and of
+ * workload identity (`KeyTradeOffs`).
  */
 
 import React from 'react';
@@ -26,8 +27,6 @@ import { ExternalLink } from 'lucide-react';
 
 import {
     CHOOSING_IDENTITY_URL,
-    KEY_PRODUCTION_NOTE,
-    KEY_TRADE_OFFS,
     LEVEL_TRADE_OFFS,
     levelsToOffer,
     type AssuranceLevel,
@@ -173,6 +172,12 @@ function presetText(kind: WorkloadKind): Pick<Choice, 'proves' | 'copied'> {
 
 const sentence = (items: readonly string[]) => `${items.join('; ')}.`;
 
+const GuideLink: React.FC = () => (
+    <a href={CHOOSING_IDENTITY_URL} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-primary-600 hover:underline">
+        Choosing how agents authenticate <ExternalLink className="w-3 h-3" />
+    </a>
+);
+
 interface TradeOffListProps {
     rows: readonly Choice[];
     /** One line under the rows. */
@@ -238,14 +243,7 @@ export const TradeOffList: React.FC<TradeOffListProps> = ({ rows, note, selected
             </p>
         )}
         <div className="flex flex-wrap gap-x-4 gap-y-1">
-            <a
-                href={CHOOSING_IDENTITY_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 text-primary-600 hover:underline"
-            >
-                Choosing how agents authenticate <ExternalLink className="w-3 h-3" />
-            </a>
+            <GuideLink />
             {extraLink && (
                 <a href={extraLink.href} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-primary-600 hover:underline">
                     {extraLink.label} <ExternalLink className="w-3 h-3" />
@@ -272,8 +270,50 @@ export const LevelTradeOffs: React.FC<{ selected?: string; floor?: AssuranceLeve
     return <TradeOffList rows={LEVEL_TRADE_OFFS.filter((row) => offered.some((level) => level === row.option))} selected={selected} testId="trade-offs-levels" />;
 };
 
+/** The same questions of both, one sentence each. */
+const KEY_OR_WORKLOAD = [
+    {
+        option: 'key', label: 'API key',
+        answers: [
+            ['To set up', 'Nothing: it works from any machine and any language.'],
+            ['Proves', 'Only that the caller has the key, not who the caller is.'],
+            ['A stolen copy', 'Works from anywhere until the key is revoked, or only from the networks you allow.'],
+            ['In production', 'Refused, unless the key is bound to networks and your rules allow it.'],
+        ],
+    },
+    {
+        option: 'workload', label: 'Workload identity',
+        answers: [
+            ['To set up', 'An identity provider that issues tokens to your agents.'],
+            ['Proves', 'Which agent is calling: an identity provider you trust vouches for it.'],
+            ['A stolen copy', 'Works until the token expires, after minutes.'],
+            ['In production', 'Accepted at every stage.'],
+        ],
+    },
+] as const;
+
 /** An API key against workload identity, in the API key dialog. */
-export const KeyTradeOffs: React.FC = () => <TradeOffList rows={KEY_TRADE_OFFS} note={KEY_PRODUCTION_NOTE} testId="trade-offs-keys" />;
+export const KeyTradeOffs: React.FC = () => (
+    <section aria-labelledby="key-or-workload" className="rounded-lg border border-default bg-surface-alt p-4 text-sm" data-testid="trade-offs-keys">
+        <p id="key-or-workload" className="text-secondary">An agent signs in with an API key, or with its workload identity instead.</p>
+        <div className="mt-3 grid gap-4 sm:grid-cols-2">
+            {KEY_OR_WORKLOAD.map(({ option, label, answers }) => (
+                <div key={option} data-testid={`trade-off-${option}`} className="rounded-md border border-default bg-surface p-3">
+                    <h4 className="font-semibold text-default">{label}</h4>
+                    <dl className="mt-2 space-y-2">
+                        {answers.map(([question, answer]) => (
+                            <div key={question}>
+                                <dt className="text-xs font-medium text-muted">{question}</dt>
+                                <dd className="text-secondary">{answer}</dd>
+                            </div>
+                        ))}
+                    </dl>
+                </div>
+            ))}
+        </div>
+        <p className="mt-3 text-xs"><GuideLink /></p>
+    </section>
+);
 
 const PRESET_NOTE = 'Entra and AWS IAM credentials authenticate only at the token exchange, which answers with a short-lived gateway token the agent then uses.';
 

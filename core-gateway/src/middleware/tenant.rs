@@ -7,9 +7,12 @@
 // header (an API key, a workload or Brutor token is then held to it by
 // authentication), else the API key's owner. A credential of another tenant
 // than the header names is refused; a suspended tenant is refused wherever a
-// tenant is resolved.
+// tenant is resolved. Where addresses belong to tenants
+// (`services::address`), the tenant is the address's, and nothing else is
+// asked.
 
 use crate::services::err_response::ErrResponse;
+use crate::services::{SharedState, address};
 use std::task::{Context, Poll};
 
 use axum::body::Body;
@@ -18,8 +21,9 @@ use axum::response::Response;
 use futures::future::BoxFuture;
 use tower::{Layer, Service};
 
-use crate::services::SharedState;
+use crate::services::open_work::HeldBody;
 use crate::services::system_alerts::{SystemAlertInput, spawn_raise};
+use crate::services::tenant_gate::{self, Asked, Question, TenantBlock, TenantGateUnavailable};
 
 /// Extension that carries the resolved tenant ID and its suspension through
 /// the request.
@@ -289,13 +293,23 @@ where
                 // What the request carries that names a tenant: the
                 // `X-Tenant-ID` header, a verified session token (in
                 // `X-Gateway-Authorization` or `Authorization`), an API key.
+                // At a tenant's own address the header is the address's
+                // tenant, and a credential does not name another: whether it
+                // belongs there is authentication's question.
+                let at_address = address::tenant().is_some();
                 let named = req
                     .headers()
                     .get(crate::constants::headers::X_TENANT_ID)
                     .and_then(|v| v.to_str().ok())
                     .map(String::from);
-                let session = verified_session(req.headers(), &state);
-                let api_key = api_key_of(req.headers());
+                let session = match at_address {
+                    true => None,
+                    false => verified_session(req.headers(), &state),
+                };
+                let api_key = match at_address {
+                    true => None,
+                    false => api_key_of(req.headers()),
+                };
 
                 // The key's owner: needed to resolve a tenant, and to hold
                 // the key to the tenant the request names. A path that
@@ -320,6 +334,7 @@ where
                 // be refused, or not, by each route on its own.
                 let session_tenant = match session.as_ref().and_then(|c| c.tenant_id.clone()) {
                     Some(tenant) => Some(tenant),
+                    None if at_address => None,
                     None => match verified_mcp_token_tenant(req.headers(), &state).await {
                         Ok(tenant) => tenant,
                         Err(resp) => return Ok(resp.into()),
@@ -357,6 +372,11 @@ where
                 }
 
                 if open {
+                    // The path carries its own tenant, or none. A gate that
+                    // speaks for every request is asked about that one here.
+                    if state.tenant_gate.everywhere() {
+                        return serve_held(inner, state, named, req).await;
+                    }
                     return inner.call(req).await;
                 }
 
@@ -394,6 +414,9 @@ where
                         }
                         // Registered as "tenant optional": the route resolves
                         // its caller itself.
+                        if state.tenant_gate.everywhere() {
+                            return serve_held(inner, state, None, req).await;
+                        }
                         return inner.call(req).await;
                     }
                 };
@@ -486,13 +509,15 @@ where
                 // is the tenant's standing, `tenant_suspended`, never
                 // `trial_expired`, which is for a trial that ran out.
                 if rule.blocks_suspended() {
-                    let block = if suspended {
-                        Some(crate::services::tenant_gate::TenantBlock {
+                    let block = if suspended && !state.tenant_gate.everywhere() {
+                        Some(TenantBlock {
                             code: "tenant_suspended",
                             message: suspension_reason
                                 .as_deref()
                                 .unwrap_or("Account suspended")
                                 .to_string(),
+                            to_strangers: false,
+                            retry_after_secs: None,
                         })
                     } else {
                         // Any further reason is the installation's:
@@ -501,23 +526,25 @@ where
                         // refuses, as an unreadable tenant status does.
                         match state.tenant_gate.gates() {
                             false => None,
+                            // Asked in `serve_held`, below.
+                            true if state.tenant_gate.everywhere() => None,
                             true => {
-                                match state.tenant_gate.check(&state.db, &ctx.tenant_id).await {
+                                let asked = Asked {
+                                    method: method.as_str(),
+                                    path,
+                                };
+                                match state
+                                    .tenant_gate
+                                    .check(&state.db, &ctx.tenant_id, asked, None)
+                                    .await
+                                {
                                     Ok(block) => block,
-                                    Err(crate::services::tenant_gate::TenantGateUnavailable) => {
+                                    Err(TenantGateUnavailable) => {
                                         tracing::error!(
                                             tenant_id = %ctx.tenant_id,
                                             "Tenant gate could not decide — returning 503"
                                         );
-                                        let resp = Response::builder()
-                                    .status(StatusCode::SERVICE_UNAVAILABLE)
-                                    .header("content-type", "application/json")
-                                    .header("Retry-After", "5")
-                                    .body(Body::from(
-                                        r#"{"error":"Tenant status temporarily unavailable. Retry shortly."}"#,
-                                    ))
-                                    .unwrap();
-                                        return Ok(resp);
+                                        return Ok(tenant_gate::unavailable());
                                     }
                                 }
                             }
@@ -544,12 +571,144 @@ where
                     }
                 }
 
+                let tenant_id = ctx.tenant_id.clone();
                 req.extensions_mut().insert(ctx);
 
+                if state.tenant_gate.everywhere() {
+                    return serve_held(inner, state, Some(tenant_id), req).await;
+                }
                 inner.call(req).await
             },
         ))
     }
+}
+
+/// Serve a request where the installation's gate speaks for every request
+/// (`TenantGate::everywhere`): judged now by its path, judged again by
+/// authentication for its caller, and what it leaves open held, so that it
+/// ends when the tenant is stopped (`services::open_work`). Without a tenant
+/// yet, only authentication, which finds it, can ask. Before all of it, the
+/// request is counted against the tenant's rate (`services::governed_calls`),
+/// which needs no more than the address.
+async fn serve_held<S>(
+    mut inner: S,
+    state: SharedState,
+    tenant_id: Option<String>,
+    req: Request<Body>,
+) -> Result<Response, S::Error>
+where
+    S: Service<Request<Body>, Response = Response> + Send,
+    S::Future: Send,
+{
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+    let asked = Asked {
+        method: method.as_str(),
+        path: &path,
+    };
+    let meter = state.call_meter.clone();
+    let metered = tenant_id.clone().filter(|_| meter.on());
+    let count_refusal = |code| {
+        if let Some(tenant_id) = metered.as_deref() {
+            meter.refused(tenant_id, asked, code);
+        }
+    };
+    if let Some(tenant_id) = metered
+        .as_deref()
+        .filter(|_| address::is_a_callers() && !address::is_the_portals())
+    {
+        match meter.request(&state, tenant_id).await {
+            Ok(None) => {}
+            Ok(Some(block)) => {
+                count_refusal(block.code);
+                // Its body is not read for an id: this is what is refused
+                // because there is too much of it.
+                return Ok(block.answer(&path, serde_json::Value::Null));
+            }
+            Err(TenantGateUnavailable) => return Ok(tenant_gate::unavailable()),
+        }
+    }
+    let mut hold = None;
+    // The tenant's standing refuses this request whoever sends it, and
+    // whoever sends it at the tenant's own address may be a stranger: only
+    // who proves to belong to the tenant is told (below).
+    let mut untold = None;
+    if let Some(tenant_id) = tenant_id {
+        match state
+            .tenant_gate
+            .check(&state.db, &tenant_id, asked, None)
+            .await
+        {
+            Ok(None) => {}
+            Ok(Some(block)) if address::is_public() && !block.to_strangers => {
+                tracing::info!(%tenant_id, code = block.code, %path, "The tenant is refused — its callers are told, strangers are not");
+                if state.tenant_paths.serves_strangers(&path) {
+                    return Ok(address::nobodys(req.headers()));
+                }
+                untold = Some(req.headers().clone());
+            }
+            Ok(Some(block)) => {
+                tracing::info!(%tenant_id, code = block.code, %path, "Blocking request — the tenant is refused");
+                count_refusal(block.code);
+                let rpc_id = match tenant_gate::speaks_mcp(&path) {
+                    true => tenant_gate::rpc_id_of(req.into_body()).await,
+                    false => serde_json::Value::Null,
+                };
+                return Ok(block.answer(&path, rpc_id));
+            }
+            Err(TenantGateUnavailable) => {
+                tracing::error!(%tenant_id, "Tenant gate could not decide — returning 503");
+                return Ok(tenant_gate::unavailable());
+            }
+        }
+        if untold.is_none() {
+            let open = state.open_work.hold(true, &tenant_id);
+            // A connection on the mutual TLS listener closes when a tenant it
+            // served is stopped.
+            if let Some(connection) = req
+                .extensions()
+                .get::<std::sync::Arc<crate::mtls::ConnectionState>>()
+            {
+                connection.serves(&tenant_id, &open);
+            }
+            hold = Some(open);
+        }
+    }
+    let question = Question::new(state.tenant_gate.clone(), method.as_str(), &path);
+    let response = tenant_gate::scope(question.clone(), inner.call(req)).await?;
+    if let Some(block) = question.take_refusal() {
+        count_refusal(block.code);
+        // The JSON-RPC id of the refused call, where the route named it.
+        let rpc_id = match tenant_gate::speaks_mcp(&path) {
+            true => tenant_gate::rpc_id_of(response.into_body()).await,
+            false => serde_json::Value::Null,
+        };
+        return Ok(block.answer(&path, rpc_id));
+    }
+    if let Some(code) = question.noted() {
+        count_refusal(code);
+    }
+    // A route that asked nobody who they are and served all the same.
+    if let Some(asked) = untold
+        && !question.was_judged()
+        && !(response.status().is_client_error() || response.status().is_server_error())
+    {
+        return Ok(address::nobodys(&asked));
+    }
+    let Some(hold) = hold else {
+        return Ok(response);
+    };
+    let events_of =
+        crate::services::proxy_headers::is_event_stream(response.headers()).then(|| path.clone());
+    let (parts, body) = response.into_parts();
+    // An answer that is whole is sent; only what is still being made is held.
+    if events_of.is_none() && http_body::Body::size_hint(&body).exact().is_some() {
+        return Ok(Response::from_parts(parts, body));
+    }
+    Ok(Response::from_parts(
+        parts,
+        Body::from_stream(HeldBody::new(body, hold, events_of)),
+    ))
 }
 
 // ---------------------------------------------------------------------------

@@ -27,6 +27,7 @@ DISCOVERY = "discovery"
 # Named before its modules exist: its tables and the values only it writes
 # are in the one schema, and the edition guard refuses them by this name.
 RUNTIME_HOOKS = "runtime_hooks"
+PRIVATE_NETWORKS = "private_networks"
 # Scaling and clustering: the control plane has no part of it yet (no router,
 # step or entry is tagged with it), so it is not in `ENTERPRISE_FEATURES`;
 # `/version` reports it as every other feature of the boundary file.
@@ -46,6 +47,7 @@ ENTERPRISE_FEATURES = frozenset(
         PORTAL,
         DISCOVERY,
         RUNTIME_HOOKS,
+        PRIVATE_NETWORKS,
     }
 )
 

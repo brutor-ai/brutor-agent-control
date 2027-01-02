@@ -24,6 +24,11 @@
 # (2 x BRUTOR_SKILL_RUNNER_SCRIPT_MAX_PROCESSES + 2), 305 with the defaults.
 # Raise both together.
 #
+# The seccomp profile of docker-compose.yml (skill-runner-seccomp.json) stays:
+# gVisor holds a container's profile inside its sandbox from release
+# 20261123.1 on, and Docker's default one refuses the unshare each sandbox
+# starts with.
+#
 # Needs the runsc runtime registered with this machine's Docker (install
 # gVisor, then: sudo runsc install && sudo systemctl restart docker). The
 # runner checks at start that it really runs under gVisor: if it does not,

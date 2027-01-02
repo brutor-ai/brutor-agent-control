@@ -22,6 +22,7 @@ vi.mock('react-hot-toast', () => ({ default: toast }));
 
 const client = {
     getAgentSkillAdmission: vi.fn(),
+    getSkillRunnerStatus: vi.fn(),
     listAgentSkillScans: vi.fn(),
     listAgentSkillScanRequests: vi.fn(),
     listAgentSkillAdmissionExceptions: vi.fn(),
@@ -69,7 +70,7 @@ const evidence = (over: Partial<ScanEvidence> = {}): ScanEvidence => ({
     ...over,
 });
 
-const policy = { version: 0, is_default: true, policy: { origins: {}, trusted_origins: [], block_severity: 'high', max_evidence_age_days: 30, max_exception_days: 90 } };
+const policy = { version: 0, is_default: true, policy: { origins: {}, trusted_origins: [], block_severity: 'high', max_evidence_age_days: 30, max_exception_days: 90, rescan_days: 7, on_bad_rescan: 'alert' } };
 
 function mount(over: Partial<{ status: string; canScan: boolean; canManage: boolean; canPublish: boolean }> = {}) {
     return render(<SkillAdmissionPanel skillId="s1" status="validated" canScan canManage canPublish pollIntervalMs={5} {...over} />);
@@ -92,6 +93,7 @@ const pending = (state: 'queued' | 'running') => decision({
 beforeEach(() => {
     vi.clearAllMocks();
     client.getAgentSkillAdmission.mockResolvedValue(decision());
+    client.getSkillRunnerStatus.mockResolvedValue({ state: 'ready', scanners: [] });
     client.listAgentSkillScans.mockResolvedValue({ skill_id: 's1', content_hash: HASH, evidence: [] });
     client.listAgentSkillAdmissionExceptions.mockResolvedValue([]);
     client.getSkillAdmissionPolicy.mockResolvedValue(policy);
@@ -121,6 +123,42 @@ describe('SkillAdmissionPanel', () => {
         const origin = await screen.findByTestId('admission-origin');
         expect(origin).toHaveTextContent('Origin: Imported from a zip');
         expect(origin).not.toHaveTextContent('new version');
+    });
+
+    it('watches a scan that runs by itself, and says what it is', async () => {
+        const clean = decision({ admitted: true, requirements: [], scans: [{ scanner_id: 'cisco-skill-scanner', required: true, state: 'clean', evidence: null }] });
+        client.getAgentSkillAdmission.mockResolvedValue(clean);
+        client.listAgentSkillScanRequests
+            .mockResolvedValueOnce([{ ...request('running'), trigger: 'scheduled', requested_by: 'system:skill-rescan' }])
+            .mockResolvedValue([{ ...request('done'), trigger: 'scheduled' }]);
+        mount({ status: 'published' });
+        expect(await screen.findByTestId('scan-request')).toHaveTextContent('scanned again by itself');
+        expect(screen.getByTestId('admission-scan')).toBeEnabled();
+        await waitFor(() => expect(screen.getByTestId('scan-request-done')).toBeInTheDocument());
+    });
+
+    it('grants an exception to the content check with a kind of its own', async () => {
+        client.getAgentSkillAdmission.mockResolvedValue(decision({
+            requirements: [{ requirement: 'commands_on_load', satisfied: false, state: 'found', detail: '1 command runs' }],
+            content_check: {
+                check: 'brutor-content-check', version: '1', content_hash: HASH, read: true, unreadable: [], combined: false,
+                commands_on_load: { count: 1, truncated: false, locations: [{ file: 'SKILL.md', line: 7, form: 'inline' }] },
+                preapproved_shells: { count: 0, truncated: false, grants: [] },
+            },
+        }));
+        client.grantAgentSkillAdmissionException.mockResolvedValue({});
+        mount();
+        expect(await screen.findByTestId('content-check-commands')).toHaveTextContent('SKILL.md, line 7');
+        expect(screen.getByTestId('admission-refusals')).toHaveTextContent('Commands run on load: 1 command runs');
+        fireEvent.change(screen.getByTestId('grant-kind'), { target: { value: 'scanner_failure' } });
+        fireEvent.change(screen.getByTestId('grant-scanner'), { target: { value: 'brutor-content-check' } });
+        expect(screen.getByTestId('grant-kind')).toHaveValue('commands_on_load');
+        expect(within(screen.getByTestId('grant-kind')).queryByText('Accept findings')).toBeNull();
+        fireEvent.change(screen.getByTestId('grant-reason'), { target: { value: 'read by hand' } });
+        fireEvent.change(screen.getByTestId('grant-expires'), { target: { value: new Date(Date.now() + 864e5).toISOString().slice(0, 16) } });
+        fireEvent.click(screen.getByTestId('grant-submit'));
+        await waitFor(() => expect(client.grantAgentSkillAdmissionException).toHaveBeenCalledWith('s1',
+            expect.objectContaining({ scanner_id: 'brutor-content-check', kind: 'commands_on_load' })));
     });
 
     it('explains why a publish is refused, and the separation of duties', async () => {
@@ -284,6 +322,16 @@ describe('SkillAdmissionPanel: asynchronous scans, settled states and partial an
         expect(await screen.findByTestId('scan-state-error')).toHaveTextContent('Scan error');
         expect(screen.getByTestId('admission-scanner-error')).toHaveTextContent('runner_unreachable');
         expect(screen.queryByTestId('scan-state-clean')).toBeNull();
+    });
+
+    it('says that a scanner does not work here: of the failed scan, and before the next one', async () => {
+        client.getSkillRunnerStatus.mockResolvedValue({ state: 'ready', scanners: [
+            { id: 'cisco-skill-scanner', state: 'broken', detail: 'It ends without a report.', checked_at: null },
+        ] });
+        client.getAgentSkillAdmission.mockResolvedValue(scanDecision('error', { evidence: evidence({ status: 'error', error_code: 'scanner_broken', findings: [], findings_count: 0, max_severity: null }) }));
+        mount();
+        expect(await screen.findByTestId('admission-scanner-error')).toHaveTextContent('scanner_broken: the scanner did not work on the machine the skill runner is on. The skill is not the cause.');
+        expect(await screen.findByTestId('admission-scanner-trouble')).toHaveTextContent('This scanner cannot scan here now. It ends without a report.');
     });
 
     it('lists the scan requests of the current content: queued and running spin, failed and timed out read as failures', async () => {

@@ -673,6 +673,7 @@ def create_ai_system_run_policies_router(logger: BrutorLogger) -> APIRouter:
         ),
     )
     def test_fact_extractor(
+        request: Request,
         ai_system_id: str,
         payload: FactExtractorTestBody,
         tenant_id: Optional[str] = Query(None),
@@ -683,6 +684,8 @@ def create_ai_system_run_policies_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         _load_system(db, resolved, ai_system_id)
+        extractors_service.require_in_plan(
+            db, resolved, payload.extractor, reads=True, request=request, admin=admin, admin_type=admin_type)
         try:
             extractor = extractors_service.validate_extractor(
                 payload.extractor, [], extractors_service.registered_fact_sources())

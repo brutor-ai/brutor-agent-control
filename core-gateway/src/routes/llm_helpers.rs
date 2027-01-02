@@ -148,6 +148,9 @@ fn forwarded(headers: &HeaderMap, also: &[&str]) -> Vec<(String, String)> {
                 .ok()
                 .map(|v| (name.to_string(), v.to_string()))
         })
+        // The call comes to no tenant's address: it says that this process
+        // makes it, for a request it has admitted.
+        .chain(crate::services::address::own_call().map(|(name, mark)| (name.to_string(), mark)))
         .collect()
 }
 

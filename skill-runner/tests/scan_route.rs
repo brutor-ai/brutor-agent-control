@@ -18,6 +18,7 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use brutor_skill_runner::api::{AppState, build_router};
 use brutor_skill_runner::scan::{SCAN_AUDIENCE, Scanners};
+use brutor_skill_runner::scanner_check::ScannerChecks;
 use runner::{OTHER_SECRET, TEST_SECRET, Version, mint, mint_scan, mint_scan_at, post, state};
 use serde_json::{Value, json};
 
@@ -321,4 +322,45 @@ async fn the_scan_request_is_held_to_manifest_v2() {
         (Some("content_file_mismatch"), Some("encoding")),
         "{r}"
     );
+}
+
+/// A runner whose scanner does not work says so on /health, stays as ready
+/// as its sandbox is, and tries nothing when it is asked.
+#[tokio::test]
+async fn health_says_whether_each_scanner_works_and_stays_the_sandboxs() {
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
+    async fn get(s: &AppState, path: &str) -> (StatusCode, String) {
+        let r = build_router(s.clone())
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let code = r.status();
+        let b = to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        (code, String::from_utf8(b.to_vec()).unwrap())
+    }
+    let (mut s, _dir) = installed_state();
+    s.scanner_checks = Arc::new(ScannerChecks::of(&s.scanners));
+    let before = get(&s, "/health").await;
+    let h: Value = serde_json::from_str(&before.1).unwrap();
+    assert_eq!(
+        h["scanners"],
+        json!([
+            {"id": CISCO, "state": "not_checked", "reason": null, "checked_at": null},
+            {"id": "skillspector", "state": "not_installed", "reason": null, "checked_at": null},
+        ])
+    );
+    // Without a working sandbox nothing is tried.
+    s.check_scanners().await;
+    assert_eq!(s.scanner_checks.due(std::time::Instant::now()), [CISCO]);
+    assert!(!get(&s, "/metrics").await.1.contains("scanner_works{"));
+
+    s.scanner_checks
+        .record(CISCO, Err("scanner_failed"), std::time::Instant::now());
+    let after = get(&s, "/health").await;
+    assert_eq!(after.0, before.0, "the status is the sandbox's alone");
+    let h: Value = serde_json::from_str(&after.1).unwrap();
+    assert_eq!(h["scanners"][0]["state"], "broken");
+    assert_eq!(h["scanners"][0]["reason"], "scanner_failed");
 }

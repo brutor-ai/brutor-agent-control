@@ -46,6 +46,7 @@ from app.core.logging_system import BrutorLogger
 from app.database import get_db
 from app.database.models.compliance_notice_config import ComplianceNoticeConfig
 from app.database.models.resource_mixins import actor_name
+from app.database.tenant_rows import of_tenant
 from app.services.compliance import notices as svc
 
 
@@ -241,8 +242,8 @@ def create_compliance_transparency_router(logger: BrutorLogger) -> APIRouter:
     ) -> NoticeConfigDeleteResponse:
         admin, admin_type = admin_and_type
         tenant = resolve_tenant_id(admin, admin_type, tenant_id)
-        row = db.get(ComplianceNoticeConfig, config_id)
-        if row is None or row.tenant_id != tenant:
+        row = of_tenant(db, ComplianceNoticeConfig, tenant, config_id)
+        if row is None:
             raise HTTPException(status_code=404, detail="Notice config not found")
         scope = row.ai_system_id
         outcome = svc.delete_config(db, row)

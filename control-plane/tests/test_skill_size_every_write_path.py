@@ -246,7 +246,7 @@ def test_github_sync_reports_the_refused_skill_on_the_source(monkeypatch):
     monkeypatch.setattr(
         scheduler,
         "_claim_source",
-        lambda source_id: scheduler._Claim("https://github.com/o/r", "main", None, anonymous),
+        lambda source_id: scheduler._Claim("t1", "https://github.com/o/r", "main", None, anonymous),
     )
 
     async def fetch_repo_access(client, owner, repo, token):
@@ -266,7 +266,7 @@ def test_github_sync_reports_the_refused_skill_on_the_source(monkeypatch):
     monkeypatch.setattr(
         scheduler,
         "_ingest_and_finish",
-        lambda source_id, credential, commit_sha, discovered, refused=(): captured.update(
+        lambda source_id, credential, commit_sha, discovered, refused=(), unread=(): captured.update(
             discovered=discovered, refused=list(refused)
         ),
     )

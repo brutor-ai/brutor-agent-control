@@ -140,6 +140,8 @@ def test_the_system_administrator_names_the_tenant(h):
 OPERATOR_ROUTES = [
     ("POST", "/logs/tail/ticket", None),
     ("GET", "/logs/levels", None),
+    ("GET", "/connections", None),
+    ("GET", "/tasks", None),
     ("POST", "/logs/levels", {"module": "database", "level": "info", "scope": "self"}),
     ("POST", "/connections/recycle", {"kind": "postgres"}),
     ("POST", "/connections/recycle", {"kind": "redis"}),
@@ -336,8 +338,9 @@ def area():
         harness.close()
 
 
-def test_the_connections_page_lists_the_tenants_providers(area):
-    r = area.client.get(f"{SYSTEM}/connections", headers=area.headers("t1"))
+def test_the_connections_page_lists_the_providers_of_the_tenant_that_is_named(area):
+    headers, query = _operator(area)
+    r = area.client.get(f"{SYSTEM}/connections{query}", headers=headers)
     assert r.status_code == 200, r.text
     labels = [p["label"] for p in r.json()["pools"] if p["kind"].startswith("llm_provider:")]
     assert labels == ["LLM · Provider of t1"]

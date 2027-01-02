@@ -269,6 +269,33 @@ impl Resolved {
     }
 }
 
+/// The credential the kind's environment variable holds (`None`: not set).
+/// It needs no store, and so no account: who has only a gateway and a key
+/// need not know the control plane's address.
+pub fn from_environment(
+    kind: CredentialKind,
+    env: &dyn Env,
+) -> Result<Option<Resolved>, CredentialError> {
+    let var = kind.env_var();
+    let Some(value) = env.var_os(var) else {
+        return Ok(None);
+    };
+    if value.is_empty() {
+        return Err(CredentialError::EmptyEnvironment(var));
+    }
+    let value = value
+        .into_string()
+        .map_err(|_| CredentialError::EnvironmentNotUnicode(var))?;
+    let secret = Secret::new(value).map_err(|e| CredentialError::InvalidEnvironment {
+        var,
+        reason: Box::new(e),
+    })?;
+    Ok(Some(Resolved {
+        secret,
+        source: Source::Environment(var),
+    }))
+}
+
 /// The credential of `kind` for `account`: the kind's environment variable,
 /// else the store's. `None` when neither has one.
 pub fn resolve(
@@ -277,22 +304,8 @@ pub fn resolve(
     env: &dyn Env,
     store: &dyn SecretStore,
 ) -> Result<Option<Resolved>, CredentialError> {
-    let var = kind.env_var();
-    if let Some(value) = env.var_os(var) {
-        if value.is_empty() {
-            return Err(CredentialError::EmptyEnvironment(var));
-        }
-        let value = value
-            .into_string()
-            .map_err(|_| CredentialError::EnvironmentNotUnicode(var))?;
-        let secret = Secret::new(value).map_err(|e| CredentialError::InvalidEnvironment {
-            var,
-            reason: Box::new(e),
-        })?;
-        return Ok(Some(Resolved {
-            secret,
-            source: Source::Environment(var),
-        }));
+    if let Some(found) = from_environment(kind, env)? {
+        return Ok(Some(found));
     }
     let source = match store.location() {
         StoreLocation::Keychain => Source::Keychain,
@@ -318,8 +331,8 @@ mod os_keychain {
     pub(super) fn entry(
         kind: CredentialKind,
         account: &Account,
-    ) -> Result<keyring::Entry, CredentialError> {
-        keyring::Entry::new(kind.service(), account.as_str()).map_err(|e| map(kind, e))
+    ) -> Result<keyring::AutoEntry, CredentialError> {
+        keyring::AutoEntry::new(kind.service(), account.as_str()).map_err(|e| map(kind, e))
     }
 
     pub(super) fn get(
@@ -757,6 +770,30 @@ mod tests {
 
     fn secret(v: &str) -> Secret {
         Secret::new(v).unwrap()
+    }
+
+    // ------------------------------------------------- the real keychain
+
+    /// Run by hand before a release, on each system the CLI is made for:
+    /// `cargo test -p brutor-cli --lib real_keychain -- --ignored`. It leaves
+    /// nothing behind.
+    #[test]
+    #[ignore = "writes to and deletes from this computer's own keychain"]
+    fn the_real_keychain_keeps_replaces_and_forgets_a_credential() {
+        let store = Keychain;
+        let ours = account(&format!("release-check-{}", std::process::id()));
+        for kind in [CredentialKind::Admin, CredentialKind::Runtime] {
+            assert!(store.get(kind, &ours).unwrap().is_none());
+            // The second is as long as a session token.
+            for value in ["first".to_owned(), "s".repeat(1200)] {
+                store.set(kind, &ours, &secret(&value)).unwrap();
+                let kept = store.get(kind, &ours).unwrap().unwrap();
+                assert_eq!(kept.expose(), value);
+            }
+            assert!(store.delete(kind, &ours).unwrap());
+            assert!(store.get(kind, &ours).unwrap().is_none());
+            assert!(!store.delete(kind, &ours).unwrap());
+        }
     }
 
     // ----------------------------------------------------------- accounts

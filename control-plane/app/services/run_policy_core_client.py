@@ -60,6 +60,7 @@ from pydantic import ConfigDict, Field, StrictBool, StrictFloat, StrictInt, Stri
 from app.core.model_base import BrutorModel
 
 from app.constants.proxy import gateway_service_api_key, proxy_internal_url
+from app.services.tenant import share
 from app.services.first_party_http import first_party_request
 
 logger = logging.getLogger(__name__)
@@ -489,6 +490,9 @@ def _request(
     if status in ok:
         return _body(resp)
     if status == 429:
+        in_use = share.refusal_in(resp)
+        if in_use is not None:
+            raise in_use
         raise RunPolicyCoreBusy(_retry_after(resp))
     if status == 422:
         detail = _coded_detail(resp)

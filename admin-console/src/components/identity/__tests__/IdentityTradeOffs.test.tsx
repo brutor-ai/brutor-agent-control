@@ -14,7 +14,7 @@ import { describe, expect, it } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
 
 import { KeyTradeOffs, LevelTradeOffs, PresetTradeOffs, TradeOffList } from '../IdentityTradeOffs';
-import { ASSURANCE_LEVELS, CHOOSING_IDENTITY_URL, KEY_TRADE_OFFS, LEVEL_TRADE_OFFS } from '../../../lib/identityPolicy';
+import { ASSURANCE_LEVELS, CHOOSING_IDENTITY_URL, LEVEL_TRADE_OFFS } from '../../../lib/identityPolicy';
 import { presetGuideUrl, WORKLOAD_KINDS, WORKLOAD_PRESETS } from '../../../lib/workloadPresets';
 
 describe('the choosing guide', () => {
@@ -59,21 +59,34 @@ describe('LevelTradeOffs', () => {
 });
 
 describe('KeyTradeOffs', () => {
-    it('compares an API key with workload identity and says what production needs', () => {
-        expect(KEY_TRADE_OFFS.map((row) => row.option)).toEqual(['key', 'workload']);
+    it('answers the same four questions of an API key and of workload identity', () => {
         render(<KeyTradeOffs />);
         const box = screen.getByTestId('trade-offs-keys');
-        expect(within(box).getByTestId('trade-off-key')).toHaveTextContent(/API key/);
-        expect(within(box).getByTestId('trade-off-workload')).toHaveTextContent(/Workload identity/);
-        const note = within(box).getByTestId('trade-offs-note');
-        expect(note).toHaveTextContent(/production requires workload identity/i);
+        expect(within(box).getAllByRole('heading').map((h) => h.textContent)).toEqual(['API key', 'Workload identity']);
+        const questions = (id: string) => [...within(box).getByTestId(id).querySelectorAll('dt')].map((q) => q.textContent);
+        expect(questions('trade-off-key')).toEqual(['To set up', 'Proves', 'A stolen copy', 'In production']);
+        expect(questions('trade-off-workload')).toEqual(questions('trade-off-key'));
         expect(within(box).getByRole('link')).toHaveAttribute('href', CHOOSING_IDENTITY_URL);
     });
 
-    it('shows the options of the API key dialog, and no other', () => {
+    it('says what holds of a key, one bound to networks included', () => {
         render(<KeyTradeOffs />);
-        const box = screen.getByTestId('trade-offs-keys');
-        expect(within(box).getAllByTestId(/^trade-off-[a-z_]+$/).map((row) => row.dataset.testid)).toEqual(KEY_TRADE_OFFS.map((row) => `trade-off-${row.option}`));
+        const key = screen.getByTestId('trade-off-key');
+        expect(key).toHaveTextContent('Works from anywhere until the key is revoked, or only from the networks you allow.');
+        expect(key).toHaveTextContent('Refused, unless the key is bound to networks and your rules allow it.');
+        const workload = screen.getByTestId('trade-off-workload');
+        expect(workload).toHaveTextContent('Works until the token expires, after minutes.');
+        expect(workload).toHaveTextContent('Accepted at every stage.');
+    });
+
+    it('is short: no answer is longer than one sentence', () => {
+        render(<KeyTradeOffs />);
+        const answers = screen.getByTestId('trade-offs-keys').querySelectorAll('dd');
+        expect(answers).toHaveLength(8);
+        for (const answer of answers) {
+            expect(answer.textContent.length).toBeLessThan(90);
+            expect(answer.textContent).toMatch(/^[^.]+\.$/);
+        }
     });
 });
 
@@ -121,14 +134,6 @@ describe('every credential option is a choice with its pros and cons', () => {
         expect(cons).toHaveTextContent(/gate exception/);
         expect(cons).toHaveTextContent(/tenant setting/);
         expect(screen.getByTestId('trade-off-bound_key-facts')).toHaveTextContent(/network-attributed/);
-    });
-
-    it('the API key dialog\'s options too', () => {
-        render(<KeyTradeOffs />);
-        for (const row of KEY_TRADE_OFFS) {
-            expect(screen.getByTestId(`trade-off-${row.option}-pros`)).toBeInTheDocument();
-            expect(screen.getByTestId(`trade-off-${row.option}-cons`)).toBeInTheDocument();
-        }
     });
 });
 

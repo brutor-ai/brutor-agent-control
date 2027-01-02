@@ -43,6 +43,7 @@ Provider data files export get_models() → List[dict] with model-specific overr
 import importlib
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from ulid import ULID
 
@@ -1084,7 +1085,7 @@ def catalog_deprecated(llm_data: Dict[str, Any], today: Optional[date] = None) -
     return retire_d <= (today or availability._today()) + timedelta(days=DEPRECATION_HORIZON_DAYS)
 
 
-def seed_llm_catalog(db, logger=None) -> int:
+def seed_llm_catalog(db, logger=None, commit: bool = True) -> int:
     """Populate the GLOBAL `llm_catalog` table once from the existing
     catalog source (`get_default_llm_configurations()`).
 
@@ -1093,6 +1094,8 @@ def seed_llm_catalog(db, logger=None) -> int:
     (provider_key, model_name). An existing row is refreshed in place
     (descriptive fields only); a missing row is inserted. Never
     duplicates on re-run.
+
+    `commit` False leaves the rows in the caller's transaction.
 
     Returns the number of rows inserted (existing rows are updates).
     """
@@ -1210,7 +1213,10 @@ def seed_llm_catalog(db, logger=None) -> int:
                 setattr(existing, _k, _v)
             updated += 1
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     if logger is not None:
         logger.info(
             f"Seeded global LLM catalog: {inserted} inserted, "
@@ -1232,11 +1238,27 @@ def _provider_icon_url(provider_key: str) -> Optional[str]:
     return None
 
 
+def can_serve_a_new_tenant(llm_data: Dict[str, Any], today: Optional[date] = None) -> bool:
+    """Whether a default-enabled seed can answer for a tenant that is made now.
+
+    Not once its provider has retired it. Not at "localhost" where each tenant
+    has its own list of allowed addresses (an Enterprise mode): that is the operator's own
+    machine, and no tenant can reach a model there."""
+    from app.services import outbound_policy
+
+    retired = llm_data.get("retire_date")
+    if retired is not None and retired <= (today or availability._today()):
+        return False
+    host = urlsplit(llm_data.get("api_url") or "").hostname
+    return not (outbound_policy.tenants_have_their_own() and host in ("localhost", "127.0.0.1", "::1"))
+
+
 def create_llm_models(
     db,
     tenant_id: str,
     default_group_id: str,
     logger,
+    commit: bool = True,
 ) -> Dict[str, str]:
     """
     Import the default-enabled catalog models into a new tenant as
@@ -1258,6 +1280,7 @@ def create_llm_models(
     Args:
         db: Database session
         tenant_id: Tenant ID to associate models with
+        commit: False leaves the rows in the caller's transaction
         default_group_id: Resource group ID (must be a valid ULID-based ID
                           like "group-01JXXXX..." — NOT a bare name like "Default")
         logger: Logger instance
@@ -1273,7 +1296,7 @@ def create_llm_models(
     # before importing instances. Both are idempotent — safe to call on
     # every tenant provision; they no-op (update-in-place) when already
     # present.
-    seed_llm_catalog(db, logger=logger)
+    seed_llm_catalog(db, logger=logger, commit=commit)
     from app.database.init_llm_providers import seed_llm_provider_catalog
     seed_llm_provider_catalog(db, logger=logger)
 
@@ -1281,7 +1304,7 @@ def create_llm_models(
     # instances. The disabled remainder stays in the global catalog and is
     # imported on demand via the catalog API.
     default_llms = [
-        m for m in get_default_llm_configurations() if m.get("enabled")
+        m for m in get_default_llm_configurations() if m.get("enabled") and can_serve_a_new_tenant(m)
     ]
 
     # Create LLM model entries
@@ -1510,7 +1533,10 @@ def create_llm_models(
             "default_group": default_group_id,
         })
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     logger.info(f"Created {models_created} LLM model configurations for tenant {tenant_id}")
     logger.info(f"Enabled models assigned to resource group '{default_group_id}'")
 

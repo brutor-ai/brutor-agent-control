@@ -274,9 +274,10 @@ esac
 # One list of what is missing or must be upgraded; a blocker stops here, before
 # anything is started (not for --refresh-cloud-ranges, which starts nothing).
 # The files and profiles of the start's Compose calls: the mTLS override's
-# COMPOSE_FILE, and the spire profile when it starts with the stack.
+# COMPOSE_FILE and the spire profile, without which Compose refuses it.
 if [ "$CLOUD_RANGES_REFRESH_ONLY" -eq 0 ]; then
   PREFLIGHT_COMPOSE=()
+  [ "$WITH_MTLS" -eq 0 ] || PREFLIGHT_COMPOSE=(--profile spire)
   preflight_resources
   preflight_ports
   preflight_sandbox
@@ -325,6 +326,7 @@ SUMMARY_SIGN_IN=(
   "  Admin Console, tenant administrator:"
   "    User name: ${ADMIN_USER}"
   "    Password:  BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD in .env"
+  "    The first sign-in sets up a second factor: a passkey, or an authenticator app"
 )
 SUMMARY_SECTIONS=""
 SUMMARY_DB_USER=$DB_USER_NAME

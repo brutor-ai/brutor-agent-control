@@ -33,6 +33,7 @@ import {
 import { BasisChip, RecordLink, SealNote } from './ComplianceUi';
 import { BUTTON_PRIMARY, BUTTON_SECONDARY, INPUT_CLASS } from './complianceFormat';
 import { noticeFormFrom, toNoticePutBody, type NoticeForm } from './complianceForms';
+import { RoleButton } from '../common/RoleButton';
 
 interface Props {
     /** `null` = the tenant default. */
@@ -118,15 +119,15 @@ export default function NoticeConfigEditor({ aiSystemId, scopeLabel, config, eff
                 </div>
                 <div className="flex items-center gap-2">
                     {config?.id && (
-                        <button type="button" className={BUTTON_SECONDARY} onClick={() => void remove()} disabled={deleting || saving} data-testid="notice-delete">
+                        <RoleButton needs="compliance:manage" type="button" className={BUTTON_SECONDARY} onClick={() => void remove()} disabled={deleting || saving} data-testid="notice-delete">
                             {deleting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
                             Remove
-                        </button>
+                        </RoleButton>
                     )}
-                    <button type="button" className={BUTTON_PRIMARY} onClick={() => void save()} disabled={saving || deleting} data-testid="notice-save">
+                    <RoleButton needs="compliance:manage" type="button" className={BUTTON_PRIMARY} onClick={() => void save()} disabled={saving || deleting} data-testid="notice-save">
                         {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
                         Save
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 

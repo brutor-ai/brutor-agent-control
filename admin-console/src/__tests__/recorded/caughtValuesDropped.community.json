@@ -14,7 +14,7 @@
   "src/components/AppSidebar.tsx": [
     {
       "in": "AppSidebar",
-      "guards": "return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true'; }",
+      "guards": "return (localStorage.getItem(SIDEBAR_COLLAPSED_KEY) ?? String(narrowSc",
       "why": "local"
     },
     {
@@ -50,13 +50,6 @@
     {
       "in": "AppSidebar",
       "guards": "localStorage.setItem(GROUP_TREE_EXPANDED_KEY, JSON.stringify([...expan",
-      "why": "local"
-    }
-  ],
-  "src/components/a2a/A2ATenantKeyTab.tsx": [
-    {
-      "in": "copy",
-      "guards": "navigator.clipboard?.writeText(value)",
       "why": "local"
     }
   ],
@@ -108,7 +101,7 @@
   "src/components/ai-systems/AISystemRunsTab.tsx": [
     {
       "in": "RunRow",
-      "guards": "await navigator.clipboard?.writeText(run.id); setCopied(true); setTime",
+      "guards": "await navigator.clipboard.writeText(run.id); setCopied(true); setTimeo",
       "why": "local"
     }
   ],
@@ -172,6 +165,13 @@
       "in": "handleEdit",
       "guards": "const full = await fetchAuditExportDestination(destination.id); setEdi",
       "why": "shown by the callee"
+    }
+  ],
+  "src/components/common/AddressReach.tsx": [
+    {
+      "in": "placeOf",
+      "guards": "const { origin } = new URL(url.trim()); return origin === 'null' ? nul",
+      "why": "local"
     }
   ],
   "src/components/compliance/ChainPanel.tsx": [
@@ -668,6 +668,13 @@
       "why": "local"
     }
   ],
+  "src/hooks/useCopy.ts": [
+    {
+      "in": "copyText",
+      "guards": "await navigator.clipboard.writeText(text); return true; }",
+      "why": "local"
+    }
+  ],
   "src/hooks/useErrorHandler.ts": [
     {
       "in": "addError",
@@ -766,6 +773,13 @@
     {
       "in": "parseJson",
       "guards": "return JSON.parse(text) as unknown; }",
+      "why": "local"
+    }
+  ],
+  "src/lib/passkey.ts": [
+    {
+      "in": "canOfferQuietly",
+      "guards": "isConditionalMediationAvailable.call(PublicKeyCredential)",
       "why": "local"
     }
   ]

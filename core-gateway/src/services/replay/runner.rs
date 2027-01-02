@@ -31,6 +31,7 @@ use sqlx::{FromRow, PgPool};
 
 use super::{contract, executor, status};
 use crate::services::db_errors::DbResultExt;
+use crate::services::tenant_gate::{TenantGate, Work, held_by_gate_sql};
 
 /// A suite as the runner needs it.
 #[derive(Debug, Clone, FromRow)]
@@ -217,20 +218,64 @@ where
 /// separates "being executed" from "abandoned".
 pub async fn sweep_pending(
     db: &PgPool,
+    gate: &dyn TenantGate,
     keyring: &crate::services::encryption::EncryptionService,
     limit: i64,
 ) -> usize {
-    let ids: Vec<(String,)> = sqlx::query_as(
-        "SELECT id FROM ai_system_replay_runs \
-          WHERE status = $1 AND finished_at IS NULL \
-          ORDER BY started_at ASC LIMIT $2",
+    sweep_of(db, gate, keyring, None, limit).await
+}
+
+/// Whether the pending run `r` waits: for its tenant's standing, or for the
+/// end of its AI System's pause.
+fn waits_sql(gate: &dyn TenantGate) -> String {
+    format!(
+        "({} OR {})",
+        held_by_gate_sql(gate, Work::Start, "r.tenant_id"),
+        crate::services::plan_pause::held_sql("r.ai_system_id", None)
     )
+}
+
+/// The tenants with a run nobody executes, as far as a sweep can see.
+async fn tenants_with_pending(
+    db: &PgPool,
+    gate: &dyn TenantGate,
+) -> Result<Vec<String>, sqlx::Error> {
+    // The text is built from constants only; every value is bound.
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT DISTINCT r.tenant_id FROM ai_system_replay_runs r \
+          WHERE r.status = $1 AND r.finished_at IS NULL AND NOT {}",
+        waits_sql(gate)
+    )))
     .bind(status::RUNNING)
-    .bind(limit)
     .fetch_all(db)
     .await
-    // Logged and counted; the runs stay `running` for the next sweep.
-    .or_logged_default();
+}
+
+/// [`sweep_pending`], of `tenant` alone unless it is `None`.
+async fn sweep_of(
+    db: &PgPool,
+    gate: &dyn TenantGate,
+    keyring: &crate::services::encryption::EncryptionService,
+    tenant: Option<&str>,
+    limit: i64,
+) -> usize {
+    // What waits takes no place among `limit`.
+    let sql = format!(
+        "SELECT r.id FROM ai_system_replay_runs r \
+          WHERE r.status = $1 AND r.finished_at IS NULL AND NOT {} \
+            AND ($3::text IS NULL OR r.tenant_id = $3) \
+          ORDER BY r.started_at ASC LIMIT $2",
+        waits_sql(gate)
+    );
+    // The text is built from constants only; every value is bound.
+    let ids: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(status::RUNNING)
+        .bind(limit)
+        .bind(tenant)
+        .fetch_all(db)
+        .await
+        // Logged and counted; the runs stay `running` for the next sweep.
+        .or_logged_default();
 
     let mut ran = 0;
     for (id,) in ids {
@@ -440,16 +485,22 @@ pub const SWEEP_INTERVAL_SECONDS: u64 = 15;
 /// hundred suites in one pass.
 pub const MAX_PER_SWEEP: i64 = 5;
 
+/// How many tenants' suites this process replays at the same time. Each holds
+/// a database connection for as long as it runs.
+const TENANTS_AT_ONCE: usize = 4;
+
 /// The loop. Beacons before doing work, so a tick that finds nothing still
 /// reports healthy rather than looking like a dead scheduler.
 pub async fn run_replay_loop(
     db: PgPool,
+    gate: std::sync::Arc<dyn TenantGate>,
     keyring: crate::services::encryption::EncryptionService,
     interval_secs: u64,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let lanes = crate::services::lanes::Lanes::new("replay", TENANTS_AT_ONCE);
 
     loop {
         tokio::select! {
@@ -464,9 +515,31 @@ pub async fn run_replay_loop(
                 ).await {
                     tracing::warn!(error = %e, "replay beacon write failed");
                 }
-                let ran = sweep_pending(&db, &keyring, MAX_PER_SWEEP).await;
-                if ran > 0 {
-                    tracing::info!(count = ran, "replay runs executed");
+                // A lane for each tenant (`services::lanes`): a suite that
+                // takes long is behind nobody else.
+                let tenants = match tenants_with_pending(&db, gate.as_ref()).await {
+                    Ok(tenants) => tenants,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "whose replay runs wait cannot be read");
+                        continue;
+                    }
+                };
+                for tenant_id in tenants {
+                    let (db, gate, keyring, of) =
+                        (db.clone(), gate.clone(), keyring.clone(), tenant_id.clone());
+                    lanes.drive(&tenant_id, 1, move || {
+                        let (db, gate, keyring, of) =
+                            (db.clone(), gate.clone(), keyring.clone(), of.clone());
+                        async move {
+                            let of = Some(of.as_str());
+                            let ran =
+                                sweep_of(&db, gate.as_ref(), &keyring, of, MAX_PER_SWEEP).await;
+                            if ran > 0 {
+                                tracing::info!(count = ran, "replay runs executed");
+                            }
+                            false
+                        }
+                    });
                 }
             }
         }

@@ -15,6 +15,11 @@ This module transports that answer, with the platform service key
 (`BRUTOR_GATEWAY_SERVICE_API_KEY`), to `BRUTOR_GATEWAY_INTERNAL_URL`, the
 pattern of `core_identity_client`.
 
+With it comes, for each skill scanner, whether it works where the runner is
+(`scanners`): the runner tries each once after its start. A scanner that does
+not work leaves the state as it is, because scripts run without one; what stops
+is the publishing of a version whose admission needs it.
+
 A gateway that does not answer, or answers something that is not the
 runner's state, is `unknown`, never a guess. The answer is kept per process
 for `TTL_S` seconds, answer or failure alike, so a page that polls does not
@@ -25,7 +30,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -47,6 +52,9 @@ _TRANSPORT: Optional[httpx.BaseTransport] = None
 _lock = threading.Lock()
 _kept: Optional[Tuple[float, Dict[str, Any]]] = None
 
+#: What the gateway says of a scanner.
+SCANNER_STATES = ("works", "broken", "not_checked", "not_installed")
+
 GATEWAY_SILENT = (
     "Unknown: the Core Gateway, which is the only service that reaches the skill runner, "
     "did not answer."
@@ -61,7 +69,23 @@ def _unknown(detail: str) -> Dict[str, Any]:
         "backend": None,
         "failed_checks": {},
         "checked_at": None,
+        "scanners": [],
     }
+
+
+def _scanners(listed: Any) -> List[Dict[str, Any]]:
+    """The scanners in the gateway's answer; one that does not read is left out."""
+    return [
+        {
+            "id": s["id"],
+            "state": s["state"],
+            "detail": s["detail"],
+            "checked_at": s.get("checked_at") if isinstance(s.get("checked_at"), str) else None,
+        }
+        for s in (listed if isinstance(listed, list) else [])
+        if isinstance(s, dict) and s.get("state") in SCANNER_STATES
+        and isinstance(s.get("id"), str) and isinstance(s.get("detail"), str)
+    ]
 
 
 def _read(body: Any) -> Dict[str, Any]:
@@ -84,6 +108,7 @@ def _read(body: Any) -> Dict[str, Any]:
             str(k): str(v) for k, v in failed.items() if isinstance(v, str)
         } if isinstance(failed, dict) else {},
         "checked_at": status.get("checked_at") if isinstance(status.get("checked_at"), str) else None,
+        "scanners": _scanners(status.get("scanners")),
     }
 
 
@@ -112,7 +137,8 @@ def _ask() -> Dict[str, Any]:
 
 
 def skill_runner_status() -> Dict[str, Any]:
-    """`state`, `detail`, `effect`, `backend`, `failed_checks`, `checked_at`.
+    """`state`, `detail`, `effect`, `backend`, `failed_checks`, `checked_at`,
+    `scanners`.
     Never raises: a gateway that cannot say is `unknown`."""
     global _kept
     now = time.monotonic()

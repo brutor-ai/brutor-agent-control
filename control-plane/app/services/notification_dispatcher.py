@@ -14,6 +14,7 @@ import logging
 
 from app.database import SessionLocal
 from app.services.assurance_notifications import NotificationDispatcher
+from app.services.concurrency.tenant_lanes import TenantLanes
 from app.services.scheduler_leader import run_as_leader
 
 log = logging.getLogger("brutor.notification-dispatcher")
@@ -23,14 +24,31 @@ TICK_INTERVAL_SECONDS = 15
 _dispatcher: NotificationDispatcher | None = None
 
 
-def run_once() -> int:
+#: One tenant's webhook that does not answer holds up that tenant's messages:
+#: an event is only looked for while it is fresh, so waiting would lose others'.
+LANES = TenantLanes("assurance_notifications")
+
+
+def run_once(tenant_id: str | None = None) -> int:
     if _dispatcher is None:
         return 0
     db = SessionLocal()
     try:
-        return _dispatcher.run_once(db)
+        return _dispatcher.run_once(db, tenant_id=tenant_id)
     finally:
         db.close()
+
+
+def tick() -> int:
+    """See that every tenant with something to send has its lane."""
+    if _dispatcher is None:
+        return 0
+    db = SessionLocal()
+    try:
+        tenants = _dispatcher.tenants_with_work(db)
+    finally:
+        db.close()
+    return LANES.drive(tenants, run_once)
 
 
 async def notification_dispatcher_loop() -> None:
@@ -40,7 +58,7 @@ async def notification_dispatcher_loop() -> None:
             # (Slack / webhook). Two workers tailing the same inbox
             # cursor deliver every alert twice.
             await asyncio.to_thread(
-                run_as_leader, "assurance_notifications", run_once
+                run_as_leader, "assurance_notifications", tick
             )
         except asyncio.CancelledError:
             raise

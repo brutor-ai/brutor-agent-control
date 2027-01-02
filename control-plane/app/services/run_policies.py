@@ -996,6 +996,49 @@ def named_actions(db: Session, tenant_id: str, system_id: str) -> List[Dict[str,
     return [r.to_dict() for r in sorted(rows, key=lambda r: byte_order(r.pattern))]
 
 
+# --- the plan of the tenant ---------------------------------------------------
+
+
+def _enterprise_parts(rule: Any) -> List[Tuple[str, str]]:
+    """`(feature, what)` for each action and provenance of a rule, as
+    written, that belongs to an Enterprise feature."""
+    from app.composition.edition import enterprise_values, feature_of_action
+
+    provenances = {
+        value: feature for subject, feature, values in enterprise_values()
+        if subject == "run_event_facts.provenance" for value in values
+    }
+    found: List[Tuple[str, str]] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                for one in as_list(value) if key in ("action", "provenance") else ():
+                    if not isinstance(one, str):
+                        continue
+                    feature = feature_of_action(one) if key == "action" else provenances.get(one)
+                    if feature is not None:
+                        found.append((feature, f"the {key} {one}"))
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(rule)
+    return found
+
+
+def require_in_plan(db: Session, tenant_id: str, rule: Any, *, reads: bool = False, request: Any = None,
+                    admin: Any = None, admin_type: Any = None) -> None:
+    """Refuse (403 `not_in_plan`) a rule on an action of an Enterprise
+    feature the tenant's plan does not have on. `reads`: nothing is stored."""
+    from app.services.tenant import plan as tenant_plan
+
+    for feature, what in _enterprise_parts(rule):
+        tenant_plan.require(db, tenant_id, feature, what=what, reads=reads, request=request, admin=admin,
+                            admin_type=admin_type)
+
+
 # --- storage ----------------------------------------------------------------
 
 
@@ -1004,7 +1047,9 @@ def _context(db: Session, tenant_id: str, system_id: Optional[str], *, path_id: 
              extractors: Optional[Sequence[Dict[str, Any]]] = None) -> ValidationContext:
     """What a rule of `system_id` is validated against. `extractors` (stored
     form) stands in for the system's stored extractors; a `system_id` of
-    None is a system not created yet: no stored rows at all."""
+    None is a system not created yet: no stored rows at all. Every rule that
+    is judged, saved or not, passes here."""
+    require_in_plan(db, tenant_id, rule, reads=True)
     from app.composition.hooks import RUN_POLICY_PROVENANCES, run_policy_action_prefixes, vocabulary
 
     if extractors is not None:

@@ -731,7 +731,9 @@ async fn a_membership_of_another_tenants_group_reaches_no_model(pool: PgPool) {
     let world = seed(&pool).await;
     grant(&pool, AGENT, "test-gpt").await;
     common::seed_resource_group(&pool, "rg-wma-foreign", OTHER).await;
-    // The row carries this tenant's id and the other tenant's group.
+    // The row carries this tenant's id and the other tenant's group: the
+    // database refuses it, and the gateway has to without that.
+    common::take_links_across_tenants(&pool, "resource_group_agent_members").await;
     join(&pool, AGENT, "rg-wma-foreign", T).await;
     let (status, body) = send(app(&pool), chat(&world.token(), MODEL, None)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");

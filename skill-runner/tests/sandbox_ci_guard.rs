@@ -102,6 +102,8 @@ fn script_problems(script: &str) -> Vec<String> {
         "BRUTOR_TEST_EGRESS_TARGET=",
         "--cap-drop ALL",
         "no-new-privileges:true",
+        "PROFILE=$ROOT/deploy/compose/skill-runner-seccomp.json",
+        "--security-opt seccomp=$PROFILE",
         "--read-only",
         "--user 10001:10001",
         "health runsc gvisor",
@@ -278,6 +280,10 @@ fn the_checks_see_the_shapes_they_forbid() {
         "BRUTOR_TEST_SANDBOX_BACKEND=native",
     );
     assert!(!script_problems(&native).is_empty());
+    // Docker's default profile refuses unshare, and gVisor holds it from
+    // release 20261123.1 on: the suite runs with the packages' own.
+    let default_profile = script.replace("--security-opt seccomp=$PROFILE ", "");
+    assert!(!script_problems(&default_profile).is_empty());
     let privileged = script.replace("--cap-drop ALL", "--privileged");
     assert!(!script_problems(&privileged).is_empty());
 }

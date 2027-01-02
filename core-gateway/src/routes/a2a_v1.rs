@@ -31,6 +31,7 @@
 
 use crate::services::err_response::ErrResponse;
 use crate::services::strict_json::StrictJson;
+use crate::services::tenant_gate::Asked;
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -623,14 +624,20 @@ async fn resolve_request(
     // installation's tenant gate refuses (the Enterprise Edition's expired
     // trial; none in the Community Edition).
     let tenant = load_tenant_context(&state.db, tenant_id).await?;
-    if tenant.is_blocked() {
+    // Such a gate judges the suspension too, once the caller is known.
+    if tenant.is_blocked() && !state.tenant_gate.everywhere() {
         return Err(
             A2aError::new(A2aErrorKind::UnsupportedOperation, "Tenant is suspended")
                 .with_metadata("tenantId", tenant_id),
         );
     }
-    if state.tenant_gate.gates() {
-        match state.tenant_gate.check(&state.db, tenant_id).await {
+    // A gate that speaks for every request was asked by the tenant layer.
+    if state.tenant_gate.gates() && !state.tenant_gate.everywhere() {
+        let asked = Asked {
+            method: "POST",
+            path: "/a2a/",
+        };
+        match state.tenant_gate.check(&state.db, tenant_id, asked, None).await {
             Ok(None) => {}
             Ok(Some(block)) => {
                 return Err(
@@ -3678,6 +3685,7 @@ pub(crate) async fn send_streaming_message(
         &tenant_id,
         "message:stream",
     ));
+    let open = state.open_work.hold(state.tenant_gate.everywhere(), &tenant_id);
     let stream = build_task_stream(
         db,
         tenant_for_stream,
@@ -3685,6 +3693,7 @@ pub(crate) async fn send_streaming_message(
         shutdown,
         state.a2a_stream_hub.clone(),
         guard,
+        open,
     );
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
@@ -3917,6 +3926,7 @@ fn build_task_stream(
     shutdown: tokio_util::sync::CancellationToken,
     hub: std::sync::Arc<crate::services::a2a_v1::stream_hub::A2aStreamHub>,
     guard: Option<StreamGuardCtx>,
+    open: crate::services::open_work::Hold,
 ) -> impl Stream<Item = Result<Event, axum::Error>> {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, axum::Error>>(16);
 
@@ -3974,6 +3984,28 @@ fn build_task_stream(
                 status: status.clone(),
                 final_: true,
                 metadata: None,
+            };
+            let _ = send_frame(tx, &StreamResponse::StatusUpdate(ev)).await;
+        }
+
+        // The tenant was suspended or is being closed: the last status as it
+        // was served, final, with why. The task itself did not fail.
+        async fn emit_stopped(
+            tx: &tokio::sync::mpsc::Sender<Result<Event, axum::Error>>,
+            task_id: &str,
+            context_id: &str,
+            status: &crate::services::a2a_v1::TaskStatus,
+            why: &crate::services::tenant_gate::TenantBlock,
+        ) {
+            let ev = TaskStatusUpdateEvent {
+                task_id: task_id.to_string(),
+                context_id: context_id.to_string(),
+                status: status.clone(),
+                final_: true,
+                metadata: Some(serde_json::Map::from_iter([
+                    ("reason".to_string(), serde_json::json!(why.code)),
+                    ("message".to_string(), serde_json::json!(why.message)),
+                ])),
             };
             let _ = send_frame(tx, &StreamResponse::StatusUpdate(ev)).await;
         }
@@ -4041,6 +4073,10 @@ fn build_task_stream(
             tokio::select! {
                 _ = shutdown.cancelled() => {
                     emit_final(&tx, &task_id, &stream_context_id, &last_status).await;
+                    break;
+                }
+                why = open.stopped() => {
+                    emit_stopped(&tx, &task_id, &stream_context_id, &last_status, &why).await;
                     break;
                 }
                 _ = tokio::time::sleep(STREAM_SAFETY_NET_INTERVAL) => {}
@@ -4637,6 +4673,9 @@ pub(crate) async fn subscribe_to_task(
         let db = state.db.clone();
         let shutdown = state.shutdown_token.clone();
         let guard = Some(StreamGuardCtx::new(&state, &ctx, &tenant_id, "v1"));
+        let open = state
+            .open_work
+            .hold(state.tenant_gate.everywhere(), &tenant_id);
         let stream = build_task_stream(
             db,
             tenant_id.clone(),
@@ -4644,6 +4683,7 @@ pub(crate) async fn subscribe_to_task(
             shutdown,
             state.a2a_stream_hub.clone(),
             guard,
+            open,
         );
         Sse::new(stream)
             .keep_alive(KeepAlive::default())

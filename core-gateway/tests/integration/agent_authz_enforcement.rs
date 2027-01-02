@@ -505,6 +505,9 @@ async fn an_agent_key_acting_for_another_tenant_is_not_ungated_there(pool: PgPoo
         common::seed_tenant(&pool, t).await;
     }
     common::seed_resource_group(&pool, "rg-f481-a", "tenant-f481-a").await;
+    // A group with models of two tenants is what the database refuses; the
+    // gate this test asks about has to hold without that.
+    common::take_links_across_tenants(&pool, "resource_group_llm_models").await;
     for (t, prov, model) in [
         ("tenant-f481-a", "prov-f481-a", "m-f481-a"),
         ("tenant-f481-b", "prov-f481-b", "m-f481-b"),

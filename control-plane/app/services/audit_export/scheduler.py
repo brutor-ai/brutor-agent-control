@@ -45,10 +45,12 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import List
+from typing import List, Optional, Tuple
 
 from app.database import SessionLocal
+from app.services.concurrency.tenant_lanes import TenantLanes
 from app.services.scheduler_leader import run_as_leader
+from app.services.tenant import standing
 
 
 log = logging.getLogger("brutor-audit-export-scheduler")
@@ -96,7 +98,7 @@ async def audit_export_scheduler_loop(
             await asyncio.to_thread(
                 run_as_leader,
                 "audit_export",
-                _run_due_destinations,
+                _tick,
                 encryption_service,
             )
         except Exception:
@@ -127,11 +129,26 @@ def _write_beacon_safe() -> None:
         db.close()
 
 
-def _run_due_destinations(encryption_service) -> None:
-    """One scheduler tick: synchronous, runs inside `asyncio.to_thread`
-    so the SQLAlchemy session doesn't fight the event loop.
+#: A sink that does not answer holds up its own tenant's exports.
+LANES = TenantLanes("audit_export")
 
-    Each tick:
+
+def _tick(encryption_service) -> None:
+    """See that every tenant with a destination due has its lane."""
+    db = SessionLocal()
+    try:
+        due = _due_destinations(db, datetime.now(timezone.utc))
+    finally:
+        db.close()
+    LANES.drive([tenant_id for _, tenant_id in due], lambda tenant_id: _run_due_destinations(encryption_service, tenant_id))
+
+
+def _run_due_destinations(encryption_service, tenant_id: Optional[str] = None) -> None:
+    """The due destinations, of `tenant_id` alone when it is given:
+    synchronous, runs on a thread of its own so the SQLAlchemy session
+    doesn't fight the event loop.
+
+    Each time:
       1. Opens a short-lived session.
       2. Computes the due set (enabled + due-time-elapsed).
       3. Runs each destination sequentially.
@@ -148,7 +165,7 @@ def _run_due_destinations(encryption_service) -> None:
     now = datetime.now(timezone.utc)
     db = SessionLocal()
     try:
-        due_ids = _fetch_due_destination_ids(db, now)
+        due_ids = [dest_id for dest_id, of in _due_destinations(db, now) if tenant_id in (None, of)]
         if not due_ids:
             log.debug("Audit-export tick: no destinations due")
             return
@@ -171,8 +188,8 @@ def _run_due_destinations(encryption_service) -> None:
         db.close()
 
 
-def _fetch_due_destination_ids(db, now: datetime) -> List[str]:
-    """Return IDs of all enabled destinations whose next-run time has
+def _due_destinations(db, now: datetime) -> List[Tuple[str, str]]:
+    """Return the id and tenant of all enabled destinations whose next-run time has
     passed.
 
     Rule: a destination is due iff
@@ -191,18 +208,20 @@ def _fetch_due_destination_ids(db, now: datetime) -> List[str]:
     )
 
     rows = (
-        db.query(AuditExportDestination)
+        standing.working(
+            db.query(AuditExportDestination), AuditExportDestination.tenant_id, standing.FINISH_WORK
+        )
         .filter(AuditExportDestination.enabled == True)  # noqa: E712
         .all()
     )
-    due: List[str] = []
+    due: List[Tuple[str, str]] = []
     for r in rows:
         if r.last_run_at is None:
-            due.append(r.id)
+            due.append((r.id, r.tenant_id))
             continue
         next_due = r.last_run_at + timedelta(seconds=r.interval_seconds)
         if next_due <= now:
-            due.append(r.id)
+            due.append((r.id, r.tenant_id))
     return due
 
 

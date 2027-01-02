@@ -288,7 +288,10 @@ fn every_cached_forward_scopes_a_cache_identity() {
              no cache at best, and must never share a bucket across users",
         );
         // The cache it forwards with is the one the hook built for this caller.
-        let asked = src.matches(".dispatch_cache(&headers, &auth_ctx)").count();
+        let words: String = src.split_whitespace().collect();
+        let asked = words
+            .matches(".dispatch_cache(&state,&headers,&auth_ctx")
+            .count();
         assert!(
             asked >= scopes,
             "{path}: a dispatch cache that was not asked of the hook for this \

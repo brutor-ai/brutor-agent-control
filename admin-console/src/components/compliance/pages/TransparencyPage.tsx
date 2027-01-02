@@ -30,7 +30,7 @@ import StatementList from '../StatementList';
 import { ErrorNote, Loading, Section, WindowPicker } from '../ComplianceUi';
 import { formatDay, INPUT_CLASS, windowFor, type WindowPreset } from '../complianceFormat';
 import type { CompliancePageProps } from '../complianceSections';
-import { fetchEveryAISystem } from '../../../lib/aiSystemList';
+import { useAISystemChoices } from '../useAISystemChoices';
 
 interface PageData {
     configs: NoticeConfig[];
@@ -42,13 +42,12 @@ interface PageData {
 }
 
 export default function TransparencyPage({ openObligation }: CompliancePageProps) {
-    const { gatewayClient, fetchAISystems } = useGateway();
+    const { gatewayClient } = useGateway();
     const [scope, setScope] = useState<string>(''); // '' = tenant default
     const [preset, setPreset] = useState<WindowPreset>('30d');
     const [openRecord, setOpenRecord] = useState<string | null>(null);
 
-    const systemsLoader = useCallback(() => fetchEveryAISystem(fetchAISystems), [fetchAISystems]);
-    const systems = useKeyedLoad('systems', systemsLoader).data?.systems ?? [];
+    const systems = useAISystemChoices();
 
     // Fixed until the preset changes. Recomputing it on every render would move
     // the window (and the load key) each time the clock crosses a minute, so

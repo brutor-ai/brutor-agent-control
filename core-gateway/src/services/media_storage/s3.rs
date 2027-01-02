@@ -53,7 +53,7 @@ use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::storage::{ObjectMetadata, Storage, StorageError};
+use super::storage::{ListedObject, ObjectMetadata, Storage, StorageError, tenant_prefix};
 
 /// Configuration for [`S3Storage`].
 ///
@@ -222,6 +222,38 @@ impl Storage for S3Storage {
         Ok(body.into_bytes())
     }
 
+    async fn get_range(&self, key: &str, offset: u64, length: u64) -> Result<Bytes, StorageError> {
+        if length == 0 {
+            return Ok(Bytes::new());
+        }
+        let last = offset.saturating_add(length - 1);
+        let answer = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .range(format!("bytes={offset}-{last}"))
+            .send()
+            .await;
+        let resp = match answer {
+            Ok(resp) => resp,
+            Err(err) => {
+                return match err.raw_response().map(|raw| raw.status().as_u16()) {
+                    // The range begins at or after the end.
+                    Some(416) => Ok(Bytes::new()),
+                    Some(404) => Err(StorageError::NotFound { key: key.into() }),
+                    _ => Err(classify_get_error(key, err)),
+                };
+            }
+        };
+        let body = resp
+            .body
+            .collect()
+            .await
+            .map_err(|err| StorageError::Backend(format!("read body key={key}: {err}")))?;
+        Ok(body.into_bytes())
+    }
+
     async fn head(&self, key: &str) -> Result<ObjectMetadata, StorageError> {
         let resp = self
             .client
@@ -292,6 +324,35 @@ impl Storage for S3Storage {
             .await
             .map_err(|err| StorageError::Backend(format!("presign key={key}: {err}")))?;
         Ok(presigned.uri().to_string())
+    }
+
+    async fn list(
+        &self,
+        tenant_id: &str,
+        after: Option<&str>,
+        max: usize,
+    ) -> Result<Vec<ListedObject>, StorageError> {
+        // One page of S3 is at most 1000 keys, in their order.
+        let answer = self
+            .client
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(tenant_prefix(tenant_id)?)
+            .set_start_after(after.map(str::to_string))
+            .max_keys(i32::try_from(max.min(1000)).unwrap_or(1000))
+            .send()
+            .await
+            .map_err(|err| StorageError::Backend(format!("list_objects_v2: {err}")))?;
+        Ok(answer
+            .contents()
+            .iter()
+            .filter_map(|object| {
+                Some(ListedObject {
+                    key: object.key()?.to_string(),
+                    size_bytes: object.size().unwrap_or(0).max(0) as u64,
+                })
+            })
+            .collect())
     }
 }
 

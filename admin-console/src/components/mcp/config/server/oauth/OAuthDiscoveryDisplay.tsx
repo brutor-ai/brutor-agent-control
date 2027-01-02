@@ -7,6 +7,7 @@ import React, { useState } from 'react';
 import { Shield, Download, Info, Key, Globe, CheckCircle, XCircle, AlertTriangle } from 'lucide-react';
 import { errorKind, errorMessage as messageOf } from '../../../../../lib/narrow';
 import { asyncHandler } from '../../../../../lib/asyncSafe';
+import { RoleButton } from '../../../../common/RoleButton';
 
 interface OAuthDiscoveryInfo {
     auth_scheme: string;
@@ -82,6 +83,38 @@ const validateIdPEndpoints = (idpConfig: SuggestedIdPConfig): {
         missingEndpoints,
         canBeEnabled
     };
+};
+
+// Validation warning component
+const ValidationWarning: React.FC<{
+    validation: { isValid: boolean; missingEndpoints: string[]; canBeEnabled: boolean };
+}> = ({ validation }) => {
+    if (validation.isValid) return null;
+
+    return (
+        <div className="mt-3 p-3 bg-amber-50 border border-amber-200 rounded-md">
+            <div className="flex items-start space-x-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 mt-0.5 flex-shrink-0" />
+                <div className="flex-1 min-h-0 min-w-0">
+                    <p className="text-sm font-medium text-amber-900 mb-1">
+                        Incomplete Configuration Detected
+                    </p>
+                    <p className="text-xs text-amber-800 mb-2">
+                        The following required endpoints are missing:
+                    </p>
+                    <ul className="text-xs text-amber-800 list-disc list-inside space-y-1 mb-2">
+                        {validation.missingEndpoints.map((endpoint, idx) => (
+                            <li key={idx}>{endpoint}</li>
+                        ))}
+                    </ul>
+                    <p className="text-xs text-amber-900 font-medium">
+                        ⚠️ This Identity Provider will be created in a <strong>disabled</strong> state
+                        and cannot be enabled until these endpoints are configured manually.
+                    </p>
+                </div>
+            </div>
+        </div>
+    );
 };
 
 const OAuthDiscoveryDisplay: React.FC<OAuthDiscoveryDisplayProps> = ({
@@ -167,38 +200,6 @@ const OAuthDiscoveryDisplay: React.FC<OAuthDiscoveryDisplayProps> = ({
         }
 
         return null;
-    };
-
-    // Validation warning component
-    const ValidationWarning: React.FC<{
-        validation: { isValid: boolean; missingEndpoints: string[]; canBeEnabled: boolean };
-    }> = ({ validation }) => {
-        if (validation.isValid) return null;
-
-        return (
-            <div className="mt-3 p-3 bg-amber-50 border border-amber-200 rounded-md">
-                <div className="flex items-start space-x-2">
-                    <AlertTriangle className="w-4 h-4 text-amber-600 mt-0.5 flex-shrink-0" />
-                    <div className="flex-1 min-h-0 min-w-0">
-                        <p className="text-sm font-medium text-amber-900 mb-1">
-                            Incomplete Configuration Detected
-                        </p>
-                        <p className="text-xs text-amber-800 mb-2">
-                            The following required endpoints are missing:
-                        </p>
-                        <ul className="text-xs text-amber-800 list-disc list-inside space-y-1 mb-2">
-                            {validation.missingEndpoints.map((endpoint, idx) => (
-                                <li key={idx}>{endpoint}</li>
-                            ))}
-                        </ul>
-                        <p className="text-xs text-amber-900 font-medium">
-                            ⚠️ This Identity Provider will be created in a <strong>disabled</strong> state
-                            and cannot be enabled until these endpoints are configured manually.
-                        </p>
-                    </div>
-                </div>
-            </div>
-        );
     };
 
     return (
@@ -486,7 +487,7 @@ const OAuthDiscoveryDisplay: React.FC<OAuthDiscoveryDisplayProps> = ({
                             })()}
 
                             {!isImported && (
-                                <button
+                                <RoleButton needs="idp:server:create"
                                     onClick={asyncHandler(handleImportIdP, 'click')}
                                     disabled={isImporting}
                                     className={`flex items-center space-x-2 px-4 py-2 rounded-md transition-colors ${
@@ -506,7 +507,7 @@ const OAuthDiscoveryDisplay: React.FC<OAuthDiscoveryDisplayProps> = ({
                                             <span>Import Identity Provider</span>
                                         </>
                                     )}
-                                </button>
+                                </RoleButton>
                             )}
 
                             {isImported && (

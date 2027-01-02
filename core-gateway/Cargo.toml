@@ -1,6 +1,6 @@
 [package]
 name = "brutor-gateway-core"
-version = "0.11.37"
+version = "0.11.38"
 edition = "2024"
 description = "Brutor Agent Control Core Gateway: high-performance proxy layer in Rust"
 license = "Apache-2.0"
@@ -72,6 +72,10 @@ reqwest = { version = "0.12", default-features = false, features = [
     "charset",
     "http2",
     "system-proxy",
+    # The way into a tenant's private network: a port of this process that takes
+    # a connection by the destination's name, and carries http and https alike
+    # (`services::private_networks`). Adds no crate.
+    "socks",
 ] }
 
 # Database

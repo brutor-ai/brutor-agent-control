@@ -197,6 +197,7 @@ def issue(
     user_agent: Optional[str],
     client: Optional[str],
     host_label: Optional[str],
+    second_factor: Optional[str] = None,
 ) -> Tuple[str, Any]:
     """Open a CLI session for `admin` (a person of `principal`): the token,
     returned once and never stored, and its session row (flushed, not
@@ -221,6 +222,7 @@ def issue(
         scope=scope,
         client=audit_attribution.normalise_client(client),
         host_label=bound_host_label(host_label),
+        second_factor=second_factor,
     )
     if hasattr(model, "tenant_id"):
         fields["tenant_id"] = admin.tenant_id
@@ -350,6 +352,7 @@ def sign_in(
     *,
     ip_address: Optional[str],
     user_agent: Optional[str],
+    second_factor: Optional[str] = None,
 ) -> dict:
     """Issue the CLI session a completed password sign-in asked for: the
     session's answer (`answer`), its scope granted within the person's
@@ -361,7 +364,7 @@ def sign_in(
     scope = grant_scope(admin, requested=wanted.scope, read_only=wanted.read_only)
     token, row = issue(
         db, principal, admin, scope=scope, ip_address=ip_address, user_agent=user_agent,
-        client=audit_attribution.current_client(), host_label=wanted.host_label,
+        client=audit_attribution.current_client(), host_label=wanted.host_label, second_factor=second_factor,
     )
     return answer(token, row)
 

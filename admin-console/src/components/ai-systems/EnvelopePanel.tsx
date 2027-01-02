@@ -65,6 +65,7 @@ import {
 import { actionsOfGroup } from '../../lib/runPolicies';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { RoleButton } from '../common/RoleButton';
 
 interface EnvelopePanelProps {
     /** Values to start the form from, by term (a proposed ceiling): applied on load, unsaved. */
@@ -344,7 +345,7 @@ export function EnvelopePanel({ aiSystemId, onChanged, prefill }: EnvelopePanelP
                         text="What this system is supposed to achieve — the other half of its contract, alongside the authorization closure that says what it may touch. Two kinds of term live here. ENFORCED ceilings apply to one run and are checked at the gateway before each call, so a runaway agent is stopped at its own expense instead of draining the whole group's daily budget. GRADED bounds are measured over the reporting window and appear in the Assurance Report as met, breached or insufficient evidence — they never block traffic. There is deliberately no correctness term: a proxy has no ground truth about whether an answer was right."
                     />
                 </div>
-                <button
+                <RoleButton needs="resourcegroup:update"
                     type="button"
                     disabled={busy || !dirty}
                     onClick={() => void save()}
@@ -353,7 +354,7 @@ export function EnvelopePanel({ aiSystemId, onChanged, prefill }: EnvelopePanelP
                 >
                     <Save className="w-4 h-4" />
                     Save envelope
-                </button>
+                </RoleButton>
             </div>
 
             {error && (

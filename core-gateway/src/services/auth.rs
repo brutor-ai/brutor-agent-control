@@ -307,10 +307,98 @@ pub async fn authenticate_request(
         Ok(None) => authenticate(headers, tenant_id, db, verifiers, caller, require_auth).await,
         Err(refusal) => Err(refusal),
     };
+    let result = standing(db, tenant_id, of_this_address(result)).await;
     if let Err(refusal) = &result {
         note_answer(refusal);
     }
     result
+}
+
+/// What authentication made of the credential, held to the address the
+/// request came to (`services::address`): one that belongs to another tenant,
+/// or to none, is answered as one that nobody has, so that an address says
+/// nothing about the credentials of another.
+fn of_this_address(result: Result<AuthContext, AuthError>) -> Result<AuthContext, AuthError> {
+    match result {
+        Ok(caller)
+            if !crate::services::address::admits(
+                caller.api_key_is_platform,
+                caller.gateway_tenant_id.as_deref(),
+            ) =>
+        {
+            tracing::warn!(
+                credential = ?caller.credential_kind,
+                tenant_id = ?caller.gateway_tenant_id,
+                "credential refused: it does not belong to the address it was sent to"
+            );
+            Err(match caller.session_token_type {
+                Some(_) => nobodys_session(),
+                None => AuthError::Unauthenticated,
+            })
+        }
+        other => other,
+    }
+}
+
+/// The administrator of the installation itself whose live session the request
+/// presents, for an address that lets such an administrator in for a tenant
+/// (`address::Callers::Installation`): asked by who decides that, before the
+/// request is served. A session of a tenant is refused as one nobody signed.
+pub async fn installation_administrator(
+    headers: &HeaderMap,
+    db: &PgPool,
+    verifiers: &CredentialVerifiers,
+) -> Result<GatewayJwtClaims, AuthError> {
+    let bearer = |name: &str| {
+        let value = headers.get(name)?.to_str().ok()?;
+        Some(value.strip_prefix("Bearer ")?.trim())
+    };
+    let token = bearer("x-gateway-authorization")
+        .or_else(|| bearer("authorization"))
+        .ok_or(AuthError::Unauthenticated)?;
+    let claims = match decode_gateway_jwt_reloading(token, verifiers).await {
+        Ok(claims) => claims,
+        Err(GatewayJwtError::NotACredentialHere(e) | GatewayJwtError::NotAGatewayJwt(e)) => {
+            return Err(e);
+        }
+    };
+    if claims.tenant_id.is_some()
+        || claims.typ.as_deref() != Some(crate::services::credential_verifier::TOKEN_TYPE_ADMIN)
+    {
+        return Err(nobodys_session());
+    }
+    verifiers.verify(db, &claims).await?;
+    Ok(claims)
+}
+
+/// The refusal of a session token nobody signed.
+fn nobodys_session() -> AuthError {
+    let refusal = crate::services::session_issuer_keys::SessionTokenRefusal::Signature;
+    AuthError::InvalidToken(format!("{}: {}", refusal.code(), refusal.sentence()))
+}
+
+/// What authentication made of the credential, once the standing of the
+/// caller's tenant allows the request (`tenant_gate::judge_caller`): the last
+/// check of every credential, so that nobody without one learns of it.
+async fn standing(
+    db: &PgPool,
+    tenant_id: &str,
+    result: Result<AuthContext, AuthError>,
+) -> Result<AuthContext, AuthError> {
+    let caller = result?;
+    // Nobody has proved anything: at a tenant's own address nobody is told.
+    if caller.auth_type == AuthType::Anonymous && crate::services::address::is_public() {
+        return Ok(caller);
+    }
+    // The credential's own tenant: a route of our own services asks for the
+    // installation's, whoever calls it.
+    crate::services::tenant_gate::judge_caller(
+        db,
+        caller.gateway_tenant_id.as_deref().unwrap_or(tenant_id),
+        crate::services::tenant_gate::Caller::of(&caller),
+    )
+    .await?;
+    Ok(caller)
 }
 
 /// The certificate a virtual MCP server verified and carried to this
@@ -817,6 +905,17 @@ async fn authenticate(
         // key, so an audit sees "key X acting for Y".
         'key: {
             if let Some(key) = api_key {
+                // The platform service key is a credential at the address of
+                // our own services only (`services::address`); a tenant's
+                // key only at its tenant's.
+                if !crate::services::address::admits(key.is_platform_service, Some(&key.tenant_id))
+                {
+                    tracing::warn!(
+                        api_key_id = %key.id,
+                        "API key refused: it does not belong to the address it was sent to"
+                    );
+                    break 'key;
+                }
                 // Asked only for the platform service key naming another
                 // tenant: the only case the list decides.
                 let names_another_tenant = key.is_platform_service
@@ -1618,7 +1717,10 @@ pub async fn authenticate_mcp_request(
 ) -> Result<AuthContext, AuthError> {
     match mcp_token_alone(headers, verifiers, caller, tenant_id)? {
         Some(token) => {
-            mcp_access_token_context(headers, tenant_id, db, verifiers, caller, route, token).await
+            let result =
+                mcp_access_token_context(headers, tenant_id, db, verifiers, caller, route, token)
+                    .await;
+            standing(db, tenant_id, of_this_address(result)).await
         }
         None => authenticate_request(headers, tenant_id, db, verifiers, caller, true).await,
     }
@@ -1839,7 +1941,7 @@ async fn mcp_access_token_context(
         .as_secs() as i64;
     let claims = mat::verify(
         route.keys,
-        route.public_url,
+        &crate::services::address::issuer_of(token, route.public_url),
         tenant_id,
         token,
         Use::Access,
@@ -1851,7 +1953,8 @@ async fn mcp_access_token_context(
         Invalid::Unavailable => AuthError::Unavailable(format!("MCP access token: {e}")),
         other => AuthError::InvalidJwt(format!("MCP access token: {other}")),
     })?;
-    if !route.binding.admits(route.public_url, &claims) {
+    let resource_at = crate::services::address::own_in(&claims.aud, route.public_url);
+    if !route.binding.admits(&resource_at, &claims) {
         return Err(AuthError::InvalidJwt(
             "the MCP access token was not issued for this route".into(),
         ));
@@ -1949,6 +2052,11 @@ async fn brutor_token_context(
     let client_ip = caller.ip();
     let invalid =
         |why: &str| AuthError::InvalidJwt(format!("the Brutor token is not valid: {why}"));
+    // Asked of every use, a cached one too: an address that was taken from the
+    // tenant ends the tokens that name it.
+    if !crate::services::address::issued_here(token) {
+        return Err(invalid("it did not verify"));
+    }
     let (verified, standing) = match cache::get(tenant_id, token, Purpose::Governed) {
         Some(Principal::Brutor { token, agent }) => (token, agent),
         _ => {
@@ -1960,7 +2068,7 @@ async fn brutor_token_context(
             let verified = match crate::services::token_service::verify_brutor_token(
                 db,
                 tenant_id,
-                &public_url,
+                &crate::services::address::issuer_of(token, &public_url),
                 token,
             )
             .await
@@ -2080,11 +2188,12 @@ async fn brutor_token_context(
                         }
                     })
             } else {
+                let htu_base = caller.pop().htu_base(caller.listener());
                 let request = crate::services::dpop::ProofRequest {
                     tenant_id,
                     method: caller.method().as_str(),
                     path: caller.path(),
-                    htu_base: caller.pop().htu_base(caller.listener()),
+                    htu_base: htu_base.as_deref(),
                     audience: crate::services::dpop_nonce::NonceAudience::Resource,
                     bound: Some(bound),
                 };
@@ -2276,6 +2385,11 @@ async fn cookie_session(
             "the session cookie carries a token that is not a session of its type".into(),
         ));
     }
+    // Before the Origin and CSRF rule, which would tell it from a cookie that
+    // nobody has.
+    if !crate::services::address::admits(false, claims.tenant_id.as_deref()) {
+        return Err(cookie_refusal(cookie, kind, nobodys_session()));
+    }
     if !cookie.write_allowed(caller.method(), headers, claims.jti.as_deref()) {
         crate::services::dpop::note_cookie_refusal(crate::services::dpop::CookieRefusal::Csrf);
         return Err(AuthError::CsrfFailed);
@@ -2300,6 +2414,11 @@ async fn gateway_session(
     client_ip: Option<String>,
     resolved_group_id: Option<String>,
 ) -> Result<AuthContext, AuthError> {
+    // A session is nobody's at an address it does not belong to: before
+    // anything is asked or recorded of it.
+    if !crate::services::address::admits(false, claims.tenant_id.as_deref()) {
+        return Err(nobodys_session());
+    }
     // Reject a valid token replayed against another tenant.
     check_jwt_tenant_matches(claims.tenant_id.as_deref(), tenant_id)?;
     // The registry. An error is the refusal: there is no
@@ -2865,6 +2984,11 @@ pub enum AuthError {
     /// The message starts with the code.
     #[error("{}", .0.message())]
     NetworkPolicyRefused(Box<crate::services::refusal_envelope::Refusal<'static>>),
+    /// The credential is right, and the standing of its tenant does not allow
+    /// this request (`tenant_gate`). The tenant layer answers it, in the
+    /// shape of the surface.
+    #[error("{}", .0.message)]
+    TenantStanding(Box<crate::services::tenant_gate::TenantBlock>),
     #[error("Internal auth error: {0}")]
     Internal(String),
 
@@ -3070,6 +3194,8 @@ impl AuthError {
             AuthError::CredentialAssuranceInsufficient(_) => axum::http::StatusCode::FORBIDDEN,
             // A valid key, used from a network its policy refuses.
             AuthError::NetworkPolicyRefused(_) => axum::http::StatusCode::FORBIDDEN,
+            // A valid credential of a tenant whose standing refuses the call.
+            AuthError::TenantStanding(_) => axum::http::StatusCode::FORBIDDEN,
             AuthError::Internal(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             AuthError::Unavailable(_) => axum::http::StatusCode::SERVICE_UNAVAILABLE,
             AuthError::InvalidClientCertificate(_)

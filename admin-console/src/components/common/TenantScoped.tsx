@@ -18,16 +18,19 @@
  * The choice is remembered for the next such page of the same visit.
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useSyncExternalStore } from 'react';
 import { Building2 } from 'lucide-react';
 
 import { useAuth } from '../../hooks/useAuth';
 import { setActingTenant } from '../../lib/gatewayApi/base';
+import { onWorkingForChange, workingFor } from '../../lib/workingFor';
 import { chosenTenant, rememberChosenTenant } from './chosenTenant';
 
 export const TenantScoped: React.FC<{ pageName: string; children: React.ReactNode }> = ({ pageName, children }) => {
     const { principal } = useAuth();
-    const asks = Boolean(principal);
+    // One who works for a tenant on every page is not asked on this one.
+    const everywhere = useSyncExternalStore(onWorkingForChange, workingFor) !== null;
+    const asks = Boolean(principal) && !everywhere;
     const [tenantId, setTenantId] = useState(() => {
         // Named before the page below is first drawn, so that its first
         // request names the tenant.
@@ -46,7 +49,7 @@ export const TenantScoped: React.FC<{ pageName: string; children: React.ReactNod
         return () => setActingTenant(null);
     }, [asks]);
 
-    if (!principal) return <>{children}</>;
+    if (!principal || everywhere) return <>{children}</>;
 
     const choose = (next: string) => {
         rememberChosenTenant(next);

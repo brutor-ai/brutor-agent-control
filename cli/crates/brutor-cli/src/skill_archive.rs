@@ -480,7 +480,13 @@ pub fn skill_md_name(bytes: &[u8], folder: &str) -> Result<String, String> {
         .map_err(|_| format!("{SKILL_MD} is missing"))?
         .read_to_string(&mut text)
         .map_err(|_| format!("{SKILL_MD} is not UTF-8 text"))?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    front_matter_name(&text)
+}
+
+/// The `name` in the front matter of the `SKILL.md` text `text`, as
+/// [`skill_md_name`] reads it.
+pub fn front_matter_name(text: &str) -> Result<String, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.lines();
     if lines.next().map(str::trim_end) != Some("---") {
         return Err(format!(

@@ -458,7 +458,7 @@ def _judge_activity(
         )
 
     if last_activity is None:
-        return make(STATE_UNSTARTED, "Has never run.", None)
+        return make(STATE_UNSTARTED, "No run has finished yet.", None)
 
     if mode == LIVENESS_SPORADIC:
         if active_in_window:

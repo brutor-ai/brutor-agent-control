@@ -21,6 +21,7 @@
     "/v1/admin/portal",
     "/v1/admin/discovery",
     "/v1/admin/runtime-hooks",
+    "/v1/admin/private-networks",
     "/v1/discovery"
   ],
   "sharedPrefixRoutes": [
@@ -42,10 +43,15 @@
     "policies",
     "batch-jobs",
     "messages",
+    "private-networks",
     "platform-overview",
     "tenants",
     "system-admins",
     "tenant-licence",
+    "plan-usage",
+    "agent-sign-in",
+    "support-access",
+    "whole-export",
     "platform-licence",
     "platform-settings",
     "my-profile"

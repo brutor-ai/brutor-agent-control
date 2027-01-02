@@ -592,7 +592,11 @@ class LLModel(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     routing_group = relationship(
         "LLMRoutingGroup",
         back_populates="models",
-        foreign_keys=[routing_group_id],
+        # A group's id is one within its tenant: the tenant is in the join. In
+        # the order of the group's key, so that it is a look-up by the key: a
+        # model without a group asks nothing.
+        primaryjoin="and_(LLMRoutingGroup.tenant_id == LLModel.tenant_id, "
+                    "LLMRoutingGroup.id == foreign(LLModel.routing_group_id))",
         lazy="selectin"
     )
 

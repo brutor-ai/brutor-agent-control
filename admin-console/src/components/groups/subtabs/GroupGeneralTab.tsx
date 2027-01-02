@@ -48,7 +48,7 @@ import {
     SystemKind,
     SYSTEM_KIND_LABELS,
     SYSTEM_KIND_DESCRIPTIONS,
-    systemKindLabel, RollupExclusionReason, ROLLUP_EXCLUSION_REASON_LABELS, ROLLUP_EXCLUSION_TEMPORARY } from '../../../lib/groupTypes';
+    inUseText, systemKindLabel, RollupExclusionReason, ROLLUP_EXCLUSION_REASON_LABELS, ROLLUP_EXCLUSION_TEMPORARY } from '../../../lib/groupTypes';
 import { useGateway } from '../../../hooks/useGateway';
 import { resolveGroupIcon, resolveGroupColor, getIconEntry } from '../../../lib/lucideIconMap';
 import { useTheme } from '../../../hooks/useTheme';
@@ -59,13 +59,15 @@ import GroupAuditTab from './GroupAuditTab';
 import { EU_AI_ACT_ROLE_LABEL } from '../../../lib/obligationTypes';
 import GenericDeleteConfirmationModal from '../../common/GenericDeleteConfirmationModal';
 import { errorKind, enumValue, errorMessage } from '../../../lib/narrow';
-import { asyncHandler, runUserAction } from '../../../lib/asyncSafe';
+import { asyncHandler } from '../../../lib/asyncSafe';
+import { useCopy } from '../../../hooks/useCopy';
 import { useReadFailures } from '../../../hooks/useRead';
 import ReadFailureNotice from '../../common/ReadFailureNotice';
 import RunTimeoutsSection from './RunTimeoutsSection';
 import { useManagedEditGuard } from '../../../hooks/useManagedEditGuard';
 import type { OwnedResource } from '../../../lib/configOwnership';
 import { fetchEveryAISystem } from '../../../lib/aiSystemList';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     group: ResourceGroup;
@@ -101,7 +103,8 @@ const GroupGeneralTab: React.FC<Props> = ({ group, onUpdate, onDelete, initialSu
     const [showMoveModal, setShowMoveModal] = useState(false);
     const [deleteError, setDeleteError] = useState<string | null>(null);
     const [error, setError] = useState('');
-    const [copiedId, setCopiedId] = useState(false);
+    const copyId = useCopy();
+    const copiedId = copyId.said === 'copied';
 
     const [formData, setFormData] = useState({
         name: group.name,
@@ -234,9 +237,7 @@ const GroupGeneralTab: React.FC<Props> = ({ group, onUpdate, onDelete, initialSu
     };
 
     const copyToClipboard = (text: string) => {
-        runUserAction(navigator.clipboard.writeText(text), 'write text');
-        setCopiedId(true);
-        setTimeout(() => setCopiedId(false), 2000);
+        copyId.copy(text);
     };
 
     // ─────────────────────────────────────────────────────────────────
@@ -412,7 +413,7 @@ const GroupGeneralTab: React.FC<Props> = ({ group, onUpdate, onDelete, initialSu
                                     onChange={(e) => setFormData({ ...formData, is_active: e.target.checked })}
                                     className="w-4 h-4 text-primary-600 border-strong rounded focus:ring-primary-500"
                                 />
-                                <span className="text-sm text-secondary">Group is active</span>
+                                <span className="text-sm text-secondary">{group.group_type === GroupType.AI_SYSTEM ? 'Switched on' : 'Group is active'}</span>
                             </label>
                         ) : (
                             <span className={`inline-flex px-3 py-1 text-sm font-medium rounded-full ${
@@ -420,7 +421,7 @@ const GroupGeneralTab: React.FC<Props> = ({ group, onUpdate, onDelete, initialSu
                                     ? 'text-green-700 bg-surface-alt'
                                     : 'text-secondary bg-surface-raised'
                             }`}>
-                                {group.is_active ? 'Active' : 'Inactive'}
+                                {inUseText(group)}
                             </span>
                         )}
                     </div>
@@ -986,14 +987,14 @@ const GroupGeneralTab: React.FC<Props> = ({ group, onUpdate, onDelete, initialSu
                                     <X className="w-4 h-4 inline mr-2" />
                                     Cancel
                                 </button>
-                                <button
+                                <RoleButton needs="resourcegroup:update"
                                     onClick={asyncHandler(handleSave, 'click')}
                                     disabled={isSaving}
                                     className="px-4 py-2 text-white bg-primary-600 rounded-lg hover:bg-primary-700 transition-colors disabled:opacity-50"
                                 >
                                     <Save className="w-4 h-4 inline mr-2" />
                                     {isSaving ? 'Saving...' : 'Save Changes'}
-                                </button>
+                                </RoleButton>
                             </>
                         ) : (
                             <>
@@ -1011,13 +1012,13 @@ const GroupGeneralTab: React.FC<Props> = ({ group, onUpdate, onDelete, initialSu
                                     <FolderSymlink className="w-4 h-4 inline mr-2" />
                                     Move
                                 </button>
-                                <button
+                                <RoleButton needs="resourcegroup:delete"
                                     onClick={() => managed.guard(managedBy, 'delete', () => setShowDeleteConfirm(true))}
                                     className="px-4 py-2 text-white bg-red-600 rounded-lg hover:bg-red-700 transition-colors"
                                 >
                                     <Trash2 className="w-4 h-4 inline mr-2" />
                                     Delete
-                                </button>
+                                </RoleButton>
                             </>
                         )}
                     </div>

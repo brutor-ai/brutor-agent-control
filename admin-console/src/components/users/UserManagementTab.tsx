@@ -5,13 +5,18 @@
 
 import React, { useState } from 'react';
 import { Users, UsersRound, Shield, UserCircle } from 'lucide-react';
+import { mayUse, type RequiredPermission } from '../../app/access';
+import { useAuth } from '../../hooks/useAuth';
 import AdminUserAndRoleManagement from './AdminUserAndRoleManagement';
+import { ADMINISTRATION_READ } from './administrationRead';
 import EndUserGroupsTab from './EndUserGroupsTab';
 import EndUsersListTab from './EndUsersListTab';
 import TenantAdminProfile from './TenantAdminProfile';
 
 interface UserManagementTabProps {
     currentUser?: any;
+    /** Which section to open first: `users:admin_users` opens the administrators. */
+    initialSection?: string;
 }
 
 type SubTabId =
@@ -29,15 +34,21 @@ const SUB_TABS: Array<{
     id: SubTabId;
     label: string;
     icon: React.ComponentType<{ className?: string }>;
+    /** What its first read asks for; the section is not there without it. One's own profile asks for nothing. */
+    requiresPermission?: RequiredPermission;
 }> = [
-    { id: 'end_users', label: 'End-Users', icon: Users },
-    { id: 'end_user_groups', label: 'User Groups', icon: UsersRound },
-    { id: 'admin_users', label: 'Admin Users & Roles', icon: Shield },
+    { id: 'end_users', label: 'End-Users', icon: Users, requiresPermission: 'enduser:read' },
+    { id: 'end_user_groups', label: 'User Groups', icon: UsersRound, requiresPermission: 'endusergroup:read' },
+    { id: 'admin_users', label: 'Admin Users & Roles', icon: Shield, requiresPermission: ADMINISTRATION_READ },
     { id: 'my_profile', label: 'Tenant Admin Profile', icon: UserCircle },
 ];
 
-const UserManagementTab: React.FC<UserManagementTabProps> = ({ currentUser }) => {
-    const [activeSubTab, setActiveSubTab] = useState<SubTabId>('end_users');
+const UserManagementTab: React.FC<UserManagementTabProps> = ({ currentUser, initialSection }) => {
+    const { hasPermission } = useAuth();
+    const sections = SUB_TABS.filter(({ requiresPermission }) => mayUse(requiresPermission, hasPermission));
+    const [chosen, setActiveSubTab] = useState(initialSection);
+    // One that is not there for this person is the first that is.
+    const activeSubTab = (sections.find(({ id }) => id === chosen) ?? sections[0]).id;
 
     const renderSubTabContent = () => {
         switch (activeSubTab) {
@@ -76,7 +87,7 @@ const UserManagementTab: React.FC<UserManagementTabProps> = ({ currentUser }) =>
             <div className="mb-6">
                 <div className="border-b border-default">
                     <nav className="-mb-px flex space-x-8" aria-label="User management sections">
-                        {SUB_TABS.map(({ id, label, icon: Icon }) => (
+                        {sections.map(({ id, label, icon: Icon }) => (
                             <button
                                 key={id}
                                 onClick={() => setActiveSubTab(id)}

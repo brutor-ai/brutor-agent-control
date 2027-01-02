@@ -332,3 +332,17 @@ could not be judged on this run: its p50 is 1.5 ms and its tail is the load of t
 (the RSA rows, measured after it, have tails as long). macOS resident memory is a lower
 bound: idle pages may be compressed. Re-run on an idle Linux host before a figure is quoted
 elsewhere.
+
+## A thousand tenants with an address each (`trust_bundles`, `tenants/*`)
+
+Where every tenant has an address of its own the mTLS handshake is verified against that tenant's authorities
+(`mtls::by_tenant`). One run on the laptop above, 1,000 tenants with four authorities each and one of them with 400:
+
+| What | Cost |
+|---|---|
+| a tenant's TLS configuration, made at its first connection or after its own change: 4 authorities, 400 | 0.02 ms, 0.03 ms |
+| the same, when nothing changed (every handshake) | p99 below 0.001 ms |
+| a certificate against 400 authorities of different names | p99 0.03 ms |
+| one tenant changes: the load of all, beside the query | 1.4 ms (2.0 ms with a set of everybody's) |
+| the look at the clock, every second | p50 0.59 ms (0.96 ms with a set of everybody's) |
+| the query of all providers, sources and denials, every 30 s and at a change | p99 11 ms |

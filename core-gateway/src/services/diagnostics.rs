@@ -194,6 +194,49 @@ pub fn main_pool_options() -> PgPoolOptions {
         .acquire_slow_threshold(SLOW_ACQUIRE)
 }
 
+/// How long a start waits for its first connection to the database. A new
+/// pod's network rules can reach its node some seconds after it runs, and
+/// until then what it sends is dropped; a database that restarts takes as
+/// long. The start probe of the Helm chart allows 120 s.
+pub const FIRST_CONNECTION_PATIENCE: Duration = Duration::from_secs(30);
+
+/// Between two attempts that failed at once.
+const FIRST_CONNECTION_PAUSE: Duration = Duration::from_secs(1);
+
+/// Connect `options` to the database: tried again until `patience` is over
+/// while the database cannot be reached, each time for the pool's own
+/// `acquire_timeout`. What waiting does not change (a refused password, a
+/// database that is not there, a URL that cannot be read) is said at once.
+pub async fn connect_main_pool(
+    options: PgPoolOptions,
+    database_url: &str,
+    patience: Duration,
+) -> sqlx::Result<PgPool> {
+    let started = tokio::time::Instant::now();
+    loop {
+        let error = match options.clone().connect(database_url).await {
+            Ok(pool) => return Ok(pool),
+            Err(error) => error,
+        };
+        let waited = started.elapsed();
+        if !cannot_be_reached(&error) || waited >= patience {
+            return Err(error);
+        }
+        warn!(
+            %error,
+            waited_seconds = waited.as_secs(),
+            "The database cannot be reached yet; trying again for up to {} s",
+            patience.as_secs()
+        );
+        tokio::time::sleep(FIRST_CONNECTION_PAUSE.min(patience)).await;
+    }
+}
+
+/// Whether an attempt failed on the way to the database, not at it.
+fn cannot_be_reached(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::PoolTimedOut | sqlx::Error::Io(_))
+}
+
 /// What sqlx calls a slow checkout of the main pool.
 pub const SLOW_ACQUIRE: Duration = Duration::from_secs(2);
 
@@ -346,6 +389,41 @@ pub async fn capture_and_log(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_what_fails_on_the_way_to_the_database_is_tried_again() {
+        let io = |kind| sqlx::Error::Io(std::io::Error::from(kind));
+        for error in [
+            sqlx::Error::PoolTimedOut,
+            io(std::io::ErrorKind::ConnectionRefused),
+            io(std::io::ErrorKind::HostUnreachable),
+        ] {
+            assert!(cannot_be_reached(&error), "{error}");
+        }
+        for error in [
+            sqlx::Error::PoolClosed,
+            sqlx::Error::Protocol("not Postgres".into()),
+            sqlx::Error::Configuration("no such option".into()),
+        ] {
+            assert!(!cannot_be_reached(&error), "{error}");
+        }
+    }
+
+    /// It ends: a database that is never there is an error, when the time is over.
+    #[tokio::test]
+    async fn a_database_that_never_comes_is_an_error_when_the_patience_is_over() {
+        let started = std::time::Instant::now();
+        let options = main_pool_options().acquire_timeout(Duration::from_millis(100));
+        let error = connect_main_pool(
+            options,
+            "postgresql://nobody:nothing@127.0.0.1:1/none",
+            Duration::from_millis(400),
+        )
+        .await
+        .expect_err("nothing listens there");
+        assert!(cannot_be_reached(&error), "{error}");
+        assert!(started.elapsed() >= Duration::from_millis(400));
+    }
 
     #[test]
     // Fails the build if someone edits the constant out of range. clippy

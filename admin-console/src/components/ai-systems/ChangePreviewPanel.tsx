@@ -37,6 +37,7 @@ import type {
 import { CHANGE_LABELS, CHANGE_ORDER, OP_LABELS, describeOp } from '../../lib/changePreview';
 import { errorMessage } from '../../lib/narrow';
 import { useKeyedLoad } from '../../hooks/useKeyedLoad';
+import { RoleButton } from '../common/RoleButton';
 
 interface ChangePreviewPanelProps {
     aiSystemId: string;
@@ -479,7 +480,7 @@ function DraftForm({
                 Nothing is saved: the preview is built from the configuration as it is now plus this
                 change, and expires after seven days.
             </p>
-            <button
+            <RoleButton needs="resourcegroup:update"
                 type="button"
                 onClick={onBuild}
                 disabled={busy || draft.length === 0}
@@ -487,7 +488,7 @@ function DraftForm({
                 className="px-3 py-1.5 text-sm rounded-lg bg-primary-600 text-white hover:bg-primary-700 disabled:opacity-50"
             >
                 {busy ? 'Building…' : 'Build preview'}
-            </button>
+            </RoleButton>
         </div>
     );
 }
@@ -573,7 +574,7 @@ function PreviewDetail({
             )}
 
             <div className="flex flex-wrap items-center gap-2">
-                <button
+                <RoleButton needs="resourcegroup:update"
                     type="button"
                     onClick={onReplay}
                     disabled={!isOpen || busy || polling}
@@ -582,9 +583,9 @@ function PreviewDetail({
                 >
                     {polling ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
                     {polling ? 'Replaying…' : 'Replay against the suite'}
-                </button>
+                </RoleButton>
                 {!confirmApply && (
-                    <button
+                    <RoleButton needs="resourcegroup:update"
                         type="button"
                         onClick={onAskApply}
                         disabled={!isOpen || busy}
@@ -592,9 +593,9 @@ function PreviewDetail({
                         className="px-3 py-1.5 text-sm border border-strong rounded-lg hover:bg-surface-hover disabled:opacity-50"
                     >
                         Apply the change…
-                    </button>
+                    </RoleButton>
                 )}
-                <button
+                <RoleButton needs="resourcegroup:update"
                     type="button"
                     onClick={onDiscard}
                     disabled={busy}
@@ -603,7 +604,7 @@ function PreviewDetail({
                 >
                     <Trash2 className="w-4 h-4" />
                     Discard
-                </button>
+                </RoleButton>
             </div>
 
             {confirmApply && (
@@ -614,7 +615,7 @@ function PreviewDetail({
                         Every write is in the admin audit.
                     </p>
                     <div className="flex gap-2">
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             type="button"
                             onClick={onApply}
                             disabled={busy}
@@ -622,7 +623,7 @@ function PreviewDetail({
                             className="px-3 py-1.5 text-sm rounded-lg bg-primary-600 text-white hover:bg-primary-700 disabled:opacity-50"
                         >
                             Apply now
-                        </button>
+                        </RoleButton>
                         <button
                             type="button"
                             onClick={onCancelApply}

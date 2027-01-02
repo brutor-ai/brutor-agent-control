@@ -39,7 +39,7 @@ import {
     encodeTimeRange, decodeTimeRange,
 } from './useUrlFilterState';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
-import { errorKind } from '../../lib/narrow';
+import { errorKind, getString } from '../../lib/narrow';
 
 interface AuditLog {
     id: string;
@@ -67,6 +67,12 @@ const CHANNEL_LABELS: Record<string, string> = {
     api_token: 'API token',
     service_account: 'Service account',
     system: 'System',
+};
+
+/** Who of the operator's staff acted, where a tenant let them in: they have no account of the tenant. */
+const operatorsStaff = (log: AuditLog): string | undefined => {
+    const staff = getString(log.details, 'staff');
+    return staff === undefined ? undefined : `Brutor: ${staff}`;
 };
 
 interface LogViewerProps {
@@ -677,7 +683,7 @@ const AuditLogViewer: React.FC<LogViewerProps> = ({
                       </span>
                                     </td>
                                     <td className="px-4 py-3 whitespace-nowrap text-sm text-secondary font-mono">
-                                        {log.admin_id || <span className="text-muted">—</span>}
+                                        {log.admin_id ?? operatorsStaff(log) ?? <span className="text-muted">—</span>}
                                     </td>
                                     <td className="px-4 py-3 text-sm text-secondary">
                                         {log.resource_type && log.resource_id ? (

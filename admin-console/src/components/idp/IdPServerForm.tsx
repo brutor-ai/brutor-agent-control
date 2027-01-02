@@ -3,26 +3,32 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { Fragment, useState, useEffect, useCallback, useRef } from 'react';
 import { AlertCircle, Check, Info, Settings, Shield, Globe, Loader } from 'lucide-react';
+import { addressIs } from '../../app/ownAddress';
+import { useSlot } from '../../app/slots';
 import { useGateway } from '../../hooks/useGateway';
 import { IdPConfig } from '../../lib/types';
+import AddressReach from '../common/AddressReach';
 import { asyncHandler } from '../../lib/asyncSafe';
 import { refusalMessage, serverRefusal } from '../../lib/serverRefusal';
 import { isTrustBundleRefusal, trustBundleRefusalSentence } from '../../lib/trustBundles';
 import {
     generateAwsServerId,
     identityRefusalSentence,
+    namesAnAddress,
     presetFieldProblems,
     prefillFor,
     WORKLOAD_PRESETS,
     workloadKindOf,
+    type OwnAudience,
     type WorkloadKind,
 } from '../../lib/workloadPresets';
 import { unavailableProtocol } from './protocolAvailability';
 import { CheckboxField, TextField } from './IdPFormFields';
 import WorkloadPresetFields from './WorkloadPresetFields';
 import { errorKind, errorMessage, getString } from '../../lib/narrow';
+import { RoleButton } from '../common/RoleButton';
 
 interface IdPServerFormProps {
     idp?: IdPConfig | null;
@@ -45,6 +51,15 @@ const OIDC_FORM_FIELDS = [
 
 /** The audiences as the form holds them: one per line or comma-separated. */
 const audiencesOf = (text: string): string[] => text.split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
+
+/** What is made of the tenant's own address, where the form has nothing yet. */
+function withOwnAudience<F extends { workload_kind: string; issuer: string; workload_audiences: string; aws_server_id: string }>(form: F, own: OwnAudience): F {
+    const kind = workloadKindOf(form);
+    if (kind === 'aws_iam') return form.aws_server_id.trim() ? form : { ...form, aws_server_id: own.awsServerId };
+    // An issuer known by its trust bundles alone may vouch for certificates, which have no audience.
+    if (kind === null || !namesAnAddress(kind) || form.workload_audiences.trim() || form.issuer.startsWith('spiffe://')) return form;
+    return { ...form, workload_audiences: own.audience };
+}
 
 /** The lifetime ceiling as the form holds it: '' for none. */
 const lifetimeOf = (text: string): number | null => (text.trim() === '' ? null : Number(text));
@@ -112,9 +127,20 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
 
     const [formData, setFormData] = useState(initialFormState.current);
 
+    // Where the tenant has an address of its own, its outside identities are
+    // made for that address and for nothing else: it is told, not chosen.
+    const atOwnAddress = addressIs() === 'tenant';
+    const ownAudiencePanels = useSlot('idp-form.own-audience');
+    const [ownAudience, setOwnAudience] = useState<OwnAudience | null>(null);
+    const ownAudienceKnown = useCallback((own: OwnAudience) => {
+        setOwnAudience(own);
+        setFormData((prev) => withOwnAudience(prev, own));
+    }, []);
+
     function settleTenant(id: string) {
         settledTenant.current = id;
         setTenantId(id);
+        if (addressIs() === 'tenant') return;
         setFormData((prev) => (prev.workload_kind === 'aws_iam' && !prev.aws_server_id.trim()
             ? { ...prev, aws_server_id: generateAwsServerId(id) }
             : prev));
@@ -230,8 +256,9 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
             const fill = prefillFor(next, prev.issuer);
             if (fill.issuer && !prev.issuer.trim()) updated.issuer = fill.issuer;
             if (fill.jwks_uri && !prev.jwks_uri.trim()) updated.jwks_uri = fill.jwks_uri;
-            if (fill.workload_audiences && !prev.workload_audiences.trim()) updated.workload_audiences = fill.workload_audiences.join('\n');
+            if (fill.workload_audiences && !atOwnAddress && !prev.workload_audiences.trim()) updated.workload_audiences = fill.workload_audiences.join('\n');
             if (fill.max_token_lifetime_s && !prev.max_token_lifetime_s.trim()) updated.max_token_lifetime_s = String(fill.max_token_lifetime_s);
+            if (atOwnAddress) return ownAudience ? withOwnAudience(updated, ownAudience) : updated;
             if (next === 'aws_iam' && !prev.aws_server_id.trim() && tenant !== null) updated.aws_server_id = generateAwsServerId(tenant);
             return updated;
         });
@@ -258,7 +285,7 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
             aws_server_id: formData.aws_server_id,
             max_token_lifetime_s: lifetimeOf(formData.max_token_lifetime_s),
             workload_audiences: audiencesOf(formData.workload_audiences),
-        }));
+        }, atOwnAddress));
         if (isAws) {
             // An AWS IAM issuer has no issuer URL and no endpoints.
             setErrors(newErrors);
@@ -321,7 +348,8 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
                     description: formData.description,
                     logo_url: formData.logo_url,
                     workload_kind: 'aws_iam' as const,
-                    aws_server_id: formData.aws_server_id.trim(),
+                    // Empty at a tenant's own address: the Control Plane fills it in.
+                    aws_server_id: formData.aws_server_id.trim() || null,
                 };
                 if (isEdit && idp?.id) {
                     await updateIdPConfig(idp.id, aws);
@@ -496,7 +524,12 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
                                 serverIdNote={tenantUnread ? `${tenantUnread} A generated server id names the tenant "default"; edit it if you like.` : null}
                                 disabledKinds={isEdit && !storedAws ? ['aws_iam'] : []}
                                 locked={storedAws}
+                                atOwnAddress={atOwnAddress}
                             />
+
+                            {atOwnAddress && ownAudiencePanels.map((panel) => (
+                                <Fragment key={panel.id}>{panel.render({ kind, onKnown: ownAudienceKnown })}</Fragment>
+                            ))}
 
                             {!isAws && (<>
                             <TextField
@@ -538,6 +571,7 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
                                         placeholder="https://accounts.google.com/.well-known/openid-configuration"
                                         helpText="OIDC discovery endpoint (optional if manually configuring)"
                                     />
+                                    <AddressReach className="mb-4" urls={[formData.issuer, formData.well_known_url]} />
                             </>)}
 
                             <div className="mb-4">
@@ -629,13 +663,21 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
                                     onChange={handleChange}
                                     rows={2}
                                     className="w-full px-3 py-2 border border-strong rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
-                                    placeholder="api://brutor-gateway"
+                                    placeholder={atOwnAddress && kind !== 'entra' ? ownAudience?.audience : atOwnAddress ? 'api://<Application (client) ID>' : 'api://brutor-gateway'}
                                 />
+                                {atOwnAddress ? (
+                                    <p className="text-xs text-muted mt-1" data-testid="idp-own-audience-help">
+                                        {kind === 'entra'
+                                            ? 'What a token must be made for (aud): the Application (client) ID of the application you registered for Brutor, with and without api:// in front. One per line. An application can be used by one Brutor customer only.'
+                                            : 'What a token must be made for (aud): the address of your own gateway. Leave this empty and it is filled in. No other value is accepted. A token that names anything else beside it is refused.'}
+                                    </p>
+                                ) : (
                                 <p className="text-xs text-muted mt-1">
                                     Workload identity (agents) tokens from this IdP are accepted only when their{' '}
                                     <code>aud</code> matches one of these. Leave empty to not accept workload tokens
                                     from this IdP. One per line or comma-separated.
                                 </p>
+                                )}
                                 {errors.workload_audiences && (
                                     <div className="flex items-center gap-1 mt-1 text-red-500 text-sm">
                                         <AlertCircle size={14} />
@@ -673,6 +715,7 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
                                 placeholder="https://oauth2.googleapis.com/tokeninfo"
                                 helpText="Token introspection endpoint (optional)"
                             />
+                            <AddressReach urls={OIDC_FORM_FIELDS.map((field) => formData[field])} />
                         </div>
                     )}
 
@@ -826,7 +869,7 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
                     >
                         Cancel
                     </button>
-                    <button
+                    <RoleButton needs={isEdit ? 'idp:server:update' : 'idp:server:create'}
                         type="button"
                         onClick={asyncHandler(handleSubmit, 'click')}
                         disabled={submitting}
@@ -843,7 +886,7 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
                                 <span>{isEdit ? 'Update Provider' : 'Create Provider'}</span>
                             </>
                         )}
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
         </div>

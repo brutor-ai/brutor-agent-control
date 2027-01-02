@@ -7,6 +7,7 @@ import React, { useState } from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { SKILL_RISK_CLASSES, type SkillRiskClass } from '../../lib/agentSkillTypes';
 import { asyncHandler } from '../../lib/asyncSafe';
+import { RoleButton } from '../common/RoleButton';
 
 /**
  * A skill version's declared tool-risk classes.
@@ -110,14 +111,14 @@ const SkillRiskClassesEditor: React.FC<Props> = ({ value, readOnly, saving, onSa
             )}
             {!readOnly && onSave && (
                 <div className="pt-2">
-                    <button
+                    <RoleButton needs="agent_skill:update"
                         type="button"
                         onClick={asyncHandler(save, 'click')}
                         disabled={saving || !dirty}
                         className="px-4 py-2 text-sm font-medium bg-primary text-white rounded-md hover:bg-primary-600 disabled:opacity-50"
                     >
                         {saving ? 'Saving…' : saveLabel}
-                    </button>
+                    </RoleButton>
                 </div>
             )}
         </div>

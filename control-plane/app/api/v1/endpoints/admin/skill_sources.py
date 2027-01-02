@@ -11,6 +11,7 @@
     DELETE /v1/admin/skill-sources/{id}
     POST   /v1/admin/skill-sources/{id}/refresh     (manual sync trigger)
     POST   /v1/admin/skill-sources/{id}/credential/test (test the stored credential again)
+    POST   /v1/admin/skill-sources/{id}/versions    (a new version from what the repository holds now)
 
 # The credential
 
@@ -45,14 +46,16 @@ from typing import Any, List, Optional, Sequence, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import and_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 from ulid import ULID
 
 from app.constants.admin import AdminType
 from app.constants.tenant import TenantResourceTypes
 from app.services.tenant.tenant_service import TenantService
 from app.services import admin_audit
+from app.services import agent_skill_block_list as block_list
 from app.services import agent_skill_identity, agent_skill_paths, agent_skill_provenance, agent_skill_size
+from app.services import agent_skill_original, agent_skill_upstream, agent_skill_versions
 from app.services.agent_skill_format import sidecar as skill_sidecar
 from app.services.agent_skill_format import skill_md as skill_md_format
 from app.services.agent_skill_format.diagnostics import BRUTOR, Diagnostic, FormatRefused
@@ -66,6 +69,8 @@ from app.core.admin_user.dependencies import (
 from app.core.admin_user.permissions import Permission
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.core.logging_system import BrutorLogger
+from app.core.refusal import Refusal
+from app.core.sync_bridge import block_on
 from app.database import get_db
 from app.database.models.admin import TenantAdmin
 from app.core.admin_user.admin_principal import AdminPrincipal
@@ -80,10 +85,14 @@ from app.api.v1.models.admin.skill_source import (
     SkillSourceResponse,
     SkillSourceSyncErrorRequest,
     SkillSourceUpdate,
+    SkillSourceVersionRequest,
+    SkillSourceVersionResponse,
 )
 from app.constants.agent_skill import SkillStatus
 from app.constants.agent_skill_admission import ScanTrigger, SkillOrigin
-from app.database.models.resource_mixins import acting_as
+from app.constants.agent_skill_block_list import BLOCKED_CODE
+from app.database.models.resource_mixins import acting_as, actor_name
+from app.services.cache_invalidation import invalidate_proxy_cache
 from app.services.agent_skill_admission import service as admission_service
 
 #: The principal of a skill source's sync: the author of what it writes, and
@@ -91,7 +100,7 @@ from app.services.agent_skill_admission import service as admission_service
 SYNC_ACTOR = "skill_source_sync"
 from app.database.models.skill_source import CREDENTIAL_INVALID, CREDENTIAL_VALID
 from app.services.skill_source_sync import credentials
-from app.services.skill_source_sync.github_walker import GithubError, GithubRateLimitedError
+from app.services.skill_source_sync.github_walker import GithubError, GithubRateLimitedError, SkillTooLargeError
 
 
 def _repository(repo_url: str) -> tuple:
@@ -138,8 +147,8 @@ def _test_credential(repo_url: str, token: str) -> "credentials.RepoAccess":
         ) from None
 
 
-def _require_public(repo_url: str) -> None:
-    """422 unless GitHub shows the repository to anyone: a source with no
+def _require_public(repo_url: str) -> "credentials.RepoAccess":
+    """GitHub's answer; 422 unless GitHub shows the repository to anyone: a source with no
     credential reads public repositories only."""
     owner, repo = _repository(repo_url)
     try:
@@ -154,6 +163,7 @@ def _require_public(repo_url: str) -> None:
                 "private and needs a credential (github_token) saved on the source. Nothing was saved."
             ),
         )
+    return access
 
 
 def _require_encryption(encryption_service: Any) -> None:
@@ -174,8 +184,13 @@ def _store_credential(
     return row.credential_ref
 
 
-def _skill_source_to_response(source: SkillSource) -> SkillSourceResponse:
-    return SkillSourceResponse(**source.to_dict())
+def _skill_source_to_response(source: SkillSource, blocked: Optional[dict] = None) -> SkillSourceResponse:
+    """`blocked`: the source's entry when the caller read a page of them;
+    without it, its own is read."""
+    if blocked is None:
+        db = object_session(source)
+        blocked = (block_list.source_marks(db, source.tenant_id, [source]).get(source.id) if db is not None else None)
+    return SkillSourceResponse(**source.to_dict(), blocked=blocked or None)
 
 
 def create_skill_sources_admin_router(
@@ -216,8 +231,9 @@ def create_skill_sources_admin_router(
         if status_filter:
             q = q.filter(SkillSource.status == status_filter)
         rows = q.order_by(SkillSource.created_at.desc()).all()
+        blocked = block_list.source_marks(db, tenant_id, rows)
         return SkillSourceListResponse(
-            sources=[_skill_source_to_response(r) for r in rows],
+            sources=[_skill_source_to_response(r, blocked.get(r.id, {})) for r in rows],
             total=len(rows),
         )
 
@@ -302,7 +318,8 @@ def create_skill_sources_admin_router(
             _require_encryption(encryption_service)
             access = _test_credential(payload.repo_url, token)
         else:
-            _require_public(payload.repo_url)
+            access = _require_public(payload.repo_url)
+        block_list.refuse_blocked_source(db, tenant_id, "created", payload.repo_url, access.canonical_url)
 
         row = SkillSource(
             id=f"sks-{ULID()}",
@@ -375,6 +392,9 @@ def create_skill_sources_admin_router(
         )
         if not row:
             raise HTTPException(status_code=404, detail="skill source not found")
+
+        if payload.enabled and not row.enabled:
+            block_list.refuse_blocked_source(db, tenant_id, "switched on", row.repo_url)
 
         changed: dict = {}
         for field in (
@@ -508,6 +528,7 @@ def create_skill_sources_admin_router(
         )
         if not row:
             raise HTTPException(status_code=404, detail="skill source not found")
+        block_list.refuse_blocked_source(db, tenant_id, "synchronised", row.repo_url)
         # Reset the row to `idle` and clear last_attempted_at as a
         # belt-and-braces measure (so even if the immediate-sync
         # below fails to schedule, the next periodic tick picks
@@ -612,6 +633,106 @@ def create_skill_sources_admin_router(
         db.commit()
         db.refresh(row)
         return _skill_source_to_response(row)
+
+    # ------------------------------------------------------------------
+    # A new version from the repository
+    # ------------------------------------------------------------------
+
+    @router.post(
+        "/{source_id}/versions",
+        response_model=SkillSourceVersionResponse,
+        status_code=201,
+        summary="Make a new version of a skill from its repository",
+        description="""
+        Read the skill `skill_id` from the source's repository now and write
+        what is there as a new draft. The version addressed stays as it is.
+        The number is the one the repository's brutor.skill.yaml states when
+        it is higher than every version of the skill, else the next patch.
+        The draft takes the version's groups and switches, unless the source
+        publishes automatically: then it is in no group and switched off, so
+        that no later commit reaches callers without a person. Until it is
+        published, the draft follows the repository. Whoever asks for it is
+        one of its authors.
+        """,
+    )
+    def new_version_from_source(
+        source_id: str,
+        body: SkillSourceVersionRequest,
+        request: Request,
+        db: Session = Depends(get_db),
+        admin_and_tenant: tuple = Depends(
+            require_tenant_resource_access(TenantResourceTypes.AGENT_SKILLS)
+        ),
+        admin: AdminPrincipal = Depends(
+            require_permission(Permission.AGENT_SKILL_CREATE)
+        ),
+    ) -> SkillSourceVersionResponse:
+        actor, tenant_id, actor_type = admin_and_tenant
+        source, skill = _version_of_source(db, tenant_id, source_id, body.skill_id)
+        TenantService.check_feature_access(db, tenant_id, "agent_skills")
+        TenantService.check_quota(db, tenant_id, TenantResourceTypes.AGENT_SKILLS)
+        block_list.refuse_blocked_source(db, tenant_id, "read", source.repo_url)
+        try:
+            credential = credentials.resolve_for_sync(source, encryption_service)
+        except credentials.CredentialRefused as e:
+            raise Refusal(409, "skill_source_unreadable", str(e)) from None
+        where = (source.repo_url, source.git_ref or "main", skill.source_path)
+        # No transaction is held while GitHub is read.
+        db.rollback()
+        commit_sha, discovered = _read_from_repository(tenant_id, *where, credential)
+
+        source, skill = _version_of_source(db, tenant_id, source_id, body.skill_id)
+        try:
+            parsed = _parse_discovery(source, discovered)
+        except FormatRefused as refusal:
+            raise Refusal(422, "skill_not_conforming", (
+                f"The skill in the repository is not one that can be imported: {refusal.summary()[:500]}")) from None
+        if _is_the_repositorys(skill, discovered, parsed):
+            # What a sync would have found; the source's commit is a sync's to move.
+            skill.source_commit_sha = source.last_commit_sha
+            db.commit()
+            raise Refusal(409, "skill_unchanged", (
+                f"The repository holds the files of version {skill.version}: there is nothing to import."))
+        same_name = parsed.fields.name == skill.name
+        carried = same_name and not source.auto_publish
+        stated = parsed.settings.version if parsed.has_settings else None
+        version = agent_skill_upstream.next_number(db, tenant_id, parsed.fields.name, stated)
+        try:
+            draft = _create_skill_from_discovery(
+                db=db, source=source, commit_sha=commit_sha, discovered=discovered, parsed=parsed,
+                initial_status=SkillStatus.DRAFT, version=version)
+            draft.parent_version_id = skill.id
+            # The commit it was read at is in its source digest; this one is
+            # held against the source's last sync, which may be older.
+            draft.source_commit_sha = source.last_commit_sha or commit_sha
+            draft.content_authors = sorted({SYNC_ACTOR, actor_name(actor)})
+            draft.created_by = actor_name(actor)
+            if carried:
+                draft.enabled = skill.enabled
+                draft.distribution_enabled = skill.distribution_enabled
+                draft.tenant_limits, draft.tenant_governance = skill.tenant_limits, skill.tenant_governance
+                agent_skill_versions.copy_assignments(db, skill, draft, actor.id)
+            db.flush()
+        except SkillSourceConflict as conflict:
+            db.rollback()
+            raise Refusal(409, "skill_source_conflict", str(conflict)) from None
+        except ValueError as e:
+            db.rollback()
+            raise Refusal(422, "skill_not_conforming", str(e)[:500]) from None
+        block = block_list.block_of_incoming(db, draft)
+        if block is not None:
+            db.rollback()
+            raise Refusal(409, BLOCKED_CODE, block.sentence)
+        admin_audit.record(
+            request, db, actor, actor_type,
+            action="agent_skill_new_version", resource_type=TenantResourceTypes.AGENT_SKILLS.value, after=draft,
+            details={"from_skill_id": skill.id, "from_version": skill.version, "source_id": source.id,
+                     "commit_sha": commit_sha, "groups_carried": carried},
+        )
+        db.commit()
+        block_on(invalidate_proxy_cache(request, "skill", tenant_id, draft.id, "create"))
+        return SkillSourceVersionResponse(skill_id=draft.id, name=draft.name, version=draft.version,
+                                          commit_sha=commit_sha, groups_carried=carried)
 
     # ------------------------------------------------------------------
     # Sync ingest (scheduler → control plane)
@@ -729,6 +850,56 @@ def create_skill_sources_admin_router(
 # ----------------------------------------------------------------------
 
 
+def _version_of_source(db: Session, tenant_id: str, source_id: str, skill_id: str) -> tuple:
+    """The source, and the fixed version of it that `skill_id` names: 404 for
+    one that is not there, 409 when the skill's next version is open already."""
+    source = db.query(SkillSource).filter(SkillSource.id == source_id, SkillSource.tenant_id == tenant_id).first()
+    if source is None:
+        raise HTTPException(status_code=404, detail="skill source not found")
+    skill = db.query(AgentSkill).filter(
+        AgentSkill.id == skill_id, AgentSkill.tenant_id == tenant_id, AgentSkill.source_repo_id == source_id,
+        AgentSkill.source_path.isnot(None)).first()
+    if skill is None:
+        raise HTTPException(status_code=404, detail="the source has no such skill version")
+    is_open = db.query(AgentSkill).filter(
+        AgentSkill.tenant_id == tenant_id, AgentSkill.source_repo_id == source_id,
+        AgentSkill.source_path == skill.source_path,
+        AgentSkill.status.in_([SkillStatus.DRAFT, SkillStatus.VALIDATED])).first()
+    if is_open is not None:
+        raise Refusal(409, "skill_version_open", (
+            f"Version {is_open.version} of this skill is a draft already, and follows the repository: publish it, or "
+            "delete it first."), skill_id=is_open.id)
+    return source, skill
+
+
+def _read_from_repository(tenant_id: str, repo_url: str, git_ref: str, path: str, credential) -> tuple:
+    """(commit, the skill at `path`) as the repository holds them now, or the
+    refusal that says why they could not be read."""
+    from app.services.skill_source_sync import scheduler
+
+    owner, repo = _repository(repo_url)
+    try:
+        return block_on(scheduler.read_one_skill(tenant_id, owner, repo, git_ref, path, credential))
+    except GithubRateLimitedError:
+        raise Refusal(503, "skill_source_unreadable", (
+            "GitHub's rate limit refused the reading of the repository. Nothing was written; try again later.")) from None
+    except scheduler.NotInRepository:
+        raise Refusal(409, "skill_not_in_repository", (
+            f"{credentials.repository_name(repo_url)} has no skill at {path} any more. Nothing was written.")) from None
+    except scheduler.RepositoryBlocked as e:
+        raise Refusal(409, "skill_source_blocked", str(e)) from None
+    except (credentials.CredentialRefused, scheduler.SkillRefused, SkillTooLargeError) as e:
+        raise Refusal(409, "skill_source_unreadable", str(e)[:500]) from None
+    except GithubError as e:
+        raise Refusal(502, "skill_source_unreadable", f"The repository could not be read ({e}). Nothing was "
+                                                      "written.") from None
+
+
+class SkillContentBlocked(Exception):
+    """A discovered skill whose content is on the block list. Reported as
+    `<path>: refused: skill_blocked: ...`; nothing of it is written."""
+
+
 class SkillSourceConflict(Exception):
     """A discovered skill whose name and version belong to a row this source
     did not write (a console skill, another source's). Reported as
@@ -815,6 +986,7 @@ def _ingest_discovered_skills(
     payload: SkillSourceIngestRequest,
     logger: BrutorLogger,
     refused: Sequence[str] = (),
+    unread: Sequence[str] = (),
 ) -> SkillSourceIngestSummary:
     """Match discovered skills against existing rows by (source_repo_id,
     source_path); insert new, update changed, leave unchanged ones alone.
@@ -830,8 +1002,14 @@ def _ingest_discovered_skills(
     A discovered skill past the per-skill limit (`SKILL_MAX_BYTES`) is
     refused (`<path>: refused: too_large: ...`), as are the skills the
     GitHub sync refused before downloading them (`refused`, the same
-    lines).
+    lines). `unread`: the paths of skills a download failed for, about which
+    this sync knows nothing.
+
+    A source whose repository is on the block list writes nothing
+    (`409 skill_source_blocked`), also when the entry came while the
+    repository was being read.
     """
+    block_list.refuse_blocked_source(db, source.tenant_id, "synchronised", source.repo_url)
     summary = SkillSourceIngestSummary(
         source_id=source.id,
         commit_sha=payload.commit_sha,
@@ -840,10 +1018,12 @@ def _ingest_discovered_skills(
         summary.errors.append(line)
         summary.skipped += 1
 
-    # Bulk-load existing rows for this source.
-    existing_rows: dict[str, AgentSkill] = {
-        row.source_path: row
-        for row in db.query(AgentSkill)
+    # Bulk-load existing rows for this source: of each path the version the
+    # sync writes or compares (several exist once a published version has a
+    # successor).
+    by_path: dict[str, list] = {}
+    for row in (
+        db.query(AgentSkill)
         .filter(
             and_(
                 AgentSkill.tenant_id == source.tenant_id,
@@ -852,7 +1032,12 @@ def _ingest_discovered_skills(
             )
         )
         .all()
-    }
+    ):
+        by_path.setdefault(row.source_path, []).append(row)
+    existing_rows: dict[str, AgentSkill] = {
+        path: agent_skill_upstream.newest(rows) for path, rows in by_path.items()}
+    for path in unread:
+        agent_skill_upstream.carry_over(by_path.get(path, []), source.last_commit_sha, payload.commit_sha)
 
     # A source with auto_publish publishes through admission, as its own
     # principal (`SYNC_ACTOR`), after the content is written: see
@@ -930,6 +1115,11 @@ def _ingest_each(*, db, source, payload, logger, summary, existing_rows, initial
                     outcome = "updated"
                 else:
                     outcome = "unchanged"
+                if outcome != "unchanged":
+                    db.flush()
+                    block = block_list.block_of_incoming(db, row)
+                    if block is not None:
+                        raise SkillContentBlocked(block.sentence)
             entry = {"id": row.id, "name": row.name, "path": discovered.skill_path}
             if outcome == "created":
                 summary.created += 1
@@ -939,6 +1129,13 @@ def _ingest_each(*, db, source, payload, logger, summary, existing_rows, initial
                 updated_skills.append(entry)
             else:
                 summary.unchanged += 1
+        except SkillContentBlocked as blocked:
+            summary.errors.append(refused_line(discovered.skill_path, str(blocked), BLOCKED_CODE))
+            summary.skipped += 1
+            logger.warning(
+                "skill_source ingest refused one skill: on the block list",
+                context={"source_id": source.id, "skill_path": discovered.skill_path},
+            )
         except SkillSourceConflict as conflict:
             # Raised before anything of the skill is written; the savepoint
             # has nothing to undo. The row that holds the name is untouched.
@@ -1019,7 +1216,7 @@ def _auto_publish(*, db: Session, source: SkillSource, summary: SkillSourceInges
             row.validation_errors = None
             row.last_validated_at = datetime.now(timezone.utc)
             db.flush()
-            db.refresh(row, ["content_hash", "content_manifest"])
+            db.refresh(row, ["content_hash", "content_manifest", "bundle_digest"])
         d = admission_service.decide(db, row, publisher=[SYNC_ACTOR], publisher_label=SYNC_ACTOR)
         rescannable = {"not_scanned", "stale"}
         missing = [r for r in d.refused() if r.requirement.startswith("scanner:") and r.state in rescannable]
@@ -1094,12 +1291,15 @@ def _create_skill_from_discovery(
     discovered: DiscoveredSkill,
     parsed: ParsedDiscovery,
     initial_status: SkillStatus,
+    version: Optional[str] = None,
 ) -> AgentSkill:
+    """`version`: the number of a new version of a skill the source has
+    already; without it, the repository's."""
     import hashlib
 
     body = parsed.body
     skill_md_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
-    version = parsed.settings.version
+    version = version or parsed.settings.version
     name = parsed.fields.name
 
     # Name collisions. The reconciler matches existing rows by
@@ -1143,22 +1343,27 @@ def _create_skill_from_discovery(
                 f"by source {existing_src!r}; rename the SKILL.md or "
                 f"retire the other source to resolve"
             )
-        # Case 1: this source's own skill at a new path.
-        collision.source_commit_sha = commit_sha
-        collision.source_path = discovered.skill_path
+        # Case 1: this source's own skill at a new path, with every version
+        # it has; the newest is the one the sync writes or compares.
+        moved = [collision] if collision.source_path is None else db.query(AgentSkill).filter(
+            AgentSkill.tenant_id == source.tenant_id, AgentSkill.source_repo_id == source.id,
+            AgentSkill.name == name, AgentSkill.source_path == collision.source_path).all()
+        for row in moved:
+            row.source_path = discovered.skill_path
+        collision = agent_skill_upstream.newest(moved)
         # A fixed (published, deprecated, archived) version keeps its
         # content; only the source columns move, so subsequent re-syncs
         # find the row via the path lookup.
-        if not collision.is_fixed:
-            # This source's own row (origin git: a sync made it; a new
-            # version never carries source_repo_id), so its origin stays.
-            _update_skill_from_discovery(
-                db=db,
-                row=collision,
-                commit_sha=commit_sha,
-                discovered=discovered,
-                parsed=parsed,
-            )
+        # This source's own row (origin git: a sync made it, or an
+        # administrator from the repository; a copy never carries
+        # source_repo_id), so its origin stays.
+        _update_skill_from_discovery(
+            db=db,
+            row=collision,
+            commit_sha=commit_sha,
+            discovered=discovered,
+            parsed=parsed,
+        )
         return collision
 
     # One more skill of the tenant's quota, asked as the create route asks
@@ -1199,6 +1404,7 @@ def _create_skill_from_discovery(
     db.add(skill)
     db.flush()
     _replace_skill_files(db=db, skill=skill, files=discovered.files)
+    _original_of(discovered, parsed).apply(skill)
     db.flush()
     return skill
 
@@ -1214,13 +1420,14 @@ def _update_skill_from_discovery(
     """Return True if anything actually changed. A draft or validated
     version follows the repository (a validated one returns to draft when it
     changes); a fixed one (published, deprecated, archived) keeps its
-    content, and the sync only records the commit it saw, so the operator
-    can ship the upstream change as a new version.
+    content, and its commit moves on only while the repository's files are
+    the version's own: a commit behind the source's says that they are not
+    (`agent_skill_upstream`), and an administrator makes a new version.
     """
     if row.is_fixed:
-        # Snapshot only — record the commit we saw so the UI can show
-        # "upstream has changes; publish a new version to pick them up".
-        row.source_commit_sha = commit_sha
+        if _is_the_repositorys(row, discovered, parsed):
+            row.source_commit_sha = commit_sha
+            _keep_original(db, row, discovered, parsed)
         return False
 
     import hashlib
@@ -1244,7 +1451,7 @@ def _update_skill_from_discovery(
         ("risk_classes", settings.risk_classes),
         ("egress_allowlist", list(settings.egress_allowlist)),
         ("gateway_config", dict(settings.gateway)),
-        ("version", settings.version),
+        ("version", _number_of_draft(db, row, parsed)),
     ):
         if getattr(row, field) != new_val:
             setattr(row, field, new_val)
@@ -1271,8 +1478,55 @@ def _update_skill_from_discovery(
         changed = True
     if changed:
         row.content_edited()
+    _original_of(discovered, parsed).apply(row)
 
     return changed
+
+
+def _number_of_draft(db: Session, row: AgentSkill, parsed: ParsedDiscovery) -> str:
+    """The version number of the open version `row`: the one the repository
+    states, unless it states none or one that is not higher than the source's
+    other versions of the skill (a new version of a skill whose repository
+    did not count on)."""
+    if not parsed.has_settings or parsed.settings.version == row.version:
+        return row.version
+    stated = parsed.settings.version
+    others = db.query(AgentSkill.version).filter(
+        AgentSkill.tenant_id == row.tenant_id, AgentSkill.name == row.name, AgentSkill.id != row.id,
+        AgentSkill.source_repo_id == row.source_repo_id).all()
+    if any(agent_skill_versions.semver_key(v) >= agent_skill_versions.semver_key(stated) for (v,) in others):
+        return row.version
+    return stated
+
+
+def _original_of(discovered: DiscoveredSkill, parsed: ParsedDiscovery) -> agent_skill_original.Original:
+    """The digests of the skill's files as the repository holds them. Raises
+    `ValueError` for a file with no path or content of a skill."""
+    skill_dir = discovered.skill_path.rsplit("/", 1)[0] if "/" in discovered.skill_path else ""
+    files = [(agent_skill_paths.normalise(_relative_filename(f.path, skill_dir)),
+              agent_skill_identity.file_bytes(f.content, f.encoding))
+             for f in discovered.files if f.kind in _STORED_KINDS]
+    return agent_skill_original.original_of(discovered.skill_md.encode("utf-8"), parsed.fields, parsed.body, files)
+
+
+def _keep_original(db: Session, row: AgentSkill, discovered: DiscoveredSkill, parsed: ParsedDiscovery) -> None:
+    """The repository holds the files of the fixed version `row`, whose
+    original is not known (imported before it was kept): it is known now."""
+    original = _original_of(discovered, parsed)
+    if agent_skill_original.of(row) is None:
+        block_list.lock(db, row.tenant_id)
+        original.apply(row)
+        db.flush()
+        block_list.learn_original(db, row)
+
+
+def _is_the_repositorys(row: AgentSkill, discovered: DiscoveredSkill, parsed: ParsedDiscovery) -> bool:
+    """Whether the fixed version `row` is what the repository holds."""
+    try:
+        original = _original_of(discovered, parsed)
+    except ValueError:  # PathRefused is one
+        return False
+    return agent_skill_upstream.is_same(row, original, parsed.settings, parsed.has_settings)
 
 
 #: The kinds of a discovered file that become a file of the skill (the

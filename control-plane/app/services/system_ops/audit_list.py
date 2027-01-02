@@ -52,11 +52,25 @@ Design notes
 from datetime import datetime
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from sqlalchemy import asc, cast, desc, func, or_
+from sqlalchemy import Text, asc, case, cast, desc, func, or_
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Query, Session
 from sqlalchemy.types import String as SAString
 
-from app.database.models.system_operation_log import SystemOperationLog
+from app.database.models.system_operation_log import (
+    ACTION_DB_TERMINATE,
+    ACTION_DB_VACUUM,
+    ACTION_LOG_LEVEL_CHANGE,
+    ACTION_POOL_DISPOSE,
+    ACTION_POOL_RECONNECT,
+    ACTION_QDRANT_JWT_ROTATE,
+    ACTION_RESTART_ROLLING,
+    ACTION_SCHEDULER_PAUSE,
+    ACTION_SCHEDULER_RESUME,
+    ACTION_SCHEDULER_TRIGGER,
+    SystemOperationLog,
+)
+from app.services.system_ops.replica_ack import without_names
 
 
 # ---------------------------------------------------------------------------
@@ -82,6 +96,48 @@ _FACETABLE: Dict[str, str] = {
 # ---------------------------------------------------------------------------
 
 
+#: Actions on what the installation shares. Whoever does one names a tenant with
+#: it, whose log has it then; it is no act on the tenant, and only who operates
+#: the installation is shown it (`installation` of the functions below).
+OF_THE_INSTALLATION = (
+    ACTION_SCHEDULER_TRIGGER, ACTION_SCHEDULER_PAUSE, ACTION_SCHEDULER_RESUME, ACTION_LOG_LEVEL_CHANGE, ACTION_DB_VACUUM,
+    ACTION_DB_TERMINATE, ACTION_POOL_DISPOSE, ACTION_POOL_RECONNECT, ACTION_QDRANT_JWT_ROTATE, ACTION_RESTART_ROLLING,
+)
+
+
+def own_payload(payload: Any, installation: bool) -> Any:
+    """A row's payload; without the names of the replicas for a tenant."""
+    if installation or not isinstance(payload, dict) or not isinstance(payload.get("acknowledgement"), dict):
+        return payload
+    return {**payload, "acknowledgement": without_names(payload["acknowledgement"])}
+
+
+#: What an acknowledgement says of single replicas (`without_names`).
+_OF_REPLICAS = ("missing", "failed", "replica_answers")
+
+
+def _searched_payload(db: Session, installation: bool) -> Any:
+    """The payload as text, for the free-text search. For a tenant without
+    what an acknowledgement says of single replicas: `own_payload` does not
+    show their names, and a search that found one would confirm it."""
+    payload = SystemOperationLog.payload
+    if installation:
+        return cast(payload, SAString)
+    if db.get_bind().dialect.name == "sqlite":
+        return func.json_remove(payload, *(f"$.acknowledgement.{member}" for member in _OF_REPLICAS))
+    # `#-` refuses a payload that is no object, so each is asked first.
+    held = cast(payload, JSONB)
+    without = held
+    for member in _OF_REPLICAS:
+        without = without.op("#-")(cast(["acknowledgement", member], ARRAY(Text)))
+    has_one = func.jsonb_typeof(held.op("->")("acknowledgement")) == "object"
+    return case((has_one, cast(without, SAString)), else_=cast(payload, SAString))
+
+
+def _shown(row: Dict[str, Any], installation: bool) -> Dict[str, Any]:
+    return {**row, "payload": own_payload(row.get("payload"), installation)}
+
+
 def list_audit(
     db: Session,
     tenant_id: Optional[str],
@@ -93,6 +149,7 @@ def list_audit(
     start: Optional[datetime] = None,
     end: Optional[datetime] = None,
     q: Optional[str] = None,
+    installation: bool = False,
     limit: int = 50,
     offset: int = 0,
     sort_order: str = "desc",
@@ -119,6 +176,7 @@ def list_audit(
         start=start,
         end=end,
         q=q,
+        installation=installation,
     )
 
     # Count BEFORE sort/limit — count() ignores ORDER BY anyway, but
@@ -132,7 +190,7 @@ def list_audit(
     query = query.order_by(desc(order_col) if sort_order == "desc" else asc(order_col))
 
     rows = query.limit(limit).offset(offset).all()
-    return [r.to_dict() for r in rows], total
+    return [_shown(r.to_dict(), installation) for r in rows], total
 
 
 def facets(
@@ -146,6 +204,7 @@ def facets(
     start: Optional[datetime] = None,
     end: Optional[datetime] = None,
     q: Optional[str] = None,
+    installation: bool = False,
     per_field_limit: int = 50,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Top-N value+count for every facetable column.
@@ -169,6 +228,7 @@ def facets(
         start=start,
         end=end,
         q=q,
+        installation=installation,
     )
     # `subquery()` materialises the WHERE so each GROUP BY runs
     # against the same row set without re-applying every filter
@@ -206,6 +266,7 @@ def stream_csv_rows(
     start: Optional[datetime] = None,
     end: Optional[datetime] = None,
     q: Optional[str] = None,
+    installation: bool = False,
 ) -> Iterator[Dict[str, Any]]:
     """Yield flattened-dict rows for the CSV export.
 
@@ -230,6 +291,7 @@ def stream_csv_rows(
         start=start,
         end=end,
         q=q,
+        installation=installation,
     ).order_by(desc(SystemOperationLog.created_at))
 
     # `yield_per` streams from the DB cursor in batches instead of
@@ -237,7 +299,7 @@ def stream_csv_rows(
     # 200-row CSV chunk size so memory stays flat regardless of
     # filter selectivity.
     for row in query.yield_per(200):
-        yield _flatten_for_csv(row)
+        yield _flatten_for_csv(row, installation)
 
 
 # CSV column order. Stable for downstream tooling (compliance teams
@@ -300,6 +362,7 @@ def _build_scoped_query(
     start: Optional[datetime],
     end: Optional[datetime],
     q: Optional[str],
+    installation: bool,
 ) -> Query:
     """Build the WHERE-only query shared by list / facets / export.
 
@@ -312,6 +375,8 @@ def _build_scoped_query(
     query = db.query(SystemOperationLog)
     if tenant_id is not None:
         query = query.filter(SystemOperationLog.tenant_id == tenant_id)
+    if not installation:
+        query = query.filter(SystemOperationLog.action.notin_(OF_THE_INSTALLATION))
 
     # Time bounds. start is INCLUSIVE, end is EXCLUSIVE so adjacent
     # window queries don't double-count rows on the boundary. Same
@@ -336,12 +401,13 @@ def _build_scoped_query(
     # both Postgres and SQLite accept a literal cast to `String`. We
     # cast *every* JSON-shaped column so an operator searching for a
     # value that appeared in `before_state` finds it without having
-    # to know which column it was stored in.
+    # to know which column it was stored in. A tenant searches what it is
+    # shown (`_searched_payload`).
     if q:
         like = f"%{q}%"
         query = query.filter(
             or_(
-                cast(SystemOperationLog.payload, SAString).ilike(like),
+                _searched_payload(db, installation).ilike(like),
                 cast(SystemOperationLog.before_state, SAString).ilike(like),
                 cast(SystemOperationLog.after_state, SAString).ilike(like),
                 # scope_id is a String already; include it so a
@@ -354,18 +420,19 @@ def _build_scoped_query(
     return query
 
 
-def _flatten_for_csv(row: SystemOperationLog) -> Dict[str, Any]:
+def _flatten_for_csv(row: SystemOperationLog, installation: bool) -> Dict[str, Any]:
     """One audit row → one CSV-shaped dict. The `summary` column is
     a JSON-stringified, length-capped view of the payload so the row
     fits a reasonable spreadsheet column without blowing up
     long-payload rows (a cache_flush with N keys can be kilobytes).
     """
     payload_summary = ""
-    if row.payload is not None:
+    payload = own_payload(row.payload, installation)
+    if payload is not None:
         try:
             import json
 
-            payload_summary = json.dumps(row.payload, default=str, separators=(",", ":"))
+            payload_summary = json.dumps(payload, default=str, separators=(",", ":"))
         except Exception:
             # Defensive: the payload column is JSONB so this should
             # always serialise, but a row written by an out-of-band

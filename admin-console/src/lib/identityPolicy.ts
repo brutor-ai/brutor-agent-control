@@ -209,14 +209,6 @@ export function levelsToOffer(floor: AssuranceLevel | null, current?: string): A
     return ASSURANCE_LEVELS.filter((level) => levelRank(level) >= lowest || level === current);
 }
 
-/** An API key against workload identity, in the API key dialog. */
-export const KEY_TRADE_OFFS: readonly TradeOff[] = [
-    { ...LEVEL_TRADE_OFFS[0], label: 'API key (level key)' },
-    { ...LEVEL_TRADE_OFFS[2], label: 'Workload identity, instead of a key (level workload)' },
-];
-
-export const KEY_PRODUCTION_NOTE = 'An AI System in production requires workload identity: the gateway refuses API keys for it.';
-
 /** What applies where nothing else contributes: audit, level key. */
 export const DEVELOPMENT_DEFAULT: IdentityPolicy = {
     mode: 'audit',
@@ -479,7 +471,7 @@ export function offendingCredentialsOf(requirement: unknown): { items: Offending
         const calls = getNumber(entry, 'calls');
         const lastSeen = optionalString(entry, 'last_seen');
         if (ref === undefined || kind === undefined || !(level === null || level === undefined || isLevel(level)) || calls === undefined || lastSeen === undefined) return [];
-        return [{ credential_ref: ref, credential_kind: kind, credential_assurance: level ?? null, calls, last_seen: lastSeen }];
+        return [{ credential_ref: ref, credential_kind: kind, credential_assurance: level ?? null, calls, last_seen: lastSeen, api_key_name: getString(entry, 'api_key_name') ?? null }];
     });
     return { items, total: getNumber(requirement, 'offending_total') ?? items.length };
 }

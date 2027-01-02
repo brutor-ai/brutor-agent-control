@@ -66,7 +66,9 @@
 //!   "nothing matched" behind the hook, and the route refuses the request
 //!   (503, recorded as `engine_failure` / `knowledge_base_unavailable`):
 //!   a grounded group's request is not answered
-//!   without its grounding. "Nothing matched" is `Ok(None)` and is answered.
+//!   without its grounding. Where the tenant may not have the grounding at
+//!   all, the session says so ([`ContextEnrichmentSession::refused`]) and the
+//!   caller is told that instead (403). "Nothing matched" is `Ok(None)` and is answered.
 //! * **Guardrails.** They run on the caller's request before enrichment and
 //!   on the answer after it, as before.
 //!
@@ -106,6 +108,7 @@ use crate::models::db::ResourceGroup;
 use crate::models::proxy::{ChatCompletionRequest, ChatMessage};
 use crate::services::AppState;
 use crate::services::cache::group_cache::EffectiveGroupData;
+use crate::services::tenant_gate::TenantBlock;
 
 /// What the audit row records about the context a request was given
 /// (`rag_*` in `proxy_logs`).
@@ -150,6 +153,13 @@ pub trait ContextEnrichmentSession: Send + Sync {
     /// The most bytes of context a request of this group is given; what its
     /// admission reserved.
     fn context_bound_bytes(&self) -> usize;
+
+    /// Why the group's request is refused although nothing failed: the tenant
+    /// may not have what its group is grounded in. Every retrieval is
+    /// unavailable then, and the route answers this instead.
+    fn refused(&self) -> Option<TenantBlock> {
+        None
+    }
 
     /// The context for `query`, limited to what `asker` is permitted to see.
     /// `Ok(None)` when the group is not grounded or nothing relevant was

@@ -7,7 +7,8 @@
 //! file) trusts, parsed once: its DER, the webpki trust anchor, its SHA-256
 //! and its `notAfter` (webpki does not judge an anchor's validity; the
 //! per-request verification does). [`parse_pem_bundle`] reads a PEM source
-//! under the bundle rules; [`UnionAnchors`] is the handshake's union.
+//! under the bundle rules; [`UnionAnchors`] is the handshake's union, and
+//! [`TenantAnchors`] what it is at the address of one tenant.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -226,5 +227,21 @@ impl UnionAnchors {
     /// No authority: every handshake fails.
     pub fn empty() -> Self {
         Self::new(Generation(0), [], 0)
+    }
+}
+
+/// The anchors of the handshake at one tenant's own address: the bundles of
+/// its providers that authenticate now, shared with the verification of each
+/// request and copied for nobody.
+#[derive(Debug, Clone, Default)]
+pub struct TenantAnchors {
+    /// Which bundles they are. Two of the same generations are the same.
+    pub generations: Vec<Generation>,
+    pub bundles: Vec<Arc<[Authority]>>,
+}
+
+impl TenantAnchors {
+    pub fn authorities(&self) -> impl Iterator<Item = &Authority> {
+        self.bundles.iter().flat_map(|bundle| bundle.iter())
     }
 }

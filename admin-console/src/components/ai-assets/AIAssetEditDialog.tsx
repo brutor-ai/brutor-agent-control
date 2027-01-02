@@ -40,6 +40,7 @@ import {
 } from '../../lib/aiAssetTypes';
 import { asyncHandler } from '../../lib/asyncSafe';
 import NotInThisRelease from '../common/NotInThisRelease';
+import { RoleButton } from '../common/RoleButton';
 
 interface Props {
     mode: 'create' | 'edit';
@@ -434,14 +435,14 @@ const AIAssetEditDialog: React.FC<Props> = ({ mode, initial, onClose, onSaved })
                     >
                         Cancel
                     </button>
-                    <button
+                    <RoleButton needs="ai_asset:write"
                         onClick={asyncHandler(handleSave, 'click')}
                         disabled={saving}
                         className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors disabled:opacity-50"
                     >
                         {saving && <Loader2 className="w-4 h-4 animate-spin" />}
                         {isCreate ? 'Create asset' : 'Save changes'}
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
         </div>

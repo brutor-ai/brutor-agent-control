@@ -4,6 +4,7 @@
  */
 
 import React, { createContext, useContext, useState, useEffect, ReactNode, useMemo, useCallback } from 'react';
+import { RoleContext } from '../app/role';
 import { GatewayApiClient, SESSION_ENDED_EVENT } from '../lib/gatewayApiClient';
 import { PASSWORD_CHANGE_REQUIRED_EVENT, sessionExpiresAt } from '../lib/gatewayApi/base';
 import { runBackground } from '../lib/asyncSafe';
@@ -300,6 +301,9 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
                 throw Object.assign(new Error('2FA_REQUIRED'), {
                     tenant_id: result.tenant_id,
                     tenant_display_name: result.tenant_display_name,
+                    second_factors: result.second_factors,
+                    passkeys_at: result.passkeys_at,
+                    passkeys_only: result.passkeys_only,
                 });
             }
 
@@ -310,6 +314,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
                 throw Object.assign(new Error('2FA_ENROLLMENT_REQUIRED'), {
                     tenant_id: result.tenant_id,
                     tenant_display_name: result.tenant_display_name,
+                    enroll_with: result.enroll_with,
                 });
             }
 
@@ -417,7 +422,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
     // The contributed principal the user is signed in as, if any
     const principal = principals.find((p) => p.id === user?.admin_type) ?? null;
 
-    const hasPermission = (permission: string): boolean => {
+    const hasPermission = useCallback((permission: string): boolean => {
         if (!user || !user.permissions || !Array.isArray(user.permissions)) {
             return false;
         }
@@ -430,7 +435,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
         }
         // Check if user has the specific permission or wildcard
         return user.permissions.includes(permission) || user.permissions.includes('*');
-    };
+    }, [user, principal]);
 
     // Check if current user is tenant admin
     const isTenantAdmin = (): boolean => {
@@ -473,7 +478,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
     return React.createElement(
         AuthContext.Provider,
         { value: contextValue },
-        children
+        React.createElement(RoleContext.Provider, { value: hasPermission }, children),
     );
 };
 

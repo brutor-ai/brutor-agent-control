@@ -2,22 +2,29 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Two-Factor Authentication (2FA) endpoints for admin users.
+Two-Factor Authentication (2FA) endpoints for admin users: the authenticator
+app, the recovery codes, and the second step of a sign-in. Passkeys have a
+module of their own (`passkeys.py`), which uses what is here.
 
 Endpoints:
-    POST /admin/users/me/2fa/setup    — Generate TOTP secret + QR code
+    POST /admin/users/me/2fa/setup    — Generate TOTP secret + QR code (takes a fresh proof)
     POST /admin/users/me/2fa/verify   — Verify code, enable 2FA, return recovery codes
-    POST /admin/users/me/2fa/disable  — Disable 2FA (requires TOTP code)
-    POST /admin/users/me/2fa/recovery-codes — New recovery codes (requires TOTP code)
-    GET  /admin/users/me/2fa/status   — Check 2FA status
-    POST /admin/users/login/2fa       — Complete login with a TOTP or recovery code
+    POST /admin/users/me/2fa/disable  — Remove the app (takes a fresh proof)
+    POST /admin/users/me/2fa/recovery-codes — New recovery codes (takes a fresh proof)
+    GET  /admin/users/me/2fa/status   — What second factors the caller has, and must have
+    POST /admin/users/login/2fa       — Complete login with a passkey, a TOTP or a recovery code
     POST /admin/users/login/2fa/enroll/setup   — Enrol at sign-in: QR code
     POST /admin/users/login/2fa/enroll/verify  — Enrol at sign-in: verify, sign in
 
-The last two exist for the tenant's two-factor policy: when it requires
-2FA of administrators, a password sign-in of one without it issues no session
-but a `2fa_enrollment` token, and these two routes are the only thing that
-token opens. They run the same setup and verification as the signed-in pair.
+The last two exist for the rule that administrators have a second factor
+(`app/services/mfa/factors.py`): a password sign-in of one without it issues
+no session but a `2fa_enrollment` token, and these two routes and the two for
+a passkey are the only thing that token opens. They run the same setup and
+verification as the signed-in pair.
+
+Whoever changes how they sign in proves it is them, in the request itself
+(`app/core/admin_user/fresh_proof.py`): somebody else's open session is not
+enough.
 
 Every route here is rate limited (`app/middleware/rate_limit.py`): the
 second step per address and per account, a signed-in administrator's
@@ -34,10 +41,10 @@ break-glass command is `python main.py admin-2fa-reset`.
 from app.core.operation_permissions import credential
 from app.core.password_rule import NewPassword
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Dict, List, NoReturn, Optional, Tuple
 
 from fastapi import APIRouter, HTTPException, Depends, Request
-from pydantic import Field, ConfigDict
+from pydantic import Field, ConfigDict, model_validator
 from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
@@ -45,16 +52,19 @@ from app.api.v1.models.admin.admin_rbac import SignInResponse
 from app.core.sync_bridge import block_on
 from app.database import get_db
 from app.constants.admin import AdminType
-from app.database.models.admin import TenantAdmin
+from app.composition.hooks import HOOKS, TENANT_ADMIN_PASSWORD_CHANGED
 from app.composition.principals import PRINCIPALS
 from app.core import account_lock
-from app.core.admin_user import browser_session, cli_sessions, lockout
+from app.core.admin_user import browser_session, cli_sessions, fresh_proof, lockout
+from app.core.admin_user.fresh_proof import FreshProof
 from app.core.admin_user.dependencies import get_audit_logger, get_current_admin
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.core.admin_user.services.session_revocation import announce_administrator_change, deactivate_admin_sessions
 from app.services import admin_audit, issuer_keys
-from app.services.mfa.policy import requires_2fa_for_admins, tenant_mfa_policy
-from app.services.mfa import notify, recovery_codes
+from app.services.tenant import address
+from app.core.refusal import Refusal
+from app.services.mfa import factors, notify, passkeys, recovery_codes
+from app.services.mfa.webauthn_answers import PasskeyRefused
 from app.services.mfa.totp_service import (
     generate_totp_setup,
     seal_totp_secret,
@@ -200,11 +210,13 @@ def require_totp_setup_in_progress(row: AdminRow) -> None:
 def enable_totp(
     row: AdminRow, db: Session, audit: UnifiedAdminAuditLogger, request: Optional[Request], admin_type
 ) -> list:
-    """Turn 2FA on for `row`, whose code the caller has just verified, and
-    return its recovery codes (shown this once, stored hashed)."""
+    """Turn the app on for `row`, whose code the caller has just verified, and
+    return its recovery codes (shown this once, stored hashed); none when the
+    account had a second factor, whose codes go on working."""
+    had = factors.of(db, principal_name(admin_type), row)
     row.totp_enabled = True
     row.totp_verified_at = datetime.now(timezone.utc)
-    codes = recovery_codes.issue(db, principal_name(admin_type), row.id)
+    codes = factors.first_codes(db, principal_name(admin_type), row, had)
     db.commit()
 
     # Log enablement — never the verification code or recovery codes.
@@ -239,6 +251,11 @@ def decode_second_step_token(db: Session, temp_token: str, expected_type: str, *
         raise HTTPException(401, "Invalid 2FA token")
     if payload.get("type") != expected_type:
         raise HTTPException(401, "Invalid token type")
+    # Begun at another address: nobody's here.
+    if not address.admits(
+        installation_wide=PRINCIPALS.is_platform_wide(payload.get("admin_type")), tenant_id=payload.get("tenant_id")
+    ):
+        raise HTTPException(401, "Invalid 2FA token")
     return payload
 
 
@@ -257,10 +274,60 @@ def refuse_deactivated_account(
         raise account_lock.refusal(row)
 
 
+def second_step_purpose(token: str) -> str:
+    """What a passkey's challenge is sealed for at the second step of the
+    sign-in `token` stands for."""
+    return f"second step {passkeys.token_digest(token)}"
+
+
+def with_ways(request: Request, db: Session, result: Dict[str, Any]) -> Dict[str, Any]:
+    """The answer of a sign-in step that owes a second factor, with how this
+    person can go on, best first: `second_factors` for one they have,
+    `enroll_with` for one to set up. Any other answer as it is.
+
+    A CLI session that only a passkey could complete is refused: a terminal has
+    none, and the device sign-in is the way."""
+    claims = _claims_of(db, result)
+    if claims is None:
+        return result
+    principal = PRINCIPALS.get(result.get("admin_type"))
+    row = principal.find_admin(db, claims.get("admin_id")) if principal is not None and principal.find_admin else None
+    if principal is None or row is None:
+        return result
+    rule = factors.rule_of(db, principal, row)
+    if result.get("requires_2fa_enrollment"):
+        return {**result, "enroll_with": [factors.PASSKEY] if rule.passkeys_only else [factors.PASSKEY, factors.TOTP]}
+    had, rp_id = factors.of(db, principal.name, row), passkeys.rp_id_of(request)
+    ways = factors.ways(had, rule, rp_id, recovery_codes.remaining(db, principal.name, row.id))
+    if cli_sessions.CliSignIn.of_claims(claims) is not None and (rule.passkeys_only or not {*ways} - {factors.PASSKEY}):
+        raise in_the_browser()
+    return {
+        **result,
+        "second_factors": ways,
+        "passkeys_at": had.elsewhere(rp_id),
+        "passkeys_only": rule.passkeys_only,
+    }
+
+
+def _claims_of(db: Session, result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    token = result.get("temp_token")
+    if not token or not (result.get("requires_2fa") or result.get("requires_2fa_enrollment")):
+        return None
+    return issuer_keys.verify(db, issuer_keys.SIGN_IN, token)
+
+
+def in_the_browser() -> Refusal:
+    return Refusal(
+        403, "sign_in_with_browser",
+        "This account signs in with a passkey, which a terminal does not have. Run `brutor login` and approve it in "
+        "the Admin Console.",
+    )
+
+
 def count_wrong_code(
     row: AdminRow, db: Session, audit: UnifiedAdminAuditLogger, request: Request,
-    *, action: str, admin_type: str,
-) -> None:
+    *, action: str, admin_type: str, reason: str = "code",
+) -> NoReturn:
     """A wrong second-step code: mirrored on the row, counted toward the
     account's proof of work (the next sign-in needs the password and the work
     again), audited, and refused with 401. Always raises."""
@@ -276,9 +343,30 @@ def count_wrong_code(
             "username": row.username,
             "admin_type": admin_type,
             "failed_attempts": failures,
+            "reason": reason,
         },
     )
-    raise HTTPException(401, "Invalid 2FA code")
+    if reason == "code":
+        raise HTTPException(401, "Invalid 2FA code")
+    raise HTTPException(401, "This passkey was not accepted. Try again, or use another way.")
+
+
+def finished(
+    row: AdminRow, db: Session, audit: UnifiedAdminAuditLogger, request: Request,
+    *, action: str, admin_type: str, second_factor: str, **details: Any,
+) -> None:
+    """A sign-in is complete with its second factor: only now is it the last
+    one, are wrong answers forgotten, and is it written down. (Not at the
+    password: a leaked one without the second factor must never show up as a
+    sign-in, nor clear what wrong codes cost.)"""
+    row.last_login = datetime.now(timezone.utc)
+    lockout.clear(row)
+    db.commit()
+    forget_failures(request, admin_type, row)
+    _audit_self_service(
+        audit, db, row, request, action=action, success=True,
+        details={"username": row.username, "admin_type": admin_type, "second_factor": second_factor, **details},
+    )
 
 
 # ── Request/Response Models ─────────────────────────────────────
@@ -288,16 +376,19 @@ class TotpVerifyRequest(BrutorModel):
 
     code: str = Field(..., min_length=6, max_length=8, description="6-digit TOTP code")
 
-class TotpDisableRequest(BrutorModel):
-    model_config = ConfigDict(extra="forbid")
 
-    code: str = Field(..., min_length=6, max_length=8, description="Current TOTP code to confirm")
+class SecondFactorStatus(BrutorModel):
+    """How the caller proves who they are, and what is asked of them."""
 
-
-class RecoveryCodesRequest(BrutorModel):
-    model_config = ConfigDict(extra="forbid")
-
-    code: str = Field(..., min_length=6, max_length=8, description="Current TOTP code to confirm")
+    enabled: bool = Field(..., description="Whether the caller has an authenticator app")
+    verified_at: Optional[str] = Field(None, description="Since when (ISO 8601)")
+    passkeys: int = Field(..., description="How many passkeys the caller has, at every address of the console")
+    recovery_codes_remaining: int
+    required: bool = Field(..., description="Whether the caller must have a second factor")
+    passkeys_only: bool = Field(..., description="Whether administrators here use passkeys only")
+    prove_with: List[str] = Field(
+        ..., description="What a fresh proof can be given with, best first: passkey, totp, recovery_code, password"
+    )
 
 
 class TwoFactorLoginRequest(BrutorModel):
@@ -310,10 +401,19 @@ class TwoFactorLoginRequest(BrutorModel):
             "second-step cookie the password step set."
         ),
     )
-    code: str = Field(
-        ..., min_length=6, max_length=20,
+    code: Optional[str] = Field(
+        None, min_length=6, max_length=20,
         description="A 6-digit TOTP code, or a recovery code (`XXXX-XXXX-XXXX`; dashes, spaces and case do not matter)",
     )
+    passkey: Optional[Dict[str, Any]] = Field(
+        None, description="Instead of a code: the browser's answer to `POST /v1/admin/users/login/2fa/passkey`"
+    )
+
+    @model_validator(mode="after")
+    def one_of_the_two(self) -> "TwoFactorLoginRequest":
+        if (self.code is None) == (self.passkey is None):
+            raise ValueError("send a code or a passkey's answer")
+        return self
 
 
 class EnrollmentSetupRequest(BrutorModel):
@@ -359,23 +459,43 @@ def create_mfa_router() -> APIRouter:
         tags=["Two-Factor Authentication"],
     )
 
-    @router.get("/status", summary="Get 2FA status")
+    @router.get("/status", summary="Get 2FA status", response_model=SecondFactorStatus)
     def get_2fa_status(
+        request: Request,
         admin_and_type: tuple = Depends(get_current_admin),
         db: Session = Depends(get_db),
-    ):
+    ) -> SecondFactorStatus:
         admin, admin_type = admin_and_type
         row = _resolve_admin_row(admin, admin_type, db)
+        name = principal_name(admin_type)
+        had, rule = factors.of(db, name, row), factors.rule_of(db, PRINCIPALS.get(name), row)
+        left = recovery_codes.remaining(db, name, row.id)
+        return SecondFactorStatus(
+            enabled=had.app,
+            verified_at=row.totp_verified_at.isoformat() if row.totp_verified_at else None,
+            passkeys=len(had.passkeys),
+            recovery_codes_remaining=left,
+            required=rule.required,
+            passkeys_only=rule.passkeys_only,
+            # A GET of the page's own origin names no origin: a passkey that
+            # is of another address is refused when it is asked for.
+            prove_with=fresh_proof.methods(
+                had, rule, passkeys.rp_id_of(request) or next(iter(had.elsewhere(None)), None), left, fresh_proof.ADD_PASSKEY),
+        )
 
-        return {
-            "enabled": row.totp_enabled or False,
-            "verified_at": row.totp_verified_at.isoformat() if row.totp_verified_at else None,
-            "recovery_codes_remaining": recovery_codes.remaining(db, principal_name(admin_type), row.id),
-        }
-
-    @router.post("/setup", summary="Start 2FA setup — generate QR code")
+    @router.post(
+        "/setup",
+        summary="Start 2FA setup — generate QR code",
+        description=(
+            "Gives the caller a new secret for an authenticator app, to be confirmed with a code of it "
+            "(`POST /v1/admin/users/me/2fa/verify`). Takes a fresh proof: the current password from somebody who "
+            "has no second factor yet, else the one they have."
+        ),
+        responses={**fresh_proof.RESPONSES, **rate_limit.RESPONSES},
+    )
     def setup_2fa(
         request: Request,
+        proof: Optional[FreshProof] = None,
         admin_and_type: tuple = Depends(get_current_admin),
         db: Session = Depends(get_db),
         audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
@@ -383,6 +503,11 @@ def create_mfa_router() -> APIRouter:
         admin, admin_type = admin_and_type
         row = _resolve_admin_row(admin, admin_type, db)
         rate_limit.enforce(request, "admin_mfa_change", account=account_of(admin_type, row))
+        if factors.rule_of(db, PRINCIPALS.get(admin_type), row).passkeys_only:
+            raise passkeys_only()
+        if row.totp_enabled:
+            raise HTTPException(409, "2FA is already enabled. Disable it first to reconfigure.")
+        fresh_proof.require(request, db, audit, row, admin_type, proof, fresh_proof.SET_UP_APP)
 
         return begin_totp_setup(row, db, audit, request)
 
@@ -412,9 +537,17 @@ def create_mfa_router() -> APIRouter:
             "message": "2FA enabled. Save these recovery codes — they won't be shown again.",
         }
 
-    @router.post("/disable", summary="Disable 2FA")
+    @router.post(
+        "/disable",
+        summary="Remove the authenticator app",
+        description=(
+            "Takes a fresh proof. Refused (409 `last_second_factor`) when it is the caller's only second factor "
+            "and administrators must have one. Every other session of the caller ends."
+        ),
+        responses={**fresh_proof.RESPONSES, **rate_limit.RESPONSES},
+    )
     def disable_2fa(
-        req: TotpDisableRequest,
+        req: FreshProof,
         request: Request,
         admin_and_type: tuple = Depends(get_current_admin),
         db: Session = Depends(get_db),
@@ -422,38 +555,28 @@ def create_mfa_router() -> APIRouter:
     ):
         admin, admin_type = admin_and_type
         row = _resolve_admin_row(admin, admin_type, db)
-        rate_limit.enforce(request, "admin_reauthentication", account=account_of(admin_type, row))
+        name = principal_name(admin_type)
 
         if not row.totp_enabled:
             raise HTTPException(400, "2FA is not enabled")
+        # Refused before the proof is looked at, and asked again below.
+        refuse_going_without(db, row, name, passkeys_that_do(request, factors.of(db, name, row)))
+        method = fresh_proof.require(request, db, audit, row, admin_type, req, fresh_proof.REMOVE_APP)
 
-        # The tenant's policy requires 2FA of its administrators: it
-        # cannot be switched off, or the next sign-in would only ask to enrol
-        # it again. Refused before the code is looked at. A system
-        # administrator is under no tenant's policy.
-        if isinstance(row, TenantAdmin) and requires_2fa_for_admins(
-            tenant_mfa_policy(db, row.tenant_id)
-        ):
-            raise HTTPException(
-                409,
-                "Two-factor authentication is required for administrators by your "
-                "organization's security policy and cannot be disabled.",
-            )
-
-        # Verify current TOTP code before disabling — disabling is a
-        # security-downgrade operation and must require the same
-        # second factor it's removing.
-        if not verify_sealed_totp_code(row, req.code, db):
-            raise HTTPException(401, "Invalid TOTP code")
-
-        remove_second_factor(db, row, admin_type)
+        row = factors.locked(db, row)
+        had = factors.of(db, name, row)
+        refuse_going_without(db, row, name, passkeys_that_do(request, had))
+        factors.remove_app(row)
+        if not had.passkeys:
+            recovery_codes.revoke_all(db, name, row.id)
+        ended = end_other_sessions(request, db, row, "second_factor_removed")
         db.commit()
 
         # Security-downgrade event — log it (no code material).
         _audit_self_service(
             audit, db, row, request,
             action="mfa_2fa_disable",
-            details={"username": row.username, "enabled": False},
+            details={"username": row.username, "enabled": False, "proved_with": method, "sessions_ended": ended},
         )
         notify.send(row, "2fa_disabled", db=db)
 
@@ -464,23 +587,22 @@ def create_mfa_router() -> APIRouter:
         summary="Make new recovery codes",
         description=(
             "Replaces the caller's recovery codes with new ones, shown this once; the old ones, used "
-            "or not, stop working. Takes a current code from the authenticator app."
+            "or not, stop working. Takes a fresh proof."
         ),
-        responses=rate_limit.RESPONSES,
+        responses={**fresh_proof.RESPONSES, **rate_limit.RESPONSES},
     )
     def regenerate_recovery_codes(
-        req: RecoveryCodesRequest,
+        req: FreshProof,
         request: Request,
         own: tuple = Depends(own_admin_row),
         db: Session = Depends(get_db),
+        audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
     ):
         row, admin_type = own
-        rate_limit.enforce(request, "admin_reauthentication", account=account_of(admin_type, row))
-        if not row.totp_enabled:
-            raise HTTPException(400, "2FA is not enabled")
-        if not verify_sealed_totp_code(row, req.code, db):
-            raise HTTPException(401, "Invalid TOTP code")
         principal = principal_name(admin_type)
+        if not factors.of(db, principal, row).any:
+            raise HTTPException(400, "2FA is not enabled")
+        fresh_proof.require(request, db, audit, row, admin_type, req, fresh_proof.NEW_RECOVERY_CODES)
 
         def state() -> dict:
             # The account's recovery codes are rows of their own; what the
@@ -504,13 +626,38 @@ def create_mfa_router() -> APIRouter:
     return router
 
 
-def remove_second_factor(db: Session, row: AdminRow, admin_type) -> None:
-    """Take the second factor off an account: the secret, the flag and every
-    recovery code. The caller commits."""
-    row.totp_secret = None
-    row.totp_enabled = False
-    row.totp_verified_at = None
-    recovery_codes.revoke_all(db, principal_name(admin_type), row.id)
+def passkeys_only() -> Refusal:
+    return Refusal(409, "passkeys_only", "Your organization's administrators use passkeys only. Add a passkey instead.")
+
+
+def passkeys_that_do(request: Request, had: factors.Factors) -> tuple:
+    """The passkeys that sign the caller in where the request comes from: those
+    of the page's address; all of them for a caller that is no page."""
+    return had.here(passkeys.rp_id_of(request)) if browser_session.is_browser(request) else had.passkeys
+
+
+def refuse_going_without(db: Session, row: AdminRow, admin_type: str, left: Any) -> None:
+    """409 when what would be `left` (a list of second factors) is nothing and
+    this administrator must have one: the next sign-in would only ask to set
+    one up again."""
+    if left:
+        return
+    rule = factors.rule_of(db, PRINCIPALS.get(admin_type), row)
+    if rule.passkeys_only:
+        raise Refusal(409, "last_second_factor", "Your organization's administrators use passkeys only, and this is "
+                                                 "your last one here. Add another first.")
+    if rule.required:
+        raise Refusal(409, "last_second_factor", "Administrators must have a second factor, and this is your last one. "
+                                                 "Add another first.")
+
+
+def end_other_sessions(request: Request, db: Session, row: AdminRow, reason: str) -> int:
+    """End every session of the caller but this one: whoever signed in with
+    what was just removed is out. The caller commits."""
+    ended = deactivate_admin_sessions(
+        db, row, reason, keep_session_id=getattr(request.state, "admin_session_id", None))
+    announce_administrator_change(request, row.id, getattr(row, "tenant_id", None))
+    return ended
 
 
 def create_me_router() -> APIRouter:
@@ -620,10 +767,102 @@ def create_me_router() -> APIRouter:
             action="admin_password_change",
             details={"username": row.username},
         )
+        for told in HOOKS.all(TENANT_ADMIN_PASSWORD_CHANGED):
+            told(db=db, admin=row)
 
         return {"ok": True, "message": "Password changed."}
 
     return router
+
+
+def second_factor_of(
+    request: Request, db: Session, audit: UnifiedAdminAuditLogger, row: AdminRow, admin_type: str, had: factors.Factors,
+    rule: factors.Rule, *, code: Optional[str], passkey: Optional[Dict[str, Any]], purpose: str, action: str,
+) -> str:
+    """What the second step was given with, when it is right; 401 when not. A
+    code or a passkey's answer is spent (committed) the moment it matches.
+    `purpose`: what a passkey's challenge was sealed for; `action`: how a wrong
+    one is written down."""
+    if passkey is not None:
+        try:
+            passkeys.answered(db, passkeys.place_of(request), purpose, passkey, of=(admin_type, row.id))
+        except PasskeyRefused as refused:
+            fresh_proof.tell_of_a_copy(db, row, refused)
+            count_wrong_code(row, db, audit, request, action=action, admin_type=admin_type, reason=refused.reason)
+        db.commit()
+        return factors.PASSKEY
+    # A 6-digit code is a TOTP code; anything else is tried as a recovery code.
+    code = (code or "").strip()
+    if len(code) == 6 and code.isdigit():
+        if not rule.app_is_good():
+            raise Refusal(
+                403, "passkeys_only",
+                "Your organization's administrators use passkeys only, and the time to add one with your authenticator "
+                "app has ended. Use a recovery code, or ask another administrator to reset your second factor.",
+            )
+        if had.app and verify_sealed_totp_code(row, code, db):
+            return factors.TOTP
+    elif recovery_codes.spend(db, admin_type, row.id, code):
+        return factors.RECOVERY_CODE
+    count_wrong_code(row, db, audit, request, action=action, admin_type=admin_type)
+
+
+def enrolling_admin(
+    temp_token: str, db: Session, audit: UnifiedAdminAuditLogger, request: Request
+) -> Tuple[AdminRow, dict, factors.Factors, factors.Rule]:
+    """The administrator a `2fa_enrollment` token names, if they may set up a
+    second factor now, the token's claims, what they have and what is asked of
+    them."""
+    payload = decode_second_step_token(
+        db,
+        temp_token,
+        "2fa_enrollment",
+        expired="The time to set up two-factor authentication ran out. Please sign in again.",
+    )
+    principal = PRINCIPALS.get(payload.get("admin_type"))
+    if principal is None or principal.find_admin is None or principal.complete_sign_in is None:
+        raise HTTPException(401, "Invalid 2FA token")
+    row = principal.find_admin(db, payload.get("admin_id"))
+    # The row and the token have to agree on the tenant.
+    if not row or getattr(row, "tenant_id", None) != payload.get("tenant_id"):
+        raise HTTPException(401, "Invalid 2FA state")
+    refuse_deactivated_account(
+        row, db, audit, request, action="admin_login_2fa_enrollment", admin_type=principal.name)
+    had = factors.of(db, principal.name, row)
+    # The token sets up a FIRST factor. On an account that has one it is spent
+    # (or was never owed): changing a factor takes a fresh proof. The one other
+    # token is that of somebody who proved a second factor just now and still
+    # needs a passkey (`proved`).
+    if had.any and not payload.get("proved"):
+        raise HTTPException(409, "Two-factor authentication is already enabled. Please sign in again.")
+    rule = factors.rule_of(db, principal, row)
+    # Handed out only where one is required: nobody else is ever asked here.
+    if not rule.required:
+        raise HTTPException(401, "Please sign in again.")
+    return row, payload, had, rule
+
+
+def signed_in_by_enrolling(
+    row: AdminRow, claims: dict, codes: List[str], second_factor: str, db: Session, audit: UnifiedAdminAuditLogger,
+    request: Request,
+) -> Any:
+    """The sign-in whose person has just set up a second factor: complete only
+    now. The answer with its session and the recovery codes, shown this once."""
+    from app.core.admin_user.dependencies import get_auth_service
+
+    admin_type = claims["admin_type"]
+    deactivate_admin_sessions(db, row, "second_factor_set_up")
+    announce_administrator_change(request, row.id, getattr(row, "tenant_id", None))
+    finished(row, db, audit, request, action="admin_login_2fa_enrollment", admin_type=admin_type,
+             second_factor=second_factor)
+    where = {"ip_address": client_ip(request), "user_agent": request.headers.get("user-agent")}
+    if admin_type == AdminType.TENANT_ADMIN_TYPE.value:
+        result = get_auth_service().issue_tenant_admin_login(
+            row, row.tenant_id, db, cli=cli_sessions.CliSignIn.of_claims(claims), second_factor=second_factor, **where)
+    else:
+        result = PRINCIPALS.get(admin_type).complete_sign_in(
+            get_auth_service(), row, {**claims, "second_factor": second_factor}, db, **where)
+    return browser_session.deliver(request, {**result, "recovery_codes": codes})
 
 
 def create_2fa_login_router() -> APIRouter:
@@ -632,7 +871,7 @@ def create_2fa_login_router() -> APIRouter:
 
     @router.post(
         "/login/2fa",
-        summary="Complete login with 2FA code",
+        summary="Complete login with a passkey or a 2FA code",
         response_model=SignInResponse,
         response_model_exclude_unset=True,
         responses={**account_lock.RESPONSES, **rate_limit.RESPONSES},
@@ -648,23 +887,29 @@ def create_2fa_login_router() -> APIRouter:
         Second step of 2FA login.
 
         After password verification returns requires_2fa=true with a temp_token,
-        the client calls this endpoint with the temp_token and a TOTP or recovery code.
+        the client calls this endpoint with the temp_token and a TOTP or recovery
+        code, or with a passkey's answer (a browser; asked for with
+        `POST /v1/admin/users/login/2fa/passkey`). Where administrators use
+        passkeys only, a code issues no session: the answer is
+        `requires_2fa_enrollment`, to add a passkey.
         Handles every registered principal — the admin_type field
         baked into the challenge JWT names the principal, which looks up
         its administrator and issues its session.
         """
 
         # Decode the temp token: a `2fa_challenge` and nothing else.
+        temp_token = browser_session.second_step_token(request, req.temp_token)
         payload = decode_second_step_token(
             db,
-            browser_session.second_step_token(request, req.temp_token),
+            temp_token,
             "2fa_challenge",
             expired="2FA challenge expired. Please log in again.",
         )
         admin_id = payload.get("admin_id")
         # The sign-in asked for a CLI session: a browser never completes one,
         # and the step's rows are the `cli` channel.
-        if cli_sessions.CliSignIn.of_claims(payload) is not None:
+        for_cli = cli_sessions.CliSignIn.of_claims(payload) is not None
+        if for_cli:
             cli_sessions.begin_sign_in(request)
 
         # The challenge names the principal that began the sign-in, and only
@@ -680,7 +925,8 @@ def create_2fa_login_router() -> APIRouter:
         admin_type = principal.name
 
         row = principal.find_admin(db, admin_id)
-        if not row or not row.totp_enabled:
+        had = factors.of(db, admin_type, row) if row else None
+        if had is None or not had.any:
             raise HTTPException(401, "Invalid 2FA state")
 
         # A 6-digit code with a ±1-step window is three valid values in a
@@ -692,38 +938,29 @@ def create_2fa_login_router() -> APIRouter:
         rate_limit.enforce(request, "admin_second_step", account=account_of(admin_type, row))
         refuse_deactivated_account(row, db, audit, request, action="admin_login_2fa", admin_type=admin_type)
 
-        # A 6-digit code is a TOTP code; anything else is tried as a recovery
-        # code, which is spent (committed) the moment it matches.
-        code = req.code.strip()
-        used_recovery_code = False
-        if len(code) == 6 and code.isdigit():
-            verified = verify_sealed_totp_code(row, code, db)
+        rule = factors.rule_of(db, principal, row)
+        if rule.passkeys_only and for_cli:
+            raise in_the_browser()
+
+        method = second_factor_of(
+            request, db, audit, row, admin_type, had, rule, code=req.code, passkey=req.passkey,
+            purpose=second_step_purpose(temp_token), action="admin_login_2fa")
+
+        left = recovery_codes.remaining(db, admin_type, row.id) if method == factors.RECOVERY_CODE else 0
+        about = {"recovery_codes_remaining": left} if method == factors.RECOVERY_CODE else {}
+        # Passkeys only, and this was another way: it lets the person add one,
+        # and no session comes of it before.
+        only_to_add = rule.passkeys_only and method != factors.PASSKEY
+        if only_to_add:
+            db.commit()
+            _audit_self_service(
+                audit, db, row, request, action="admin_login_passkey_required",
+                details={"username": row.username, "admin_type": admin_type, "second_factor": method, **about},
+            )
         else:
-            verified = used_recovery_code = recovery_codes.spend(db, admin_type, row.id, code)
-
-        if not verified:
-            count_wrong_code(row, db, audit, request, action="admin_login_2fa", admin_type=admin_type)
-
-        # Update last login — happens here (not at password verify)
-        # so a leaked password without the second factor never shows
-        # up as "last_login just now" in the audit trail. The failure
-        # counter is cleared here, and only here, for 2FA accounts.
-        row.last_login = datetime.now(timezone.utc)
-        lockout.clear(row)
-        db.commit()
-        forget_failures(request, admin_type, row)
-
-        details = {"username": row.username, "admin_type": admin_type, "recovery_code": used_recovery_code}
-        if used_recovery_code:
-            details["recovery_codes_remaining"] = recovery_codes.remaining(db, admin_type, row.id)
-        _audit_self_service(
-            audit, db, row, request,
-            action="admin_login_2fa",
-            success=True,
-            details=details,
-        )
-        if used_recovery_code:
-            left = details["recovery_codes_remaining"]
+            finished(row, db, audit, request, action="admin_login_2fa", admin_type=admin_type,
+                     second_factor=method, recovery_code=method == factors.RECOVERY_CODE, **about)
+        if method == factors.RECOVERY_CODE:
             notify.send(
                 row, "recovery_code_used", db=db,
                 detail=f"{left} recovery code{'s' if left != 1 else ''} left. Make new ones in the console if you need more.",
@@ -731,6 +968,9 @@ def create_2fa_login_router() -> APIRouter:
 
         from app.core.admin_user.dependencies import get_auth_service
         auth_service = get_auth_service()
+        if only_to_add:
+            return browser_session.deliver(request, with_ways(request, db, auth_service.passkey_owed(
+                row, payload["tenant_id"], db, proved=method)))
 
         # The principal issues its own session (and persists its session
         # row: the JWT alone is not enough — the jti must resolve to an
@@ -738,7 +978,7 @@ def create_2fa_login_router() -> APIRouter:
         return browser_session.deliver(request, principal.complete_sign_in(
             auth_service,
             row,
-            payload,
+            {**payload, "second_factor": method},
             db,
             ip_address=client_ip(request),
             user_agent=request.headers.get("user-agent"),
@@ -747,51 +987,17 @@ def create_2fa_login_router() -> APIRouter:
     # ── Enrolment at sign-in ────────────────────────────────────────
     #
     # Unauthenticated like the route above, and like it opened by a token the
-    # password step handed out, here a `2fa_enrollment` one: the tenant's
-    # policy requires 2FA of administrators, this one has none, and no session
-    # was issued. Wrong codes count as the code step's do and are limited the
+    # password step handed out, here a `2fa_enrollment` one: administrators
+    # must have a second factor, this one has none, and no session was issued. Wrong codes count as the code step's do and are limited the
     # same way; a deactivated account is refused before anything else is done.
-
-    def enrolling_admin(
-        temp_token: str, db: Session, audit: UnifiedAdminAuditLogger, request: Request
-    ) -> tuple:
-        """The tenant admin a `2fa_enrollment` token names, if they may enrol,
-        and the token's claims."""
-        payload = decode_second_step_token(
-            db,
-            temp_token,
-            "2fa_enrollment",
-            expired="The time to set up two-factor authentication ran out. Please sign in again.",
-        )
-        # Only a tenant admin is ever handed one: a system administrator is
-        # under no tenant's policy. The row is looked up with the tenant the
-        # token names, so the two claims have to agree.
-        if payload.get("admin_type") != AdminType.TENANT_ADMIN_TYPE.value or not payload.get("tenant_id"):
-            raise HTTPException(401, "Invalid 2FA token")
-        row = (
-            db.query(TenantAdmin)
-            .filter(TenantAdmin.id == payload.get("admin_id"), TenantAdmin.tenant_id == payload.get("tenant_id"))
-            .first()
-        )
-        if not row:
-            raise HTTPException(401, "Invalid 2FA state")
-        refuse_deactivated_account(
-            row, db, audit, request,
-            action="admin_login_2fa_enrollment", admin_type=AdminType.TENANT_ADMIN_TYPE.value,
-        )
-        # The token enrols a FIRST factor. On an account that has one it is
-        # spent (or was never owed): replacing a secret takes the current code.
-        if row.totp_enabled:
-            raise HTTPException(409, "Two-factor authentication is already enabled. Please sign in again.")
-        return row, payload
 
     @router.post(
         "/login/2fa/enroll/setup",
         summary="Enrol in 2FA at sign-in — generate QR code",
         description=(
             "First step of the enrolment a password sign-in asks for with "
-            "`requires_2fa_enrollment` (the tenant's two-factor policy requires "
-            "2FA of administrators and this one has none). Takes the `temp_token` "
+            "`requires_2fa_enrollment` (administrators must have a second factor "
+            "and this one has none). Takes the `temp_token` "
             "of that answer; returns what `POST /admin/users/me/2fa/setup` returns."
         ),
         responses={**account_lock.RESPONSES, **rate_limit.RESPONSES},
@@ -803,8 +1009,11 @@ def create_2fa_login_router() -> APIRouter:
         db: Session = Depends(get_db),
         audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
     ):
-        row, _claims = enrolling_admin(browser_session.second_step_token(request, req.temp_token), db, audit, request)
-        rate_limit.enforce(request, "admin_mfa_change", account=account_of(AdminType.TENANT_ADMIN_TYPE, row))
+        row, claims, _had, rule = enrolling_admin(
+            browser_session.second_step_token(request, req.temp_token), db, audit, request)
+        if rule.passkeys_only:
+            raise passkeys_only()
+        rate_limit.enforce(request, "admin_mfa_change", account=account_of(claims["admin_type"], row))
         return begin_totp_setup(row, db, audit, request)
 
     @router.post(
@@ -827,46 +1036,22 @@ def create_2fa_login_router() -> APIRouter:
         db: Session = Depends(get_db),
         audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
     ):
-        row, claims = enrolling_admin(browser_session.second_step_token(request, req.temp_token), db, audit, request)
+        row, claims, _had, rule = enrolling_admin(
+            browser_session.second_step_token(request, req.temp_token), db, audit, request)
+        if rule.passkeys_only:
+            raise passkeys_only()
         # The sign-in asked for a CLI session: a browser never completes one,
         # and the step's rows are the `cli` channel.
-        cli = cli_sessions.CliSignIn.of_claims(claims)
-        if cli is not None:
+        if cli_sessions.CliSignIn.of_claims(claims) is not None:
             cli_sessions.begin_sign_in(request)
-        rate_limit.enforce(request, "admin_second_step", account=account_of(AdminType.TENANT_ADMIN_TYPE, row))
+        admin_type = claims["admin_type"]
+        rate_limit.enforce(request, "admin_second_step", account=account_of(admin_type, row))
         require_totp_setup_in_progress(row)
 
-        tenant_admin = AdminType.TENANT_ADMIN_TYPE.value
         if not verify_sealed_totp_code(row, req.code.strip(), db):
-            count_wrong_code(
-                row, db, audit, request, action="admin_login_2fa_enrollment", admin_type=tenant_admin
-            )
+            count_wrong_code(row, db, audit, request, action="admin_login_2fa_enrollment", admin_type=admin_type)
 
-        codes = enable_totp(row, db, audit, request, tenant_admin)
-
-        # The sign-in is complete only now, as in the code step: last login
-        # and the failure counter are settled here, not at the password.
-        row.last_login = datetime.now(timezone.utc)
-        lockout.clear(row)
-        db.commit()
-        forget_failures(request, tenant_admin, row)
-
-        _audit_self_service(
-            audit, db, row, request,
-            action="admin_login_2fa_enrollment",
-            success=True,
-            details={"username": row.username, "admin_type": tenant_admin},
-        )
-
-        from app.core.admin_user.dependencies import get_auth_service
-        result = get_auth_service().issue_tenant_admin_login(
-            row,
-            row.tenant_id,
-            db,
-            ip_address=client_ip(request),
-            user_agent=request.headers.get("user-agent"),
-            cli=cli,
-        )
-        return browser_session.deliver(request, {**result, "recovery_codes": codes})
+        codes = enable_totp(row, db, audit, request, admin_type)
+        return signed_in_by_enrolling(row, claims, codes, factors.TOTP, db, audit, request)
 
     return router

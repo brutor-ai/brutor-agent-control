@@ -97,7 +97,7 @@ async def _probe_presidio(endpoint: Optional[str], config: Dict[str, Any]) -> Pr
         return ProbeResult("unhealthy", error="Presidio endpoint (Analyzer URL) is required")
     base = endpoint.rstrip("/")
     timeout = _timeout_s(config)
-    async with outbound_async_client(timeout=timeout) as client:
+    async with outbound_async_client(timeout=timeout, purpose="guardrails") as client:
         try:
             resp = await client.get(f"{base}/health")
             if resp.status_code == 200:
@@ -135,7 +135,7 @@ async def _probe_custom(endpoint: Optional[str], api_key: Optional[str], config:
             headers[auth_header] = api_key
         else:
             headers["Authorization"] = f"Bearer {api_key}"
-    async with outbound_async_client(timeout=timeout) as client:
+    async with outbound_async_client(timeout=timeout, purpose="guardrails") as client:
         try:
             resp = await client.post(endpoint, json={"content": "probe"}, headers=headers)
             if 200 <= resp.status_code < 300:
@@ -157,7 +157,7 @@ async def _probe_openai_moderation(endpoint: Optional[str], api_key: Optional[st
         return ProbeResult("unhealthy", error="OpenAI Moderation requires an API key")
     url = (endpoint or "https://api.openai.com/v1/moderations").rstrip("/")
     timeout = _timeout_s(config)
-    async with outbound_async_client(timeout=timeout) as client:
+    async with outbound_async_client(timeout=timeout, purpose="guardrails") as client:
         try:
             resp = await client.post(
                 url,
@@ -183,7 +183,7 @@ async def _probe_lakera(endpoint: Optional[str], api_key: Optional[str], config:
         return ProbeResult("unhealthy", error="Lakera requires an API key")
     url = (endpoint or "https://api.lakera.ai/v2/guard").rstrip("/")
     timeout = _timeout_s(config)
-    async with outbound_async_client(timeout=timeout) as client:
+    async with outbound_async_client(timeout=timeout, purpose="guardrails") as client:
         try:
             resp = await client.post(
                 url,
@@ -228,7 +228,7 @@ async def _probe_bedrock(config: Dict[str, Any]) -> ProbeResult:
     def _call() -> ProbeResult:
         try:
             import boto3  # noqa: F401 — boto3 is a heavy dependency: imported where it is needed
-            from app.services.outbound_aws import aws_client
+            from app.services.outbound_aws import tenant_aws_client
             from botocore.config import Config as BotoConfig
             from botocore.exceptions import ClientError, EndpointConnectionError, NoCredentialsError
         except ImportError:
@@ -242,8 +242,9 @@ async def _probe_bedrock(config: Dict[str, Any]) -> ProbeResult:
         if config.get("aws_session_token"):
             kwargs["aws_session_token"] = config["aws_session_token"]
         try:
-            client = aws_client(
+            client = tenant_aws_client(
                 "bedrock",
+                purpose="guardrails",
                 config=BotoConfig(connect_timeout=int(DEFAULT_PROBE_TIMEOUT_S), read_timeout=int(DEFAULT_PROBE_TIMEOUT_S), retries={"max_attempts": 0}),
                 **kwargs,
             )

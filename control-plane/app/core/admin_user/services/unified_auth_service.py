@@ -22,12 +22,13 @@ from app.constants.admin import AdminType
 from app.services import auth_read_model
 from app.database.models.admin import TenantAdmin, TenantAdminSession, TenantRole
 from app.composition.principals import PRINCIPALS, PrincipalSpec
-from app.services.mfa.policy import has_2fa, requires_2fa_for_admins, tenant_mfa_policy
+from app.services.mfa import factors
 from app.core.admin_user import cli_sessions, lockout
 from app.core.admin_user.cli_sessions import CliSignIn
 from app.core.admin_user.session_kinds import ClientKind
 from app.core.refusal import Refusal
 from app.services import issuer_keys
+from app.services.tenant import standing
 from app.core.logging_system import BrutorLogger
 from app.database.names import same_name
 
@@ -156,14 +157,13 @@ class UnifiedAuthService:
                 return None
 
             # Does this sign-in owe a second factor? Either the admin has one
-            # (a code is owed), or the tenant's policy requires one and the
-            # admin has none (an enrolment is owed). The policy is read
+            # (it is owed), or the rule of the tenant asks for one and the
+            # admin has none (setting one up is owed). The rule is read
             # here, at the one place a tenant admin's password is accepted:
             # the form without a tenant id in the request is this same method.
-            has_second_factor = has_2fa(admin)
-            must_enrol = not has_second_factor and requires_2fa_for_admins(
-                tenant_mfa_policy(db, tenant_id)
-            )
+            tenant_principal = PRINCIPALS.get(AdminType.TENANT_ADMIN_TYPE.value)
+            has_second_factor = factors.of(db, AdminType.TENANT_ADMIN_TYPE.value, admin).any
+            must_enrol = not has_second_factor and factors.rule_of(db, tenant_principal, admin).required
 
             # Success - reset failed attempts. While a second factor is owed
             # the password is only half a login; the counter also tracks
@@ -236,10 +236,13 @@ class UnifiedAuthService:
         flag: str,
         minutes: int,
         cli: Optional["CliSignIn"] = None,
+        claims: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """What a tenant admin's password sign-in answers instead of a session
         while a second factor is owed: a short-lived token of `token_type`
-        and the `flag` the client routes on."""
+        and the `flag` the client routes on. `claims`: more of what the token
+        says."""
+        standing.require(db, tenant_id, standing.SESSION)
         payload = {
             'type': token_type,
             'admin_id': admin.id,
@@ -248,6 +251,7 @@ class UnifiedAuthService:
             # tenant_id presence (a sysadmin challenge has tenant_id=None
             # too; before this field existed they were indistinguishable).
             'admin_type': AdminType.TENANT_ADMIN_TYPE.value,
+            **(claims or {}),
         }
         if cli is not None:
             # The kind of session the completing step issues.
@@ -273,6 +277,18 @@ class UnifiedAuthService:
             'admin': {'username': admin.username, 'email': admin.email},
         }
 
+    def passkey_owed(self, admin: TenantAdmin, tenant_id: str, db: Session, *, proved: str) -> Dict[str, Any]:
+        """What a tenant admin is answered who proved a second factor that no
+        longer opens anything here (passkeys only): a token to add a passkey
+        with, and no session. `proved`: which one it was."""
+        return self._second_factor_challenge(
+            admin, tenant_id, db,
+            token_type=self.TWO_FACTOR_ENROLLMENT_TYPE,
+            flag='requires_2fa_enrollment',
+            minutes=self.TWO_FACTOR_ENROLLMENT_MINUTES,
+            claims={'proved': proved},
+        )
+
     def issue_tenant_admin_login(
         self,
         admin: TenantAdmin,
@@ -281,6 +297,7 @@ class UnifiedAuthService:
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
         cli: Optional["CliSignIn"] = None,
+        second_factor: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Issue a session to a tenant admin whose sign-in is complete, and
         return the login response.
@@ -289,18 +306,22 @@ class UnifiedAuthService:
         password sign-in ends here, and so does an enrolment at sign-in. The
         caller has done every check; nothing here decides whether to sign in.
         `cli`: issue a CLI session (`app/core/admin_user/cli_sessions.py`)
-        instead of the session JWT.
+        instead of the session JWT. `second_factor`: what the sign-in proved
+        beside the password; the session keeps it.
         """
+        # But for what the tenant's standing allows, asked last: a stranger
+        # with a wrong password learns nothing of it.
+        standing.require(db, tenant_id, standing.SESSION)
         session_answer: Dict[str, Any] = {}
         if cli is not None:
             session_answer = cli_sessions.sign_in(
                 db, PRINCIPALS.get(AdminType.TENANT_ADMIN_TYPE.value), admin, cli,
-                ip_address=ip_address, user_agent=user_agent,
+                ip_address=ip_address, user_agent=user_agent, second_factor=second_factor,
             )
             token = session_answer["access_token"]
         else:
             token = self.create_admin_jwt(
-                admin, tenant_id, db=db, ip_address=ip_address, user_agent=user_agent
+                admin, tenant_id, db=db, ip_address=ip_address, user_agent=user_agent, second_factor=second_factor,
             )
 
         # Downgraded from INFO — successful logins are audit-log
@@ -351,6 +372,7 @@ class UnifiedAuthService:
         db: Session,
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
+        second_factor: Optional[str] = None,
     ) -> str:
         """
         The session token of a tenant admin's completed sign-in (password
@@ -391,6 +413,7 @@ class UnifiedAuthService:
             last_activity=issued_at,
             is_active=True,
             risk_score=0.0,
+            second_factor=second_factor,
         )
         db.add(session)
         db.flush()

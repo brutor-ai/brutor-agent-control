@@ -206,7 +206,7 @@ API operations it calls:
 
 | Operation | What it is | Permission | Documented refusals |
 |---|---|---|---|
-| `POST /v1/admin/contracts/{contract_id}/reject` | Refuse a draft contract | `ai_system_contract:approve` | `401` `step_up_failed`: the code is wrong or was used already; or no session; `428` `step_up_required`: the decision is made with a CLI session and the person has a second factor: send `X-Brutor-Step-Up: totp=<code>` with a code not used before |
+| `POST /v1/admin/contracts/{contract_id}/reject` | Refuse a draft contract | `ai_system_contract:approve` | `401` `step_up_failed`: the code is wrong or was used already; or no session; `403` `step_up_in_console`: the person has a passkey and no app to send a code of; or no permission; `428` `step_up_required`: the decision is made with a CLI session and the person has a second factor: send `X-Brutor-Step-Up: totp=<code>` with a code not used before |
 
 ## `brutor contracts promote`
 

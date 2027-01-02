@@ -186,4 +186,10 @@ describe('a draft', () => {
         fireEvent.click(screen.getByRole('button', { name: /Save network access/ }));
         await waitFor(() => expect(props.onSave).toHaveBeenCalledWith({ egress_allowlist: [] }));
     });
+
+    it('says beside the download that it is a full copy and is recorded', () => {
+        open(skill('published'));
+        fireEvent.click(screen.getByRole('button', { name: 'Help: Export' }));
+        expect(screen.getByText(/The zip is a full copy of the skill\. The download is recorded in the audit trail\./)).toBeInTheDocument();
+    });
 });

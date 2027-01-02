@@ -346,6 +346,7 @@ async fn run_case(pool: &PgPool, case: &Value) -> Result<(), String> {
             RunRefusal::ToolPriceAboveLimit(_) => "tool_price_above_limit",
             RunRefusal::SpendLimit(_) => "spend_limit",
             RunRefusal::SkillActivation(_) => "skill_activation",
+            RunRefusal::PlanCalls(_) => "plan_calls",
             RunRefusal::Context(RunIdentityRefusal::AdmissionUnavailable) => {
                 "admission_unavailable"
             }

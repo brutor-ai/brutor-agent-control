@@ -199,7 +199,7 @@ def scrub_bodies(
         return 0
     res = db.execute(
         update(ProxyLog)
-        .where(ProxyLog.id.in_(ids))
+        .where(ProxyLog.tenant_id == tenant_id, ProxyLog.id.in_(ids))
         .values(
             request_body_preview=None,
             response_body_preview=None,
@@ -251,7 +251,7 @@ def scrub_batch_bodies(
         return 0
     res = db.execute(
         update(BatchRequest)
-        .where(BatchRequest.id.in_(ids))
+        .where(BatchRequest.tenant_id == tenant_id, BatchRequest.id.in_(ids))
         # `null()`, not `None`: SQLAlchemy's JSON type persists a Python
         # None as the JSON value `null`, which is NOT SQL NULL. That would
         # leave the row matching `IS NOT NULL` forever, so the pass would
@@ -301,7 +301,7 @@ def scrub_approval_arguments(
         return 0
     res = db.execute(
         update(ToolApprovalRequest)
-        .where(ToolApprovalRequest.id.in_(ids))
+        .where(ToolApprovalRequest.tenant_id == tenant_id, ToolApprovalRequest.id.in_(ids))
         .values(call_arguments=null(), request_metadata=null(), requester_display=None)
         .execution_options(synchronize_session=False)
     )
@@ -332,7 +332,7 @@ def scrub_video_prompts(
         return 0
     res = db.execute(
         update(VideoGenerationJob)
-        .where(VideoGenerationJob.id.in_(ids))
+        .where(VideoGenerationJob.tenant_id == tenant_id, VideoGenerationJob.id.in_(ids))
         .values(prompt=PROMPT_REMOVED)
         .execution_options(synchronize_session=False)
     )
@@ -358,7 +358,7 @@ def prune_a2a_tasks(
     if not ids:
         return 0
     res = db.execute(
-        delete(A2aTask).where(A2aTask.id.in_(ids)).execution_options(synchronize_session=False)
+        delete(A2aTask).where(A2aTask.tenant_id == tenant_id, A2aTask.id.in_(ids)).execution_options(synchronize_session=False)
     )
     return int(res.rowcount or 0)
 
@@ -467,7 +467,7 @@ def prune_log_rows(
         ids = [r[0] for r in rows]
         roots = [
             root for (root,) in db.execute(
-                select(ProxyLog.root_task_id).where(ProxyLog.id.in_(ids)).distinct()
+                select(ProxyLog.root_task_id).where(ProxyLog.tenant_id == tenant_id, ProxyLog.id.in_(ids)).distinct()
             ).all()
         ]
         cases += remove_cases_of_deleted_steps(db, tenant_id, roots)
@@ -484,7 +484,7 @@ def prune_log_rows(
             history[1] += decisions
         res = db.execute(
             delete(ProxyLog)
-            .where(ProxyLog.id.in_(ids))
+            .where(ProxyLog.tenant_id == tenant_id, ProxyLog.id.in_(ids))
             .execution_options(synchronize_session=False)
         )
         return int(res.rowcount or 0)
@@ -610,7 +610,7 @@ def prune_run_rows(
         fb = int(res.rowcount or 0)
     res = db.execute(
         delete(AISystemRun)
-        .where(AISystemRun.id.in_([r[0] for r in doomed]))
+        .where(AISystemRun.tenant_id == tenant_id, AISystemRun.id.in_([r[0] for r in doomed]))
         .execution_options(synchronize_session=False)
     )
     return int(res.rowcount or 0), fb, cases

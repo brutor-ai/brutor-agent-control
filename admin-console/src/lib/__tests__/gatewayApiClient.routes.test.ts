@@ -48,7 +48,7 @@ import { readFileSync } from 'node:fs';
 import { resolve as resolvePath } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { apiContractUnderTest, enterpriseRoutePrefixes, isUnder, vendoredPaths, vendoredRoutes as readVendoredRoutes } from '../../test/apiContract';
+import { apiContractUnderTest, enterpriseRoutePrefixes, isUnder, vendoredPaths, vendoredRoutes as readVendoredRoutes, unlistedRoutes } from '../../test/apiContract';
 import { apiClientFiles, enterpriseUnderTest, sourceRoots } from '../../test/sourceRoots';
 import { documentForTest } from '../../../scripts/control-plane-documents.mjs';
 import { clientCalls, describeCall, directCalls, directCallsIn, servedBy, sourcesOutside } from './helpers/routeContract';
@@ -69,7 +69,7 @@ const isServedNow = servedBy(vendoredRoutes);
 // A route the next Control Plane serves and the contract does not list yet
 // (`lib/api/pendingControlPlane.ts`) counts as served until the contract
 // holds it; the test below fails from then on.
-const isPending = servedBy(PENDING_ROUTES);
+const isPending = servedBy([...PENDING_ROUTES, ...unlistedRoutes(CONTRACT)]);
 const isServed = (method: string, path: string): boolean => isServedNow(method, path) || isPending(method, path);
 
 /** A route row with its parameters unnamed: `POST /v1/x/{}/y`. */
@@ -102,7 +102,7 @@ describe('GatewayApiClient route contract', () => {
     // and configuration ownership among them), 48 with the Enterprise ones.
     const names = CLIENT_SOURCES.map((file) => file.split('/').pop());
     expect(new Set(names).size).toBe(names.length);
-    expect(names.length - 3).toBe(enterpriseUnderTest() ? 48 : 35);
+    expect(names.length - 3).toBe(enterpriseUnderTest() ? 50 : 36);
   });
 
   it('calls only endpoints the Control Plane exposes', () => {

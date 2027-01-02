@@ -189,6 +189,27 @@ class Tenant(Base):
         comment="Maximum number of A2A agent identities (null = unlimited)"
     )
 
+    # The tenant's part of the installation's MCP Registry (Enterprise). Read
+    # and enforced by the registry, which has a number of its own for a tenant
+    # without one, so NULL is not "unlimited" here.
+    max_registry_connections = Column(
+        Integer,
+        nullable=True,
+        comment="Upstream registries the tenant may connect in its own MCP Registry (null = the registry's own limit)"
+    )
+
+    max_registry_servers = Column(
+        Integer,
+        nullable=True,
+        comment="Servers the tenant may publish in its own MCP Registry (null = the registry's own limit)"
+    )
+
+    max_registry_mirrored_servers = Column(
+        Integer,
+        nullable=True,
+        comment="Servers the tenant's registry connections may bring in, all together (null = the registry's own limit)"
+    )
+
     # Media-files quota. Kept OUTSIDE the resource-quota set because it is a live byte ceiling enforced by the
     # Rust core at upload (files.rs), not an object count. Bytes rather than
     # GB for finer per-image control,
@@ -253,6 +274,72 @@ class Tenant(Base):
         nullable=False,
         default=dict,
         comment="Feature flags for this tenant"
+    )
+
+    # What the tenant's plan gives of each Enterprise feature. Written and
+    # read by the Enterprise Edition's tenant management only, and only where
+    # an installation's tenants have plans; NULL everywhere else, where no
+    # reader asks it. `features` above stays as it is: both must allow.
+    plan_features = Column(
+        JSONB(none_as_null=True),
+        nullable=True,
+        comment=(
+            "Enterprise feature id -> on, read_only or off, as the tenant's plan says. "
+            "NULL where tenants have no plan"
+        ),
+    )
+    plan_features_seeded = Column(
+        JSONB(none_as_null=True),
+        nullable=True,
+        comment=(
+            "The Enterprise feature ids whose first contents the tenant has received (a list): "
+            "each once, when its plan first switches the feature on"
+        ),
+    )
+
+    # The rest of what is provisioned for a tenant from outside, beside the
+    # quotas above (which the same document writes). Written by the Enterprise
+    # Edition's tenant management only; NULL everywhere else.
+    plan_limits = Column(
+        JSONB(none_as_null=True),
+        nullable=True,
+        comment=(
+            "The plan's limits that have no column of their own: name -> whole number or "
+            "\"unlimited\". NULL where tenants have no plan"
+        ),
+    )
+    cloud_state = Column(
+        String(20),
+        nullable=True,
+        comment=(
+            "active, read_only, suspended or closing, as the tenant's provisioned document says. "
+            "NULL where tenants are not provisioned from outside"
+        ),
+    )
+
+    # Where the tenant's settings may lead besides public addresses. Written by
+    # the Enterprise Edition's tenant management only, and read only where an
+    # installation's tenants are strangers to each other; elsewhere
+    # BRUTOR_OUTBOUND_ALLOW_HOSTS is everybody's.
+    outbound_hosts = Column(
+        JSONB(none_as_null=True),
+        nullable=True,
+        comment=(
+            "Hosts, addresses and networks beyond public ones that this tenant's settings may lead to: a list of "
+            "{host, reason, added_by, added_at}. Read only where every tenant has a list of its own"
+        ),
+    )
+
+    # Which addresses are called through which private network, compiled from
+    # `private_network_addresses` in the transaction that changes one. Every
+    # service that calls out reads it; one that cannot be read refuses.
+    bridge_rules = Column(
+        JSONB(none_as_null=True),
+        nullable=True,
+        comment=(
+            "{version, rules}: which addresses are called through which private network, or not at all. "
+            "NULL: none"
+        ),
     )
 
     # Settings
@@ -382,6 +469,14 @@ class Tenant(Base):
         nullable=False,
         server_default="optional",
         comment="MFA enforcement: optional, required_admins, required_all"
+    )
+    passkeys_only_app_until = Column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment=(
+            "NULL: administrators may use an authenticator app. Set: passkeys only, and until this moment "
+            "password and app still let an administrator add the first passkey"
+        ),
     )
 
     # Who may create their own Portal account (Enterprise Edition; read by
@@ -603,6 +698,10 @@ class Tenant(Base):
             name='ck_tenants_network_bound_keys',
         ).ddl_if(dialect='postgresql'),
         CheckConstraint('max_price_per_call_micros >= 0', name='ck_tenants_max_price_per_call'),
+        CheckConstraint(
+            "cloud_state IS NULL OR cloud_state IN ('active', 'read_only', 'suspended', 'closing')",
+            name='ck_tenants_cloud_state',
+        ),
         CheckConstraint(
             "portal_self_registration IN ('off', 'invite', 'verified_domain', 'open')",
             name='ck_tenants_portal_self_registration',
@@ -873,6 +972,10 @@ class Tenant(Base):
             'max_agent_skills': self.max_agent_skills,
             'max_agent_cards': self.max_agent_cards,
             'max_agent_identities': self.max_agent_identities,
+            # Enforced by the MCP Registry; null: the registry's own limit.
+            'max_registry_connections': self.max_registry_connections,
+            'max_registry_servers': self.max_registry_servers,
+            'max_registry_mirrored_servers': self.max_registry_mirrored_servers,
             # Live byte ceiling (enforced at upload by the core), reported
             # alongside the resource quotas so operators can see it.
             'media_storage_quota_bytes': self.media_storage_quota_bytes,

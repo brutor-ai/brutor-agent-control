@@ -1,5 +1,5 @@
 {
- "_comment": "Recorded from commit 5d5fdd2 (before the Enterprise permissions were registered by the extension): the order of the permission registry, which is the order of GET /v1/admin-users/permissions and of the default roles' permission lists. 'enterprise' are the Enterprise Edition's permissions; the Community order is 'order' without them. Since then: keyring:read and keyring:manage (the installation keyring), before system:admin. Then: integration_credentials:read and integration_credentials:manage (partner integrations), after identity_policy. Then: enduser:mfa:reset (Enterprise), run:inspect_handle, currency_rate:read and currency_rate:manage, agent_skill:publish and agent_skill:admission:manage, a2a:tenant_key:rotate and a2a:settings:update, runtime_hooks:read, runtime_hooks:manage and acs:manage (Enterprise); recorded from the registry with every earlier entry in its place. Then: ai_system_contract:approve (deciding a contract), after tool_approval:manage. Then: argument_policy:import and argument_policy:export removed (the configuration API replaced the argument-policy YAML import and export).",
+ "_comment": "Recorded from commit 5d5fdd2 (before the Enterprise permissions were registered by the extension): the order of the permission registry, which is the order of GET /v1/admin-users/permissions and of the default roles' permission lists. 'enterprise' are the Enterprise Edition's permissions; the Community order is 'order' without them. Since then: keyring:read and keyring:manage (the installation keyring), before system:admin. Then: integration_credentials:read and integration_credentials:manage (partner integrations), after identity_policy. Then: enduser:mfa:reset (Enterprise), run:inspect_handle, currency_rate:read and currency_rate:manage, agent_skill:publish and agent_skill:admission:manage, a2a:tenant_key:rotate and a2a:settings:update, runtime_hooks:read, runtime_hooks:manage and acs:manage (Enterprise); recorded from the registry with every earlier entry in its place. Then: ai_system_contract:approve (deciding a contract), after tool_approval:manage. Then: argument_policy:import and argument_policy:export removed (the configuration API replaced the argument-policy YAML import and export). Then: private_network:read, private_network:manage and private_network:enrol (Enterprise), after keyring:manage.",
  "order": [
   "guardrail:read",
   "guardrail:update",
@@ -180,6 +180,11 @@
   "compliance:manage",
   "keyring:read",
   "keyring:manage",
+  "private_network:read",
+  "private_network:manage",
+  "private_network:enrol",
+  "allowed_address:read",
+  "allowed_address:manage",
   "system:admin",
   "platform:catalog:manage",
   "system:read",
@@ -229,7 +234,10 @@
   "policy:rollback",
   "policy:export",
   "policy:template:read",
-  "policy:template:manage"
+  "policy:template:manage",
+  "private_network:read",
+  "private_network:manage",
+  "private_network:enrol"
  ],
  "categories": [
   "guardrail",
@@ -279,6 +287,8 @@
   "evidence",
   "compliance",
   "keyring",
+  "private_network",
+  "allowed_address",
   "system",
   "platform"
  ],
@@ -462,6 +472,9 @@
    "compliance:read",
    "compliance:manage",
    "keyring:read",
+   "private_network:read",
+   "private_network:manage",
+   "private_network:enrol",
    "system:read",
    "system:operate",
    "system:maintenance:toggle"
@@ -486,6 +499,9 @@
   ],
   "Tenant Read-Only": [
    "guardrail:read",
+   "argument_policy:read",
+   "tool_approval:read",
+   "currency_rate:read",
    "mcp:server:read",
    "mcp:server:health",
    "virtual:server:read",
@@ -531,6 +547,7 @@
    "docker:images:read",
    "docker:containers:read",
    "docker:system:read",
+   "knowledge_base:read",
    "batch_jobs:read",
    "llm:runner:machine:read",
    "llm:runner:model:catalog:read",
@@ -539,7 +556,8 @@
    "discovery:read",
    "runtime_hooks:read",
    "policy:read",
-   "policy:template:read"
+   "policy:template:read",
+   "private_network:read"
   ]
  }
 }

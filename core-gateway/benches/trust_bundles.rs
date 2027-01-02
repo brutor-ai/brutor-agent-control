@@ -16,6 +16,11 @@
 //!   each and 1,000 denials, run every 30 s by every replica. Needs
 //!   `BENCH_DATABASE_URL` (a throwaway database whose schema is the
 //!   gateway's); skipped without it.
+//! * `tenants/*`: 1,000 tenants of an installation where each has an address
+//!   of its own (`mtls::by_tenant`), one provider with two sources of two
+//!   authorities each, and one tenant with 400 authorities: what the second's
+//!   tick costs with and without a set of everybody's authorities, what a
+//!   change of one tenant costs, and what a tenant's TLS configuration does.
 //!
 //! `cargo bench --bench trust_bundles` (add `-- --smoke` for a quick run).
 
@@ -26,8 +31,11 @@ use brutor_gateway_core::mtls::authority::Authority;
 use brutor_gateway_core::mtls::bundles::{
     IdpConfig, RevocationMode, SourceConfig, SourceKind, TrustBundles,
 };
+use brutor_gateway_core::mtls::client_verifier::UnionClientVerifier;
 use brutor_gateway_core::mtls::revocation::Revocation;
-use brutor_gateway_core::mtls::{CertificateTrust, StatusCheck};
+use brutor_gateway_core::mtls::server_config::ListenerTls;
+use brutor_gateway_core::mtls::{CertificateTrust, HandshakeLimits, StatusCheck};
+use brutor_gateway_core::services::tenant_gate::NoTenantGate;
 use brutor_time::UtcDateTime;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose, SanType};
 use rustls::pki_types::CertificateDer;
@@ -349,9 +357,159 @@ async fn ocsp_responder(ca: &Ca) -> (String, tokio::task::JoinHandle<()>) {
     (url, server)
 }
 
+/// The providers of 1,000 tenants. `t0` has 400 authorities in eight sources;
+/// each other tenant has four in two. `changed`: this tenant's are others.
+fn tenants(
+    changed: Option<usize>,
+    own: &[String],
+    many: &[String],
+) -> Vec<(IdpConfig, Vec<SourceConfig>)> {
+    let at = |moved: bool| {
+        let moment = if moved { 1_800_000_001 } else { 1_800_000_000 };
+        UtcDateTime::from_unix(moment, 0).expect("a time")
+    };
+    (0..1_000)
+        .map(|t| {
+            let config = IdpConfig::new(&format!("idp-{t}"), &format!("t{t}"), "example.org");
+            let moved = changed == Some(t);
+            let pems: Vec<String> = match t {
+                0 => many.chunks(50).map(|some| some.concat()).collect(),
+                _ => {
+                    let from = (t * 4 + usize::from(moved)) % (own.len() - 4);
+                    own[from..from + 4]
+                        .chunks(2)
+                        .map(|some| some.concat())
+                        .collect()
+                }
+            };
+            let sources = pems
+                .into_iter()
+                .enumerate()
+                .map(|(n, pem)| SourceConfig {
+                    id: format!("tbsrc-{t}-{n}"),
+                    kind: SourceKind::Pem,
+                    label: format!("source {n}"),
+                    url: None,
+                    endpoint_spiffe_id: None,
+                    bootstrap_pem: None,
+                    pem: Some(pem),
+                    updated_at: at(moved),
+                })
+                .collect();
+            (config, sources)
+        })
+        .collect()
+}
+
+fn once(name: &str, f: impl FnOnce()) {
+    let started = Instant::now();
+    f();
+    println!("{name:<58} {:.3} ms", ms(started.elapsed()));
+}
+
+fn measure_tenants(samples: usize) {
+    let own: Vec<String> = (0..204)
+        .map(|n| pem(&root(&format!("root {n}")).der))
+        .collect();
+    let cas: Vec<Ca> = (0..400)
+        .map(|n| root(&format!("one of many {n}")))
+        .collect();
+    let many: Vec<String> = cas.iter().map(|ca| pem(&ca.der)).collect();
+    let dir = std::env::temp_dir().join(format!("brutor-bench-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("a directory");
+    let (cert_file, key_file) = (dir.join("server.pem"), dir.join("key.pem"));
+    let server = root("the server");
+    std::fs::write(&cert_file, pem(&server.der)).expect("written");
+    std::fs::write(&key_file, server.key.serialize_pem()).expect("written");
+
+    let limits = HandshakeLimits::DEFAULT;
+    let ticks = (samples / 1_000).max(20);
+    for apart in [false, true] {
+        let how = if apart { "apart" } else { "union" };
+        let bundles = Arc::new(TrustBundles::new());
+        if apart {
+            bundles.only_by_tenant();
+        }
+        once(&format!("tenants/{how}/start"), || {
+            bundles.apply(tenants(None, &own, &many), UtcDateTime::now());
+        });
+        let (p50, p99) = timed(ticks, || {
+            bundles.tick(UtcDateTime::now());
+        });
+        println!(
+            "tenants/{how}/tick (every second)  p50 {:.3} ms  p99 {:.3} ms",
+            ms(p50),
+            ms(p99)
+        );
+        let trust = bundles.clone() as Arc<dyn CertificateTrust>;
+        let make = if apart {
+            ListenerTls::mtls_by_tenant
+        } else {
+            ListenerTls::mtls
+        };
+        let tls = make(cert_file.clone(), key_file.clone(), trust, limits).expect("a listener");
+        let handshake = |tenant: &str| {
+            if apart {
+                tls.of_tenant(tenant).expect("a configuration");
+            } else {
+                tls.current();
+            }
+        };
+        once(
+            &format!("tenants/{how}/first configuration, 4 authorities"),
+            || handshake("t7"),
+        );
+        once(
+            &format!("tenants/{how}/first configuration, 400 authorities"),
+            || handshake("t0"),
+        );
+        let (p50, p99) = timed(samples, || handshake("t0"));
+        println!(
+            "tenants/{how}/configuration again, 400  p50 {:.4} ms  p99 {:.4} ms",
+            ms(p50),
+            ms(p99)
+        );
+        let changed = tenants(Some(7), &own, &many);
+        once(
+            &format!("tenants/{how}/one tenant changes: the load"),
+            || {
+                bundles.apply(changed, UtcDateTime::now());
+            },
+        );
+        once(
+            &format!("tenants/{how}/one tenant changes: its handshake"),
+            || handshake("t7"),
+        );
+        once(
+            &format!("tenants/{how}/one tenant changes: another's handshake"),
+            || handshake("t0"),
+        );
+        if apart {
+            let anchors = bundles.anchors_of("t0", UtcDateTime::now());
+            let trust = bundles.clone() as Arc<dyn CertificateTrust>;
+            let verifier = UnionClientVerifier::of_tenant("t0", &anchors, trust, limits);
+            let cert = leaf(&cas[399]);
+            let (p50, p99) = timed(ticks, || {
+                let now = rustls::pki_types::UnixTime::now();
+                verifier.judge(&cert, &[], now).expect("the last of 400");
+            });
+            println!(
+                "tenants/{how}/certificate against 400  p50 {:.3} ms  p99 {:.3} ms",
+                ms(p50),
+                ms(p99)
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// One safety poll on a seeded database: the statements and their
 /// mapping.
-fn measure_bundle_query(samples: usize) -> Option<(Duration, Duration)> {
+fn measure_bundle_query(
+    samples: usize,
+    providers: i32,
+    tenants: i32,
+) -> Option<(Duration, Duration)> {
     let url = std::env::var("BENCH_DATABASE_URL").ok()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -359,15 +517,15 @@ fn measure_bundle_query(samples: usize) -> Option<(Duration, Duration)> {
         .expect("runtime");
     runtime.block_on(async {
         let pool = sqlx::PgPool::connect(&url).await.expect("bench database");
-        seed(&pool).await;
+        seed(&pool, providers, tenants).await;
         let bundles = TrustBundles::new();
         for _ in 0..samples / 10 {
-            bundles.reload(&pool).await.expect("poll");
+            bundles.reload(&pool, &NoTenantGate).await.expect("poll");
         }
         let mut all = Vec::with_capacity(samples);
         for _ in 0..samples {
             let started = Instant::now();
-            bundles.reload(&pool).await.expect("poll");
+            bundles.reload(&pool, &NoTenantGate).await.expect("poll");
             all.push(started.elapsed());
         }
         all.sort_unstable();
@@ -375,7 +533,7 @@ fn measure_bundle_query(samples: usize) -> Option<(Duration, Duration)> {
     })
 }
 
-async fn seed(pool: &sqlx::PgPool) {
+async fn seed(pool: &sqlx::PgPool, providers: i32, tenants: i32) {
     let ca = root("bench seed root");
     let text = pem(&ca.der);
     sqlx::query("TRUNCATE tenants CASCADE")
@@ -386,8 +544,9 @@ async fn seed(pool: &sqlx::PgPool) {
         "INSERT INTO tenants (id, name, display_name, primary_contact_email, is_active, is_default, \
          is_trial, suspended, features, settings) \
          SELECT 't' || g, 't' || g, 't' || g, 'b@x.test', true, false, false, false, '{}'::json, '{}'::json \
-         FROM generate_series(1, 20) g",
+         FROM generate_series(1, $1) g",
     )
+    .bind(tenants)
     .execute(pool)
     .await
     .expect("tenants");
@@ -396,27 +555,32 @@ async fn seed(pool: &sqlx::PgPool) {
          supports_client_credentials, token_endpoint_auth_methods, scopes_supported, response_types_supported, \
          grant_types_supported, discovery_cache_ttl, enabled, verified, protocol, workload_kind, \
          spiffe_trust_domain, workload_audiences) \
-         SELECT 'idp-' || g, 't' || (g % 20 + 1), 'idp-' || g, 'spiffe://td' || g || '.example', 'oidc', \
+         SELECT 'idp-' || g, 't' || (g % $2 + 1), 'idp-' || g, 'spiffe://td' || g || '.example', 'oidc', \
          false, false, false, '[]'::json, '[]'::json, '[]'::json, '[]'::json, 3600, true, true, 'oidc', \
-         'spiffe', 'td' || g || '.example', '[\"brutor\"]'::json FROM generate_series(1, 200) g",
+         'spiffe', 'td' || g || '.example', '[\"brutor\"]'::json FROM generate_series(1, $1) g",
     )
+    .bind(providers)
+    .bind(tenants)
     .execute(pool)
     .await
     .expect("providers");
     sqlx::query(
         "INSERT INTO idp_trust_bundle_sources (id, tenant_id, idp_server_id, kind, label, pem) \
-         SELECT 'tbsrc-' || g || '-' || s, 't' || (g % 20 + 1), 'idp-' || g, 'pem', 's' || s, $1 \
-         FROM generate_series(1, 200) g, generate_series(1, 2) s",
+         SELECT 'tbsrc-' || g || '-' || s, 't' || (g % $3 + 1), 'idp-' || g, 'pem', 's' || s, $1 \
+         FROM generate_series(1, $2) g, generate_series(1, 2) s",
     )
     .bind(&text)
+    .bind(providers)
+    .bind(tenants)
     .execute(pool)
     .await
     .expect("sources");
     sqlx::query(
         "INSERT INTO agent_identities (id, tenant_id, name, source, enabled, status, default_deny) \
          SELECT 'agent-' || g, 't' || g, 'agent-' || g, 'manual', true, 'active', true \
-         FROM generate_series(1, 20) g",
+         FROM generate_series(1, $1) g",
     )
+    .bind(tenants)
     .execute(pool)
     .await
     .expect("agents");
@@ -446,14 +610,20 @@ fn main() {
             "request_status/ocsp_cached   not measured: the local responder did not verify"
         ),
     }
-    match measure_bundle_query(if smoke { 20 } else { 500 }) {
-        Some((p50, p99)) => println!(
-            "bundle_query (200 providers, 400 sources, 1000 denials)  p50 {:.3} ms  p99 {:.3} ms  (every 30 s per replica)",
-            ms(p50),
-            ms(p99)
-        ),
-        None => {
-            println!("bundle_query not measured: set BENCH_DATABASE_URL to a throwaway database")
+    measure_tenants(samples);
+    for (providers, tenants) in [(200, 20), (1_000, 1_000)] {
+        match measure_bundle_query(if smoke { 20 } else { 500 }, providers, tenants) {
+            Some((p50, p99)) => println!(
+                "bundle_query ({providers} providers of {tenants} tenants, 2 sources each, 1000 \
+                 denials)  p50 {:.3} ms  p99 {:.3} ms  (every 30 s per replica)",
+                ms(p50),
+                ms(p99)
+            ),
+            None => {
+                println!(
+                    "bundle_query not measured: set BENCH_DATABASE_URL to a throwaway database"
+                )
+            }
         }
     }
 }

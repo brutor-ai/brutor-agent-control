@@ -6,7 +6,12 @@
         "username": "admin_t1"
       },
       "admin_type": "tenant",
+      "passkeys_at": [],
+      "passkeys_only": false,
       "requires_2fa": true,
+      "second_factors": [
+        "totp"
+      ],
       "tenant_display_name": "T1",
       "tenant_id": "t1"
     },
@@ -61,6 +66,8 @@
           "ai_asset:read",
           "ai_asset:write",
           "ai_system_contract:approve",
+          "allowed_address:manage",
+          "allowed_address:read",
           "argument_policy:create",
           "argument_policy:delete",
           "argument_policy:read",
@@ -201,6 +208,7 @@
       "is_active": true,
       "is_installation_operator": true,
       "last_login": "2026-12-01T00:00:00+00:00",
+      "passkeys": null,
       "password_change_required": false,
       "permissions": [
         "a2a:card:create",
@@ -239,6 +247,8 @@
         "ai_asset:read",
         "ai_asset:write",
         "ai_system_contract:approve",
+        "allowed_address:manage",
+        "allowed_address:read",
         "argument_policy:create",
         "argument_policy:delete",
         "argument_policy:read",
@@ -401,6 +411,8 @@
           "ai_asset:read",
           "ai_asset:write",
           "ai_system_contract:approve",
+          "allowed_address:manage",
+          "allowed_address:read",
           "argument_policy:create",
           "argument_policy:delete",
           "argument_policy:read",
@@ -590,6 +602,8 @@
           "ai_asset:read",
           "ai_asset:write",
           "ai_system_contract:approve",
+          "allowed_address:manage",
+          "allowed_address:read",
           "argument_policy:create",
           "argument_policy:delete",
           "argument_policy:read",

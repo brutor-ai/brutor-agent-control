@@ -16,6 +16,7 @@ import { useState } from 'react';
 import { useAuth } from '../../../hooks/useAuth';
 import { errorMessage } from '../../../lib/narrow';
 import { a2aPendingFromMinutes, A2A_PENDING_DEFAULT_SECONDS, secondsText } from '../../../lib/runPolicies';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     groupId: string;
@@ -83,9 +84,9 @@ export default function RunTimeoutsSection({ groupId, idleSeconds, a2aPendingSec
                 {problem && <p className="text-xs text-red-700" data-testid="a2a-pending-problem">{problem}</p>}
             </div>
             {error && <p className="text-xs text-red-700" data-testid="run-timeouts-error">{error}</p>}
-            <button type="button" data-testid="run-timeouts-save" onClick={() => void save()} disabled={saving} className="px-3 py-1.5 text-sm border border-strong rounded-lg hover:bg-surface-hover">
+            <RoleButton needs="resourcegroup:update" type="button" data-testid="run-timeouts-save" onClick={() => void save()} disabled={saving} className="px-3 py-1.5 text-sm border border-strong rounded-lg hover:bg-surface-hover">
                 Save run timeouts
-            </button>
+            </RoleButton>
         </section>
     );
 }

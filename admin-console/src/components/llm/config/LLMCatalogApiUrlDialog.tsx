@@ -21,6 +21,7 @@ import { asyncHandler } from '../../../lib/asyncSafe';
 import { errorMessage } from '../../../lib/narrow';
 import type { LLMCatalogEntry } from '../../../lib/llmTypes';
 import { apiUrlRefusal, modelSaveRefusalText } from './providerConnection';
+import { RoleButton } from '../../common/RoleButton';
 
 interface LLMCatalogApiUrlDialogProps {
     entry: LLMCatalogEntry;
@@ -108,14 +109,14 @@ const LLMCatalogApiUrlDialog: React.FC<LLMCatalogApiUrlDialogProps> = ({ entry, 
                     >
                         Cancel
                     </button>
-                    <button
+                    <RoleButton needs="ai:model:create"
                         type="submit"
                         disabled={adding}
                         className="px-4 py-2 text-sm font-medium text-white bg-primary-600 rounded-lg hover:bg-primary-700 transition-colors disabled:opacity-50 flex items-center space-x-1.5"
                     >
                         {adding ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
                         <span>Add model</span>
-                    </button>
+                    </RoleButton>
                 </div>
             </form>
         </div>

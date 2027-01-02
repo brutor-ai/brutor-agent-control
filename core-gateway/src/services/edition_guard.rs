@@ -102,6 +102,17 @@ pub const ENTERPRISE_ONLY_TABLES: &[(&str, &str)] = &[
     ("system_admin_sessions", "multi_tenant"),
     ("system_admin_audit_logs", "multi_tenant"),
     ("platform_settings", "multi_tenant"),
+    ("cloud_tenants", "multi_tenant"),
+    ("tenant_addresses", "multi_tenant"),
+    ("cloud_jobs", "multi_tenant"),
+    ("cloud_token_uses", "multi_tenant"),
+    ("cloud_idempotency_keys", "multi_tenant"),
+    ("cloud_usage_days", "multi_tenant"),
+    ("tenant_call_counts", "multi_tenant"),
+    ("admin_invitations", "multi_tenant"),
+    ("support_grants", "multi_tenant"),
+    ("cloud_entra_applications", "multi_tenant"),
+    ("whole_exports", "multi_tenant"),
     ("collector_keys", "discovery"),
     ("discovered_assets", "discovery"),
     ("discovery_evidence", "discovery"),
@@ -114,6 +125,11 @@ pub const ENTERPRISE_ONLY_TABLES: &[(&str, &str)] = &[
     ("hook_decisions", "runtime_hooks"),
     ("hook_run_coverage", "runtime_hooks"),
     ("acs_policy_attachments", "runtime_hooks"),
+    ("private_networks", "private_networks"),
+    ("private_network_addresses", "private_networks"),
+    ("network_bridges", "private_networks"),
+    ("network_bridge_enrolments", "private_networks"),
+    ("network_bridge_root_changes", "private_networks"),
 ];
 
 /// The keys of `tenants.features` that switch an Enterprise feature on, in
@@ -653,14 +669,14 @@ mod tests {
     }
 
     #[test]
-    fn there_are_62_checks_in_the_contract_order() {
+    fn there_are_78_checks_in_the_contract_order() {
         let checks = direct_checks();
-        assert_eq!(checks.len(), 62);
-        assert_eq!(ENTERPRISE_ONLY_TABLES.len(), 52);
-        assert!(checks[..52].iter().all(|c| c.kind == Kind::Table));
-        assert_eq!(checks[52].kind, Kind::Tenants);
-        assert!(checks[53..58].iter().all(|c| c.kind == Kind::FeatureFlag));
-        assert!(checks[58..].iter().all(|c| c.kind == Kind::Value));
+        assert_eq!(checks.len(), 78);
+        assert_eq!(ENTERPRISE_ONLY_TABLES.len(), 68);
+        assert!(checks[..68].iter().all(|c| c.kind == Kind::Table));
+        assert_eq!(checks[68].kind, Kind::Tenants);
+        assert!(checks[69..74].iter().all(|c| c.kind == Kind::FeatureFlag));
+        assert!(checks[74..].iter().all(|c| c.kind == Kind::Value));
         // No subject twice within a kind: a duplicate would hide a missing one.
         let mut seen = std::collections::BTreeSet::new();
         for c in &checks {

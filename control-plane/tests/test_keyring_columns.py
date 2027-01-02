@@ -9,7 +9,9 @@ A column left out of the list keeps its values under an old key version
 forever, and a retirement that counted every listed column would make them
 unreadable. So:
 
-* every listed column exists, with the type its shape needs;
+* every listed column exists, with the type its shape needs (the MCP
+  Registry's own is held to the registry's schema by Enterprise's
+  `test_mcp_registry_tenants_pg.py`);
 * every column whose name or comment says it holds encrypted or sealed data
   is listed, or is in `NOT_SEALED` with the reason;
 * every sealed column the core gateway re-encrypts itself is listed (the
@@ -34,6 +36,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 import app.database.models  # noqa: F401 - registers every model
 from app.database import Base
+from app.database.registry_tables import MCP_REGISTRY_TABLES
 from app.services.keyring.columns import SEALED_COLUMNS, Shape, by_name
 from app.services.keyring.purpose import Purpose
 from tests.core_repo import core_revision, core_source
@@ -61,6 +64,9 @@ def _columns():
 def test_every_listed_column_exists_with_the_type_its_shape_needs():
     tables = Base.metadata.tables
     for c in SEALED_COLUMNS:
+        if c.of_the_registry:
+            assert c.table in MCP_REGISTRY_TABLES and c.table not in tables, c.name
+            continue
         assert c.table in tables, c.name
         column = tables[c.table].columns.get(c.column)
         assert column is not None, c.name

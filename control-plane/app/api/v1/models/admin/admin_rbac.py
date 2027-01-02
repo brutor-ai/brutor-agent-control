@@ -160,8 +160,9 @@ class SignInResponse(BrutorModel):
     * Second factor owed: `requires_2fa` and `temp_token`, with `admin_type`,
       `admin` (user name and email) and, for a tenant administrator,
       `tenant_id` and `tenant_display_name`.
-    * Enrolment owed (the tenant requires 2FA of administrators and this one
-      has none): `requires_2fa_enrollment` and `temp_token`, with the same
+    * Enrolment owed (administrators must have a second factor and this one
+      has none, or has no passkey where only those are taken):
+      `requires_2fa_enrollment`, `enroll_with` and `temp_token`, with the same
       members as a challenge.
 
     A browser (a request with a listed `Origin`) gets no token member: the
@@ -197,8 +198,20 @@ class SignInResponse(BrutorModel):
     scope: Optional[List[str]] = Field(
         None, description="A CLI session: the permissions it may use; null for every permission the person holds"
     )
-    requires_2fa: Optional[bool] = Field(None, description="A code of the second factor is owed: send it to `POST /login/2fa`")
-    requires_2fa_enrollment: Optional[bool] = Field(None, description="The administrator has to enrol a second factor first")
+    requires_2fa: Optional[bool] = Field(None, description="A second factor is owed: send it to `POST /login/2fa`")
+    second_factors: Optional[List[str]] = Field(
+        None, description="With `requires_2fa`: what it can be given with here, best first (`passkey`, `totp`, `recovery_code`)"
+    )
+    passkeys_at: Optional[List[str]] = Field(
+        None, description="With `requires_2fa`: other addresses of the console the person has passkeys at; they work only there"
+    )
+    passkeys_only: Optional[bool] = Field(
+        None, description="With `requires_2fa`: administrators here use passkeys only; a code only lets one add a passkey"
+    )
+    requires_2fa_enrollment: Optional[bool] = Field(None, description="The administrator has to set up a second factor first")
+    enroll_with: Optional[List[str]] = Field(
+        None, description="With `requires_2fa_enrollment`: what can be set up, best first (`passkey`, `totp`)"
+    )
     temp_token: Optional[str] = Field(None, description="The second step's token (not sent to a browser)")
     admin_type: Optional[str] = Field(None, description="`tenant`, `system`, or a contributed principal's name")
     tenant_id: Optional[str] = None
@@ -332,7 +345,10 @@ class AdminResponse(BrutorModel):
     role_name: Optional[str] = Field(None, description="Role name (for tenant admins)")
     permissions: List[str] = Field(..., description="List of permissions")
     is_active: bool = Field(..., description="Whether the admin is active")
-    totp_enabled: bool = Field(False, description="Whether the administrator has a second factor (a 2FA reset applies)")
+    totp_enabled: bool = Field(False, description="Whether the administrator has an authenticator app")
+    passkeys: Optional[int] = Field(
+        None, description="How many passkeys the administrator has (said by the lists and the single administrator)"
+    )
     failed_sign_ins: int = Field(
         0, description="Consecutive failed sign-ins; from five, a sign-in needs a proof of work"
     )
@@ -474,6 +490,9 @@ class RoleResponse(BrutorModel):
     name: str = Field(..., description="Role name")
     description: Optional[str] = Field(None, description="Role description")
     is_system: bool = Field(..., description="Whether this is a system-managed role")
+    for_administrators: bool = Field(
+        ..., description="Whether an administrator can have it. False for the built-in role of the Portal's people"
+    )
     permissions: List[str] = Field(..., description="List of permission strings")
     permission_count: int = Field(..., description="Number of permissions")
     created_at: str = Field(..., description="Creation timestamp (ISO format)")
@@ -488,6 +507,7 @@ class RoleResponse(BrutorModel):
                 "name": "Tenant Admin",
                 "description": "Full administrative access within tenant",
                 "is_system": True,
+                "for_administrators": True,
                 "permissions": [
                     "mcp:server:read",
                     "mcp:server:create",
@@ -517,6 +537,7 @@ class RoleListResponse(BrutorModel):
                         "name": "Tenant Admin",
                         "description": "Full administrative access within tenant",
                         "is_system": True,
+                        "for_administrators": True,
                         "permissions": ["mcp:server:read", "mcp:server:create"],
                         "permission_count": 45,
                         "created_at": "2025-01-01T00:00:00Z"

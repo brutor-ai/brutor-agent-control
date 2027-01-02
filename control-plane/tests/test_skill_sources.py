@@ -451,7 +451,8 @@ def test_ingest_published_skill_is_immutable(harness):
 
         s.refresh(row)
         assert row.skill_md_content == "Initial"  # NOT overwritten
-        assert row.source_commit_sha == "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"  # snapshot moves forward
+        # The commit stays: at the new one the repository holds other files.
+        assert row.source_commit_sha == "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
     finally:
         s.close()
 

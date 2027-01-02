@@ -53,6 +53,7 @@ READING_POSTS = {
     "POST /v1/admin/ai-systems/{ai_system_id}/reach-rules/preview": "a preview",
     "POST /v1/admin/ai-systems/{ai_system_id}/response-policies/preview": "a preview",
     "POST /v1/admin/assurance-digest/preview": "a preview",
+    "POST /v1/admin/skill-admission/block-list/preview": "a preview",
     "POST /v1/admin/ai-systems/{ai_system_id}/assurance/gate": (
         "decides over the report it builds; capturing a snapshot (`snapshot: true`) is refused without resourcegroup:update"
     ),

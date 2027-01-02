@@ -16,13 +16,17 @@ administrator (`brutor_enterprise/multi_tenant/cli.py`).
 
 What it does, in one transaction:
 
-* removes the secret and every recovery code and ends the administrator's
+* removes the authenticator app, the passkeys and every recovery code and ends the administrator's
   sessions (the password is unchanged);
 * writes the record of it in `admin_mfa_resets` (`via` = `break_glass`): the
   operator (the account and host the command runs as), the WITNESS, a second
   person named on the command line who watched it being done, and the
   reason;
 * writes an audit row in the administrator's own audit trail naming both.
+
+With `--end-passkeys-only` it also lets the tenant's administrators use
+authenticator apps again: for a console whose address has no passkeys any more
+(it lost its certificate, or its name).
 
 Then it tells the administrator by e-mail. It prints no secret.
 
@@ -73,15 +77,18 @@ class _Logger:
 @click.option("--tenant", default="default", show_default=True, metavar="ID", help="The tenant the administrator belongs to.")
 @click.option("--reason", required=True, help="Why, and how the administrator's identity was checked (at least 10 characters).")
 @click.option("--witness", required=True, help="The second person who watched the reset being done (recorded).")
-def admin_2fa_reset(username: str, tenant: str, reason: str, witness: str) -> None:
+@click.option("--end-passkeys-only", is_flag=True, help="Also let the tenant's administrators use authenticator apps again.")
+def admin_2fa_reset(username: str, tenant: str, reason: str, witness: str, end_passkeys_only: bool = False) -> None:
     """Break glass: remove the second factor of the administrator USERNAME."""
     from app.composition.principals import PRINCIPALS
     from app.database.models.admin import TenantAdmin
 
-    break_glass(PRINCIPALS.get("tenant"), TenantAdmin, username, tenant, reason, witness)
+    break_glass(PRINCIPALS.get("tenant"), TenantAdmin, username, tenant, reason, witness, end_passkeys_only)
 
 
-def break_glass(spec, model, name: str, tenant_id: Optional[str], reason: str, witness: str) -> None:
+def break_glass(
+    spec, model, name: str, tenant_id: Optional[str], reason: str, witness: str, end_passkeys_only: bool = False
+) -> None:
     """Reset the second factor of `model`'s administrator `name` (of
     `tenant_id`, or of none) for principal `spec`; see the module docstring."""
     if len(reason.strip()) < 10:
@@ -97,7 +104,9 @@ def break_glass(spec, model, name: str, tenant_id: Optional[str], reason: str, w
 
     from app.api.v1.endpoints.admin.mfa_resets import complete_reset
     from app.database.models.admin_mfa import RESET_PENDING, VIA_BREAK_GLASS, AdminMfaReset
+    from app.database.models.tenant import Tenant
     from app.database.names import same_name
+    from app.services.mfa import factors
 
     engine = _engine()
     click.echo(f"Database: {engine.url.render_as_string(hide_password=True)}")
@@ -110,7 +119,9 @@ def break_glass(spec, model, name: str, tenant_id: Optional[str], reason: str, w
             if row is None:
                 click.echo(f"No administrator '{name}'{where}. Nothing was changed.")
                 sys.exit(2)
-            if not row.totp_enabled:
+            tenant_row = db.get(Tenant, tenant_id) if tenant_id is not None and end_passkeys_only else None
+            ends_rule = tenant_row is not None and tenant_row.passkeys_only_app_until is not None
+            if not factors.of(db, spec.name, row).any and not ends_rule:
                 click.echo(f"Administrator '{row.username}'{where} has no second factor. Nothing was changed.")
                 sys.exit(2)
 
@@ -139,6 +150,8 @@ def break_glass(spec, model, name: str, tenant_id: Optional[str], reason: str, w
             )
             db.add(reset)
             ended = complete_reset(db, reset, row, now)
+            if ends_rule:
+                tenant_row.passkeys_only_app_until = None
             audit_id = str(uuid.uuid4())
             entry = spec.audit_entry(
                 db, _Logger(), admin=None, admin_id=None, tenant_id=tenant_id, affected_tenant_id=tenant_id,
@@ -147,6 +160,7 @@ def break_glass(spec, model, name: str, tenant_id: Optional[str], reason: str, w
                 details={
                     "reset_id": reset.id, "operator": operator, "witness": witness.strip(),
                     "reason": reset.reason, "username": row.username, "sessions_ended": ended,
+                    "passkeys_only_ended": ends_rule,
                 },
             ) if spec.audit_entry else None
             if entry is None:
@@ -162,6 +176,8 @@ def break_glass(spec, model, name: str, tenant_id: Optional[str], reason: str, w
 
     click.echo(f"RESET the second factor of administrator '{row.username}'{where}.")
     click.echo(f"Recovery codes removed; {ended} session(s) ended. The password is unchanged.")
+    if ends_rule:
+        click.echo("The tenant's administrators may use authenticator apps again (passkeys only is off).")
     click.echo(f"Recorded as reset {reset.id} (operator {operator}, witness {witness.strip()}) and audit record {audit_id}.")
 
     from app.services.mfa import notify

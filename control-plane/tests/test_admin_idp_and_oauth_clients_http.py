@@ -875,3 +875,58 @@ class TestAnIdentityProviderInUseIsNotDeleted:
             id=f"srv-other-{n}", tenant_id="t2", name=f"srv-other-{n}", base_url="https://mcp.example", idp_id=idp["id"],
         )))
         assert h.client.delete(f"{IDPS}/{idp['id']}", headers=h.headers("t1")).status_code == 204
+
+
+# --- automation's own principals -----------------------------------------------------------------
+
+
+def test_a_service_account_reads_and_changes_identity_providers_as_an_administrator_does():
+    """Its principal's name is no `AdminType`: every handler said it with
+    `.value`, and answered 500."""
+    from app.api.v1.endpoints.admin.service_accounts import create_service_account_router
+
+    log = BrutorLogger("idp-service-account")
+    h = build_admin_harness([create_idp_admin_router(log), create_service_account_router()], logger_name="idp-service-account")
+    try:
+        account = h.client.post("/v1/admin/service-accounts", headers=h.headers("t1"), json={
+            "name": "builder", "permissions": [
+                p.value for p in (Permission.IDP_SERVER_READ, Permission.IDP_SERVER_CREATE, Permission.IDP_SERVER_UPDATE, Permission.IDP_SERVER_DELETE)
+            ],
+        })
+        assert account.status_code == 201, account.text
+        token = h.client.post(f"/v1/admin/service-accounts/{account.json()['id']}/tokens", headers=h.headers("t1"), json={"name": "t"})
+        as_account = {"Authorization": f"Bearer {token.json()['token']}"}
+        mine = _idp(h, "t1")
+        for path in (IDPS, f"{IDPS}/{mine['id']}"):
+            answers = [h.client.get(path, headers=headers) for headers in (as_account, h.headers("t1"))]
+            assert [a.status_code for a in answers] == [200, 200], answers[0].text
+            # The same but for who asked.
+            bodies = [{k: v for k, v in a.json().items() if k != "accessed_by"} for a in answers]
+            assert bodies[0] == bodies[1]
+        made = h.client.post(IDPS, json=_idp_body(), headers=as_account)
+        assert made.status_code == 201, made.text
+        one = f"{IDPS}/{made.json()['idp']['id']}"
+        changed = h.client.patch(one, json={"name": "renamed"}, headers=as_account)
+        assert changed.status_code == 200, changed.text
+        gone = h.client.delete(one, headers=as_account)
+        assert gone.status_code in (200, 204), gone.text
+    finally:
+        h.close()
+
+
+def test_no_handler_takes_an_admin_type_for_an_enum_member():
+    """`get_current_admin` answers the plain name for a principal that this
+    code base does not define an `AdminType` for (a service account)."""
+    import re
+    from pathlib import Path
+
+    import app
+
+    root = Path(app.__file__).parent
+    found = [
+        f"{path.relative_to(root)}:{n}"
+        for path in sorted(root.rglob("*.py"))
+        for n, line in enumerate(path.read_text().splitlines(), 1)
+        if re.search(r"\badmin_type\.value\b", line) and "hasattr(admin_type" not in line
+    ]
+    assert found == []

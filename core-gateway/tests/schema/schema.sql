@@ -209,6 +209,92 @@ $$;
 
 
 --
+-- Name: brutor_agent_skill_block_list(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.brutor_agent_skill_block_list() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    v_what text;
+    v_id text;
+    v_reason text;
+    v_match text;
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.status::text IN ('PUBLISHED', 'DEPRECATED') THEN
+            v_what := 'published';
+        ELSIF NEW.origin_type IN ('git', 'zip') THEN
+            v_what := 'imported';
+        END IF;
+    ELSIF NEW.status::text = 'PUBLISHED' AND OLD.status::text <> 'PUBLISHED' THEN
+        v_what := 'published';
+    ELSIF NEW.enabled AND NOT OLD.enabled THEN
+        v_what := 'switched on';
+    ELSIF NEW.distribution_enabled AND NOT OLD.distribution_enabled THEN
+        v_what := 'distributed';
+    END IF;
+    IF v_what IS NULL THEN
+        RETURN NEW;
+    END IF;
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended('skill_block_list:' || NEW.tenant_id, 0));
+    SELECT b.id, b.reason, CASE WHEN b.kind = 'repository' THEN 'its repository is'
+                                WHEN b.value = NEW.content_hash THEN 'this exact content is'
+                                ELSE 'a version with the same files is' END
+      INTO v_id, v_reason, v_match
+      FROM agent_skill_blocks b
+     WHERE b.tenant_id = NEW.tenant_id AND b.lifted_at IS NULL
+       AND ((b.kind = 'content_hash' AND (b.value = NEW.content_hash OR NEW.bundle_digest IN (b.bundle_digest, b.original_digest)
+                                                 OR (NEW.original_bundle_digest = NEW.bundle_digest
+                                                     AND NEW.original_digest IN (b.bundle_digest, b.original_digest))))
+            OR (b.kind = 'repository' AND (b.value = NEW.source_repository
+                                           OR starts_with(NEW.source_repository, b.value || '/'))))
+     ORDER BY b.kind, (b.value = NEW.content_hash) IS TRUE DESC, length(b.value) DESC, b.created_at LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'skill_blocked: skill % version % is not %: % on the block list (%): %',
+            NEW.name, NEW.version, v_what, v_match, v_id, v_reason USING ERRCODE = '55000';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+
+--
+-- Name: brutor_agent_skill_blocks_guard(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.brutor_agent_skill_blocks_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        IF EXISTS (SELECT 1 FROM tenants WHERE id = OLD.tenant_id)
+           AND current_setting('brutor.deleting_tenant', true) IS DISTINCT FROM OLD.tenant_id THEN
+            RAISE EXCEPTION 'brutor: an entry of the block list is lifted, not deleted' USING ERRCODE = '55000';
+        END IF;
+        RETURN OLD;
+    END IF;
+    IF OLD.original_digest IS NULL AND NEW.original_digest IS NOT NULL THEN
+        OLD.original_digest := NEW.original_digest;
+        IF NEW IS NOT DISTINCT FROM OLD THEN
+            RETURN NEW;  -- its version's original became known
+        END IF;
+    END IF;
+    IF NEW.original_digest IS DISTINCT FROM OLD.original_digest THEN
+        RAISE EXCEPTION 'brutor: the original an entry of the block list holds for does not change' USING ERRCODE = '55000';
+    END IF;
+    IF OLD.lifted_at IS NOT NULL OR NEW.lifted_at IS NULL
+       OR (NEW.id, NEW.tenant_id, NEW.kind, NEW.value, NEW.bundle_digest, NEW.reason, NEW.created_by, NEW.created_at)
+          IS DISTINCT FROM (OLD.id, OLD.tenant_id, OLD.kind, OLD.value, OLD.bundle_digest, OLD.reason,
+                               OLD.created_by, OLD.created_at) THEN
+        RAISE EXCEPTION 'brutor: an entry of the block list changes once, when it is lifted' USING ERRCODE = '55000';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+
+--
 -- Name: brutor_agent_skill_execution_hash(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -280,7 +366,8 @@ CREATE FUNCTION public.brutor_agent_skill_lifecycle_lock() RETURNS trigger
 BEGIN
     IF TG_OP = 'DELETE' THEN
         IF OLD.status::text = 'REVOKED'
-           AND EXISTS (SELECT 1 FROM tenants WHERE id = OLD.tenant_id) THEN
+           AND EXISTS (SELECT 1 FROM tenants WHERE id = OLD.tenant_id)
+           AND current_setting('brutor.deleting_tenant', true) IS DISTINCT FROM OLD.tenant_id THEN
             RAISE EXCEPTION 'skill_revoked_retained: skill % version % is revoked; its record is kept',
                 OLD.name, OLD.version USING ERRCODE = '55000';
         END IF;
@@ -326,6 +413,29 @@ $$;
 
 
 --
+-- Name: brutor_agent_skill_original_lock(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.brutor_agent_skill_original_lock() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF OLD.status::text IN ('DRAFT', 'VALIDATED')
+       OR (NEW.original_digest, NEW.original_bundle_digest)
+          IS NOT DISTINCT FROM (OLD.original_digest, OLD.original_bundle_digest) THEN
+        RETURN NEW;
+    END IF;
+    IF OLD.original_bundle_digest IS NOT DISTINCT FROM OLD.bundle_digest
+       OR NEW.original_bundle_digest IS DISTINCT FROM NEW.bundle_digest THEN
+        RAISE EXCEPTION 'skill_version_locked: skill % is %; what it was imported from cannot change',
+            OLD.id, lower(OLD.status::text) USING ERRCODE = '55000';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+
+--
 -- Name: brutor_agent_skill_pin(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -352,6 +462,24 @@ BEGIN
             NEW.agent_skill_id, lower(v_status) USING ERRCODE = '55000';
     END IF;
     NEW.pinned_skill_name := v_name;
+    RETURN NEW;
+END
+$$;
+
+
+--
+-- Name: brutor_agent_skill_repository_lock(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.brutor_agent_skill_repository_lock() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.source_repository IS DISTINCT FROM OLD.source_repository
+       AND OLD.status::text NOT IN ('DRAFT', 'VALIDATED') THEN
+        RAISE EXCEPTION 'skill_version_locked: skill % is %; its provenance cannot change',
+            OLD.id, lower(OLD.status::text) USING ERRCODE = '55000';
+    END IF;
     RETURN NEW;
 END
 $$;
@@ -420,6 +548,40 @@ $$;
 
 
 --
+-- Name: brutor_bound_via_goes_with_its_group(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.brutor_bound_via_goes_with_its_group() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    DELETE FROM resource_group_llm_models b USING resource_groups g
+     WHERE g.id = b.resource_group_id AND g.tenant_id = OLD.tenant_id AND b.bound_via_routing_group_id = OLD.id;
+    RETURN NULL;
+END
+$$;
+
+
+--
+-- Name: brutor_bound_via_of_the_tenant(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.brutor_bound_via_of_the_tenant() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM 1 FROM llm_routing_group r JOIN resource_groups g ON g.tenant_id = r.tenant_id
+      WHERE g.id = NEW.resource_group_id AND r.id = NEW.bound_via_routing_group_id FOR KEY SHARE OF r;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'a binding is derived from a routing group its tenant does not have'
+            USING ERRCODE = 'foreign_key_violation', TABLE = TG_TABLE_NAME, CONSTRAINT = TG_NAME;
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+
+--
 -- Name: brutor_inventory_fixed(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -428,6 +590,59 @@ CREATE FUNCTION public.brutor_inventory_fixed() RETURNS trigger
     AS $$
 BEGIN
     RAISE EXCEPTION 'brutor: % rows are fixed once written', TG_TABLE_NAME USING ERRCODE = '55000';
+END
+$$;
+
+
+--
+-- Name: brutor_one_tenant_membership(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.brutor_one_tenant_membership() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+-- Arguments: column, parent table, column, parent table, ...
+DECLARE
+    first text;
+    found text;
+    i integer;
+BEGIN
+    FOR i IN 0 .. TG_NARGS / 2 - 1 LOOP
+        EXECUTE format('SELECT tenant_id FROM %I.%I WHERE id = %L', TG_TABLE_SCHEMA, TG_ARGV[2 * i + 1],
+                       to_jsonb(NEW) ->> TG_ARGV[2 * i]) INTO found;
+        -- An empty column names nothing; a row that is not there is the foreign key's to refuse.
+        CONTINUE WHEN found IS NULL;
+        IF first IS NULL THEN
+            first := found;
+        ELSIF first <> found THEN
+            RAISE EXCEPTION 'a row of % would join rows of two tenants', TG_TABLE_NAME
+                USING ERRCODE = 'foreign_key_violation', TABLE = TG_TABLE_NAME, CONSTRAINT = TG_NAME;
+        END IF;
+    END LOOP;
+    RETURN NEW;
+END
+$$;
+
+
+--
+-- Name: brutor_rescan_result_guard(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.brutor_rescan_result_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        RAISE EXCEPTION 'brutor: a rescan result is fixed once written' USING ERRCODE = '55000';
+    END IF;
+    PERFORM 1 FROM agent_skill_scan_evidence e
+     WHERE e.id = NEW.evidence_id AND e.tenant_id = NEW.tenant_id AND e.skill_id = NEW.skill_id
+       AND e.content_hash = NEW.content_hash AND e.scanner_id = NEW.scanner_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'brutor: a rescan result names its evidence''s version, content and scanner'
+            USING ERRCODE = '55000';
+    END IF;
+    RETURN NEW;
 END
 $$;
 
@@ -741,12 +956,16 @@ CREATE TABLE public.agent_skills (
     revocation_reason text,
     origin_type character varying(16) DEFAULT 'manual'::character varying NOT NULL,
     content_authors json DEFAULT '[]'::json NOT NULL,
+    source_repository character varying(1024),
+    original_digest character varying(71),
+    original_bundle_digest character varying(71),
     CONSTRAINT ck_agent_skills_bundle_digest CHECK ((((bundle_digest IS NULL) = (content_hash IS NULL)) AND ((bundle_digest IS NULL) OR ((bundle_digest)::text = public.brutor_skill_manifest_bundle(content_manifest))))),
     CONSTRAINT ck_agent_skills_content_hash_of_manifest CHECK (((content_hash IS NULL) OR ((content_manifest IS NOT NULL) AND ((content_hash)::text = encode(sha256(convert_to(content_manifest, 'UTF8'::name)), 'hex'::text))))),
     CONSTRAINT ck_agent_skills_content_hash_when_locked CHECK (((status = 'DRAFT'::public.skillstatus) = (content_hash IS NULL))),
     CONSTRAINT ck_agent_skills_gateway_config CHECK ((jsonb_typeof(gateway_config) = 'object'::text)),
     CONSTRAINT ck_agent_skills_metadata CHECK (((skill_md IS NULL) OR public.brutor_skill_metadata_valid(metadata))),
     CONSTRAINT ck_agent_skills_origin_type CHECK (((origin_type)::text = ANY ((ARRAY['manual'::character varying, 'zip'::character varying, 'git'::character varying, 'new_version'::character varying])::text[]))),
+    CONSTRAINT ck_agent_skills_original_digest CHECK ((((original_digest IS NULL) = (original_bundle_digest IS NULL)) AND ((original_digest IS NULL) OR (((original_digest)::text ~ '^sha256:[0-9a-f]{64}$'::text) AND ((original_bundle_digest)::text ~ '^sha256:[0-9a-f]{64}$'::text))))),
     CONSTRAINT ck_agent_skills_parent_version CHECK (((parent_version_id)::text IS DISTINCT FROM (id)::text)),
     CONSTRAINT ck_agent_skills_pricing CHECK (((pricing IS NULL) OR (jsonb_typeof(pricing) = 'object'::text))),
     CONSTRAINT ck_agent_skills_revocation_stated CHECK ((((revoked_at IS NULL) = (revoked_by IS NULL)) AND ((revoked_at IS NULL) = (revocation_reason IS NULL)) AND ((revocation_reason IS NULL) OR (btrim(revocation_reason) <> ''::text)))),
@@ -756,6 +975,7 @@ CREATE TABLE public.agent_skills (
     CONSTRAINT ck_agent_skills_skill_md_when_servable CHECK ((((status)::text = ANY (ARRAY['DRAFT'::text, 'ARCHIVED'::text, 'REVOKED'::text])) OR (skill_md IS NOT NULL))),
     CONSTRAINT ck_agent_skills_source_digest CHECK (((source_digest IS NULL) OR ((source_digest)::text ~ '^sha256:[0-9a-f]{64}$'::text) OR ((source_digest)::text ~ '^git:([0-9a-f]{40}|[0-9a-f]{64}):[^[:cntrl:]]+$'::text))),
     CONSTRAINT ck_agent_skills_source_locator CHECK (((source_locator IS NULL) OR (((source_locator)::text <> ''::text) AND ((source_locator)::text !~ '[[:cntrl:]]'::text) AND ((source_locator)::text !~ '^[A-Za-z][A-Za-z0-9+.-]*://[^/]*@'::text) AND ((source_locator)::text !~ '^[A-Za-z][A-Za-z0-9+.-]*://[^?#]*[?#]'::text)))),
+    CONSTRAINT ck_agent_skills_source_repository CHECK (((((COALESCE(source_digest, ''::character varying))::text ~~ 'git:%'::text) = (source_repository IS NOT NULL)) AND (NOT ((source_repository)::text IS DISTINCT FROM lower((source_repository)::text))))),
     CONSTRAINT ck_agent_skills_verification_status CHECK (((verification_status)::text = ANY ((ARRAY['unsigned'::character varying, 'unknown'::character varying])::text[])))
 );
 
@@ -822,6 +1042,20 @@ BEGIN
             USING ERRCODE = '55000';
     END IF;
     RETURN NEW;
+END
+$$;
+
+
+--
+-- Name: brutor_tenant_never_changes(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.brutor_tenant_never_changes() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'a row of % cannot become another tenant''s', TG_TABLE_NAME
+        USING ERRCODE = 'foreign_key_violation', TABLE = TG_TABLE_NAME, CONSTRAINT = TG_NAME;
 END
 $$;
 
@@ -1110,6 +1344,47 @@ CREATE TABLE public.admin_device_authorizations (
 
 
 --
+-- Name: admin_invitations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.admin_invitations (
+    id character varying(40) NOT NULL,
+    customer_id character varying(40) NOT NULL,
+    tenant_id character varying(255) NOT NULL,
+    kind character varying(20) NOT NULL,
+    job_id character varying(40),
+    email character varying(254),
+    secret_sha256 character varying(64),
+    created_at timestamp with time zone NOT NULL,
+    approved_at timestamp with time zone,
+    approved_by character varying(50),
+    due_at timestamp with time zone,
+    expires_at timestamp with time zone,
+    sent_at timestamp with time zone,
+    ended_at timestamp with time zone,
+    end_reason character varying(20),
+    accepted_by character varying(50),
+    notices jsonb NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    try_at timestamp with time zone,
+    claimed_until timestamp with time zone,
+    full_name character varying(200),
+    role_id character varying(50),
+    invited_by character varying(50),
+    invited_by_name character varying(255),
+    account_id character varying(50),
+    sealed_name text,
+    CONSTRAINT ck_admin_invitations_colleague CHECK ((((kind)::text = 'colleague'::text) = ((role_id IS NOT NULL) AND (invited_by IS NOT NULL) AND (invited_by_name IS NOT NULL)))),
+    CONSTRAINT ck_admin_invitations_end_reason CHECK (((end_reason IS NULL) OR ((end_reason)::text = ANY ((ARRAY['accepted'::character varying, 'replaced'::character varying, 'withdrawn'::character varying, 'state'::character varying, 'administrator'::character varying, 'refused'::character varying, 'stopped'::character varying, 'expired'::character varying, 'no_factor'::character varying])::text[])))),
+    CONSTRAINT ck_admin_invitations_ended CHECK (((ended_at IS NULL) = (end_reason IS NULL))),
+    CONSTRAINT ck_admin_invitations_job CHECK ((((kind)::text = 'recovery'::text) = (job_id IS NOT NULL))),
+    CONSTRAINT ck_admin_invitations_kind CHECK (((kind)::text = ANY ((ARRAY['first'::character varying, 'recovery'::character varying, 'colleague'::character varying, 'password'::character varying, 'forgotten'::character varying])::text[]))),
+    CONSTRAINT ck_admin_invitations_name CHECK ((((sealed_name IS NULL) = (email IS NOT NULL)) AND ((sealed_name IS NULL) OR ((kind)::text = 'forgotten'::text)))),
+    CONSTRAINT ck_admin_invitations_password CHECK ((((((kind)::text = 'password'::text) OR (((kind)::text = 'forgotten'::text) AND (sealed_name IS NULL))) = (account_id IS NOT NULL)) AND (((kind)::text <> 'password'::text) OR ((invited_by IS NOT NULL) AND (invited_by_name IS NOT NULL))) AND (((kind)::text <> 'forgotten'::text) OR ((invited_by IS NULL) AND (invited_by_name IS NULL)))))
+);
+
+
+--
 -- Name: admin_mfa_resets; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1136,6 +1411,38 @@ CREATE TABLE public.admin_mfa_resets (
     CONSTRAINT ck_admin_mfa_resets_completed CHECK ((((status)::text = 'completed'::text) = (completed_at IS NOT NULL))),
     CONSTRAINT ck_admin_mfa_resets_status CHECK (((status)::text = ANY ((ARRAY['pending'::character varying, 'completed'::character varying, 'cancelled'::character varying, 'expired'::character varying])::text[]))),
     CONSTRAINT ck_admin_mfa_resets_via CHECK (((via)::text = ANY ((ARRAY['api'::character varying, 'break_glass'::character varying])::text[])))
+);
+
+
+--
+-- Name: admin_passkey_challenges; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.admin_passkey_challenges (
+    sha256 character varying(64) NOT NULL,
+    ends_at timestamp with time zone NOT NULL
+);
+
+
+--
+-- Name: admin_passkeys; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.admin_passkeys (
+    id character varying(36) NOT NULL,
+    principal character varying(32) NOT NULL,
+    admin_id character varying(50) NOT NULL,
+    tenant_id character varying(255),
+    rp_id character varying(255) NOT NULL,
+    credential_id bytea NOT NULL,
+    public_key bytea NOT NULL,
+    sign_count bigint DEFAULT '0'::bigint NOT NULL,
+    backup_eligible boolean NOT NULL,
+    backed_up boolean NOT NULL,
+    transports json NOT NULL,
+    name character varying(60) NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_used_at timestamp with time zone
 );
 
 
@@ -1430,8 +1737,9 @@ CREATE TABLE public.agent_skill_admission_exceptions (
     revoke_reason text,
     CONSTRAINT ck_skill_admission_exception_digest CHECK (((content_hash)::text ~ '^[0-9a-f]{64}$'::text)),
     CONSTRAINT ck_skill_admission_exception_expiry CHECK ((expires_at > created_at)),
-    CONSTRAINT ck_skill_admission_exception_kind CHECK (((kind)::text = ANY ((ARRAY['findings'::character varying, 'scanner_failure'::character varying])::text[]))),
-    CONSTRAINT ck_skill_admission_exception_reason CHECK ((length(TRIM(BOTH FROM reason)) > 0))
+    CONSTRAINT ck_skill_admission_exception_kind CHECK (((kind)::text = ANY ((ARRAY['findings'::character varying, 'scanner_failure'::character varying, 'commands_on_load'::character varying, 'preapproved_shells'::character varying])::text[]))),
+    CONSTRAINT ck_skill_admission_exception_reason CHECK ((length(TRIM(BOTH FROM reason)) > 0)),
+    CONSTRAINT ck_skill_admission_exception_subject CHECK ((((scanner_id)::text = 'brutor-content-check'::text) = ((kind)::text = ANY ((ARRAY['commands_on_load'::character varying, 'preapproved_shells'::character varying])::text[]))))
 );
 
 
@@ -1471,6 +1779,36 @@ CREATE TABLE public.agent_skill_assets (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT ck_agent_skill_assets_encoding CHECK ((((encoding)::text = ANY ((ARRAY['utf-8'::character varying, 'base64'::character varying])::text[])) AND (((encoding)::text <> 'base64'::text) OR public.brutor_skill_base64_canonical(content))))
+);
+
+
+--
+-- Name: agent_skill_blocks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.agent_skill_blocks (
+    id character varying(255) NOT NULL,
+    tenant_id character varying(255) NOT NULL,
+    kind character varying(16) NOT NULL,
+    value character varying(1024) NOT NULL,
+    bundle_digest character varying(71),
+    reason text NOT NULL,
+    created_by character varying(255) NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    lifted_by character varying(255),
+    lifted_at timestamp with time zone,
+    lift_reason text,
+    original_digest character varying(71),
+    CONSTRAINT ck_agent_skill_blocks_bundle_digest CHECK (((bundle_digest IS NULL) OR (((kind)::text = 'content_hash'::text) AND ((bundle_digest)::text ~ '^sha256:[0-9a-f]{64}$'::text)))),
+    CONSTRAINT ck_agent_skill_blocks_kind CHECK (((kind)::text = ANY ((ARRAY['content_hash'::character varying, 'repository'::character varying])::text[]))),
+    CONSTRAINT ck_agent_skill_blocks_lifted CHECK ((((lifted_at IS NULL) = (lifted_by IS NULL)) AND ((lifted_at IS NULL) = (lift_reason IS NULL)))),
+    CONSTRAINT ck_agent_skill_blocks_original_digest CHECK (((original_digest IS NULL) OR (((kind)::text = 'content_hash'::text) AND ((original_digest)::text ~ '^sha256:[0-9a-f]{64}$'::text)))),
+    CONSTRAINT ck_agent_skill_blocks_reason CHECK (((TRIM(BOTH FROM reason) <> ''::text) AND ((lift_reason IS NULL) OR (TRIM(BOTH FROM lift_reason) <> ''::text)))),
+    CONSTRAINT ck_agent_skill_blocks_value CHECK (
+CASE kind
+    WHEN 'content_hash'::text THEN ((value)::text ~ '^[0-9a-f]{64}$'::text)
+    ELSE (((value)::text = lower((value)::text)) AND ((value)::text ~ '^[^/[:space:]]+(/[^/[:space:]]+)+$'::text))
+END)
 );
 
 
@@ -1573,7 +1911,9 @@ CREATE TABLE public.agent_skill_executions (
     error_details json,
     execution_context json,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    skill_content_hash character varying(64)
+    skill_content_hash character varying(64),
+    principal_ref character varying(512),
+    root_task_id character varying(255)
 );
 
 
@@ -1603,6 +1943,27 @@ CREATE TABLE public.agent_skill_inventory_dependencies (
     CONSTRAINT ck_skill_inventory_dependency_no_url CHECK ((((source_kind)::text = 'registry'::text) OR (version_spec IS NULL))),
     CONSTRAINT ck_skill_inventory_dependency_scope CHECK (((scope)::text = ANY ((ARRAY['runtime'::character varying, 'optional'::character varying, 'dev'::character varying, 'build'::character varying, 'peer'::character varying])::text[]))),
     CONSTRAINT ck_skill_inventory_dependency_source_kind CHECK (((source_kind)::text = ANY ((ARRAY['registry'::character varying, 'vcs'::character varying, 'url'::character varying, 'path'::character varying, 'workspace'::character varying, 'alias'::character varying])::text[])))
+);
+
+
+--
+-- Name: agent_skill_rescan_results; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.agent_skill_rescan_results (
+    id character varying(255) NOT NULL,
+    tenant_id character varying(255) NOT NULL,
+    skill_id character varying(255) NOT NULL,
+    evidence_id character varying(255) NOT NULL,
+    content_hash character varying(64) NOT NULL,
+    scanner_id character varying(64) NOT NULL,
+    outcome character varying(16) NOT NULL,
+    action character varying(16) NOT NULL,
+    policy_version integer NOT NULL,
+    created_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_skill_rescan_result_action CHECK (((action)::text = ANY ((ARRAY['none'::character varying, 'alerted'::character varying, 'switched_off'::character varying])::text[]))),
+    CONSTRAINT ck_skill_rescan_result_outcome CHECK (((outcome)::text = ANY ((ARRAY['passed'::character varying, 'findings'::character varying, 'failed'::character varying, 'not_required'::character varying, 'superseded'::character varying])::text[]))),
+    CONSTRAINT ck_skill_rescan_result_switched_off CHECK ((((action)::text <> 'switched_off'::text) OR ((outcome)::text = 'findings'::text)))
 );
 
 
@@ -3008,6 +3369,120 @@ CREATE TABLE public.brutor_token_keys (
 
 
 --
+-- Name: cloud_entra_applications; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cloud_entra_applications (
+    application character varying(500) NOT NULL,
+    tenant_id character varying(255) NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: cloud_idempotency_keys; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cloud_idempotency_keys (
+    key character varying(26) NOT NULL,
+    customer_id character varying(40) NOT NULL,
+    operation character varying(60) NOT NULL,
+    request_sha256 character varying(64) NOT NULL,
+    status_code integer NOT NULL,
+    answer jsonb NOT NULL,
+    created_at timestamp with time zone NOT NULL
+);
+
+
+--
+-- Name: cloud_jobs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cloud_jobs (
+    id character varying(40) NOT NULL,
+    customer_id character varying(40) NOT NULL,
+    kind character varying(20) NOT NULL,
+    scope character varying(20),
+    status character varying(30) NOT NULL,
+    revision bigint,
+    period_since timestamp with time zone,
+    requested_at timestamp with time zone NOT NULL,
+    started_at timestamp with time zone,
+    finished_at timestamp with time zone,
+    report jsonb,
+    error_code character varying(100),
+    claim character varying(40),
+    claimed_until timestamp with time zone,
+    work jsonb,
+    CONSTRAINT ck_cloud_jobs_kind CHECK (((kind)::text = ANY ((ARRAY['export'::character varying, 'deletion'::character varying, 'recovery'::character varying])::text[]))),
+    CONSTRAINT ck_cloud_jobs_scope CHECK (((((kind)::text = 'deletion'::text) = (scope IS NOT NULL)) AND ((scope IS NULL) OR ((scope)::text = ANY ((ARRAY['tenant'::character varying, 'over_plan_data'::character varying])::text[])))))
+);
+
+
+--
+-- Name: cloud_tenants; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cloud_tenants (
+    customer_id character varying(40) NOT NULL,
+    tenant_id character varying(255),
+    presence character varying(20) DEFAULT 'present'::character varying NOT NULL,
+    document jsonb NOT NULL,
+    document_sha256 character varying(64) NOT NULL,
+    revision bigint NOT NULL,
+    accepted_at timestamp with time zone NOT NULL,
+    applied_revision bigint,
+    closing_since timestamp with time zone,
+    over_plan_since timestamp with time zone,
+    log_days_kept integer,
+    steps jsonb NOT NULL,
+    steps_due_at timestamp with time zone,
+    steps_claim character varying(40),
+    steps_claimed_until timestamp with time zone,
+    administrator_since timestamp with time zone,
+    first_call_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    deleted_at timestamp with time zone,
+    deletion_job_id character varying(40),
+    ai_systems_swapped_at timestamp with time zone,
+    CONSTRAINT ck_cloud_tenants_applied_revision CHECK (((applied_revision IS NULL) OR (applied_revision <= revision))),
+    CONSTRAINT ck_cloud_tenants_deleted_at CHECK ((((presence)::text = 'deleted'::text) = (deleted_at IS NOT NULL))),
+    CONSTRAINT ck_cloud_tenants_presence CHECK (((presence)::text = ANY ((ARRAY['present'::character varying, 'deleting'::character varying, 'deleted'::character varying])::text[]))),
+    CONSTRAINT ck_cloud_tenants_revision CHECK ((revision >= 1))
+);
+
+
+--
+-- Name: cloud_token_uses; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cloud_token_uses (
+    jti character varying(64) NOT NULL,
+    expires_at timestamp with time zone NOT NULL
+);
+
+
+--
+-- Name: cloud_usage_days; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cloud_usage_days (
+    customer_id character varying(40) NOT NULL,
+    day date NOT NULL,
+    ai_systems_in_production_peak bigint NOT NULL,
+    governed_calls bigint NOT NULL,
+    test_calls bigint NOT NULL,
+    calls_refused_by_plan bigint NOT NULL,
+    administrators bigint NOT NULL,
+    end_users bigint NOT NULL,
+    media_storage_bytes bigint NOT NULL,
+    skill_runs bigint NOT NULL,
+    counted_at timestamp with time zone NOT NULL,
+    final boolean DEFAULT false NOT NULL
+);
+
+
+--
 -- Name: collector_keys; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3674,6 +4149,7 @@ CREATE TABLE public.edition_marker (
     enterprise_last_started_at timestamp with time zone NOT NULL,
     enterprise_first_version character varying(50) NOT NULL,
     enterprise_last_version character varying(50) NOT NULL,
+    cloud_mode_at timestamp with time zone,
     CONSTRAINT ck_edition_marker_single_row CHECK ((id = 1))
 );
 
@@ -5434,6 +5910,72 @@ CREATE TABLE public.media_files (
 
 
 --
+-- Name: network_bridge_enrolments; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.network_bridge_enrolments (
+    tenant_id character varying(255) NOT NULL,
+    id character varying(32) NOT NULL,
+    network_id character varying(32) NOT NULL,
+    public_key character varying(43),
+    spiffe_id character varying(2048),
+    uses_left integer NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    created_at timestamp with time zone NOT NULL,
+    created_by character varying(255) NOT NULL,
+    CONSTRAINT ck_network_bridge_enrolments_proof CHECK (((public_key IS NULL) <> (spiffe_id IS NULL))),
+    CONSTRAINT ck_network_bridge_enrolments_uses CHECK (((uses_left >= 0) AND (uses_left <= 5)))
+);
+
+
+--
+-- Name: network_bridge_root_changes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.network_bridge_root_changes (
+    new_root character varying(43) NOT NULL,
+    until timestamp with time zone NOT NULL,
+    old_root character varying(43) NOT NULL,
+    statement character varying(1024) NOT NULL,
+    stored_at timestamp with time zone NOT NULL
+);
+
+
+--
+-- Name: network_bridges; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.network_bridges (
+    tenant_id character varying(255) NOT NULL,
+    id character varying(32) NOT NULL,
+    network_id character varying(32) NOT NULL,
+    name character varying(63) NOT NULL,
+    public_key text NOT NULL,
+    key_fingerprint character varying(64) NOT NULL,
+    serial_newest character varying(40) NOT NULL,
+    serial_newest_used boolean DEFAULT false NOT NULL,
+    serial_before character varying(40),
+    certificate_until timestamp with time zone NOT NULL,
+    spiffe_id character varying(2048),
+    state character varying(20) NOT NULL,
+    token_by character varying(255) NOT NULL,
+    confirmed_by character varying(255),
+    revoked_at timestamp with time zone,
+    revoked_by character varying(255),
+    version character varying(50),
+    last_address character varying(45),
+    last_seen_at timestamp with time zone,
+    seen_by jsonb,
+    enrolled_at timestamp with time zone NOT NULL,
+    serials_replaced jsonb,
+    too_old_at timestamp with time zone,
+    figures jsonb,
+    CONSTRAINT ck_network_bridges_revoked CHECK ((((state)::text = 'revoked'::text) = (revoked_at IS NOT NULL))),
+    CONSTRAINT ck_network_bridges_state CHECK (((state)::text = ANY ((ARRAY['waiting'::character varying, 'active'::character varying, 'revoked'::character varying])::text[])))
+);
+
+
+--
 -- Name: notification_channels; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -5663,6 +6205,21 @@ CREATE TABLE public.observed_agent_events (
 
 
 --
+-- Name: outbound_allowed_addresses; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.outbound_allowed_addresses (
+    id character varying(36) NOT NULL,
+    address character varying(255) NOT NULL,
+    reason character varying(500) NOT NULL,
+    added_by character varying(255) NOT NULL,
+    added_at timestamp with time zone NOT NULL,
+    expires_at timestamp with time zone,
+    CONSTRAINT ck_outbound_allowed_addresses_said CHECK (((length((address)::text) > 0) AND (length((reason)::text) > 0)))
+);
+
+
+--
 -- Name: platform_measurement_changes; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -5686,7 +6243,8 @@ CREATE TABLE public.platform_settings (
     id character varying(32) NOT NULL,
     global_key_allowed_target_tenants json,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_by character varying(255)
+    updated_by character varying(255),
+    system_admin_second_factor_required boolean
 );
 
 
@@ -5803,6 +6361,47 @@ CREATE TABLE public.portal_signup_tokens (
     CONSTRAINT ck_portal_signup_tokens_invited_by CHECK ((((purpose)::text = 'invite'::text) = (invited_by IS NOT NULL))),
     CONSTRAINT ck_portal_signup_tokens_purpose CHECK (((purpose)::text = ANY ((ARRAY['verify_email'::character varying, 'invite'::character varying])::text[]))),
     CONSTRAINT ck_portal_signup_tokens_sha256 CHECK (((token_sha256)::text ~ '^[0-9a-f]{64}$'::text))
+);
+
+
+--
+-- Name: private_network_addresses; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.private_network_addresses (
+    tenant_id character varying(255) NOT NULL,
+    id character varying(32) NOT NULL,
+    network_id character varying(32),
+    address character varying(255) NOT NULL,
+    ports integer[] NOT NULL,
+    state character varying(20) DEFAULT 'open'::character varying NOT NULL,
+    note character varying(500),
+    changed_at timestamp with time zone NOT NULL,
+    changed_by character varying(255) NOT NULL,
+    CONSTRAINT ck_private_network_addresses_network CHECK (((network_id IS NOT NULL) OR ((state)::text = 'closed'::text))),
+    CONSTRAINT ck_private_network_addresses_state CHECK (((state)::text = ANY ((ARRAY['open'::character varying, 'closed'::character varying])::text[])))
+);
+
+
+--
+-- Name: private_networks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.private_networks (
+    tenant_id character varying(255) NOT NULL,
+    id character varying(32) NOT NULL,
+    name character varying(100) NOT NULL,
+    way character varying(20) DEFAULT 'bridge'::character varying NOT NULL,
+    state character varying(20) DEFAULT 'active'::character varying NOT NULL,
+    ca_certificates text,
+    second_person boolean DEFAULT false NOT NULL,
+    renew_within_days integer DEFAULT 30 NOT NULL,
+    created_at timestamp with time zone NOT NULL,
+    created_by character varying(255) NOT NULL,
+    CONSTRAINT ck_private_networks_name CHECK ((length((name)::text) > 0)),
+    CONSTRAINT ck_private_networks_renew CHECK (((renew_within_days >= 1) AND (renew_within_days <= 90))),
+    CONSTRAINT ck_private_networks_state CHECK (((state)::text = ANY ((ARRAY['active'::character varying, 'deleting'::character varying])::text[]))),
+    CONSTRAINT ck_private_networks_way CHECK (((way)::text = ANY ((ARRAY['bridge'::character varying, 'private_link'::character varying])::text[])))
 );
 
 
@@ -5986,6 +6585,8 @@ CREATE TABLE public.proxy_logs (
     outcome_basis_clear jsonb,
     outcome_basis_conformance character varying(16),
     run_policy_decisions jsonb,
+    plan_count integer,
+    plan_counted_at timestamp with time zone,
     CONSTRAINT ck_proxy_logs_agent_impl_source CHECK (((agent_impl_source)::text = ANY ((ARRAY['token'::character varying, 'mcp_client_info'::character varying, 'baggage'::character varying, 'header'::character varying])::text[]))),
     CONSTRAINT ck_proxy_logs_chain_version CHECK (((chain_version)::text = 'v6'::text)),
     CONSTRAINT ck_proxy_logs_credential_assurance CHECK (((credential_assurance IS NULL) OR ((credential_assurance)::text = ANY ((ARRAY['key'::character varying, 'bound_key'::character varying, 'workload'::character varying, 'workload_pop'::character varying])::text[])))),
@@ -6421,6 +7022,8 @@ CREATE TABLE public.resource_groups (
     enforce_declared_skills boolean DEFAULT false NOT NULL,
     skill_activation character varying(16) DEFAULT 'optional'::character varying NOT NULL,
     skill_activation_ttl_secs integer DEFAULT 1800 NOT NULL,
+    paused_by_plan boolean,
+    plan_keep_order integer,
     CONSTRAINT ck_resource_groups_a2a_pending_timeout CHECK (((a2a_pending_timeout_seconds IS NULL) OR ((a2a_pending_timeout_seconds >= 60) AND (a2a_pending_timeout_seconds <= 86400)))),
     CONSTRAINT ck_resource_groups_ai_system_lifecycle_stage CHECK (((group_type IS NULL) OR (group_type <> 'AI_SYSTEM'::public.grouptype) OR (lifecycle_stage IS NOT NULL))),
     CONSTRAINT ck_resource_groups_approval_escalation CHECK (((approval_escalation_percent IS NULL) OR ((approval_escalation_percent >= 0) AND (approval_escalation_percent <= 99)))),
@@ -6946,6 +7549,34 @@ CREATE TABLE public.skill_sources (
 
 
 --
+-- Name: support_grants; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.support_grants (
+    id character varying(40) NOT NULL,
+    tenant_id character varying(255) NOT NULL,
+    mode character varying(20) NOT NULL,
+    area character varying(20) NOT NULL,
+    note character varying(500),
+    given_by character varying(50) NOT NULL,
+    given_by_name character varying(255) NOT NULL,
+    starts_at timestamp with time zone NOT NULL,
+    ends_at timestamp with time zone NOT NULL,
+    ended_at timestamp with time zone,
+    ended_by character varying(20),
+    ended_by_name character varying(255),
+    notices jsonb NOT NULL,
+    try_at timestamp with time zone,
+    claimed_until timestamp with time zone,
+    CONSTRAINT ck_support_grants_area CHECK (((area)::text = ANY ((ARRAY['all'::character varying, 'logs'::character varying, 'configuration'::character varying])::text[]))),
+    CONSTRAINT ck_support_grants_ended CHECK (((ended_at IS NULL) = (ended_by IS NULL))),
+    CONSTRAINT ck_support_grants_ended_by CHECK (((ended_by IS NULL) OR ((ended_by)::text = ANY ((ARRAY['time'::character varying, 'customer'::character varying, 'brutor'::character varying, 'state'::character varying])::text[])))),
+    CONSTRAINT ck_support_grants_mode CHECK (((mode)::text = ANY ((ARRAY['read'::character varying, 'read_and_change'::character varying])::text[]))),
+    CONSTRAINT ck_support_grants_time CHECK ((ends_at > starts_at))
+);
+
+
+--
 -- Name: system_admin_audit_logs; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -6991,6 +7622,7 @@ CREATE TABLE public.system_admin_sessions (
     scope json,
     client character varying(128),
     host_label character varying(128),
+    second_factor character varying(16),
     CONSTRAINT ck_system_admin_sessions_kind CHECK (((kind)::text = ANY ((ARRAY['cli'::character varying, 'console'::character varying])::text[])))
 );
 
@@ -7087,6 +7719,25 @@ CREATE TABLE public.tenant_a2a_settings (
 
 
 --
+-- Name: tenant_addresses; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.tenant_addresses (
+    name character varying(40) NOT NULL,
+    customer_id character varying(40) NOT NULL,
+    tenant_id character varying(255),
+    role character varying(20) NOT NULL,
+    fold character varying(40) NOT NULL,
+    fold_version integer NOT NULL,
+    similar_allowed boolean DEFAULT false NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    retired_at timestamp with time zone,
+    CONSTRAINT ck_tenant_addresses_retired_at CHECK ((((role)::text = 'retired'::text) = (retired_at IS NOT NULL))),
+    CONSTRAINT ck_tenant_addresses_role CHECK (((role)::text = ANY ((ARRAY['main'::character varying, 'kept'::character varying, 'retired'::character varying])::text[])))
+);
+
+
+--
 -- Name: tenant_admin_audit_logs; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -7133,6 +7784,8 @@ CREATE TABLE public.tenant_admin_sessions (
     scope json,
     client character varying(128),
     host_label character varying(128),
+    second_factor character varying(16),
+    second_factor_at timestamp with time zone,
     CONSTRAINT ck_tenant_admin_sessions_kind CHECK (((kind)::text = ANY ((ARRAY['cli'::character varying, 'console'::character varying])::text[])))
 );
 
@@ -7167,6 +7820,21 @@ CREATE TABLE public.tenant_admins (
     idp_server_id character varying(255),
     idp_subject character varying(512),
     totp_last_step bigint
+);
+
+
+--
+-- Name: tenant_call_counts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.tenant_call_counts (
+    tenant_id character varying(255) NOT NULL,
+    kind character varying(20) NOT NULL,
+    period_start date NOT NULL,
+    calls bigint NOT NULL,
+    counted_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_tenant_call_counts_calls CHECK ((calls >= 0)),
+    CONSTRAINT ck_tenant_call_counts_kind CHECK (((kind)::text = ANY ((ARRAY['governed'::character varying, 'test'::character varying, 'refused'::character varying])::text[])))
 );
 
 
@@ -7272,7 +7940,18 @@ CREATE TABLE public.tenants (
     max_price_per_call_micros bigint DEFAULT 1000000000 NOT NULL,
     acs_response_hold_tenant_bytes bigint,
     skills_mcp_extension boolean DEFAULT false NOT NULL,
+    plan_features jsonb,
+    plan_features_seeded jsonb,
+    plan_limits jsonb,
+    cloud_state character varying(20),
+    max_registry_connections integer,
+    max_registry_servers integer,
+    max_registry_mirrored_servers integer,
+    outbound_hosts jsonb,
+    passkeys_only_app_until timestamp with time zone,
+    bridge_rules jsonb,
     CONSTRAINT ck_tenants_acs_response_hold_tenant_bytes CHECK (((acs_response_hold_tenant_bytes IS NULL) OR ((acs_response_hold_tenant_bytes >= 16777216) AND (acs_response_hold_tenant_bytes <= 268435456)))),
+    CONSTRAINT ck_tenants_cloud_state CHECK (((cloud_state IS NULL) OR ((cloud_state)::text = ANY ((ARRAY['active'::character varying, 'read_only'::character varying, 'suspended'::character varying, 'closing'::character varying])::text[])))),
     CONSTRAINT ck_tenants_default_approval_escalation CHECK (((default_approval_escalation_percent IS NULL) OR ((default_approval_escalation_percent >= 0) AND (default_approval_escalation_percent <= 99)))),
     CONSTRAINT ck_tenants_default_approval_escalation_after_reminder CHECK (((default_approval_reminder_percent IS NULL) OR (default_approval_escalation_percent IS NULL) OR (default_approval_reminder_percent = 0) OR (default_approval_escalation_percent = 0) OR (default_approval_escalation_percent > default_approval_reminder_percent))),
     CONSTRAINT ck_tenants_default_approval_reminder CHECK (((default_approval_reminder_percent IS NULL) OR ((default_approval_reminder_percent >= 0) AND (default_approval_reminder_percent <= 99)))),
@@ -7565,7 +8244,8 @@ CREATE TABLE public.video_generation_jobs (
     claimed_by character varying(64),
     claim_expires_at timestamp with time zone,
     submit_started_at timestamp with time zone,
-    submit_input jsonb
+    submit_input jsonb,
+    resource_group_id character varying(255)
 );
 
 
@@ -7583,6 +8263,38 @@ CREATE TABLE public.virtual_servers (
     enabled boolean NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: whole_exports; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.whole_exports (
+    id character varying(40) NOT NULL,
+    tenant_id character varying(255) NOT NULL,
+    asked_at timestamp with time zone NOT NULL,
+    asked_by character varying(50),
+    asked_by_name character varying(255),
+    progress jsonb,
+    contents jsonb,
+    archive_bytes bigint,
+    archive_sha256 character varying(64),
+    ready_at timestamp with time zone,
+    available_until timestamp with time zone,
+    sealed_key text,
+    ended_at timestamp with time zone,
+    ended_by character varying(20),
+    removed_at timestamp with time zone,
+    permits jsonb DEFAULT '[]'::jsonb NOT NULL,
+    downloads integer DEFAULT 0 NOT NULL,
+    notices jsonb DEFAULT '[]'::jsonb NOT NULL,
+    try_at timestamp with time zone,
+    claimed_until timestamp with time zone,
+    CONSTRAINT ck_whole_exports_ended CHECK (((ended_at IS NULL) = (ended_by IS NULL))),
+    CONSTRAINT ck_whole_exports_ended_by CHECK (((ended_by IS NULL) OR ((ended_by)::text = ANY ((ARRAY['expired'::character varying, 'replaced'::character varying, 'customer'::character varying, 'failed'::character varying, 'stopped'::character varying])::text[])))),
+    CONSTRAINT ck_whole_exports_key CHECK (((ended_at IS NULL) OR (sealed_key IS NULL))),
+    CONSTRAINT ck_whole_exports_ready CHECK (((ready_at IS NULL) OR ((archive_bytes IS NOT NULL) AND (archive_sha256 IS NOT NULL) AND (available_until IS NOT NULL))))
 );
 
 
@@ -7762,11 +8474,51 @@ ALTER TABLE ONLY public.admin_device_authorizations
 
 
 --
+-- Name: admin_invitations admin_invitations_job_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.admin_invitations
+    ADD CONSTRAINT admin_invitations_job_id_key UNIQUE (job_id);
+
+
+--
+-- Name: admin_invitations admin_invitations_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.admin_invitations
+    ADD CONSTRAINT admin_invitations_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: admin_invitations admin_invitations_secret_sha256_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.admin_invitations
+    ADD CONSTRAINT admin_invitations_secret_sha256_key UNIQUE (secret_sha256);
+
+
+--
 -- Name: admin_mfa_resets admin_mfa_resets_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.admin_mfa_resets
     ADD CONSTRAINT admin_mfa_resets_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: admin_passkey_challenges admin_passkey_challenges_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.admin_passkey_challenges
+    ADD CONSTRAINT admin_passkey_challenges_pkey PRIMARY KEY (sha256);
+
+
+--
+-- Name: admin_passkeys admin_passkeys_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.admin_passkeys
+    ADD CONSTRAINT admin_passkeys_pkey PRIMARY KEY (id);
 
 
 --
@@ -7882,6 +8634,14 @@ ALTER TABLE ONLY public.agent_skill_assets
 
 
 --
+-- Name: agent_skill_blocks agent_skill_blocks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_skill_blocks
+    ADD CONSTRAINT agent_skill_blocks_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: agent_skill_dependencies agent_skill_dependencies_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7919,6 +8679,14 @@ ALTER TABLE ONLY public.agent_skill_executions
 
 ALTER TABLE ONLY public.agent_skill_inventory_dependencies
     ADD CONSTRAINT agent_skill_inventory_dependencies_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: agent_skill_rescan_results agent_skill_rescan_results_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_skill_rescan_results
+    ADD CONSTRAINT agent_skill_rescan_results_pkey PRIMARY KEY (id);
 
 
 --
@@ -8319,6 +9087,62 @@ ALTER TABLE ONLY public.batch_requests
 
 ALTER TABLE ONLY public.brutor_token_keys
     ADD CONSTRAINT brutor_token_keys_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: cloud_entra_applications cloud_entra_applications_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cloud_entra_applications
+    ADD CONSTRAINT cloud_entra_applications_pkey PRIMARY KEY (application);
+
+
+--
+-- Name: cloud_idempotency_keys cloud_idempotency_keys_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cloud_idempotency_keys
+    ADD CONSTRAINT cloud_idempotency_keys_pkey PRIMARY KEY (key);
+
+
+--
+-- Name: cloud_jobs cloud_jobs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cloud_jobs
+    ADD CONSTRAINT cloud_jobs_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: cloud_tenants cloud_tenants_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cloud_tenants
+    ADD CONSTRAINT cloud_tenants_pkey PRIMARY KEY (customer_id);
+
+
+--
+-- Name: cloud_tenants cloud_tenants_tenant_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cloud_tenants
+    ADD CONSTRAINT cloud_tenants_tenant_id_key UNIQUE (tenant_id);
+
+
+--
+-- Name: cloud_token_uses cloud_token_uses_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cloud_token_uses
+    ADD CONSTRAINT cloud_token_uses_pkey PRIMARY KEY (jti);
+
+
+--
+-- Name: cloud_usage_days cloud_usage_days_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cloud_usage_days
+    ADD CONSTRAINT cloud_usage_days_pkey PRIMARY KEY (customer_id, day);
 
 
 --
@@ -8918,7 +9742,7 @@ ALTER TABLE ONLY public.llm_providers
 --
 
 ALTER TABLE ONLY public.llm_routing_group
-    ADD CONSTRAINT llm_routing_group_pkey PRIMARY KEY (id);
+    ADD CONSTRAINT llm_routing_group_pkey PRIMARY KEY (tenant_id, id);
 
 
 --
@@ -8983,6 +9807,30 @@ ALTER TABLE ONLY public.mcp_service_tokens
 
 ALTER TABLE ONLY public.media_files
     ADD CONSTRAINT media_files_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: network_bridge_enrolments network_bridge_enrolments_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.network_bridge_enrolments
+    ADD CONSTRAINT network_bridge_enrolments_pkey PRIMARY KEY (tenant_id, id);
+
+
+--
+-- Name: network_bridge_root_changes network_bridge_root_changes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.network_bridge_root_changes
+    ADD CONSTRAINT network_bridge_root_changes_pkey PRIMARY KEY (new_root, until);
+
+
+--
+-- Name: network_bridges network_bridges_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.network_bridges
+    ADD CONSTRAINT network_bridges_pkey PRIMARY KEY (tenant_id, id);
 
 
 --
@@ -9055,6 +9903,22 @@ ALTER TABLE ONLY public.oauth_tokens
 
 ALTER TABLE ONLY public.observed_agent_events
     ADD CONSTRAINT observed_agent_events_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: outbound_allowed_addresses outbound_allowed_addresses_address_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.outbound_allowed_addresses
+    ADD CONSTRAINT outbound_allowed_addresses_address_key UNIQUE (address);
+
+
+--
+-- Name: outbound_allowed_addresses outbound_allowed_addresses_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.outbound_allowed_addresses
+    ADD CONSTRAINT outbound_allowed_addresses_pkey PRIMARY KEY (id);
 
 
 --
@@ -9215,6 +10079,22 @@ ALTER TABLE ONLY public.portal_email_outbox
 
 ALTER TABLE ONLY public.portal_signup_tokens
     ADD CONSTRAINT portal_signup_tokens_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: private_network_addresses private_network_addresses_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.private_network_addresses
+    ADD CONSTRAINT private_network_addresses_pkey PRIMARY KEY (tenant_id, id);
+
+
+--
+-- Name: private_networks private_networks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.private_networks
+    ADD CONSTRAINT private_networks_pkey PRIMARY KEY (tenant_id, id);
 
 
 --
@@ -9530,6 +10410,14 @@ ALTER TABLE ONLY public.skill_sources
 
 
 --
+-- Name: support_grants support_grants_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.support_grants
+    ADD CONSTRAINT support_grants_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: system_admin_audit_logs system_admin_audit_logs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -9578,6 +10466,14 @@ ALTER TABLE ONLY public.tenant_a2a_settings
 
 
 --
+-- Name: tenant_addresses tenant_addresses_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.tenant_addresses
+    ADD CONSTRAINT tenant_addresses_pkey PRIMARY KEY (name);
+
+
+--
 -- Name: tenant_admin_audit_logs tenant_admin_audit_logs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -9599,6 +10495,14 @@ ALTER TABLE ONLY public.tenant_admin_sessions
 
 ALTER TABLE ONLY public.tenant_admins
     ADD CONSTRAINT tenant_admins_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: tenant_call_counts tenant_call_counts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.tenant_call_counts
+    ADD CONSTRAINT tenant_call_counts_pkey PRIMARY KEY (tenant_id, kind, period_start);
 
 
 --
@@ -9858,6 +10762,14 @@ ALTER TABLE ONLY public.a2a_card_signing_keys
 
 
 --
+-- Name: a2a_tasks uq_a2a_tasks_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.a2a_tasks
+    ADD CONSTRAINT uq_a2a_tasks_tenant_row UNIQUE (tenant_id, id);
+
+
+--
 -- Name: acs_policy_attachments uq_acs_policy_attachments_name; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -9871,6 +10783,14 @@ ALTER TABLE ONLY public.acs_policy_attachments
 
 ALTER TABLE ONLY public.acs_policy_attachments
     ADD CONSTRAINT uq_acs_policy_attachments_position UNIQUE (tenant_id, group_id, "position") DEFERRABLE INITIALLY DEFERRED;
+
+
+--
+-- Name: agent_cards uq_agent_cards_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_cards
+    ADD CONSTRAINT uq_agent_cards_tenant_row UNIQUE (tenant_id, id);
 
 
 --
@@ -9898,6 +10818,54 @@ ALTER TABLE ONLY public.agent_implementation_releases
 
 
 --
+-- Name: agent_skill_activations uq_agent_skill_activations_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_skill_activations
+    ADD CONSTRAINT uq_agent_skill_activations_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: agent_skill_dependency_inventories uq_agent_skill_dependency_inventories_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_skill_dependency_inventories
+    ADD CONSTRAINT uq_agent_skill_dependency_inventories_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: agent_skill_executions uq_agent_skill_executions_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_skill_executions
+    ADD CONSTRAINT uq_agent_skill_executions_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: agent_skill_scan_evidence uq_agent_skill_scan_evidence_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_skill_scan_evidence
+    ADD CONSTRAINT uq_agent_skill_scan_evidence_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: agent_skills uq_agent_skills_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_skills
+    ADD CONSTRAINT uq_agent_skills_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: ai_assets uq_ai_assets_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_assets
+    ADD CONSTRAINT uq_ai_assets_tenant_row UNIQUE (tenant_id, id);
+
+
+--
 -- Name: ai_system_baseline_epochs uq_ai_system_baseline_epochs_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -9911,6 +10879,22 @@ ALTER TABLE ONLY public.ai_system_baseline_epochs
 
 ALTER TABLE ONLY public.ai_system_baselines
     ADD CONSTRAINT uq_ai_system_baselines_key UNIQUE (tenant_id, ai_system_id, metric_key, bucket, actor_id, basis, caller_system_id);
+
+
+--
+-- Name: ai_system_change_previews uq_ai_system_change_previews_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_system_change_previews
+    ADD CONSTRAINT uq_ai_system_change_previews_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: ai_system_contracts uq_ai_system_contracts_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_system_contracts
+    ADD CONSTRAINT uq_ai_system_contracts_tenant_row UNIQUE (tenant_id, id);
 
 
 --
@@ -9946,6 +10930,22 @@ ALTER TABLE ONLY public.ai_system_dependencies
 
 
 --
+-- Name: ai_system_dependencies uq_ai_system_dependencies_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_system_dependencies
+    ADD CONSTRAINT uq_ai_system_dependencies_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: ai_system_drift_events uq_ai_system_drift_events_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_system_drift_events
+    ADD CONSTRAINT uq_ai_system_drift_events_tenant_row UNIQUE (tenant_id, id);
+
+
+--
 -- Name: ai_system_health uq_ai_system_health_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -9954,11 +10954,27 @@ ALTER TABLE ONLY public.ai_system_health
 
 
 --
+-- Name: ai_system_incident_windows uq_ai_system_incident_windows_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_system_incident_windows
+    ADD CONSTRAINT uq_ai_system_incident_windows_tenant_row UNIQUE (tenant_id, id);
+
+
+--
 -- Name: ai_system_liveness_expectations uq_ai_system_liveness_system; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.ai_system_liveness_expectations
     ADD CONSTRAINT uq_ai_system_liveness_system UNIQUE (tenant_id, ai_system_id);
+
+
+--
+-- Name: ai_system_replay_suites uq_ai_system_replay_suites_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_system_replay_suites
+    ADD CONSTRAINT uq_ai_system_replay_suites_tenant_row UNIQUE (tenant_id, id);
 
 
 --
@@ -9994,6 +11010,14 @@ ALTER TABLE ONLY public.ai_system_runs
 
 
 --
+-- Name: ai_system_runs uq_ai_system_runs_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_system_runs
+    ADD CONSTRAINT uq_ai_system_runs_tenant_row UNIQUE (tenant_id, id);
+
+
+--
 -- Name: ai_system_runtime_hooks uq_ai_system_runtime_hooks_group; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10002,11 +11026,43 @@ ALTER TABLE ONLY public.ai_system_runtime_hooks
 
 
 --
+-- Name: api_keys uq_api_keys_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.api_keys
+    ADD CONSTRAINT uq_api_keys_tenant_row UNIQUE (tenant_id, id);
+
+
+--
 -- Name: argument_policies uq_argument_policies_tenant_name; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.argument_policies
     ADD CONSTRAINT uq_argument_policies_tenant_name UNIQUE (tenant_id, name);
+
+
+--
+-- Name: assurance_checks uq_assurance_checks_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.assurance_checks
+    ADD CONSTRAINT uq_assurance_checks_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: assurance_inbox_items uq_assurance_inbox_items_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.assurance_inbox_items
+    ADD CONSTRAINT uq_assurance_inbox_items_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: batch_jobs uq_batch_jobs_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.batch_jobs
+    ADD CONSTRAINT uq_batch_jobs_tenant_row UNIQUE (tenant_id, id);
 
 
 --
@@ -10023,6 +11079,14 @@ ALTER TABLE ONLY public.batch_requests
 
 ALTER TABLE ONLY public.brutor_token_keys
     ADD CONSTRAINT uq_brutor_token_keys_kid UNIQUE (tenant_id, kid);
+
+
+--
+-- Name: compliance_incidents uq_compliance_incidents_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.compliance_incidents
+    ADD CONSTRAINT uq_compliance_incidents_tenant_row UNIQUE (tenant_id, id);
 
 
 --
@@ -10063,6 +11127,22 @@ ALTER TABLE ONLY public.cost_rollup_pruned_daily
 
 ALTER TABLE ONLY public.currency_rates
     ADD CONSTRAINT uq_currency_rates_effective UNIQUE (tenant_id, currency, effective_at);
+
+
+--
+-- Name: discovered_assets uq_discovered_assets_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.discovered_assets
+    ADD CONSTRAINT uq_discovered_assets_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: docker_images uq_docker_images_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.docker_images
+    ADD CONSTRAINT uq_docker_images_tenant_row UNIQUE (tenant_id, id);
 
 
 --
@@ -10250,6 +11330,14 @@ ALTER TABLE ONLY public.integration_credentials
 
 
 --
+-- Name: integration_credentials uq_integration_credentials_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.integration_credentials
+    ADD CONSTRAINT uq_integration_credentials_tenant_row UNIQUE (tenant_id, id);
+
+
+--
 -- Name: issuer_signing_keys uq_issuer_signing_keys_kid; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10266,11 +11354,43 @@ ALTER TABLE ONLY public.kb_acl_resync_requests
 
 
 --
+-- Name: kb_collections uq_kb_collections_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.kb_collections
+    ADD CONSTRAINT uq_kb_collections_tenant_row UNIQUE (tenant_id, id);
+
+
+--
 -- Name: kb_connectors uq_kb_connectors_tenant_name; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.kb_connectors
     ADD CONSTRAINT uq_kb_connectors_tenant_name UNIQUE (tenant_id, name);
+
+
+--
+-- Name: kb_connectors uq_kb_connectors_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.kb_connectors
+    ADD CONSTRAINT uq_kb_connectors_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: kb_documents uq_kb_documents_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.kb_documents
+    ADD CONSTRAINT uq_kb_documents_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: kb_embedding_spaces uq_kb_embedding_spaces_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.kb_embedding_spaces
+    ADD CONSTRAINT uq_kb_embedding_spaces_tenant_row UNIQUE (tenant_id, id);
 
 
 --
@@ -10282,6 +11402,14 @@ ALTER TABLE ONLY public.kb_connector_identity_mappings
 
 
 --
+-- Name: llm_model uq_llm_model_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.llm_model
+    ADD CONSTRAINT uq_llm_model_tenant_row UNIQUE (tenant_id, id);
+
+
+--
 -- Name: llm_providers uq_llm_providers_tenant_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10290,11 +11418,59 @@ ALTER TABLE ONLY public.llm_providers
 
 
 --
+-- Name: llm_providers uq_llm_providers_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.llm_providers
+    ADD CONSTRAINT uq_llm_providers_tenant_row UNIQUE (tenant_id, id);
+
+
+--
 -- Name: mcp_catalog_entries uq_mcp_catalog_tenant_slug; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.mcp_catalog_entries
     ADD CONSTRAINT uq_mcp_catalog_tenant_slug UNIQUE (tenant_id, slug);
+
+
+--
+-- Name: mcp_servers uq_mcp_servers_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mcp_servers
+    ADD CONSTRAINT uq_mcp_servers_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: media_files uq_media_files_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.media_files
+    ADD CONSTRAINT uq_media_files_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: notification_channels uq_notification_channels_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.notification_channels
+    ADD CONSTRAINT uq_notification_channels_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: notification_subscriptions uq_notification_subscriptions_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.notification_subscriptions
+    ADD CONSTRAINT uq_notification_subscriptions_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: oauth_app_clients uq_oauth_app_clients_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.oauth_app_clients
+    ADD CONSTRAINT uq_oauth_app_clients_tenant_row UNIQUE (tenant_id, id);
 
 
 --
@@ -10338,6 +11514,14 @@ ALTER TABLE ONLY public.policy_bundles
 
 
 --
+-- Name: policy_bundles uq_policy_bundles_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.policy_bundles
+    ADD CONSTRAINT uq_policy_bundles_tenant_row UNIQUE (tenant_id, id);
+
+
+--
 -- Name: policy_templates uq_policy_template_name_tenant; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10367,6 +11551,14 @@ ALTER TABLE ONLY public.ai_system_replay_suites
 
 ALTER TABLE ONLY public.resource_groups
     ADD CONSTRAINT uq_resource_groups_tenant_name UNIQUE (tenant_id, name);
+
+
+--
+-- Name: resource_groups uq_resource_groups_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.resource_groups
+    ADD CONSTRAINT uq_resource_groups_tenant_row UNIQUE (tenant_id, id);
 
 
 --
@@ -10402,11 +11594,35 @@ ALTER TABLE ONLY public.run_interventions
 
 
 --
+-- Name: semantic_cache_configs uq_semantic_cache_configs_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.semantic_cache_configs
+    ADD CONSTRAINT uq_semantic_cache_configs_tenant_row UNIQUE (tenant_id, id);
+
+
+--
 -- Name: semantic_policies uq_semantic_policies_tenant_name; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.semantic_policies
     ADD CONSTRAINT uq_semantic_policies_tenant_name UNIQUE (tenant_id, name);
+
+
+--
+-- Name: server_configs uq_server_configs_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.server_configs
+    ADD CONSTRAINT uq_server_configs_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: service_accounts uq_service_accounts_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.service_accounts
+    ADD CONSTRAINT uq_service_accounts_tenant_row UNIQUE (tenant_id, id);
 
 
 --
@@ -10434,6 +11650,14 @@ ALTER TABLE ONLY public.agent_skill_inventory_dependencies
 
 
 --
+-- Name: agent_skill_rescan_results uq_skill_rescan_result_evidence; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_skill_rescan_results
+    ADD CONSTRAINT uq_skill_rescan_result_evidence UNIQUE (evidence_id);
+
+
+--
 -- Name: agent_skill_scan_evidence uq_skill_scan_evidence_request; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10458,6 +11682,30 @@ ALTER TABLE ONLY public.skill_sources
 
 
 --
+-- Name: skill_sources uq_skill_sources_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.skill_sources
+    ADD CONSTRAINT uq_skill_sources_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: tenant_admins uq_tenant_admins_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.tenant_admins
+    ADD CONSTRAINT uq_tenant_admins_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: tenant_roles uq_tenant_roles_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.tenant_roles
+    ADD CONSTRAINT uq_tenant_roles_tenant_row UNIQUE (tenant_id, id);
+
+
+--
 -- Name: tool_metadata_reviews uq_tool_metadata_reviews_metadata; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10479,6 +11727,22 @@ ALTER TABLE ONLY public.usage_alerts
 
 ALTER TABLE ONLY public.usage_import_connectors
     ADD CONSTRAINT uq_usage_import_connectors_provider_api UNIQUE (provider_id, import_api);
+
+
+--
+-- Name: usage_import_connectors uq_usage_import_connectors_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.usage_import_connectors
+    ADD CONSTRAINT uq_usage_import_connectors_tenant_row UNIQUE (tenant_id, id);
+
+
+--
+-- Name: virtual_servers uq_virtual_servers_tenant_row; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.virtual_servers
+    ADD CONSTRAINT uq_virtual_servers_tenant_row UNIQUE (tenant_id, id);
 
 
 --
@@ -10559,6 +11823,14 @@ ALTER TABLE ONLY public.video_generation_jobs
 
 ALTER TABLE ONLY public.virtual_servers
     ADD CONSTRAINT virtual_servers_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: whole_exports whole_exports_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.whole_exports
+    ADD CONSTRAINT whole_exports_pkey PRIMARY KEY (id);
 
 
 --
@@ -10710,10 +11982,45 @@ CREATE INDEX ix_admin_device_authorizations_expires_at ON public.admin_device_au
 
 
 --
+-- Name: ix_admin_invitations_tenant; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_admin_invitations_tenant ON public.admin_invitations USING btree (tenant_id, created_at);
+
+
+--
+-- Name: ix_admin_invitations_try_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_admin_invitations_try_at ON public.admin_invitations USING btree (try_at);
+
+
+--
 -- Name: ix_admin_mfa_resets_tenant; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX ix_admin_mfa_resets_tenant ON public.admin_mfa_resets USING btree (tenant_id, requested_at);
+
+
+--
+-- Name: ix_admin_passkey_challenges_ends; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_admin_passkey_challenges_ends ON public.admin_passkey_challenges USING btree (ends_at);
+
+
+--
+-- Name: ix_admin_passkeys_admin; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_admin_passkeys_admin ON public.admin_passkeys USING btree (principal, admin_id);
+
+
+--
+-- Name: ix_admin_passkeys_tenant; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_admin_passkeys_tenant ON public.admin_passkeys USING btree (tenant_id);
 
 
 --
@@ -10836,6 +12143,13 @@ CREATE INDEX ix_agent_implementation_releases_last_seen ON public.agent_implemen
 
 
 --
+-- Name: ix_agent_skill_activations_tenant_content; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_agent_skill_activations_tenant_content ON public.agent_skill_activations USING btree (tenant_id, content_hash, issued_at);
+
+
+--
 -- Name: ix_agent_skill_activations_tenant_run; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -10875,6 +12189,13 @@ CREATE INDEX ix_agent_skill_assets_skill_type ON public.agent_skill_assets USING
 --
 
 CREATE INDEX ix_agent_skill_assets_tenant_skill ON public.agent_skill_assets USING btree (tenant_id, skill_id);
+
+
+--
+-- Name: ix_agent_skill_blocks_tenant_created; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_agent_skill_blocks_tenant_created ON public.agent_skill_blocks USING btree (tenant_id, created_at);
 
 
 --
@@ -10969,6 +12290,20 @@ CREATE INDEX ix_agent_skills_source_repo_id ON public.agent_skills USING btree (
 
 
 --
+-- Name: ix_agent_skills_tenant_bundle_digest; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_agent_skills_tenant_bundle_digest ON public.agent_skills USING btree (tenant_id, bundle_digest);
+
+
+--
+-- Name: ix_agent_skills_tenant_content_hash; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_agent_skills_tenant_content_hash ON public.agent_skills USING btree (tenant_id, content_hash);
+
+
+--
 -- Name: ix_agent_skills_tenant_created; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -11001,6 +12336,20 @@ CREATE INDEX ix_agent_skills_tenant_name ON public.agent_skills USING btree (ten
 --
 
 CREATE INDEX ix_agent_skills_tenant_name_status ON public.agent_skills USING btree (tenant_id, name, status);
+
+
+--
+-- Name: ix_agent_skills_tenant_original_digest; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_agent_skills_tenant_original_digest ON public.agent_skills USING btree (tenant_id, original_digest) WHERE (original_digest IS NOT NULL);
+
+
+--
+-- Name: ix_agent_skills_tenant_source_repository; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_agent_skills_tenant_source_repository ON public.agent_skills USING btree (tenant_id, source_repository text_pattern_ops) WHERE (source_repository IS NOT NULL);
 
 
 --
@@ -11729,6 +13078,62 @@ CREATE INDEX ix_ckr_seal_due ON public.assurance_check_results USING btree (seal
 --
 
 CREATE INDEX ix_ckr_tenant_check_at ON public.assurance_check_results USING btree (tenant_id, check_id, evaluated_at);
+
+
+--
+-- Name: ix_cloud_entra_applications_tenant; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_cloud_entra_applications_tenant ON public.cloud_entra_applications USING btree (tenant_id);
+
+
+--
+-- Name: ix_cloud_idempotency_keys_created_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_cloud_idempotency_keys_created_at ON public.cloud_idempotency_keys USING btree (created_at);
+
+
+--
+-- Name: ix_cloud_idempotency_keys_customer; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_cloud_idempotency_keys_customer ON public.cloud_idempotency_keys USING btree (customer_id, operation, created_at);
+
+
+--
+-- Name: ix_cloud_jobs_customer; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_cloud_jobs_customer ON public.cloud_jobs USING btree (customer_id, kind, requested_at);
+
+
+--
+-- Name: ix_cloud_jobs_status; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_cloud_jobs_status ON public.cloud_jobs USING btree (status, claimed_until);
+
+
+--
+-- Name: ix_cloud_tenants_steps_due_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_cloud_tenants_steps_due_at ON public.cloud_tenants USING btree (steps_due_at);
+
+
+--
+-- Name: ix_cloud_token_uses_expires_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_cloud_token_uses_expires_at ON public.cloud_token_uses USING btree (expires_at);
+
+
+--
+-- Name: ix_cloud_usage_days_day; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_cloud_usage_days_day ON public.cloud_usage_days USING btree (day, customer_id);
 
 
 --
@@ -13013,6 +14418,13 @@ CREATE INDEX ix_ndel_retry ON public.notification_deliveries USING btree (status
 
 
 --
+-- Name: ix_network_bridge_enrolments_network; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_network_bridge_enrolments_network ON public.network_bridge_enrolments USING btree (tenant_id, network_id);
+
+
+--
 -- Name: ix_notif_expires; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -13265,6 +14677,13 @@ CREATE INDEX ix_portal_signup_tokens_tenant_purpose ON public.portal_signup_toke
 
 
 --
+-- Name: ix_private_network_addresses_network; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_private_network_addresses_network ON public.private_network_addresses USING btree (tenant_id, network_id);
+
+
+--
 -- Name: ix_prompt_cache_policies_tenant; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -13454,6 +14873,13 @@ CREATE INDEX ix_proxy_logs_pii_placeholder_kids ON public.proxy_logs USING gin (
 
 
 --
+-- Name: ix_proxy_logs_plan_counted; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_proxy_logs_plan_counted ON public.proxy_logs USING btree (tenant_id, plan_counted_at) INCLUDE (plan_count) WHERE (plan_count IS NOT NULL);
+
+
+--
 -- Name: ix_proxy_logs_proxy_type; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -13500,6 +14926,13 @@ CREATE INDEX ix_proxy_logs_run_traj ON public.proxy_logs USING btree (tenant_id,
 --
 
 CREATE INDEX ix_proxy_logs_server_id ON public.proxy_logs USING btree (server_id);
+
+
+--
+-- Name: ix_proxy_logs_skill_content; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_proxy_logs_skill_content ON public.proxy_logs USING btree (tenant_id, ((custom_metadata #>> '{skill,content_hash}'::text[])), "timestamp") WHERE ((proxy_subtype)::text = ANY ((ARRAY['skill_load'::character varying, 'skill_read'::character varying, 'skill_render'::character varying, 'skill_distribution'::character varying])::text[]));
 
 
 --
@@ -13815,6 +15248,13 @@ CREATE INDEX ix_resource_group_prompt_cache_policies_policy ON public.resource_g
 --
 
 CREATE INDEX ix_resource_groups_parent_group_id ON public.resource_groups USING btree (parent_group_id);
+
+
+--
+-- Name: ix_resource_groups_paused_by_plan; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_resource_groups_paused_by_plan ON public.resource_groups USING btree (tenant_id) WHERE paused_by_plan;
 
 
 --
@@ -14154,6 +15594,13 @@ CREATE INDEX ix_skill_exec_tenant_approval ON public.agent_skill_executions USIN
 
 
 --
+-- Name: ix_skill_exec_tenant_content_started; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_skill_exec_tenant_content_started ON public.agent_skill_executions USING btree (tenant_id, skill_content_hash, started_at);
+
+
+--
 -- Name: ix_skill_exec_tenant_correlation; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -14203,6 +15650,13 @@ CREATE INDEX ix_skill_inventory_dependency_package ON public.agent_skill_invento
 
 
 --
+-- Name: ix_skill_rescan_result_lookup; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_skill_rescan_result_lookup ON public.agent_skill_rescan_results USING btree (tenant_id, skill_id, content_hash, scanner_id);
+
+
+--
 -- Name: ix_skill_scan_evidence_lookup; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -14242,6 +15696,27 @@ CREATE INDEX ix_skill_sources_tenant_status ON public.skill_sources USING btree 
 --
 
 CREATE INDEX ix_srs_last_beacon_at ON public.scheduler_runtime_state USING btree (last_beacon_at);
+
+
+--
+-- Name: ix_support_grants_ends_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_support_grants_ends_at ON public.support_grants USING btree (ends_at) WHERE (ended_at IS NULL);
+
+
+--
+-- Name: ix_support_grants_tenant; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_support_grants_tenant ON public.support_grants USING btree (tenant_id, starts_at);
+
+
+--
+-- Name: ix_support_grants_try_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_support_grants_try_at ON public.support_grants USING btree (try_at);
 
 
 --
@@ -14438,6 +15913,20 @@ CREATE INDEX ix_tar_token ON public.tool_approval_requests USING btree (approval
 --
 
 CREATE INDEX ix_tar_trace_root ON public.tool_approval_requests USING btree (tenant_id, originating_trace_root_id);
+
+
+--
+-- Name: ix_tenant_addresses_customer; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_tenant_addresses_customer ON public.tenant_addresses USING btree (customer_id);
+
+
+--
+-- Name: ix_tenant_addresses_tenant; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_tenant_addresses_tenant ON public.tenant_addresses USING btree (tenant_id);
 
 
 --
@@ -15106,6 +16595,27 @@ CREATE INDEX ix_virtual_servers_tenant_owner_enabled ON public.virtual_servers U
 
 
 --
+-- Name: ix_whole_exports_tenant; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_whole_exports_tenant ON public.whole_exports USING btree (tenant_id, asked_at);
+
+
+--
+-- Name: ix_whole_exports_there; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_whole_exports_there ON public.whole_exports USING btree (id) WHERE (removed_at IS NULL);
+
+
+--
+-- Name: ix_whole_exports_try_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_whole_exports_try_at ON public.whole_exports USING btree (try_at);
+
+
+--
 -- Name: ix_witnesses_tenant; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -15127,6 +16637,13 @@ CREATE UNIQUE INDEX uix_admin_mfa_resets_pending ON public.admin_mfa_resets USIN
 
 
 --
+-- Name: uix_admin_passkeys_credential; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uix_admin_passkeys_credential ON public.admin_passkeys USING btree (rp_id, credential_id);
+
+
+--
 -- Name: uix_admin_recovery_codes_code; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -15145,6 +16662,13 @@ CREATE UNIQUE INDEX uix_agent_identities_idp_subject ON public.agent_identities 
 --
 
 CREATE UNIQUE INDEX uix_agent_identities_tenant_name ON public.agent_identities USING btree (tenant_id, name) WHERE (deleted_at IS NULL);
+
+
+--
+-- Name: uix_agent_skill_blocks_live; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uix_agent_skill_blocks_live ON public.agent_skill_blocks USING btree (tenant_id, kind, value) WHERE (lifted_at IS NULL);
 
 
 --
@@ -15246,6 +16770,27 @@ CREATE UNIQUE INDEX uq_action_records_log_seq ON public.action_records USING btr
 
 
 --
+-- Name: uq_admin_invitations_colleague; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_admin_invitations_colleague ON public.admin_invitations USING btree (tenant_id, lower((email)::text)) WHERE ((ended_at IS NULL) AND ((kind)::text = 'colleague'::text));
+
+
+--
+-- Name: uq_admin_invitations_open; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_admin_invitations_open ON public.admin_invitations USING btree (tenant_id) WHERE ((ended_at IS NULL) AND ((kind)::text = ANY ((ARRAY['first'::character varying, 'recovery'::character varying])::text[])));
+
+
+--
+-- Name: uq_admin_invitations_password; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_admin_invitations_password ON public.admin_invitations USING btree (account_id) WHERE ((ended_at IS NULL) AND ((kind)::text = 'password'::text));
+
+
+--
 -- Name: uq_agent_identity_approval_history_current; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -15306,6 +16851,20 @@ CREATE UNIQUE INDEX uq_ckr_check_version_run ON public.assurance_check_results U
 --
 
 CREATE UNIQUE INDEX uq_ckv_check_version ON public.assurance_check_versions USING btree (check_id, version);
+
+
+--
+-- Name: uq_cloud_jobs_deletion_period; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_cloud_jobs_deletion_period ON public.cloud_jobs USING btree (customer_id, scope, period_since) WHERE (((kind)::text = 'deletion'::text) AND ((status)::text <> 'superseded'::text));
+
+
+--
+-- Name: uq_cloud_jobs_export_open; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_cloud_jobs_export_open ON public.cloud_jobs USING btree (customer_id) WHERE (((kind)::text = 'export'::text) AND ((status)::text = ANY ((ARRAY['waiting'::character varying, 'running'::character varying])::text[])));
 
 
 --
@@ -15477,6 +17036,34 @@ CREATE UNIQUE INDEX uq_ndel_subscription_event ON public.notification_deliveries
 
 
 --
+-- Name: uq_network_bridge_enrolments_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_network_bridge_enrolments_id ON public.network_bridge_enrolments USING btree (id);
+
+
+--
+-- Name: uq_network_bridges_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_network_bridges_id ON public.network_bridges USING btree (id);
+
+
+--
+-- Name: uq_network_bridges_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_network_bridges_key ON public.network_bridges USING btree (tenant_id, key_fingerprint);
+
+
+--
+-- Name: uq_network_bridges_name; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_network_bridges_name ON public.network_bridges USING btree (tenant_id, network_id, name) WHERE ((state)::text <> 'revoked'::text);
+
+
+--
 -- Name: uq_portal_signup_tokens_open_invite; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -15488,6 +17075,20 @@ CREATE UNIQUE INDEX uq_portal_signup_tokens_open_invite ON public.portal_signup_
 --
 
 CREATE UNIQUE INDEX uq_portal_signup_tokens_sha256 ON public.portal_signup_tokens USING btree (token_sha256);
+
+
+--
+-- Name: uq_private_network_addresses_address; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_private_network_addresses_address ON public.private_network_addresses USING btree (tenant_id, address);
+
+
+--
+-- Name: uq_private_networks_name; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_private_networks_name ON public.private_networks USING btree (tenant_id, name);
 
 
 --
@@ -15540,10 +17141,73 @@ CREATE UNIQUE INDEX uq_system_alerts_active_dedup ON public.system_alerts USING 
 
 
 --
+-- Name: uq_tenant_addresses_fold; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_tenant_addresses_fold ON public.tenant_addresses USING btree (fold) WHERE (NOT similar_allowed);
+
+
+--
+-- Name: uq_tenant_addresses_main; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_tenant_addresses_main ON public.tenant_addresses USING btree (customer_id) WHERE ((role)::text = 'main'::text);
+
+
+--
 -- Name: uq_virtual_servers_tenant_name; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE UNIQUE INDEX uq_virtual_servers_tenant_name ON public.virtual_servers USING btree (tenant_id, name);
+
+
+--
+-- Name: agent_cards agent_cards_keeps_its_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER agent_cards_keeps_its_tenant BEFORE UPDATE OF tenant_id ON public.agent_cards FOR EACH ROW WHEN (((old.tenant_id)::text IS DISTINCT FROM (new.tenant_id)::text)) EXECUTE FUNCTION public.brutor_tenant_never_changes();
+
+
+--
+-- Name: agent_skills agent_skills_keeps_its_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER agent_skills_keeps_its_tenant BEFORE UPDATE OF tenant_id ON public.agent_skills FOR EACH ROW WHEN (((old.tenant_id)::text IS DISTINCT FROM (new.tenant_id)::text)) EXECUTE FUNCTION public.brutor_tenant_never_changes();
+
+
+--
+-- Name: argument_policies argument_policies_keeps_its_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER argument_policies_keeps_its_tenant BEFORE UPDATE OF tenant_id ON public.argument_policies FOR EACH ROW WHEN (((old.tenant_id)::text IS DISTINCT FROM (new.tenant_id)::text)) EXECUTE FUNCTION public.brutor_tenant_never_changes();
+
+
+--
+-- Name: end_user_group_members end_user_group_members_one_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER end_user_group_members_one_tenant BEFORE INSERT OR UPDATE OF end_user_group_id, end_user_id ON public.end_user_group_members FOR EACH ROW EXECUTE FUNCTION public.brutor_one_tenant_membership('end_user_group_id', 'end_user_groups', 'end_user_id', 'end_users');
+
+
+--
+-- Name: end_user_groups end_user_groups_keeps_its_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER end_user_groups_keeps_its_tenant BEFORE UPDATE OF tenant_id ON public.end_user_groups FOR EACH ROW WHEN (((old.tenant_id)::text IS DISTINCT FROM (new.tenant_id)::text)) EXECUTE FUNCTION public.brutor_tenant_never_changes();
+
+
+--
+-- Name: end_users end_users_keeps_its_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER end_users_keeps_its_tenant BEFORE UPDATE OF tenant_id ON public.end_users FOR EACH ROW WHEN (((old.tenant_id)::text IS DISTINCT FROM (new.tenant_id)::text)) EXECUTE FUNCTION public.brutor_tenant_never_changes();
+
+
+--
+-- Name: guardrail_configs guardrail_configs_keeps_its_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER guardrail_configs_keeps_its_tenant BEFORE UPDATE OF tenant_id ON public.guardrail_configs FOR EACH ROW WHEN (((old.tenant_id)::text IS DISTINCT FROM (new.tenant_id)::text)) EXECUTE FUNCTION public.brutor_tenant_never_changes();
 
 
 --
@@ -15561,6 +17225,20 @@ CREATE TRIGGER kb_collections_change_log AFTER DELETE OR UPDATE ON public.kb_col
 
 
 --
+-- Name: kb_collections kb_collections_keeps_its_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER kb_collections_keeps_its_tenant BEFORE UPDATE OF tenant_id ON public.kb_collections FOR EACH ROW WHEN (((old.tenant_id)::text IS DISTINCT FROM (new.tenant_id)::text)) EXECUTE FUNCTION public.brutor_tenant_never_changes();
+
+
+--
+-- Name: kb_connectors kb_connectors_keeps_its_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER kb_connectors_keeps_its_tenant BEFORE UPDATE OF tenant_id ON public.kb_connectors FOR EACH ROW WHEN (((old.tenant_id)::text IS DISTINCT FROM (new.tenant_id)::text)) EXECUTE FUNCTION public.brutor_tenant_never_changes();
+
+
+--
 -- Name: kb_documents kb_documents_acl_version; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -15575,6 +17253,167 @@ CREATE TRIGGER kb_documents_change_log AFTER INSERT OR DELETE OR UPDATE ON publi
 
 
 --
+-- Name: llm_model llm_model_keeps_its_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER llm_model_keeps_its_tenant BEFORE UPDATE OF tenant_id ON public.llm_model FOR EACH ROW WHEN (((old.tenant_id)::text IS DISTINCT FROM (new.tenant_id)::text)) EXECUTE FUNCTION public.brutor_tenant_never_changes();
+
+
+--
+-- Name: llm_routing_group llm_routing_group_keeps_its_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER llm_routing_group_keeps_its_tenant BEFORE UPDATE OF tenant_id ON public.llm_routing_group FOR EACH ROW WHEN (((old.tenant_id)::text IS DISTINCT FROM (new.tenant_id)::text)) EXECUTE FUNCTION public.brutor_tenant_never_changes();
+
+
+--
+-- Name: llm_routing_group llm_routing_group_takes_its_bindings; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER llm_routing_group_takes_its_bindings AFTER DELETE ON public.llm_routing_group FOR EACH ROW EXECUTE FUNCTION public.brutor_bound_via_goes_with_its_group();
+
+
+--
+-- Name: llm_runner_machines llm_runner_machines_keeps_its_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER llm_runner_machines_keeps_its_tenant BEFORE UPDATE OF tenant_id ON public.llm_runner_machines FOR EACH ROW WHEN (((old.tenant_id)::text IS DISTINCT FROM (new.tenant_id)::text)) EXECUTE FUNCTION public.brutor_tenant_never_changes();
+
+
+--
+-- Name: prompt_cache_policies prompt_cache_policies_keeps_its_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER prompt_cache_policies_keeps_its_tenant BEFORE UPDATE OF tenant_id ON public.prompt_cache_policies FOR EACH ROW WHEN (((old.tenant_id)::text IS DISTINCT FROM (new.tenant_id)::text)) EXECUTE FUNCTION public.brutor_tenant_never_changes();
+
+
+--
+-- Name: resource_group_agent_cards resource_group_agent_cards_one_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER resource_group_agent_cards_one_tenant BEFORE INSERT OR UPDATE OF agent_card_id, resource_group_id ON public.resource_group_agent_cards FOR EACH ROW EXECUTE FUNCTION public.brutor_one_tenant_membership('agent_card_id', 'agent_cards', 'resource_group_id', 'resource_groups');
+
+
+--
+-- Name: resource_group_agent_skills resource_group_agent_skills_one_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER resource_group_agent_skills_one_tenant BEFORE INSERT OR UPDATE OF agent_skill_id, resource_group_id ON public.resource_group_agent_skills FOR EACH ROW EXECUTE FUNCTION public.brutor_one_tenant_membership('agent_skill_id', 'agent_skills', 'resource_group_id', 'resource_groups');
+
+
+--
+-- Name: resource_group_argument_policies resource_group_argument_policies_one_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER resource_group_argument_policies_one_tenant BEFORE INSERT OR UPDATE OF argument_policy_id, resource_group_id ON public.resource_group_argument_policies FOR EACH ROW EXECUTE FUNCTION public.brutor_one_tenant_membership('argument_policy_id', 'argument_policies', 'resource_group_id', 'resource_groups');
+
+
+--
+-- Name: resource_group_cache_configs resource_group_cache_configs_one_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER resource_group_cache_configs_one_tenant BEFORE INSERT OR UPDATE OF cache_config_id, resource_group_id ON public.resource_group_cache_configs FOR EACH ROW EXECUTE FUNCTION public.brutor_one_tenant_membership('cache_config_id', 'semantic_cache_configs', 'resource_group_id', 'resource_groups');
+
+
+--
+-- Name: resource_group_deployment_machines resource_group_deployment_machines_one_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER resource_group_deployment_machines_one_tenant BEFORE INSERT OR UPDATE OF machine_id, resource_group_id ON public.resource_group_deployment_machines FOR EACH ROW EXECUTE FUNCTION public.brutor_one_tenant_membership('machine_id', 'llm_runner_machines', 'resource_group_id', 'resource_groups');
+
+
+--
+-- Name: resource_group_end_user_groups resource_group_end_user_groups_one_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER resource_group_end_user_groups_one_tenant BEFORE INSERT OR UPDATE OF end_user_group_id, resource_group_id ON public.resource_group_end_user_groups FOR EACH ROW EXECUTE FUNCTION public.brutor_one_tenant_membership('end_user_group_id', 'end_user_groups', 'resource_group_id', 'resource_groups');
+
+
+--
+-- Name: resource_group_guardrails resource_group_guardrails_one_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER resource_group_guardrails_one_tenant BEFORE INSERT OR UPDATE OF guardrail_config_id, resource_group_id ON public.resource_group_guardrails FOR EACH ROW EXECUTE FUNCTION public.brutor_one_tenant_membership('guardrail_config_id', 'guardrail_configs', 'resource_group_id', 'resource_groups');
+
+
+--
+-- Name: resource_group_kb_collections resource_group_kb_collections_one_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER resource_group_kb_collections_one_tenant BEFORE INSERT OR UPDATE OF kb_collection_id, resource_group_id ON public.resource_group_kb_collections FOR EACH ROW EXECUTE FUNCTION public.brutor_one_tenant_membership('kb_collection_id', 'kb_collections', 'resource_group_id', 'resource_groups');
+
+
+--
+-- Name: resource_group_kb_connectors resource_group_kb_connectors_one_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER resource_group_kb_connectors_one_tenant BEFORE INSERT OR UPDATE OF kb_connector_id, resource_group_id ON public.resource_group_kb_connectors FOR EACH ROW EXECUTE FUNCTION public.brutor_one_tenant_membership('kb_connector_id', 'kb_connectors', 'resource_group_id', 'resource_groups');
+
+
+--
+-- Name: resource_group_llm_models resource_group_llm_models_bound_via; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER resource_group_llm_models_bound_via BEFORE INSERT OR UPDATE OF bound_via_routing_group_id, resource_group_id ON public.resource_group_llm_models FOR EACH ROW WHEN ((new.bound_via_routing_group_id IS NOT NULL)) EXECUTE FUNCTION public.brutor_bound_via_of_the_tenant();
+
+
+--
+-- Name: resource_group_llm_models resource_group_llm_models_one_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER resource_group_llm_models_one_tenant BEFORE INSERT OR UPDATE OF llm_model_id, resource_group_id ON public.resource_group_llm_models FOR EACH ROW EXECUTE FUNCTION public.brutor_one_tenant_membership('llm_model_id', 'llm_model', 'resource_group_id', 'resource_groups');
+
+
+--
+-- Name: resource_group_prompt_cache_policies resource_group_prompt_cache_policies_one_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER resource_group_prompt_cache_policies_one_tenant BEFORE INSERT OR UPDATE OF model_id, prompt_cache_policy_id, resource_group_id ON public.resource_group_prompt_cache_policies FOR EACH ROW EXECUTE FUNCTION public.brutor_one_tenant_membership('model_id', 'llm_model', 'prompt_cache_policy_id', 'prompt_cache_policies', 'resource_group_id', 'resource_groups');
+
+
+--
+-- Name: resource_group_semantic_policies resource_group_semantic_policies_one_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER resource_group_semantic_policies_one_tenant BEFORE INSERT OR UPDATE OF resource_group_id, semantic_policy_id ON public.resource_group_semantic_policies FOR EACH ROW EXECUTE FUNCTION public.brutor_one_tenant_membership('resource_group_id', 'resource_groups', 'semantic_policy_id', 'semantic_policies');
+
+
+--
+-- Name: resource_group_server_configs resource_group_server_configs_one_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER resource_group_server_configs_one_tenant BEFORE INSERT OR UPDATE OF resource_group_id, server_config_id ON public.resource_group_server_configs FOR EACH ROW EXECUTE FUNCTION public.brutor_one_tenant_membership('resource_group_id', 'resource_groups', 'server_config_id', 'server_configs');
+
+
+--
+-- Name: resource_groups resource_groups_keeps_its_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER resource_groups_keeps_its_tenant BEFORE UPDATE OF tenant_id ON public.resource_groups FOR EACH ROW WHEN (((old.tenant_id)::text IS DISTINCT FROM (new.tenant_id)::text)) EXECUTE FUNCTION public.brutor_tenant_never_changes();
+
+
+--
+-- Name: semantic_cache_configs semantic_cache_configs_keeps_its_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER semantic_cache_configs_keeps_its_tenant BEFORE UPDATE OF tenant_id ON public.semantic_cache_configs FOR EACH ROW WHEN (((old.tenant_id)::text IS DISTINCT FROM (new.tenant_id)::text)) EXECUTE FUNCTION public.brutor_tenant_never_changes();
+
+
+--
+-- Name: semantic_policies semantic_policies_keeps_its_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER semantic_policies_keeps_its_tenant BEFORE UPDATE OF tenant_id ON public.semantic_policies FOR EACH ROW WHEN (((old.tenant_id)::text IS DISTINCT FROM (new.tenant_id)::text)) EXECUTE FUNCTION public.brutor_tenant_never_changes();
+
+
+--
+-- Name: server_configs server_configs_keeps_its_tenant; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER server_configs_keeps_its_tenant BEFORE UPDATE OF tenant_id ON public.server_configs FOR EACH ROW WHEN (((old.tenant_id)::text IS DISTINCT FROM (new.tenant_id)::text)) EXECUTE FUNCTION public.brutor_tenant_never_changes();
+
+
+--
 -- Name: agent_skill_active_versions trg_agent_skill_active_versions; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -15586,6 +17425,13 @@ CREATE TRIGGER trg_agent_skill_active_versions BEFORE INSERT OR UPDATE ON public
 --
 
 CREATE TRIGGER trg_agent_skill_assets_file_lock BEFORE INSERT OR DELETE OR UPDATE ON public.agent_skill_assets FOR EACH ROW EXECUTE FUNCTION public.brutor_agent_skill_file_lock();
+
+
+--
+-- Name: agent_skill_blocks trg_agent_skill_blocks_guard; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_agent_skill_blocks_guard BEFORE DELETE OR UPDATE ON public.agent_skill_blocks FOR EACH ROW EXECUTE FUNCTION public.brutor_agent_skill_blocks_guard();
 
 
 --
@@ -15624,10 +17470,31 @@ CREATE TRIGGER trg_agent_skills_lifecycle_lock BEFORE INSERT OR DELETE OR UPDATE
 
 
 --
+-- Name: agent_skills trg_agent_skills_original_lock; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_agent_skills_original_lock BEFORE UPDATE OF original_digest, original_bundle_digest ON public.agent_skills FOR EACH ROW EXECUTE FUNCTION public.brutor_agent_skill_original_lock();
+
+
+--
+-- Name: agent_skills trg_agent_skills_repository_lock; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_agent_skills_repository_lock BEFORE UPDATE OF source_repository ON public.agent_skills FOR EACH ROW EXECUTE FUNCTION public.brutor_agent_skill_repository_lock();
+
+
+--
 -- Name: agent_skills trg_agent_skills_version_lock; Type: TRIGGER; Schema: public; Owner: -
 --
 
 CREATE TRIGGER trg_agent_skills_version_lock BEFORE INSERT OR UPDATE ON public.agent_skills FOR EACH ROW EXECUTE FUNCTION public.brutor_agent_skill_version_lock();
+
+
+--
+-- Name: agent_skills trg_agent_skills_zz_block_list; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_agent_skills_zz_block_list BEFORE INSERT OR UPDATE OF status, enabled, distribution_enabled ON public.agent_skills FOR EACH ROW EXECUTE FUNCTION public.brutor_agent_skill_block_list();
 
 
 --
@@ -15694,6 +17561,13 @@ CREATE TRIGGER trg_skill_inventory_dependency_fixed BEFORE UPDATE ON public.agen
 
 
 --
+-- Name: agent_skill_rescan_results trg_skill_rescan_result_guard; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_skill_rescan_result_guard BEFORE INSERT OR UPDATE ON public.agent_skill_rescan_results FOR EACH ROW EXECUTE FUNCTION public.brutor_rescan_result_guard();
+
+
+--
 -- Name: agent_skill_scan_evidence trg_skill_scan_evidence_append_only; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -15720,7 +17594,7 @@ ALTER TABLE ONLY public.a2a_card_signing_keys
 --
 
 ALTER TABLE ONLY public.a2a_push_notification_configs
-    ADD CONSTRAINT a2a_push_notification_configs_task_id_fkey FOREIGN KEY (task_id) REFERENCES public.a2a_tasks(id) ON DELETE CASCADE;
+    ADD CONSTRAINT a2a_push_notification_configs_task_id_fkey FOREIGN KEY (tenant_id, task_id) REFERENCES public.a2a_tasks(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -15736,7 +17610,7 @@ ALTER TABLE ONLY public.a2a_push_notification_configs
 --
 
 ALTER TABLE ONLY public.a2a_tasks
-    ADD CONSTRAINT a2a_tasks_resource_group_id_fkey FOREIGN KEY (resource_group_id) REFERENCES public.resource_groups(id) ON DELETE SET NULL;
+    ADD CONSTRAINT a2a_tasks_resource_group_id_fkey FOREIGN KEY (tenant_id, resource_group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE SET NULL (resource_group_id);
 
 
 --
@@ -15752,7 +17626,7 @@ ALTER TABLE ONLY public.a2a_tasks
 --
 
 ALTER TABLE ONLY public.acs_policy_attachments
-    ADD CONSTRAINT acs_policy_attachments_group_id_fkey FOREIGN KEY (group_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT acs_policy_attachments_group_id_fkey FOREIGN KEY (tenant_id, group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -15761,6 +17635,22 @@ ALTER TABLE ONLY public.acs_policy_attachments
 
 ALTER TABLE ONLY public.acs_policy_attachments
     ADD CONSTRAINT acs_policy_attachments_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
+
+
+--
+-- Name: admin_invitations admin_invitations_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.admin_invitations
+    ADD CONSTRAINT admin_invitations_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
+
+
+--
+-- Name: admin_passkeys admin_passkeys_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.admin_passkeys
+    ADD CONSTRAINT admin_passkeys_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
 
 
 --
@@ -15776,7 +17666,7 @@ ALTER TABLE ONLY public.agent_card_capabilities
 --
 
 ALTER TABLE ONLY public.agent_cards
-    ADD CONSTRAINT agent_cards_serving_agent_id_fkey FOREIGN KEY (serving_agent_id) REFERENCES public.agent_identities(id) ON DELETE SET NULL;
+    ADD CONSTRAINT agent_cards_serving_agent_id_fkey FOREIGN KEY (tenant_id, serving_agent_id) REFERENCES public.agent_identities(tenant_id, id) ON DELETE SET NULL (serving_agent_id);
 
 
 --
@@ -15800,7 +17690,7 @@ ALTER TABLE ONLY public.agent_certificate_denials
 --
 
 ALTER TABLE ONLY public.agent_grants
-    ADD CONSTRAINT agent_grants_agent_id_fkey FOREIGN KEY (agent_id) REFERENCES public.agent_identities(id) ON DELETE CASCADE;
+    ADD CONSTRAINT agent_grants_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES public.agent_identities(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -15816,7 +17706,7 @@ ALTER TABLE ONLY public.agent_grants
 --
 
 ALTER TABLE ONLY public.agent_identities
-    ADD CONSTRAINT agent_identities_idp_server_id_fkey FOREIGN KEY (idp_server_id) REFERENCES public.idp_servers(id) ON DELETE SET NULL;
+    ADD CONSTRAINT agent_identities_idp_server_id_fkey FOREIGN KEY (tenant_id, idp_server_id) REFERENCES public.idp_servers(tenant_id, id) ON DELETE SET NULL (idp_server_id);
 
 
 --
@@ -15824,7 +17714,7 @@ ALTER TABLE ONLY public.agent_identities
 --
 
 ALTER TABLE ONLY public.agent_identities
-    ADD CONSTRAINT agent_identities_owner_user_id_fkey FOREIGN KEY (owner_user_id) REFERENCES public.end_users(id) ON DELETE SET NULL;
+    ADD CONSTRAINT agent_identities_owner_user_id_fkey FOREIGN KEY (tenant_id, owner_user_id) REFERENCES public.end_users(tenant_id, id) ON DELETE SET NULL (owner_user_id);
 
 
 --
@@ -15840,7 +17730,7 @@ ALTER TABLE ONLY public.agent_identities
 --
 
 ALTER TABLE ONLY public.agent_identity_approval_history
-    ADD CONSTRAINT agent_identity_approval_history_agent_id_fkey FOREIGN KEY (agent_id) REFERENCES public.agent_identities(id) ON DELETE CASCADE;
+    ADD CONSTRAINT agent_identity_approval_history_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES public.agent_identities(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -15856,7 +17746,7 @@ ALTER TABLE ONLY public.agent_identity_approval_history
 --
 
 ALTER TABLE ONLY public.agent_implementation_releases
-    ADD CONSTRAINT agent_implementation_releases_agent_id_fkey FOREIGN KEY (agent_id) REFERENCES public.agent_identities(id) ON DELETE CASCADE;
+    ADD CONSTRAINT agent_implementation_releases_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES public.agent_identities(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -15872,7 +17762,7 @@ ALTER TABLE ONLY public.agent_implementation_releases
 --
 
 ALTER TABLE ONLY public.agent_skill_activations
-    ADD CONSTRAINT agent_skill_activations_parent_id_fkey FOREIGN KEY (parent_id) REFERENCES public.agent_skill_activations(id) ON DELETE SET NULL;
+    ADD CONSTRAINT agent_skill_activations_parent_id_fkey FOREIGN KEY (tenant_id, parent_id) REFERENCES public.agent_skill_activations(tenant_id, id) ON DELETE SET NULL (parent_id);
 
 
 --
@@ -15880,7 +17770,7 @@ ALTER TABLE ONLY public.agent_skill_activations
 --
 
 ALTER TABLE ONLY public.agent_skill_activations
-    ADD CONSTRAINT agent_skill_activations_skill_id_fkey FOREIGN KEY (skill_id) REFERENCES public.agent_skills(id) ON DELETE SET NULL;
+    ADD CONSTRAINT agent_skill_activations_skill_id_fkey FOREIGN KEY (tenant_id, skill_id) REFERENCES public.agent_skills(tenant_id, id) ON DELETE SET NULL (skill_id);
 
 
 --
@@ -15896,7 +17786,7 @@ ALTER TABLE ONLY public.agent_skill_activations
 --
 
 ALTER TABLE ONLY public.agent_skill_active_versions
-    ADD CONSTRAINT agent_skill_active_versions_agent_skill_id_fkey FOREIGN KEY (agent_skill_id) REFERENCES public.agent_skills(id) ON DELETE CASCADE;
+    ADD CONSTRAINT agent_skill_active_versions_agent_skill_id_fkey FOREIGN KEY (tenant_id, agent_skill_id) REFERENCES public.agent_skills(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -15912,7 +17802,7 @@ ALTER TABLE ONLY public.agent_skill_active_versions
 --
 
 ALTER TABLE ONLY public.agent_skill_admission_exceptions
-    ADD CONSTRAINT agent_skill_admission_exceptions_skill_id_fkey FOREIGN KEY (skill_id) REFERENCES public.agent_skills(id) ON DELETE CASCADE;
+    ADD CONSTRAINT agent_skill_admission_exceptions_skill_id_fkey FOREIGN KEY (tenant_id, skill_id) REFERENCES public.agent_skills(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -15936,7 +17826,7 @@ ALTER TABLE ONLY public.agent_skill_admission_policies
 --
 
 ALTER TABLE ONLY public.agent_skill_assets
-    ADD CONSTRAINT agent_skill_assets_skill_id_fkey FOREIGN KEY (skill_id) REFERENCES public.agent_skills(id) ON DELETE CASCADE;
+    ADD CONSTRAINT agent_skill_assets_skill_id_fkey FOREIGN KEY (tenant_id, skill_id) REFERENCES public.agent_skills(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -15948,11 +17838,19 @@ ALTER TABLE ONLY public.agent_skill_assets
 
 
 --
+-- Name: agent_skill_blocks agent_skill_blocks_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_skill_blocks
+    ADD CONSTRAINT agent_skill_blocks_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
+
+
+--
 -- Name: agent_skill_dependencies agent_skill_dependencies_dependency_skill_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.agent_skill_dependencies
-    ADD CONSTRAINT agent_skill_dependencies_dependency_skill_id_fkey FOREIGN KEY (dependency_skill_id) REFERENCES public.agent_skills(id) ON DELETE CASCADE;
+    ADD CONSTRAINT agent_skill_dependencies_dependency_skill_id_fkey FOREIGN KEY (tenant_id, dependency_skill_id) REFERENCES public.agent_skills(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -15960,7 +17858,7 @@ ALTER TABLE ONLY public.agent_skill_dependencies
 --
 
 ALTER TABLE ONLY public.agent_skill_dependencies
-    ADD CONSTRAINT agent_skill_dependencies_parent_skill_id_fkey FOREIGN KEY (parent_skill_id) REFERENCES public.agent_skills(id) ON DELETE CASCADE;
+    ADD CONSTRAINT agent_skill_dependencies_parent_skill_id_fkey FOREIGN KEY (tenant_id, parent_skill_id) REFERENCES public.agent_skills(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -15976,7 +17874,7 @@ ALTER TABLE ONLY public.agent_skill_dependencies
 --
 
 ALTER TABLE ONLY public.agent_skill_dependency_inventories
-    ADD CONSTRAINT agent_skill_dependency_inventories_skill_id_fkey FOREIGN KEY (skill_id) REFERENCES public.agent_skills(id) ON DELETE CASCADE;
+    ADD CONSTRAINT agent_skill_dependency_inventories_skill_id_fkey FOREIGN KEY (tenant_id, skill_id) REFERENCES public.agent_skills(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -15992,7 +17890,7 @@ ALTER TABLE ONLY public.agent_skill_dependency_inventories
 --
 
 ALTER TABLE ONLY public.agent_skill_distribution_clearances
-    ADD CONSTRAINT agent_skill_distribution_clearances_skill_id_fkey FOREIGN KEY (skill_id) REFERENCES public.agent_skills(id) ON DELETE CASCADE;
+    ADD CONSTRAINT agent_skill_distribution_clearances_skill_id_fkey FOREIGN KEY (tenant_id, skill_id) REFERENCES public.agent_skills(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16008,7 +17906,7 @@ ALTER TABLE ONLY public.agent_skill_distribution_clearances
 --
 
 ALTER TABLE ONLY public.agent_skill_executions
-    ADD CONSTRAINT agent_skill_executions_group_id_fkey FOREIGN KEY (group_id) REFERENCES public.resource_groups(id) ON DELETE SET NULL;
+    ADD CONSTRAINT agent_skill_executions_group_id_fkey FOREIGN KEY (tenant_id, group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE SET NULL (group_id);
 
 
 --
@@ -16016,7 +17914,7 @@ ALTER TABLE ONLY public.agent_skill_executions
 --
 
 ALTER TABLE ONLY public.agent_skill_executions
-    ADD CONSTRAINT agent_skill_executions_parent_execution_id_fkey FOREIGN KEY (parent_execution_id) REFERENCES public.agent_skill_executions(id) ON DELETE SET NULL;
+    ADD CONSTRAINT agent_skill_executions_parent_execution_id_fkey FOREIGN KEY (tenant_id, parent_execution_id) REFERENCES public.agent_skill_executions(tenant_id, id) ON DELETE SET NULL (parent_execution_id);
 
 
 --
@@ -16024,7 +17922,7 @@ ALTER TABLE ONLY public.agent_skill_executions
 --
 
 ALTER TABLE ONLY public.agent_skill_executions
-    ADD CONSTRAINT agent_skill_executions_skill_id_fkey FOREIGN KEY (skill_id) REFERENCES public.agent_skills(id) ON DELETE SET NULL;
+    ADD CONSTRAINT agent_skill_executions_skill_id_fkey FOREIGN KEY (tenant_id, skill_id) REFERENCES public.agent_skills(tenant_id, id) ON DELETE SET NULL (skill_id);
 
 
 --
@@ -16040,7 +17938,7 @@ ALTER TABLE ONLY public.agent_skill_executions
 --
 
 ALTER TABLE ONLY public.agent_skill_executions
-    ADD CONSTRAINT agent_skill_executions_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.end_users(id) ON DELETE SET NULL;
+    ADD CONSTRAINT agent_skill_executions_user_id_fkey FOREIGN KEY (tenant_id, user_id) REFERENCES public.end_users(tenant_id, id) ON DELETE SET NULL (user_id);
 
 
 --
@@ -16048,7 +17946,7 @@ ALTER TABLE ONLY public.agent_skill_executions
 --
 
 ALTER TABLE ONLY public.agent_skill_inventory_dependencies
-    ADD CONSTRAINT agent_skill_inventory_dependencies_inventory_id_fkey FOREIGN KEY (inventory_id) REFERENCES public.agent_skill_dependency_inventories(id) ON DELETE CASCADE;
+    ADD CONSTRAINT agent_skill_inventory_dependencies_inventory_id_fkey FOREIGN KEY (tenant_id, inventory_id) REFERENCES public.agent_skill_dependency_inventories(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16060,11 +17958,35 @@ ALTER TABLE ONLY public.agent_skill_inventory_dependencies
 
 
 --
+-- Name: agent_skill_rescan_results agent_skill_rescan_results_evidence_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_skill_rescan_results
+    ADD CONSTRAINT agent_skill_rescan_results_evidence_id_fkey FOREIGN KEY (tenant_id, evidence_id) REFERENCES public.agent_skill_scan_evidence(tenant_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: agent_skill_rescan_results agent_skill_rescan_results_skill_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_skill_rescan_results
+    ADD CONSTRAINT agent_skill_rescan_results_skill_id_fkey FOREIGN KEY (tenant_id, skill_id) REFERENCES public.agent_skills(tenant_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: agent_skill_rescan_results agent_skill_rescan_results_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_skill_rescan_results
+    ADD CONSTRAINT agent_skill_rescan_results_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
+
+
+--
 -- Name: agent_skill_resources agent_skill_resources_skill_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.agent_skill_resources
-    ADD CONSTRAINT agent_skill_resources_skill_id_fkey FOREIGN KEY (skill_id) REFERENCES public.agent_skills(id) ON DELETE CASCADE;
+    ADD CONSTRAINT agent_skill_resources_skill_id_fkey FOREIGN KEY (tenant_id, skill_id) REFERENCES public.agent_skills(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16080,7 +18002,7 @@ ALTER TABLE ONLY public.agent_skill_resources
 --
 
 ALTER TABLE ONLY public.agent_skill_scan_evidence
-    ADD CONSTRAINT agent_skill_scan_evidence_skill_id_fkey FOREIGN KEY (skill_id) REFERENCES public.agent_skills(id) ON DELETE CASCADE;
+    ADD CONSTRAINT agent_skill_scan_evidence_skill_id_fkey FOREIGN KEY (tenant_id, skill_id) REFERENCES public.agent_skills(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16096,7 +18018,7 @@ ALTER TABLE ONLY public.agent_skill_scan_evidence
 --
 
 ALTER TABLE ONLY public.agent_skill_scan_requests
-    ADD CONSTRAINT agent_skill_scan_requests_skill_id_fkey FOREIGN KEY (skill_id) REFERENCES public.agent_skills(id) ON DELETE CASCADE;
+    ADD CONSTRAINT agent_skill_scan_requests_skill_id_fkey FOREIGN KEY (tenant_id, skill_id) REFERENCES public.agent_skills(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16112,7 +18034,7 @@ ALTER TABLE ONLY public.agent_skill_scan_requests
 --
 
 ALTER TABLE ONLY public.agent_skill_scripts
-    ADD CONSTRAINT agent_skill_scripts_skill_id_fkey FOREIGN KEY (skill_id) REFERENCES public.agent_skills(id) ON DELETE CASCADE;
+    ADD CONSTRAINT agent_skill_scripts_skill_id_fkey FOREIGN KEY (tenant_id, skill_id) REFERENCES public.agent_skills(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16128,7 +18050,7 @@ ALTER TABLE ONLY public.agent_skill_scripts
 --
 
 ALTER TABLE ONLY public.agent_skills
-    ADD CONSTRAINT agent_skills_source_repo_id_fkey FOREIGN KEY (source_repo_id) REFERENCES public.skill_sources(id) ON DELETE SET NULL;
+    ADD CONSTRAINT agent_skills_source_repo_id_fkey FOREIGN KEY (tenant_id, source_repo_id) REFERENCES public.skill_sources(tenant_id, id) ON DELETE SET NULL (source_repo_id);
 
 
 --
@@ -16144,7 +18066,7 @@ ALTER TABLE ONLY public.agent_skills
 --
 
 ALTER TABLE ONLY public.ai_asset_factsheets
-    ADD CONSTRAINT ai_asset_factsheets_asset_id_fkey FOREIGN KEY (asset_id) REFERENCES public.ai_assets(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_asset_factsheets_asset_id_fkey FOREIGN KEY (tenant_id, asset_id) REFERENCES public.ai_assets(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16168,7 +18090,7 @@ ALTER TABLE ONLY public.ai_assets
 --
 
 ALTER TABLE ONLY public.ai_system_assurance_reports
-    ADD CONSTRAINT ai_system_assurance_reports_ai_system_id_fkey FOREIGN KEY (ai_system_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_assurance_reports_ai_system_id_fkey FOREIGN KEY (tenant_id, ai_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16184,7 +18106,7 @@ ALTER TABLE ONLY public.ai_system_assurance_reports
 --
 
 ALTER TABLE ONLY public.ai_system_baseline_epochs
-    ADD CONSTRAINT ai_system_baseline_epochs_ai_system_id_fkey FOREIGN KEY (ai_system_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_baseline_epochs_ai_system_id_fkey FOREIGN KEY (tenant_id, ai_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16192,7 +18114,7 @@ ALTER TABLE ONLY public.ai_system_baseline_epochs
 --
 
 ALTER TABLE ONLY public.ai_system_baseline_epochs
-    ADD CONSTRAINT ai_system_baseline_epochs_drift_event_id_fkey FOREIGN KEY (drift_event_id) REFERENCES public.ai_system_drift_events(id) ON DELETE SET NULL;
+    ADD CONSTRAINT ai_system_baseline_epochs_drift_event_id_fkey FOREIGN KEY (tenant_id, drift_event_id) REFERENCES public.ai_system_drift_events(tenant_id, id) ON DELETE SET NULL (drift_event_id);
 
 
 --
@@ -16208,7 +18130,7 @@ ALTER TABLE ONLY public.ai_system_baseline_epochs
 --
 
 ALTER TABLE ONLY public.ai_system_baselines
-    ADD CONSTRAINT ai_system_baselines_ai_system_id_fkey FOREIGN KEY (ai_system_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_baselines_ai_system_id_fkey FOREIGN KEY (tenant_id, ai_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16224,7 +18146,7 @@ ALTER TABLE ONLY public.ai_system_baselines
 --
 
 ALTER TABLE ONLY public.ai_system_change_previews
-    ADD CONSTRAINT ai_system_change_previews_ai_system_id_fkey FOREIGN KEY (ai_system_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_change_previews_ai_system_id_fkey FOREIGN KEY (tenant_id, ai_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16240,7 +18162,7 @@ ALTER TABLE ONLY public.ai_system_change_previews
 --
 
 ALTER TABLE ONLY public.ai_system_compliance_profiles
-    ADD CONSTRAINT ai_system_compliance_profiles_ai_system_id_fkey FOREIGN KEY (ai_system_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_compliance_profiles_ai_system_id_fkey FOREIGN KEY (tenant_id, ai_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16248,7 +18170,7 @@ ALTER TABLE ONLY public.ai_system_compliance_profiles
 --
 
 ALTER TABLE ONLY public.ai_system_contracts
-    ADD CONSTRAINT ai_system_contracts_ai_system_id_fkey FOREIGN KEY (ai_system_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_contracts_ai_system_id_fkey FOREIGN KEY (tenant_id, ai_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16264,7 +18186,7 @@ ALTER TABLE ONLY public.ai_system_contracts
 --
 
 ALTER TABLE ONLY public.ai_system_dependencies
-    ADD CONSTRAINT ai_system_dependencies_agent_card_id_fkey FOREIGN KEY (agent_card_id) REFERENCES public.agent_cards(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_dependencies_agent_card_id_fkey FOREIGN KEY (tenant_id, agent_card_id) REFERENCES public.agent_cards(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16272,7 +18194,7 @@ ALTER TABLE ONLY public.ai_system_dependencies
 --
 
 ALTER TABLE ONLY public.ai_system_dependencies
-    ADD CONSTRAINT ai_system_dependencies_ai_system_id_fkey FOREIGN KEY (ai_system_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_dependencies_ai_system_id_fkey FOREIGN KEY (tenant_id, ai_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16280,7 +18202,7 @@ ALTER TABLE ONLY public.ai_system_dependencies
 --
 
 ALTER TABLE ONLY public.ai_system_dependencies
-    ADD CONSTRAINT ai_system_dependencies_depends_on_system_id_fkey FOREIGN KEY (depends_on_system_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_dependencies_depends_on_system_id_fkey FOREIGN KEY (tenant_id, depends_on_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16296,7 +18218,7 @@ ALTER TABLE ONLY public.ai_system_dependencies
 --
 
 ALTER TABLE ONLY public.ai_system_drift_events
-    ADD CONSTRAINT ai_system_drift_events_ai_system_id_fkey FOREIGN KEY (ai_system_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_drift_events_ai_system_id_fkey FOREIGN KEY (tenant_id, ai_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16312,7 +18234,7 @@ ALTER TABLE ONLY public.ai_system_drift_events
 --
 
 ALTER TABLE ONLY public.ai_system_gate_exceptions
-    ADD CONSTRAINT ai_system_gate_exceptions_ai_system_id_fkey FOREIGN KEY (ai_system_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_gate_exceptions_ai_system_id_fkey FOREIGN KEY (tenant_id, ai_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16328,7 +18250,7 @@ ALTER TABLE ONLY public.ai_system_gate_exceptions
 --
 
 ALTER TABLE ONLY public.ai_system_health
-    ADD CONSTRAINT ai_system_health_ai_system_id_fkey FOREIGN KEY (ai_system_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_health_ai_system_id_fkey FOREIGN KEY (tenant_id, ai_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16344,7 +18266,7 @@ ALTER TABLE ONLY public.ai_system_health
 --
 
 ALTER TABLE ONLY public.ai_system_incident_window_findings
-    ADD CONSTRAINT ai_system_incident_window_findings_drift_event_id_fkey FOREIGN KEY (drift_event_id) REFERENCES public.ai_system_drift_events(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_incident_window_findings_drift_event_id_fkey FOREIGN KEY (tenant_id, drift_event_id) REFERENCES public.ai_system_drift_events(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16352,7 +18274,7 @@ ALTER TABLE ONLY public.ai_system_incident_window_findings
 --
 
 ALTER TABLE ONLY public.ai_system_incident_window_findings
-    ADD CONSTRAINT ai_system_incident_window_findings_incident_window_id_fkey FOREIGN KEY (incident_window_id) REFERENCES public.ai_system_incident_windows(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_incident_window_findings_incident_window_id_fkey FOREIGN KEY (tenant_id, incident_window_id) REFERENCES public.ai_system_incident_windows(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16368,7 +18290,7 @@ ALTER TABLE ONLY public.ai_system_incident_window_findings
 --
 
 ALTER TABLE ONLY public.ai_system_incident_windows
-    ADD CONSTRAINT ai_system_incident_windows_ai_system_id_fkey FOREIGN KEY (ai_system_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_incident_windows_ai_system_id_fkey FOREIGN KEY (tenant_id, ai_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16376,7 +18298,7 @@ ALTER TABLE ONLY public.ai_system_incident_windows
 --
 
 ALTER TABLE ONLY public.ai_system_incident_windows
-    ADD CONSTRAINT ai_system_incident_windows_drift_event_id_fkey FOREIGN KEY (drift_event_id) REFERENCES public.ai_system_drift_events(id) ON DELETE SET NULL;
+    ADD CONSTRAINT ai_system_incident_windows_drift_event_id_fkey FOREIGN KEY (tenant_id, drift_event_id) REFERENCES public.ai_system_drift_events(tenant_id, id) ON DELETE SET NULL (drift_event_id);
 
 
 --
@@ -16392,7 +18314,7 @@ ALTER TABLE ONLY public.ai_system_incident_windows
 --
 
 ALTER TABLE ONLY public.ai_system_lifecycle_events
-    ADD CONSTRAINT ai_system_lifecycle_events_ai_system_id_fkey FOREIGN KEY (ai_system_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_lifecycle_events_ai_system_id_fkey FOREIGN KEY (tenant_id, ai_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16408,7 +18330,7 @@ ALTER TABLE ONLY public.ai_system_lifecycle_events
 --
 
 ALTER TABLE ONLY public.ai_system_liveness_expectations
-    ADD CONSTRAINT ai_system_liveness_expectations_ai_system_id_fkey FOREIGN KEY (ai_system_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_liveness_expectations_ai_system_id_fkey FOREIGN KEY (tenant_id, ai_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16424,7 +18346,7 @@ ALTER TABLE ONLY public.ai_system_liveness_expectations
 --
 
 ALTER TABLE ONLY public.ai_system_replay_cases
-    ADD CONSTRAINT ai_system_replay_cases_source_run_id_fkey FOREIGN KEY (source_run_id) REFERENCES public.ai_system_runs(id) ON DELETE SET NULL;
+    ADD CONSTRAINT ai_system_replay_cases_source_run_id_fkey FOREIGN KEY (tenant_id, source_run_id) REFERENCES public.ai_system_runs(tenant_id, id) ON DELETE SET NULL (source_run_id);
 
 
 --
@@ -16432,7 +18354,7 @@ ALTER TABLE ONLY public.ai_system_replay_cases
 --
 
 ALTER TABLE ONLY public.ai_system_replay_cases
-    ADD CONSTRAINT ai_system_replay_cases_suite_id_fkey FOREIGN KEY (suite_id) REFERENCES public.ai_system_replay_suites(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_replay_cases_suite_id_fkey FOREIGN KEY (tenant_id, suite_id) REFERENCES public.ai_system_replay_suites(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16448,7 +18370,7 @@ ALTER TABLE ONLY public.ai_system_replay_cases
 --
 
 ALTER TABLE ONLY public.ai_system_replay_runs
-    ADD CONSTRAINT ai_system_replay_runs_ai_system_id_fkey FOREIGN KEY (ai_system_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_replay_runs_ai_system_id_fkey FOREIGN KEY (tenant_id, ai_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16456,7 +18378,7 @@ ALTER TABLE ONLY public.ai_system_replay_runs
 --
 
 ALTER TABLE ONLY public.ai_system_replay_runs
-    ADD CONSTRAINT ai_system_replay_runs_contract_id_fkey FOREIGN KEY (contract_id) REFERENCES public.ai_system_contracts(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_replay_runs_contract_id_fkey FOREIGN KEY (tenant_id, contract_id) REFERENCES public.ai_system_contracts(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16464,7 +18386,7 @@ ALTER TABLE ONLY public.ai_system_replay_runs
 --
 
 ALTER TABLE ONLY public.ai_system_replay_runs
-    ADD CONSTRAINT ai_system_replay_runs_preview_id_fkey FOREIGN KEY (preview_id) REFERENCES public.ai_system_change_previews(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_replay_runs_preview_id_fkey FOREIGN KEY (tenant_id, preview_id) REFERENCES public.ai_system_change_previews(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16472,7 +18394,7 @@ ALTER TABLE ONLY public.ai_system_replay_runs
 --
 
 ALTER TABLE ONLY public.ai_system_replay_runs
-    ADD CONSTRAINT ai_system_replay_runs_suite_id_fkey FOREIGN KEY (suite_id) REFERENCES public.ai_system_replay_suites(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_replay_runs_suite_id_fkey FOREIGN KEY (tenant_id, suite_id) REFERENCES public.ai_system_replay_suites(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16488,7 +18410,7 @@ ALTER TABLE ONLY public.ai_system_replay_runs
 --
 
 ALTER TABLE ONLY public.ai_system_replay_suites
-    ADD CONSTRAINT ai_system_replay_suites_ai_system_id_fkey FOREIGN KEY (ai_system_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_replay_suites_ai_system_id_fkey FOREIGN KEY (tenant_id, ai_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16504,7 +18426,7 @@ ALTER TABLE ONLY public.ai_system_replay_suites
 --
 
 ALTER TABLE ONLY public.ai_system_response_policies
-    ADD CONSTRAINT ai_system_response_policies_ai_system_id_fkey FOREIGN KEY (ai_system_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_response_policies_ai_system_id_fkey FOREIGN KEY (tenant_id, ai_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16520,7 +18442,7 @@ ALTER TABLE ONLY public.ai_system_response_policies
 --
 
 ALTER TABLE ONLY public.ai_system_run_segments
-    ADD CONSTRAINT ai_system_run_segments_root_system_id_fkey FOREIGN KEY (root_system_id) REFERENCES public.resource_groups(id) ON DELETE SET NULL;
+    ADD CONSTRAINT ai_system_run_segments_root_system_id_fkey FOREIGN KEY (tenant_id, root_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE SET NULL (root_system_id);
 
 
 --
@@ -16528,7 +18450,7 @@ ALTER TABLE ONLY public.ai_system_run_segments
 --
 
 ALTER TABLE ONLY public.ai_system_run_segments
-    ADD CONSTRAINT ai_system_run_segments_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.ai_system_runs(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_run_segments_run_id_fkey FOREIGN KEY (tenant_id, run_id) REFERENCES public.ai_system_runs(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16536,7 +18458,7 @@ ALTER TABLE ONLY public.ai_system_run_segments
 --
 
 ALTER TABLE ONLY public.ai_system_run_segments
-    ADD CONSTRAINT ai_system_run_segments_segment_system_id_fkey FOREIGN KEY (segment_system_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_run_segments_segment_system_id_fkey FOREIGN KEY (tenant_id, segment_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16552,7 +18474,7 @@ ALTER TABLE ONLY public.ai_system_run_segments
 --
 
 ALTER TABLE ONLY public.ai_system_runs
-    ADD CONSTRAINT ai_system_runs_agent_id_fkey FOREIGN KEY (agent_id) REFERENCES public.agent_identities(id) ON DELETE SET NULL;
+    ADD CONSTRAINT ai_system_runs_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES public.agent_identities(tenant_id, id) ON DELETE SET NULL (agent_id);
 
 
 --
@@ -16560,7 +18482,7 @@ ALTER TABLE ONLY public.ai_system_runs
 --
 
 ALTER TABLE ONLY public.ai_system_runs
-    ADD CONSTRAINT ai_system_runs_ai_system_id_fkey FOREIGN KEY (ai_system_id) REFERENCES public.resource_groups(id) ON DELETE SET NULL;
+    ADD CONSTRAINT ai_system_runs_ai_system_id_fkey FOREIGN KEY (tenant_id, ai_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE SET NULL (ai_system_id);
 
 
 --
@@ -16568,7 +18490,7 @@ ALTER TABLE ONLY public.ai_system_runs
 --
 
 ALTER TABLE ONLY public.ai_system_runs
-    ADD CONSTRAINT ai_system_runs_resource_group_id_fkey FOREIGN KEY (resource_group_id) REFERENCES public.resource_groups(id) ON DELETE SET NULL;
+    ADD CONSTRAINT ai_system_runs_resource_group_id_fkey FOREIGN KEY (tenant_id, resource_group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE SET NULL (resource_group_id);
 
 
 --
@@ -16584,7 +18506,7 @@ ALTER TABLE ONLY public.ai_system_runs
 --
 
 ALTER TABLE ONLY public.ai_system_runtime_hooks
-    ADD CONSTRAINT ai_system_runtime_hooks_group_id_fkey FOREIGN KEY (group_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT ai_system_runtime_hooks_group_id_fkey FOREIGN KEY (tenant_id, group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16600,7 +18522,7 @@ ALTER TABLE ONLY public.ai_system_runtime_hooks
 --
 
 ALTER TABLE ONLY public.api_keys
-    ADD CONSTRAINT api_keys_agent_id_fkey FOREIGN KEY (agent_id) REFERENCES public.agent_identities(id) ON DELETE CASCADE;
+    ADD CONSTRAINT api_keys_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES public.agent_identities(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16608,7 +18530,7 @@ ALTER TABLE ONLY public.api_keys
 --
 
 ALTER TABLE ONLY public.api_keys
-    ADD CONSTRAINT api_keys_group_id_fkey FOREIGN KEY (group_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT api_keys_group_id_fkey FOREIGN KEY (tenant_id, group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16624,7 +18546,7 @@ ALTER TABLE ONLY public.api_keys
 --
 
 ALTER TABLE ONLY public.api_keys
-    ADD CONSTRAINT api_keys_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.end_users(id) ON DELETE CASCADE;
+    ADD CONSTRAINT api_keys_user_id_fkey FOREIGN KEY (tenant_id, user_id) REFERENCES public.end_users(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16640,7 +18562,7 @@ ALTER TABLE ONLY public.argument_policies
 --
 
 ALTER TABLE ONLY public.assurance_check_results
-    ADD CONSTRAINT assurance_check_results_check_id_fkey FOREIGN KEY (check_id) REFERENCES public.assurance_checks(id) ON DELETE CASCADE;
+    ADD CONSTRAINT assurance_check_results_check_id_fkey FOREIGN KEY (tenant_id, check_id) REFERENCES public.assurance_checks(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16648,7 +18570,7 @@ ALTER TABLE ONLY public.assurance_check_results
 --
 
 ALTER TABLE ONLY public.assurance_check_reviews
-    ADD CONSTRAINT assurance_check_reviews_check_id_fkey FOREIGN KEY (check_id) REFERENCES public.assurance_checks(id) ON DELETE CASCADE;
+    ADD CONSTRAINT assurance_check_reviews_check_id_fkey FOREIGN KEY (tenant_id, check_id) REFERENCES public.assurance_checks(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16656,7 +18578,7 @@ ALTER TABLE ONLY public.assurance_check_reviews
 --
 
 ALTER TABLE ONLY public.assurance_check_rubrics
-    ADD CONSTRAINT assurance_check_rubrics_check_id_fkey FOREIGN KEY (check_id) REFERENCES public.assurance_checks(id) ON DELETE CASCADE;
+    ADD CONSTRAINT assurance_check_rubrics_check_id_fkey FOREIGN KEY (tenant_id, check_id) REFERENCES public.assurance_checks(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16664,7 +18586,7 @@ ALTER TABLE ONLY public.assurance_check_rubrics
 --
 
 ALTER TABLE ONLY public.assurance_check_versions
-    ADD CONSTRAINT assurance_check_versions_check_id_fkey FOREIGN KEY (check_id) REFERENCES public.assurance_checks(id) ON DELETE CASCADE;
+    ADD CONSTRAINT assurance_check_versions_check_id_fkey FOREIGN KEY (tenant_id, check_id) REFERENCES public.assurance_checks(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16672,7 +18594,7 @@ ALTER TABLE ONLY public.assurance_check_versions
 --
 
 ALTER TABLE ONLY public.assurance_inbox_events
-    ADD CONSTRAINT assurance_inbox_events_item_id_fkey FOREIGN KEY (item_id) REFERENCES public.assurance_inbox_items(id) ON DELETE CASCADE;
+    ADD CONSTRAINT assurance_inbox_events_item_id_fkey FOREIGN KEY (tenant_id, item_id) REFERENCES public.assurance_inbox_items(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16688,7 +18610,7 @@ ALTER TABLE ONLY public.audit_export_destinations
 --
 
 ALTER TABLE ONLY public.batch_jobs
-    ADD CONSTRAINT batch_jobs_llm_model_id_fkey FOREIGN KEY (llm_model_id) REFERENCES public.llm_model(id) ON DELETE SET NULL;
+    ADD CONSTRAINT batch_jobs_llm_model_id_fkey FOREIGN KEY (tenant_id, llm_model_id) REFERENCES public.llm_model(tenant_id, id) ON DELETE SET NULL (llm_model_id);
 
 
 --
@@ -16696,7 +18618,7 @@ ALTER TABLE ONLY public.batch_jobs
 --
 
 ALTER TABLE ONLY public.batch_jobs
-    ADD CONSTRAINT batch_jobs_resource_group_id_fkey FOREIGN KEY (resource_group_id) REFERENCES public.resource_groups(id) ON DELETE SET NULL;
+    ADD CONSTRAINT batch_jobs_resource_group_id_fkey FOREIGN KEY (tenant_id, resource_group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE SET NULL (resource_group_id);
 
 
 --
@@ -16712,7 +18634,7 @@ ALTER TABLE ONLY public.batch_jobs
 --
 
 ALTER TABLE ONLY public.batch_jobs
-    ADD CONSTRAINT batch_jobs_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.end_users(id) ON DELETE SET NULL;
+    ADD CONSTRAINT batch_jobs_user_id_fkey FOREIGN KEY (tenant_id, user_id) REFERENCES public.end_users(tenant_id, id) ON DELETE SET NULL (user_id);
 
 
 --
@@ -16720,7 +18642,7 @@ ALTER TABLE ONLY public.batch_jobs
 --
 
 ALTER TABLE ONLY public.batch_requests
-    ADD CONSTRAINT batch_requests_batch_job_id_fkey FOREIGN KEY (batch_job_id) REFERENCES public.batch_jobs(id) ON DELETE CASCADE;
+    ADD CONSTRAINT batch_requests_batch_job_id_fkey FOREIGN KEY (tenant_id, batch_job_id) REFERENCES public.batch_jobs(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16740,6 +18662,22 @@ ALTER TABLE ONLY public.brutor_token_keys
 
 
 --
+-- Name: cloud_entra_applications cloud_entra_applications_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cloud_entra_applications
+    ADD CONSTRAINT cloud_entra_applications_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
+
+
+--
+-- Name: cloud_tenants cloud_tenants_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cloud_tenants
+    ADD CONSTRAINT cloud_tenants_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE SET NULL;
+
+
+--
 -- Name: collector_keys collector_keys_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -16752,7 +18690,7 @@ ALTER TABLE ONLY public.collector_keys
 --
 
 ALTER TABLE ONLY public.compliance_incident_events
-    ADD CONSTRAINT compliance_incident_events_incident_id_fkey FOREIGN KEY (incident_id) REFERENCES public.compliance_incidents(id) ON DELETE CASCADE;
+    ADD CONSTRAINT compliance_incident_events_incident_id_fkey FOREIGN KEY (tenant_id, incident_id) REFERENCES public.compliance_incidents(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16824,7 +18762,7 @@ ALTER TABLE ONLY public.currency_rates
 --
 
 ALTER TABLE ONLY public.dcr_initial_access_tokens
-    ADD CONSTRAINT dcr_initial_access_tokens_idp_id_fkey FOREIGN KEY (idp_id) REFERENCES public.idp_servers(id) ON DELETE CASCADE;
+    ADD CONSTRAINT dcr_initial_access_tokens_idp_id_fkey FOREIGN KEY (tenant_id, idp_id) REFERENCES public.idp_servers(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16856,7 +18794,7 @@ ALTER TABLE ONLY public.discovery_events
 --
 
 ALTER TABLE ONLY public.discovery_evidence
-    ADD CONSTRAINT discovery_evidence_discovered_asset_id_fkey FOREIGN KEY (discovered_asset_id) REFERENCES public.discovered_assets(id) ON DELETE CASCADE;
+    ADD CONSTRAINT discovery_evidence_discovered_asset_id_fkey FOREIGN KEY (tenant_id, discovered_asset_id) REFERENCES public.discovered_assets(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16872,7 +18810,7 @@ ALTER TABLE ONLY public.discovery_evidence
 --
 
 ALTER TABLE ONLY public.docker_deployments
-    ADD CONSTRAINT docker_deployments_image_id_fkey FOREIGN KEY (image_id) REFERENCES public.docker_images(id) ON DELETE SET NULL;
+    ADD CONSTRAINT docker_deployments_image_id_fkey FOREIGN KEY (tenant_id, image_id) REFERENCES public.docker_images(tenant_id, id) ON DELETE SET NULL (image_id);
 
 
 --
@@ -16880,7 +18818,7 @@ ALTER TABLE ONLY public.docker_deployments
 --
 
 ALTER TABLE ONLY public.docker_deployments
-    ADD CONSTRAINT docker_deployments_mcp_server_id_fkey FOREIGN KEY (mcp_server_id) REFERENCES public.mcp_servers(id) ON DELETE SET NULL;
+    ADD CONSTRAINT docker_deployments_mcp_server_id_fkey FOREIGN KEY (tenant_id, mcp_server_id) REFERENCES public.mcp_servers(tenant_id, id) ON DELETE SET NULL (mcp_server_id);
 
 
 --
@@ -16904,7 +18842,7 @@ ALTER TABLE ONLY public.docker_images
 --
 
 ALTER TABLE ONLY public.ecs_deployments
-    ADD CONSTRAINT ecs_deployments_mcp_server_id_fkey FOREIGN KEY (mcp_server_id) REFERENCES public.mcp_servers(id) ON DELETE SET NULL;
+    ADD CONSTRAINT ecs_deployments_mcp_server_id_fkey FOREIGN KEY (tenant_id, mcp_server_id) REFERENCES public.mcp_servers(tenant_id, id) ON DELETE SET NULL (mcp_server_id);
 
 
 --
@@ -16936,7 +18874,7 @@ ALTER TABLE ONLY public.end_user_group_members
 --
 
 ALTER TABLE ONLY public.end_user_groups
-    ADD CONSTRAINT end_user_groups_idp_server_id_fkey FOREIGN KEY (idp_server_id) REFERENCES public.idp_servers(id) ON DELETE SET NULL;
+    ADD CONSTRAINT end_user_groups_idp_server_id_fkey FOREIGN KEY (tenant_id, idp_server_id) REFERENCES public.idp_servers(tenant_id, id) ON DELETE SET NULL (idp_server_id);
 
 
 --
@@ -16960,7 +18898,7 @@ ALTER TABLE ONLY public.end_user_idp_links
 --
 
 ALTER TABLE ONLY public.end_user_mfa_resets
-    ADD CONSTRAINT end_user_mfa_resets_end_user_id_fkey FOREIGN KEY (end_user_id) REFERENCES public.end_users(id) ON DELETE SET NULL;
+    ADD CONSTRAINT end_user_mfa_resets_end_user_id_fkey FOREIGN KEY (tenant_id, end_user_id) REFERENCES public.end_users(tenant_id, id) ON DELETE SET NULL (end_user_id);
 
 
 --
@@ -16976,7 +18914,7 @@ ALTER TABLE ONLY public.end_user_mfa_resets
 --
 
 ALTER TABLE ONLY public.end_user_recovery_codes
-    ADD CONSTRAINT end_user_recovery_codes_end_user_id_fkey FOREIGN KEY (end_user_id) REFERENCES public.end_users(id) ON DELETE CASCADE;
+    ADD CONSTRAINT end_user_recovery_codes_end_user_id_fkey FOREIGN KEY (tenant_id, end_user_id) REFERENCES public.end_users(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -16992,7 +18930,7 @@ ALTER TABLE ONLY public.end_user_recovery_codes
 --
 
 ALTER TABLE ONLY public.end_users
-    ADD CONSTRAINT end_users_primary_group_id_fkey FOREIGN KEY (primary_group_id) REFERENCES public.resource_groups(id) ON DELETE SET NULL;
+    ADD CONSTRAINT end_users_primary_group_id_fkey FOREIGN KEY (tenant_id, primary_group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE SET NULL (primary_group_id);
 
 
 --
@@ -17000,7 +18938,7 @@ ALTER TABLE ONLY public.end_users
 --
 
 ALTER TABLE ONLY public.end_users
-    ADD CONSTRAINT end_users_role_id_fkey FOREIGN KEY (role_id) REFERENCES public.tenant_roles(id) ON DELETE SET NULL;
+    ADD CONSTRAINT end_users_role_id_fkey FOREIGN KEY (tenant_id, role_id) REFERENCES public.tenant_roles(tenant_id, id) ON DELETE SET NULL (role_id);
 
 
 --
@@ -17024,7 +18962,7 @@ ALTER TABLE ONLY public.evidence_receipts
 --
 
 ALTER TABLE ONLY public.external_findings
-    ADD CONSTRAINT external_findings_ai_system_id_fkey FOREIGN KEY (ai_system_id) REFERENCES public.resource_groups(id) ON DELETE SET NULL;
+    ADD CONSTRAINT external_findings_ai_system_id_fkey FOREIGN KEY (tenant_id, ai_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE SET NULL (ai_system_id);
 
 
 --
@@ -17032,7 +18970,7 @@ ALTER TABLE ONLY public.external_findings
 --
 
 ALTER TABLE ONLY public.external_findings
-    ADD CONSTRAINT external_findings_credential_id_fkey FOREIGN KEY (credential_id) REFERENCES public.integration_credentials(id) ON DELETE SET NULL;
+    ADD CONSTRAINT external_findings_credential_id_fkey FOREIGN KEY (tenant_id, credential_id) REFERENCES public.integration_credentials(tenant_id, id) ON DELETE SET NULL (credential_id);
 
 
 --
@@ -17040,7 +18978,7 @@ ALTER TABLE ONLY public.external_findings
 --
 
 ALTER TABLE ONLY public.external_findings
-    ADD CONSTRAINT external_findings_inbox_item_id_fkey FOREIGN KEY (inbox_item_id) REFERENCES public.assurance_inbox_items(id) ON DELETE SET NULL;
+    ADD CONSTRAINT external_findings_inbox_item_id_fkey FOREIGN KEY (tenant_id, inbox_item_id) REFERENCES public.assurance_inbox_items(tenant_id, id) ON DELETE SET NULL (inbox_item_id);
 
 
 --
@@ -17064,7 +19002,7 @@ ALTER TABLE ONLY public.agent_certificate_denials
 --
 
 ALTER TABLE ONLY public.agent_skills
-    ADD CONSTRAINT fk_agent_skills_parent_version_id FOREIGN KEY (parent_version_id) REFERENCES public.agent_skills(id) ON DELETE SET NULL;
+    ADD CONSTRAINT fk_agent_skills_parent_version_id FOREIGN KEY (tenant_id, parent_version_id) REFERENCES public.agent_skills(tenant_id, id) ON DELETE SET NULL (parent_version_id);
 
 
 --
@@ -17072,7 +19010,7 @@ ALTER TABLE ONLY public.agent_skills
 --
 
 ALTER TABLE ONLY public.ai_system_evidence
-    ADD CONSTRAINT fk_ai_system_evidence_dependency FOREIGN KEY (dependency_id) REFERENCES public.ai_system_dependencies(id) ON DELETE SET NULL;
+    ADD CONSTRAINT fk_ai_system_evidence_dependency FOREIGN KEY (tenant_id, dependency_id) REFERENCES public.ai_system_dependencies(tenant_id, id) ON DELETE SET NULL (dependency_id);
 
 
 --
@@ -17080,7 +19018,7 @@ ALTER TABLE ONLY public.ai_system_evidence
 --
 
 ALTER TABLE ONLY public.ai_system_run_segments
-    ADD CONSTRAINT fk_ai_system_run_segments_caller_system FOREIGN KEY (caller_system_id) REFERENCES public.resource_groups(id) ON DELETE SET NULL;
+    ADD CONSTRAINT fk_ai_system_run_segments_caller_system FOREIGN KEY (tenant_id, caller_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE SET NULL (caller_system_id);
 
 
 --
@@ -17088,7 +19026,7 @@ ALTER TABLE ONLY public.ai_system_run_segments
 --
 
 ALTER TABLE ONLY public.api_keys
-    ADD CONSTRAINT fk_api_keys_rotated_from_id FOREIGN KEY (rotated_from_id) REFERENCES public.api_keys(id) ON DELETE SET NULL;
+    ADD CONSTRAINT fk_api_keys_rotated_from_id FOREIGN KEY (tenant_id, rotated_from_id) REFERENCES public.api_keys(tenant_id, id) ON DELETE SET NULL (rotated_from_id);
 
 
 --
@@ -17132,11 +19070,27 @@ ALTER TABLE ONLY public.integration_credentials
 
 
 --
--- Name: resource_group_llm_models fk_rg_llm_models_bound_via; Type: FK CONSTRAINT; Schema: public; Owner: -
+-- Name: network_bridge_enrolments fk_network_bridge_enrolments_network; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.resource_group_llm_models
-    ADD CONSTRAINT fk_rg_llm_models_bound_via FOREIGN KEY (bound_via_routing_group_id) REFERENCES public.llm_routing_group(id) ON DELETE CASCADE;
+ALTER TABLE ONLY public.network_bridge_enrolments
+    ADD CONSTRAINT fk_network_bridge_enrolments_network FOREIGN KEY (tenant_id, network_id) REFERENCES public.private_networks(tenant_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: network_bridges fk_network_bridges_network; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.network_bridges
+    ADD CONSTRAINT fk_network_bridges_network FOREIGN KEY (tenant_id, network_id) REFERENCES public.private_networks(tenant_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: private_network_addresses fk_private_network_addresses_network; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.private_network_addresses
+    ADD CONSTRAINT fk_private_network_addresses_network FOREIGN KEY (tenant_id, network_id) REFERENCES public.private_networks(tenant_id, id);
 
 
 --
@@ -17160,7 +19114,7 @@ ALTER TABLE ONLY public.guardrail_break_glass
 --
 
 ALTER TABLE ONLY public.guardrail_configs
-    ADD CONSTRAINT guardrail_configs_scope_mcp_server_id_fkey FOREIGN KEY (scope_mcp_server_id) REFERENCES public.mcp_servers(id) ON DELETE SET NULL;
+    ADD CONSTRAINT guardrail_configs_scope_mcp_server_id_fkey FOREIGN KEY (tenant_id, scope_mcp_server_id) REFERENCES public.mcp_servers(tenant_id, id) ON DELETE SET NULL (scope_mcp_server_id);
 
 
 --
@@ -17232,7 +19186,7 @@ ALTER TABLE ONLY public.idp_trust_bundle_sources
 --
 
 ALTER TABLE ONLY public.integration_credentials
-    ADD CONSTRAINT integration_credentials_mtls_idp_server_id_fkey FOREIGN KEY (mtls_idp_server_id) REFERENCES public.idp_servers(id) ON DELETE RESTRICT;
+    ADD CONSTRAINT integration_credentials_mtls_idp_server_id_fkey FOREIGN KEY (tenant_id, mtls_idp_server_id) REFERENCES public.idp_servers(tenant_id, id) ON DELETE RESTRICT;
 
 
 --
@@ -17240,7 +19194,7 @@ ALTER TABLE ONLY public.integration_credentials
 --
 
 ALTER TABLE ONLY public.integration_credentials
-    ADD CONSTRAINT integration_credentials_oidc_idp_server_id_fkey FOREIGN KEY (oidc_idp_server_id) REFERENCES public.idp_servers(id) ON DELETE RESTRICT;
+    ADD CONSTRAINT integration_credentials_oidc_idp_server_id_fkey FOREIGN KEY (tenant_id, oidc_idp_server_id) REFERENCES public.idp_servers(tenant_id, id) ON DELETE RESTRICT;
 
 
 --
@@ -17264,7 +19218,7 @@ ALTER TABLE ONLY public.integration_sources
 --
 
 ALTER TABLE ONLY public.integration_token_uses
-    ADD CONSTRAINT integration_token_uses_credential_id_fkey FOREIGN KEY (credential_id) REFERENCES public.integration_credentials(id) ON DELETE CASCADE;
+    ADD CONSTRAINT integration_token_uses_credential_id_fkey FOREIGN KEY (tenant_id, credential_id) REFERENCES public.integration_credentials(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17296,7 +19250,7 @@ ALTER TABLE ONLY public.iso42001_control_coverage
 --
 
 ALTER TABLE ONLY public.kb_acl_resync_requests
-    ADD CONSTRAINT kb_acl_resync_requests_connector_id_fkey FOREIGN KEY (connector_id) REFERENCES public.kb_connectors(id) ON DELETE CASCADE;
+    ADD CONSTRAINT kb_acl_resync_requests_connector_id_fkey FOREIGN KEY (tenant_id, connector_id) REFERENCES public.kb_connectors(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17312,7 +19266,7 @@ ALTER TABLE ONLY public.kb_acl_resync_requests
 --
 
 ALTER TABLE ONLY public.kb_chunks
-    ADD CONSTRAINT kb_chunks_document_id_fkey FOREIGN KEY (document_id) REFERENCES public.kb_documents(id) ON DELETE CASCADE;
+    ADD CONSTRAINT kb_chunks_document_id_fkey FOREIGN KEY (tenant_id, document_id) REFERENCES public.kb_documents(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17344,7 +19298,7 @@ ALTER TABLE ONLY public.kb_connector_credentials
 --
 
 ALTER TABLE ONLY public.kb_connector_identity_mappings
-    ADD CONSTRAINT kb_connector_identity_mappings_end_user_id_fkey FOREIGN KEY (end_user_id) REFERENCES public.end_users(id) ON DELETE CASCADE;
+    ADD CONSTRAINT kb_connector_identity_mappings_end_user_id_fkey FOREIGN KEY (tenant_id, end_user_id) REFERENCES public.end_users(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17368,7 +19322,7 @@ ALTER TABLE ONLY public.kb_connector_run_logs
 --
 
 ALTER TABLE ONLY public.kb_connectors
-    ADD CONSTRAINT kb_connectors_collection_id_fkey FOREIGN KEY (collection_id) REFERENCES public.kb_collections(id) ON DELETE SET NULL;
+    ADD CONSTRAINT kb_connectors_collection_id_fkey FOREIGN KEY (tenant_id, collection_id) REFERENCES public.kb_collections(tenant_id, id) ON DELETE SET NULL (collection_id);
 
 
 --
@@ -17384,7 +19338,7 @@ ALTER TABLE ONLY public.kb_connectors
 --
 
 ALTER TABLE ONLY public.kb_documents
-    ADD CONSTRAINT kb_documents_collection_id_fkey FOREIGN KEY (collection_id) REFERENCES public.kb_collections(id) ON DELETE CASCADE;
+    ADD CONSTRAINT kb_documents_collection_id_fkey FOREIGN KEY (tenant_id, collection_id) REFERENCES public.kb_collections(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17400,7 +19354,7 @@ ALTER TABLE ONLY public.kb_documents
 --
 
 ALTER TABLE ONLY public.kb_embedding_spaces
-    ADD CONSTRAINT kb_embedding_spaces_embedding_model_id_fkey FOREIGN KEY (embedding_model_id) REFERENCES public.llm_model(id) ON DELETE SET NULL;
+    ADD CONSTRAINT kb_embedding_spaces_embedding_model_id_fkey FOREIGN KEY (tenant_id, embedding_model_id) REFERENCES public.llm_model(tenant_id, id) ON DELETE SET NULL (embedding_model_id);
 
 
 --
@@ -17416,7 +19370,7 @@ ALTER TABLE ONLY public.kb_embedding_spaces
 --
 
 ALTER TABLE ONLY public.kb_oauth_states
-    ADD CONSTRAINT kb_oauth_states_connector_id_fkey FOREIGN KEY (connector_id) REFERENCES public.kb_connectors(id) ON DELETE CASCADE;
+    ADD CONSTRAINT kb_oauth_states_connector_id_fkey FOREIGN KEY (tenant_id, connector_id) REFERENCES public.kb_connectors(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17424,7 +19378,7 @@ ALTER TABLE ONLY public.kb_oauth_states
 --
 
 ALTER TABLE ONLY public.kb_oauth_states
-    ADD CONSTRAINT kb_oauth_states_end_user_id_fkey FOREIGN KEY (end_user_id) REFERENCES public.end_users(id) ON DELETE CASCADE;
+    ADD CONSTRAINT kb_oauth_states_end_user_id_fkey FOREIGN KEY (tenant_id, end_user_id) REFERENCES public.end_users(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17440,7 +19394,7 @@ ALTER TABLE ONLY public.kb_oauth_states
 --
 
 ALTER TABLE ONLY public.kb_reembed_items
-    ADD CONSTRAINT kb_reembed_items_document_id_fkey FOREIGN KEY (document_id) REFERENCES public.kb_documents(id) ON DELETE CASCADE;
+    ADD CONSTRAINT kb_reembed_items_document_id_fkey FOREIGN KEY (tenant_id, document_id) REFERENCES public.kb_documents(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17448,7 +19402,7 @@ ALTER TABLE ONLY public.kb_reembed_items
 --
 
 ALTER TABLE ONLY public.kb_reembed_items
-    ADD CONSTRAINT kb_reembed_items_space_id_fkey FOREIGN KEY (space_id) REFERENCES public.kb_embedding_spaces(id) ON DELETE CASCADE;
+    ADD CONSTRAINT kb_reembed_items_space_id_fkey FOREIGN KEY (tenant_id, space_id) REFERENCES public.kb_embedding_spaces(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17456,7 +19410,7 @@ ALTER TABLE ONLY public.kb_reembed_items
 --
 
 ALTER TABLE ONLY public.kb_source_memberships
-    ADD CONSTRAINT kb_source_memberships_connector_id_fkey FOREIGN KEY (connector_id) REFERENCES public.kb_connectors(id) ON DELETE CASCADE;
+    ADD CONSTRAINT kb_source_memberships_connector_id_fkey FOREIGN KEY (tenant_id, connector_id) REFERENCES public.kb_connectors(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17480,7 +19434,7 @@ ALTER TABLE ONLY public.kubernetes_clusters
 --
 
 ALTER TABLE ONLY public.kubernetes_deployments
-    ADD CONSTRAINT kubernetes_deployments_image_id_fkey FOREIGN KEY (image_id) REFERENCES public.docker_images(id);
+    ADD CONSTRAINT kubernetes_deployments_image_id_fkey FOREIGN KEY (tenant_id, image_id) REFERENCES public.docker_images(tenant_id, id);
 
 
 --
@@ -17488,7 +19442,7 @@ ALTER TABLE ONLY public.kubernetes_deployments
 --
 
 ALTER TABLE ONLY public.kubernetes_deployments
-    ADD CONSTRAINT kubernetes_deployments_mcp_server_id_fkey FOREIGN KEY (mcp_server_id) REFERENCES public.mcp_servers(id);
+    ADD CONSTRAINT kubernetes_deployments_mcp_server_id_fkey FOREIGN KEY (tenant_id, mcp_server_id) REFERENCES public.mcp_servers(tenant_id, id);
 
 
 --
@@ -17512,7 +19466,7 @@ ALTER TABLE ONLY public.llm_model
 --
 
 ALTER TABLE ONLY public.llm_model
-    ADD CONSTRAINT llm_model_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.llm_providers(id) ON DELETE RESTRICT;
+    ADD CONSTRAINT llm_model_provider_id_fkey FOREIGN KEY (tenant_id, provider_id) REFERENCES public.llm_providers(tenant_id, id) ON DELETE RESTRICT;
 
 
 --
@@ -17520,7 +19474,7 @@ ALTER TABLE ONLY public.llm_model
 --
 
 ALTER TABLE ONLY public.llm_model
-    ADD CONSTRAINT llm_model_routing_group_id_fkey FOREIGN KEY (routing_group_id) REFERENCES public.llm_routing_group(id) ON DELETE SET NULL;
+    ADD CONSTRAINT llm_model_routing_group_id_fkey FOREIGN KEY (tenant_id, routing_group_id) REFERENCES public.llm_routing_group(tenant_id, id) ON DELETE SET NULL (routing_group_id);
 
 
 --
@@ -17560,7 +19514,7 @@ ALTER TABLE ONLY public.llm_routing_group
 --
 
 ALTER TABLE ONLY public.llm_routing_group_tier
-    ADD CONSTRAINT llm_routing_group_tier_llm_model_id_fkey FOREIGN KEY (llm_model_id) REFERENCES public.llm_model(id) ON DELETE CASCADE;
+    ADD CONSTRAINT llm_routing_group_tier_llm_model_id_fkey FOREIGN KEY (tenant_id, llm_model_id) REFERENCES public.llm_model(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17568,7 +19522,7 @@ ALTER TABLE ONLY public.llm_routing_group_tier
 --
 
 ALTER TABLE ONLY public.llm_routing_group_tier
-    ADD CONSTRAINT llm_routing_group_tier_routing_group_id_fkey FOREIGN KEY (routing_group_id) REFERENCES public.llm_routing_group(id) ON DELETE CASCADE;
+    ADD CONSTRAINT llm_routing_group_tier_routing_group_id_fkey FOREIGN KEY (tenant_id, routing_group_id) REFERENCES public.llm_routing_group(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17584,7 +19538,7 @@ ALTER TABLE ONLY public.llm_runner_machines
 --
 
 ALTER TABLE ONLY public.mcp_capability_snapshots
-    ADD CONSTRAINT mcp_capability_snapshots_mcp_server_id_fkey FOREIGN KEY (mcp_server_id) REFERENCES public.mcp_servers(id) ON DELETE CASCADE;
+    ADD CONSTRAINT mcp_capability_snapshots_mcp_server_id_fkey FOREIGN KEY (tenant_id, mcp_server_id) REFERENCES public.mcp_servers(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17616,7 +19570,7 @@ ALTER TABLE ONLY public.mcp_registry_configs
 --
 
 ALTER TABLE ONLY public.mcp_server_tool_fact_trust
-    ADD CONSTRAINT mcp_server_tool_fact_trust_mcp_server_id_fkey FOREIGN KEY (mcp_server_id) REFERENCES public.mcp_servers(id) ON DELETE CASCADE;
+    ADD CONSTRAINT mcp_server_tool_fact_trust_mcp_server_id_fkey FOREIGN KEY (tenant_id, mcp_server_id) REFERENCES public.mcp_servers(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17632,7 +19586,7 @@ ALTER TABLE ONLY public.mcp_server_tool_fact_trust
 --
 
 ALTER TABLE ONLY public.mcp_servers
-    ADD CONSTRAINT mcp_servers_service_oauth_client_id_fkey FOREIGN KEY (service_oauth_client_id) REFERENCES public.oauth_app_clients(id) ON DELETE RESTRICT;
+    ADD CONSTRAINT mcp_servers_service_oauth_client_id_fkey FOREIGN KEY (tenant_id, service_oauth_client_id) REFERENCES public.oauth_app_clients(tenant_id, id) ON DELETE RESTRICT;
 
 
 --
@@ -17648,7 +19602,7 @@ ALTER TABLE ONLY public.mcp_servers
 --
 
 ALTER TABLE ONLY public.mcp_service_tokens
-    ADD CONSTRAINT mcp_service_tokens_mcp_server_id_fkey FOREIGN KEY (mcp_server_id) REFERENCES public.mcp_servers(id) ON DELETE CASCADE;
+    ADD CONSTRAINT mcp_service_tokens_mcp_server_id_fkey FOREIGN KEY (tenant_id, mcp_server_id) REFERENCES public.mcp_servers(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17656,7 +19610,7 @@ ALTER TABLE ONLY public.mcp_service_tokens
 --
 
 ALTER TABLE ONLY public.mcp_service_tokens
-    ADD CONSTRAINT mcp_service_tokens_oauth_client_id_fkey FOREIGN KEY (oauth_client_id) REFERENCES public.oauth_app_clients(id) ON DELETE CASCADE;
+    ADD CONSTRAINT mcp_service_tokens_oauth_client_id_fkey FOREIGN KEY (tenant_id, oauth_client_id) REFERENCES public.oauth_app_clients(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17672,7 +19626,7 @@ ALTER TABLE ONLY public.mcp_service_tokens
 --
 
 ALTER TABLE ONLY public.media_files
-    ADD CONSTRAINT media_files_model_id_fkey FOREIGN KEY (model_id) REFERENCES public.llm_model(id) ON DELETE SET NULL;
+    ADD CONSTRAINT media_files_model_id_fkey FOREIGN KEY (tenant_id, model_id) REFERENCES public.llm_model(tenant_id, id) ON DELETE SET NULL (model_id);
 
 
 --
@@ -17684,11 +19638,27 @@ ALTER TABLE ONLY public.media_files
 
 
 --
+-- Name: network_bridge_enrolments network_bridge_enrolments_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.network_bridge_enrolments
+    ADD CONSTRAINT network_bridge_enrolments_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
+
+
+--
+-- Name: network_bridges network_bridges_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.network_bridges
+    ADD CONSTRAINT network_bridges_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
+
+
+--
 -- Name: notification_deliveries notification_deliveries_subscription_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.notification_deliveries
-    ADD CONSTRAINT notification_deliveries_subscription_id_fkey FOREIGN KEY (subscription_id) REFERENCES public.notification_subscriptions(id) ON DELETE CASCADE;
+    ADD CONSTRAINT notification_deliveries_subscription_id_fkey FOREIGN KEY (tenant_id, subscription_id) REFERENCES public.notification_subscriptions(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17696,7 +19666,7 @@ ALTER TABLE ONLY public.notification_deliveries
 --
 
 ALTER TABLE ONLY public.notification_subscriptions
-    ADD CONSTRAINT notification_subscriptions_channel_id_fkey FOREIGN KEY (channel_id) REFERENCES public.notification_channels(id) ON DELETE CASCADE;
+    ADD CONSTRAINT notification_subscriptions_channel_id_fkey FOREIGN KEY (tenant_id, channel_id) REFERENCES public.notification_channels(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17704,7 +19674,7 @@ ALTER TABLE ONLY public.notification_subscriptions
 --
 
 ALTER TABLE ONLY public.oauth_app_clients
-    ADD CONSTRAINT oauth_app_clients_idp_id_fkey FOREIGN KEY (idp_id) REFERENCES public.idp_servers(id) ON DELETE CASCADE;
+    ADD CONSTRAINT oauth_app_clients_idp_id_fkey FOREIGN KEY (tenant_id, idp_id) REFERENCES public.idp_servers(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17720,7 +19690,7 @@ ALTER TABLE ONLY public.oauth_app_clients
 --
 
 ALTER TABLE ONLY public.oauth_facade_clients
-    ADD CONSTRAINT oauth_facade_clients_idp_id_fkey FOREIGN KEY (idp_id) REFERENCES public.idp_servers(id) ON DELETE CASCADE;
+    ADD CONSTRAINT oauth_facade_clients_idp_id_fkey FOREIGN KEY (tenant_id, idp_id) REFERENCES public.idp_servers(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17752,7 +19722,7 @@ ALTER TABLE ONLY public.observed_agent_events
 --
 
 ALTER TABLE ONLY public.policy_bundle_versions
-    ADD CONSTRAINT policy_bundle_versions_bundle_id_fkey FOREIGN KEY (bundle_id) REFERENCES public.policy_bundles(id) ON DELETE CASCADE;
+    ADD CONSTRAINT policy_bundle_versions_bundle_id_fkey FOREIGN KEY (tenant_id, bundle_id) REFERENCES public.policy_bundles(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17768,7 +19738,7 @@ ALTER TABLE ONLY public.policy_bundle_versions
 --
 
 ALTER TABLE ONLY public.policy_bundles
-    ADD CONSTRAINT policy_bundles_scope_group_id_fkey FOREIGN KEY (scope_group_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT policy_bundles_scope_group_id_fkey FOREIGN KEY (tenant_id, scope_group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17800,7 +19770,7 @@ ALTER TABLE ONLY public.portal_email_outbox
 --
 
 ALTER TABLE ONLY public.portal_signup_tokens
-    ADD CONSTRAINT portal_signup_tokens_end_user_id_fkey FOREIGN KEY (end_user_id) REFERENCES public.end_users(id) ON DELETE SET NULL;
+    ADD CONSTRAINT portal_signup_tokens_end_user_id_fkey FOREIGN KEY (tenant_id, end_user_id) REFERENCES public.end_users(tenant_id, id) ON DELETE SET NULL (end_user_id);
 
 
 --
@@ -17809,6 +19779,22 @@ ALTER TABLE ONLY public.portal_signup_tokens
 
 ALTER TABLE ONLY public.portal_signup_tokens
     ADD CONSTRAINT portal_signup_tokens_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
+
+
+--
+-- Name: private_network_addresses private_network_addresses_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.private_network_addresses
+    ADD CONSTRAINT private_network_addresses_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
+
+
+--
+-- Name: private_networks private_networks_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.private_networks
+    ADD CONSTRAINT private_networks_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
 
 
 --
@@ -17856,7 +19842,7 @@ ALTER TABLE ONLY public.resource_group_agent_cards
 --
 
 ALTER TABLE ONLY public.resource_group_agent_members
-    ADD CONSTRAINT resource_group_agent_members_agent_id_fkey FOREIGN KEY (agent_id) REFERENCES public.agent_identities(id) ON DELETE CASCADE;
+    ADD CONSTRAINT resource_group_agent_members_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES public.agent_identities(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -17864,7 +19850,7 @@ ALTER TABLE ONLY public.resource_group_agent_members
 --
 
 ALTER TABLE ONLY public.resource_group_agent_members
-    ADD CONSTRAINT resource_group_agent_members_group_id_fkey FOREIGN KEY (group_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT resource_group_agent_members_group_id_fkey FOREIGN KEY (tenant_id, group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18008,7 +19994,7 @@ ALTER TABLE ONLY public.resource_group_kb_connectors
 --
 
 ALTER TABLE ONLY public.resource_group_llm_governance
-    ADD CONSTRAINT resource_group_llm_governance_llm_model_id_fkey FOREIGN KEY (llm_model_id) REFERENCES public.llm_model(id) ON DELETE CASCADE;
+    ADD CONSTRAINT resource_group_llm_governance_llm_model_id_fkey FOREIGN KEY (tenant_id, llm_model_id) REFERENCES public.llm_model(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18016,7 +20002,7 @@ ALTER TABLE ONLY public.resource_group_llm_governance
 --
 
 ALTER TABLE ONLY public.resource_group_llm_governance
-    ADD CONSTRAINT resource_group_llm_governance_resource_group_id_fkey FOREIGN KEY (resource_group_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT resource_group_llm_governance_resource_group_id_fkey FOREIGN KEY (tenant_id, resource_group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18048,7 +20034,7 @@ ALTER TABLE ONLY public.resource_group_llm_models
 --
 
 ALTER TABLE ONLY public.resource_group_mcp_capabilities
-    ADD CONSTRAINT resource_group_mcp_capabilities_resource_group_id_fkey FOREIGN KEY (resource_group_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT resource_group_mcp_capabilities_resource_group_id_fkey FOREIGN KEY (tenant_id, resource_group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18056,7 +20042,7 @@ ALTER TABLE ONLY public.resource_group_mcp_capabilities
 --
 
 ALTER TABLE ONLY public.resource_group_mcp_capabilities
-    ADD CONSTRAINT resource_group_mcp_capabilities_server_config_id_fkey FOREIGN KEY (server_config_id) REFERENCES public.server_configs(id) ON DELETE CASCADE;
+    ADD CONSTRAINT resource_group_mcp_capabilities_server_config_id_fkey FOREIGN KEY (tenant_id, server_config_id) REFERENCES public.server_configs(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18072,7 +20058,7 @@ ALTER TABLE ONLY public.resource_group_mcp_capabilities
 --
 
 ALTER TABLE ONLY public.resource_group_memberships
-    ADD CONSTRAINT resource_group_memberships_group_id_fkey FOREIGN KEY (group_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT resource_group_memberships_group_id_fkey FOREIGN KEY (tenant_id, group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18088,7 +20074,7 @@ ALTER TABLE ONLY public.resource_group_memberships
 --
 
 ALTER TABLE ONLY public.resource_group_memberships
-    ADD CONSTRAINT resource_group_memberships_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.end_users(id) ON DELETE CASCADE;
+    ADD CONSTRAINT resource_group_memberships_user_id_fkey FOREIGN KEY (tenant_id, user_id) REFERENCES public.end_users(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18152,7 +20138,7 @@ ALTER TABLE ONLY public.resource_group_server_configs
 --
 
 ALTER TABLE ONLY public.resource_groups
-    ADD CONSTRAINT resource_groups_parent_group_id_fkey FOREIGN KEY (parent_group_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT resource_groups_parent_group_id_fkey FOREIGN KEY (tenant_id, parent_group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18160,7 +20146,7 @@ ALTER TABLE ONLY public.resource_groups
 --
 
 ALTER TABLE ONLY public.resource_groups
-    ADD CONSTRAINT resource_groups_successor_system_id_fkey FOREIGN KEY (successor_system_id) REFERENCES public.resource_groups(id) ON DELETE SET NULL;
+    ADD CONSTRAINT resource_groups_successor_system_id_fkey FOREIGN KEY (tenant_id, successor_system_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE SET NULL (successor_system_id);
 
 
 --
@@ -18184,7 +20170,7 @@ ALTER TABLE ONLY public.router_cache_configs
 --
 
 ALTER TABLE ONLY public.run_fact_extractors
-    ADD CONSTRAINT run_fact_extractors_group_id_fkey FOREIGN KEY (group_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT run_fact_extractors_group_id_fkey FOREIGN KEY (tenant_id, group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18208,7 +20194,7 @@ ALTER TABLE ONLY public.run_interventions
 --
 
 ALTER TABLE ONLY public.run_policies
-    ADD CONSTRAINT run_policies_group_id_fkey FOREIGN KEY (group_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT run_policies_group_id_fkey FOREIGN KEY (tenant_id, group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18224,7 +20210,7 @@ ALTER TABLE ONLY public.run_policies
 --
 
 ALTER TABLE ONLY public.run_policy_named_actions
-    ADD CONSTRAINT run_policy_named_actions_group_id_fkey FOREIGN KEY (group_id) REFERENCES public.resource_groups(id) ON DELETE CASCADE;
+    ADD CONSTRAINT run_policy_named_actions_group_id_fkey FOREIGN KEY (tenant_id, group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18264,7 +20250,7 @@ ALTER TABLE ONLY public.semantic_cache_configs
 --
 
 ALTER TABLE ONLY public.semantic_cache_tool_rules
-    ADD CONSTRAINT semantic_cache_tool_rules_cache_config_id_fkey FOREIGN KEY (cache_config_id) REFERENCES public.semantic_cache_configs(id) ON DELETE CASCADE;
+    ADD CONSTRAINT semantic_cache_tool_rules_cache_config_id_fkey FOREIGN KEY (tenant_id, cache_config_id) REFERENCES public.semantic_cache_configs(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18288,7 +20274,7 @@ ALTER TABLE ONLY public.semantic_policies
 --
 
 ALTER TABLE ONLY public.server_configs
-    ADD CONSTRAINT server_configs_mcp_server_id_fkey FOREIGN KEY (mcp_server_id) REFERENCES public.mcp_servers(id) ON DELETE CASCADE;
+    ADD CONSTRAINT server_configs_mcp_server_id_fkey FOREIGN KEY (tenant_id, mcp_server_id) REFERENCES public.mcp_servers(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18296,7 +20282,7 @@ ALTER TABLE ONLY public.server_configs
 --
 
 ALTER TABLE ONLY public.server_configs
-    ADD CONSTRAINT server_configs_oauth_client_id_fkey FOREIGN KEY (oauth_client_id) REFERENCES public.oauth_app_clients(id) ON DELETE CASCADE;
+    ADD CONSTRAINT server_configs_oauth_client_id_fkey FOREIGN KEY (tenant_id, oauth_client_id) REFERENCES public.oauth_app_clients(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18312,7 +20298,7 @@ ALTER TABLE ONLY public.server_configs
 --
 
 ALTER TABLE ONLY public.server_configs
-    ADD CONSTRAINT server_configs_virtual_server_id_fkey FOREIGN KEY (virtual_server_id) REFERENCES public.virtual_servers(id) ON DELETE CASCADE;
+    ADD CONSTRAINT server_configs_virtual_server_id_fkey FOREIGN KEY (tenant_id, virtual_server_id) REFERENCES public.virtual_servers(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18320,7 +20306,7 @@ ALTER TABLE ONLY public.server_configs
 --
 
 ALTER TABLE ONLY public.service_account_tokens
-    ADD CONSTRAINT service_account_tokens_service_account_id_fkey FOREIGN KEY (service_account_id) REFERENCES public.service_accounts(id) ON DELETE CASCADE;
+    ADD CONSTRAINT service_account_tokens_service_account_id_fkey FOREIGN KEY (tenant_id, service_account_id) REFERENCES public.service_accounts(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18356,6 +20342,14 @@ ALTER TABLE ONLY public.skill_sources
 
 
 --
+-- Name: support_grants support_grants_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.support_grants
+    ADD CONSTRAINT support_grants_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
+
+
+--
 -- Name: system_admin_audit_logs system_admin_audit_logs_admin_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -18388,11 +20382,19 @@ ALTER TABLE ONLY public.tenant_a2a_settings
 
 
 --
+-- Name: tenant_addresses tenant_addresses_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.tenant_addresses
+    ADD CONSTRAINT tenant_addresses_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE SET NULL;
+
+
+--
 -- Name: tenant_admin_audit_logs tenant_admin_audit_logs_admin_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.tenant_admin_audit_logs
-    ADD CONSTRAINT tenant_admin_audit_logs_admin_id_fkey FOREIGN KEY (admin_id) REFERENCES public.tenant_admins(id) ON DELETE SET NULL;
+    ADD CONSTRAINT tenant_admin_audit_logs_admin_id_fkey FOREIGN KEY (tenant_id, admin_id) REFERENCES public.tenant_admins(tenant_id, id) ON DELETE SET NULL (admin_id);
 
 
 --
@@ -18408,7 +20410,7 @@ ALTER TABLE ONLY public.tenant_admin_audit_logs
 --
 
 ALTER TABLE ONLY public.tenant_admin_sessions
-    ADD CONSTRAINT tenant_admin_sessions_admin_id_fkey FOREIGN KEY (admin_id) REFERENCES public.tenant_admins(id) ON DELETE CASCADE;
+    ADD CONSTRAINT tenant_admin_sessions_admin_id_fkey FOREIGN KEY (tenant_id, admin_id) REFERENCES public.tenant_admins(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18424,7 +20426,7 @@ ALTER TABLE ONLY public.tenant_admin_sessions
 --
 
 ALTER TABLE ONLY public.tenant_admins
-    ADD CONSTRAINT tenant_admins_idp_server_id_fkey FOREIGN KEY (idp_server_id) REFERENCES public.idp_servers(id) ON DELETE SET NULL;
+    ADD CONSTRAINT tenant_admins_idp_server_id_fkey FOREIGN KEY (tenant_id, idp_server_id) REFERENCES public.idp_servers(tenant_id, id) ON DELETE SET NULL (idp_server_id);
 
 
 --
@@ -18432,7 +20434,7 @@ ALTER TABLE ONLY public.tenant_admins
 --
 
 ALTER TABLE ONLY public.tenant_admins
-    ADD CONSTRAINT tenant_admins_role_id_fkey FOREIGN KEY (role_id) REFERENCES public.tenant_roles(id) ON DELETE SET NULL;
+    ADD CONSTRAINT tenant_admins_role_id_fkey FOREIGN KEY (tenant_id, role_id) REFERENCES public.tenant_roles(tenant_id, id) ON DELETE SET NULL (role_id);
 
 
 --
@@ -18441,6 +20443,14 @@ ALTER TABLE ONLY public.tenant_admins
 
 ALTER TABLE ONLY public.tenant_admins
     ADD CONSTRAINT tenant_admins_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
+
+
+--
+-- Name: tenant_call_counts tenant_call_counts_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.tenant_call_counts
+    ADD CONSTRAINT tenant_call_counts_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
 
 
 --
@@ -18464,7 +20474,7 @@ ALTER TABLE ONLY public.tenant_roles
 --
 
 ALTER TABLE ONLY public.tenants
-    ADD CONSTRAINT tenants_default_embedding_model_id_fkey FOREIGN KEY (default_embedding_model_id) REFERENCES public.llm_model(id) ON DELETE SET NULL;
+    ADD CONSTRAINT tenants_default_embedding_model_id_fkey FOREIGN KEY (id, default_embedding_model_id) REFERENCES public.llm_model(tenant_id, id) ON DELETE SET NULL (default_embedding_model_id);
 
 
 --
@@ -18472,7 +20482,7 @@ ALTER TABLE ONLY public.tenants
 --
 
 ALTER TABLE ONLY public.tenants
-    ADD CONSTRAINT tenants_default_judge_model_id_fkey FOREIGN KEY (default_judge_model_id) REFERENCES public.llm_model(id) ON DELETE SET NULL;
+    ADD CONSTRAINT tenants_default_judge_model_id_fkey FOREIGN KEY (id, default_judge_model_id) REFERENCES public.llm_model(tenant_id, id) ON DELETE SET NULL (default_judge_model_id);
 
 
 --
@@ -18488,7 +20498,7 @@ ALTER TABLE ONLY public.tool_metadata_reviews
 --
 
 ALTER TABLE ONLY public.usage_import_checkpoints
-    ADD CONSTRAINT usage_import_checkpoints_connector_id_fkey FOREIGN KEY (connector_id) REFERENCES public.usage_import_connectors(id) ON DELETE CASCADE;
+    ADD CONSTRAINT usage_import_checkpoints_connector_id_fkey FOREIGN KEY (tenant_id, connector_id) REFERENCES public.usage_import_connectors(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18504,7 +20514,7 @@ ALTER TABLE ONLY public.usage_import_checkpoints
 --
 
 ALTER TABLE ONLY public.usage_import_connectors
-    ADD CONSTRAINT usage_import_connectors_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.llm_providers(id) ON DELETE CASCADE;
+    ADD CONSTRAINT usage_import_connectors_provider_id_fkey FOREIGN KEY (tenant_id, provider_id) REFERENCES public.llm_providers(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18520,7 +20530,7 @@ ALTER TABLE ONLY public.usage_import_connectors
 --
 
 ALTER TABLE ONLY public.usage_import_run_logs
-    ADD CONSTRAINT usage_import_run_logs_connector_id_fkey FOREIGN KEY (connector_id) REFERENCES public.usage_import_connectors(id) ON DELETE SET NULL;
+    ADD CONSTRAINT usage_import_run_logs_connector_id_fkey FOREIGN KEY (tenant_id, connector_id) REFERENCES public.usage_import_connectors(tenant_id, id) ON DELETE SET NULL (connector_id);
 
 
 --
@@ -18528,7 +20538,7 @@ ALTER TABLE ONLY public.usage_import_run_logs
 --
 
 ALTER TABLE ONLY public.usage_import_run_logs
-    ADD CONSTRAINT usage_import_run_logs_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.llm_providers(id) ON DELETE CASCADE;
+    ADD CONSTRAINT usage_import_run_logs_provider_id_fkey FOREIGN KEY (tenant_id, provider_id) REFERENCES public.llm_providers(tenant_id, id) ON DELETE CASCADE;
 
 
 --
@@ -18544,7 +20554,7 @@ ALTER TABLE ONLY public.usage_import_run_logs
 --
 
 ALTER TABLE ONLY public.usage_import_supersessions
-    ADD CONSTRAINT usage_import_supersessions_connector_id_fkey FOREIGN KEY (connector_id) REFERENCES public.usage_import_connectors(id) ON DELETE SET NULL;
+    ADD CONSTRAINT usage_import_supersessions_connector_id_fkey FOREIGN KEY (tenant_id, connector_id) REFERENCES public.usage_import_connectors(tenant_id, id) ON DELETE SET NULL (connector_id);
 
 
 --
@@ -18560,7 +20570,7 @@ ALTER TABLE ONLY public.usage_import_supersessions
 --
 
 ALTER TABLE ONLY public.usage_logs
-    ADD CONSTRAINT usage_logs_group_id_fkey FOREIGN KEY (group_id) REFERENCES public.resource_groups(id) ON DELETE SET NULL;
+    ADD CONSTRAINT usage_logs_group_id_fkey FOREIGN KEY (tenant_id, group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE SET NULL (group_id);
 
 
 --
@@ -18576,7 +20586,7 @@ ALTER TABLE ONLY public.usage_logs
 --
 
 ALTER TABLE ONLY public.usage_logs
-    ADD CONSTRAINT usage_logs_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.end_users(id) ON DELETE SET NULL;
+    ADD CONSTRAINT usage_logs_user_id_fkey FOREIGN KEY (tenant_id, user_id) REFERENCES public.end_users(tenant_id, id) ON DELETE SET NULL (user_id);
 
 
 --
@@ -18584,7 +20594,7 @@ ALTER TABLE ONLY public.usage_logs
 --
 
 ALTER TABLE ONLY public.video_generation_jobs
-    ADD CONSTRAINT video_generation_jobs_model_id_fkey FOREIGN KEY (model_id) REFERENCES public.llm_model(id) ON DELETE SET NULL;
+    ADD CONSTRAINT video_generation_jobs_model_id_fkey FOREIGN KEY (tenant_id, model_id) REFERENCES public.llm_model(tenant_id, id) ON DELETE SET NULL (model_id);
 
 
 --
@@ -18592,7 +20602,15 @@ ALTER TABLE ONLY public.video_generation_jobs
 --
 
 ALTER TABLE ONLY public.video_generation_jobs
-    ADD CONSTRAINT video_generation_jobs_output_file_id_fkey FOREIGN KEY (output_file_id) REFERENCES public.media_files(id) ON DELETE SET NULL;
+    ADD CONSTRAINT video_generation_jobs_output_file_id_fkey FOREIGN KEY (tenant_id, output_file_id) REFERENCES public.media_files(tenant_id, id) ON DELETE SET NULL (output_file_id);
+
+
+--
+-- Name: video_generation_jobs video_generation_jobs_resource_group_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.video_generation_jobs
+    ADD CONSTRAINT video_generation_jobs_resource_group_id_fkey FOREIGN KEY (tenant_id, resource_group_id) REFERENCES public.resource_groups(tenant_id, id) ON DELETE SET NULL (resource_group_id);
 
 
 --
@@ -18609,6 +20627,14 @@ ALTER TABLE ONLY public.video_generation_jobs
 
 ALTER TABLE ONLY public.virtual_servers
     ADD CONSTRAINT virtual_servers_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
+
+
+--
+-- Name: whole_exports whole_exports_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.whole_exports
+    ADD CONSTRAINT whole_exports_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
 
 
 --

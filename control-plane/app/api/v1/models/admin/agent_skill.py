@@ -25,6 +25,7 @@ from pydantic import Field, field_validator, ConfigDict
 from app.core.model_base import BrutorModel
 
 from app.api.v1.pagination import OffsetPage
+from app.constants.agent_skill_block_list import BlockKind, BlockMatch
 from app.api.v1.models.admin import limits_documents
 from app.api.v1.models.admin.governance_documents import _DescribedBy
 
@@ -596,6 +597,33 @@ class SkillBulkDeleteResponse(BrutorModel):
 # Skill Response Models
 # =============================================================================
 
+class SkillBlockMark(BrutorModel):
+    """The live entry of the block list that holds for a version or a source."""
+
+    id: str = Field(..., description="skb-<ULID> (GET /skill-admission/block-list/{id})")
+    kind: BlockKind
+    value: str = Field(..., description="The content hash, or the key of the repository or owner")
+    matched_by: BlockMatch = Field(
+        ..., description="content_hash: this very version. files: a blocked version has the same files, byte for byte, "
+                         "under another version number or with other settings. repository: it came from there.")
+    reason: str
+    created_by: str
+    created_at: str
+
+
+class SkillRescanFinding(BrutorModel):
+    """A published version whose newest complete scan has findings the
+    admission policy blocks: it would not be published now."""
+
+    scanner_id: str
+    evidence_id: str = Field(..., description="The scan evidence (GET /agent-skills/{id}/scans)")
+    max_severity: Optional[str] = None
+    findings_count: int
+    scanned_at: str
+    switched_off: bool = Field(..., description="The version was switched off for it (the policy's on_bad_rescan) and "
+                                                "is still off. Copies already distributed are not recalled.")
+
+
 class AgentSkillResponse(BrutorModel):
     """
     Full skill response for admin API.
@@ -610,6 +638,16 @@ class AgentSkillResponse(BrutorModel):
     status: str  # SkillStatus value
     enabled: bool
     distribution_enabled: bool = False  # standard distribution (PUT /{id}/distribution)
+    rescan_finding: Optional[SkillRescanFinding] = Field(
+        None, description="Set while the newest scan of a published version has findings the admission policy blocks "
+                          "and no exception accepts.")
+    blocked: Optional[SkillBlockMark] = Field(
+        None, description="Set while the block list has a live entry for the version's content or its repository: it is "
+                          "not published, switched on, distributed or exported. A version that was running before "
+                          "a repository was blocked goes on until it is revoked.")
+    repository: Optional["SkillRepositoryState"] = Field(
+        None, description="Whether the repository it came from still holds its files. Only for the newest version a skill "
+                          "source has of a skill, once it is published; null for any other.")
     trusted_fact_source: bool = False  # run policies may rely on its outputs as facts
     disclosure_mode: str = "progressive"  # consumption mode over MCP
 
@@ -651,6 +689,11 @@ class AgentSkillResponse(BrutorModel):
         None, description="sha256:<hex>: the portable bundle digest (SKILL.md and every file) that every "
                           "export and distribution of the version carries. Null while a draft."
     )
+    original_digest: Optional[str] = Field(
+        None, description="sha256:<hex>: the digest of the files the version was imported from, as they came, before "
+                          "the frontmatter was written anew. Null for a draft, for a version that was not imported "
+                          "or was changed after its import, and for an import that did not keep it."
+    )
     skill_sidecar: Optional[str] = Field(
         None, description="The stored brutor.skill.yaml (the version's settings), without the bundle_digest "
                           "line an export appends. Null for a version that does not conform."
@@ -666,6 +709,10 @@ class AgentSkillResponse(BrutorModel):
     )
     source_locator: Optional[str] = Field(
         None, description="Where it was imported from, redacted: zip:<file name> or the repository URL."
+    )
+    source_repository: Optional[str] = Field(
+        None, description="The one key of the repository the lineage was synchronised from "
+                          "(github.com/owner/repository), which the block list compares; null for any other."
     )
     verification_status: str = Field(
         "unsigned", description="unsigned (written here) or unknown (imported, publisher not verified); "
@@ -888,6 +935,36 @@ class SkillConformanceRowReport(BrutorModel):
     diagnostics: List[SkillConformanceDiagnostic]
 
 
+class SkillRepositoryState(BrutorModel):
+    """Whether a version's repository still holds its files."""
+
+    state: Literal["same", "changed"] = Field(
+        description="same: at the commit read last, the skill's own files are this version's. changed: they are not "
+                    "(a file was changed, added or removed, or the skill is no longer there).")
+    source_id: str = Field(description="The skill source that reads the repository.")
+    source_name: str
+    commit_sha: str = Field(description="The commit read last.")
+    checked_at: Optional[str] = Field(None, description="When it was read (RFC 3339).")
+
+
+class SkillScannerStatus(BrutorModel):
+    """Whether a skill scanner works where the skill runner is."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(description="The scanner, as an admission policy names it.")
+    state: Literal["works", "broken", "not_checked", "not_installed"] = Field(
+        description=(
+            "works: it found what the runner's own test skill holds. broken: it did not, so scans "
+            "with it fail (scanner_broken) and no version whose origin requires it can be "
+            "published. not_checked: the runner has not tried it yet. not_installed: it is not in "
+            "the runner's image."
+        ),
+    )
+    detail: str = Field(description="What that means and why, in one or two sentences.")
+    checked_at: Optional[str] = Field(default=None, description="When the runner last tried it (RFC 3339).")
+
+
 class SkillRunnerStatusResponse(BrutorModel):
     """GET /v1/admin/agent-skills/runner-status: the skill runner's state, as
     the Core Gateway sees it (the only service that reaches the runner)."""
@@ -916,6 +993,13 @@ class SkillRunnerStatusResponse(BrutorModel):
     )
     checked_at: Optional[str] = Field(
         default=None, description="When the runner's self-test last ran (RFC 3339)."
+    )
+    scanners: List[SkillScannerStatus] = Field(
+        default_factory=list,
+        description=(
+            "Each skill scanner, and whether it works there. It never changes `state`: scripts run "
+            "without a scanner. Empty when the runner did not say."
+        ),
     )
 
 

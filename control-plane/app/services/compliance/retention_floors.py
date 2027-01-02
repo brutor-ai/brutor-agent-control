@@ -20,6 +20,10 @@ raises `log_days` / `run_days` to the largest floor of any of its systems
 (keeping more than one system needs is the only safe direction). Body
 scrubbing (`body_days`) is not a record floor — record bodies and the row
 hashes the records cite are untouched by it.
+
+Where tenants have plans, the days a plan keeps are over all of it: a floor
+does not lengthen what the plan keeps, and the compliance statement then says
+that the floor is not met.
 """
 
 from __future__ import annotations
@@ -36,7 +40,8 @@ from app.database.models.resource_group import GroupType, ResourceGroup
 from app.database.models.tenant import Tenant
 from app.services import compliance_registry
 from app.services.compliance import offering
-from app.services.data_retention.policy import effective_policy
+from app.services.data_retention.policy import effective_policy, under_ceiling
+from app.services.tenant import plan as tenant_plan
 
 
 @dataclass
@@ -184,12 +189,12 @@ def compose(policy: Optional[DataRetentionPolicy], floor_days: Optional[int]) ->
 
 def effective_tenant_policy(db: Session, tenant: Tenant) -> Optional[DataRetentionPolicy]:
     """What the sweeper enforces: the tenant policy composed with the
-    largest floor of any of the tenant's systems."""
+    largest floor of any of the tenant's systems, under the plan's ceiling."""
     policy = effective_policy(tenant)
-    if policy is None:
-        return None
-    floor = max((f.floor_days for f in system_floors(db, tenant) if f.floor_days), default=None)
-    return compose(policy, floor)
+    if policy is not None:
+        floor = max((f.floor_days for f in system_floors(db, tenant) if f.floor_days), default=None)
+        policy = compose(policy, floor)
+    return under_ceiling(policy, tenant_plan.log_days(db, tenant.id))
 
 
 def retention_view(db: Session, tenant: Tenant) -> Dict[str, Any]:
@@ -197,7 +202,13 @@ def retention_view(db: Session, tenant: Tenant) -> Dict[str, Any]:
     policy = effective_policy(tenant)
     floors = system_floors(db, tenant)
     tenant_floor = max((f.floor_days for f in floors if f.floor_days), default=None)
-    effective = compose(policy, tenant_floor)
+    ceiling = tenant_plan.log_days(db, tenant.id)
+
+    def in_force(floor: Optional[int]) -> Optional[DataRetentionPolicy]:
+        return under_ceiling(compose(policy, floor), ceiling)
+
+    effective = in_force(tenant_floor)
+    by_system = {f.ai_system_id: in_force(f.floor_days) for f in floors}
     return {
         "policy": policy.model_dump() if policy else None,
         "floor_days": tenant_floor,
@@ -205,13 +216,14 @@ def retention_view(db: Session, tenant: Tenant) -> Dict[str, Any]:
         "raised": bool(
             policy is not None
             and effective is not None
-            and (policy.log_days != effective.log_days or policy.run_days != effective.run_days)
+            and any((getattr(effective, name) or 0) > (getattr(policy, name) or 0) for name in ("log_days", "run_days")
+                    if getattr(policy, name) is not None)
         ),
         "systems": [
             {
                 **f.to_dict(),
-                "effective_log_days": _raise(policy.log_days, f.floor_days) if policy else None,
-                "effective_run_days": _raise(policy.run_days, f.floor_days) if policy else None,
+                "effective_log_days": getattr(by_system[f.ai_system_id], "log_days", None),
+                "effective_run_days": getattr(by_system[f.ai_system_id], "run_days", None),
             }
             for f in floors
             if f.floor_days

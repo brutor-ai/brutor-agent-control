@@ -24,6 +24,7 @@ import { asyncHandler } from '../../lib/asyncSafe';
 import { getString } from '../../lib/narrow';
 import { refusalMessage } from '../../lib/serverRefusal';
 import { USD_AMOUNT, compareUsd } from '../../lib/priceLimit';
+import { RoleButton } from '../common/RoleButton';
 
 interface Props {
     /** The tenant record as the Control Plane answered it. */
@@ -84,7 +85,7 @@ const TenantPriceLimitPanel: React.FC<Props> = ({ tenant, onSaved }) => {
                     className="w-40 px-3 py-2 text-sm border border-strong rounded focus:ring-2 focus:ring-primary-500 focus:border-primary-500"
                 />
                 <span className="text-sm text-secondary">US dollars, at most ${ceiling} on this installation</span>
-                <button
+                <RoleButton needs="gateway:config:update"
                     type="button"
                     data-testid="price-limit-save"
                     disabled={!changed || saving}
@@ -98,7 +99,7 @@ const TenantPriceLimitPanel: React.FC<Props> = ({ tenant, onSaved }) => {
                     className="px-3 py-2 text-sm rounded bg-primary text-on-primary disabled:opacity-50"
                 >
                     {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Save'}
-                </button>
+                </RoleButton>
             </div>
             {!shaped && typed !== '' && (
                 <p className="text-xs text-red-600" data-testid="price-limit-invalid">

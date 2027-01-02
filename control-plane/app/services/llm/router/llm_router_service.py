@@ -26,6 +26,9 @@ from app.database.init_llm_providers import upsert_provider_for_key
 from app.database.models.llm_model import LLModel
 from app.database.models.llm_routing_group import LLMRoutingGroup
 from app.database.models.resource_group import ResourceGroup, resource_group_llm_models
+from app.database.tenant_rows import of_tenant
+from app.services.routing_groups import virtual_model_id as virtual_model_id_of, virtual_model_name
+from ulid import ULID
 
 
 # What an explicit null in a routing-group update clears: the columns where NULL
@@ -274,11 +277,9 @@ class LLMRouterService:
                 "group_id": group_data.get("id")
             })
 
-            # Check if routing group already exists. The id is the primary key
-            # across all tenants, so a clash with another tenant's group has to
-            # be caught here too or it surfaces as a 500 quoting the SQL.
+            # Another tenant's group of the same id is no concern of this one.
             existing = db.query(LLMRoutingGroup).filter(
-                LLMRoutingGroup.id == group_data["id"]
+                LLMRoutingGroup.id == group_data["id"], LLMRoutingGroup.tenant_id == tenant_id
             ).first()
 
             if existing:
@@ -330,11 +331,9 @@ class LLMRouterService:
             # A virtual model makes the routing group selectable by end-users
             # and AI agents just like any other model.  model_name = group ID
             # so the router spreads the request across member models.
-            virtual_model_id = f"rg-{routing_group.id}"
+            virtual_model_id = f"rg-{ULID()}"
 
-            existing_virtual = db.query(LLModel).filter(
-                LLModel.id == virtual_model_id
-            ).first()
+            existing_virtual = virtual_model_id_of(db, tenant_id, routing_group.id)
 
             if not existing_virtual:
                 # Resolve (or stub) the synthetic `routing_group`
@@ -362,7 +361,7 @@ class LLMRouterService:
                 virtual_model = LLModel(
                     id=virtual_model_id,
                     tenant_id=tenant_id,
-                    name=f"[Routing Group] {routing_group.name}",
+                    name=virtual_model_name(routing_group.name),
                     description=routing_group.description or f"Load-balanced routing group: {routing_group.name}",
                     usage=f"Virtual AI Model — routes requests across member models using {routing_group.routing_strategy} strategy",
                     provider_id=routing_group_provider.id,
@@ -500,14 +499,12 @@ class LLMRouterService:
             # =================================================================
             # SYNC VIRTUAL LLModel
             # =================================================================
-            virtual_model_id = f"rg-{group_id}"
-            virtual_model = db.query(LLModel).filter(
-                LLModel.id == virtual_model_id
-            ).first()
+            virtual_model_id = virtual_model_id_of(db, tenant_id, group_id)
+            virtual_model = of_tenant(db, LLModel, tenant_id, virtual_model_id) if virtual_model_id else None
 
             if virtual_model:
                 if "name" in update_data and update_data["name"] is not None:
-                    virtual_model.name = f"[Routing Group] {update_data['name']}"
+                    virtual_model.name = virtual_model_name(update_data['name'])
                 if "description" in update_data:
                     virtual_model.description = update_data["description"]
                 if "enabled" in update_data and update_data["enabled"] is not None:
@@ -592,10 +589,9 @@ class LLMRouterService:
                 })
 
             # Delete associated virtual LLModel first
-            virtual_model_id = f"rg-{group_id}"
-            virtual_model = db.query(LLModel).filter(
-                LLModel.id == virtual_model_id
-            ).first()
+            virtual_model_id = virtual_model_id_of(db, tenant_id, group_id)
+            virtual_model = of_tenant(db, LLModel, tenant_id, virtual_model_id) if virtual_model_id else None
+
             if virtual_model:
                 db.delete(virtual_model)
                 self.logger.info("Deleted virtual LLModel for routing group", context={
@@ -1458,7 +1454,7 @@ class LLMRouterService:
             )
 
         # Virtual routing-group models (the synthetic LLModel
-        # the control plane creates with id `rg-<group_id>` and
+        # the control plane creates with an id of its own and
         # `mode='routing'` to act as the dispatch entry-point)
         # are intentionally pinned to their own group at
         # creation time. Their `mode='routing'` is a marker, not

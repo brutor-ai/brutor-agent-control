@@ -53,7 +53,7 @@ def h():
 
 
 def _enable(h, headers):
-    setup = h.client.post("/v1/admin/users/me/2fa/setup", headers=headers)
+    setup = h.client.post("/v1/admin/users/me/2fa/setup", headers=headers, json={"current_password": PASSWORD})
     assert setup.status_code == 200, setup.text
     secret = setup.json()["secret"]
     r = h.client.post("/v1/admin/users/me/2fa/verify", headers=headers, json={"code": next_code(secret)})
@@ -273,6 +273,29 @@ class TestBreakGlass:
             assert audit.details["witness"] == "Jane Roe" and audit.details["operator"] == "ops@host"
         finally:
             s.close()
+
+    def test_it_takes_the_passkeys_and_can_end_passkeys_only(self, h, monkeypatch):
+        """For a console whose address has no passkeys any more: otherwise the
+        next sign-in would ask for one that nobody can make there."""
+        from app.database.models.admin_passkey import AdminPasskey
+        from app.database.models.tenant import Tenant
+
+        def passkeys_only(s):
+            admin = s.query(TenantAdmin).filter(TenantAdmin.username == "admin_t1").one()
+            s.add(AdminPasskey(id="p", principal="tenant", admin_id=admin.id, tenant_id="t1", rp_id="old.example", credential_id=b"c",
+                               public_key=b"k", sign_count=0, backup_eligible=False, backed_up=False, transports=[], name="Mac"))
+            s.query(Tenant).filter(Tenant.id == "t1").update({"passkeys_only_app_until": datetime.now(timezone.utc)})
+        h.seed(passkeys_only)
+        who = ["admin_t1", "--tenant", "t1", "--reason", WHY, "--witness", "Jane Roe"]
+
+        def state():
+            with h.Factory() as s:
+                return s.query(AdminPasskey).count(), s.get(Tenant, "t1").passkeys_only_app_until is None
+
+        assert self._run(h, monkeypatch, *who).exit_code == 0 and state() == (0, False)
+        done = self._run(h, monkeypatch, *who, "--end-passkeys-only")
+        assert done.exit_code == 0 and "may use authenticator apps again" in done.output and state() == (0, True)
+        assert self._run(h, monkeypatch, *who, "--end-passkeys-only").exit_code == 2
 
     @pytest.mark.parametrize("args", [
         ["target_t1", "--tenant", "t1", "--reason", "short", "--witness", "Jane Roe"],

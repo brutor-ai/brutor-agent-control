@@ -28,6 +28,7 @@ import MediaGovernanceForm, { MEDIA_GOVERNANCE_MODES } from './MediaGovernanceFo
 import { errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import { withoutRefused } from '../../../lib/refusedSettings';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     group: ResourceGroup;
@@ -149,7 +150,7 @@ const GroupMediaGovernanceTab: React.FC<Props> = ({ group, onUpdate }) => {
             />
 
             <div className="flex gap-2 pt-3 border-t border-default">
-                <button
+                <RoleButton needs="resourcegroup:update"
                     type="button"
                     onClick={asyncHandler(handleSave, 'click')}
                     disabled={!hasChanges || saving}
@@ -157,7 +158,7 @@ const GroupMediaGovernanceTab: React.FC<Props> = ({ group, onUpdate }) => {
                 >
                     <Save className="w-3.5 h-3.5" />
                     {saving ? 'Saving…' : 'Save'}
-                </button>
+                </RoleButton>
                 <button
                     type="button"
                     onClick={asyncHandler(loadGovernance, 'click')}

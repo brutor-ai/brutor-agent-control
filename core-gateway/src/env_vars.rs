@@ -1506,6 +1506,43 @@ pub static BRUTOR_OUTBOUND_ALLOW_HOSTS: EnvVar = EnvVar {
                scheme or path)",
 };
 
+pub static BRUTOR_OUTBOUND_LIST_LIMITS: EnvVar = EnvVar {
+    name: "BRUTOR_OUTBOUND_LIST_LIMITS",
+    kind: Kind::List,
+    default: None,
+    required: false,
+    secret: false,
+    edition: Edition::Both,
+    description: "Outbound policy. The outer limits of Allowed addresses in the Admin Console: an \
+                  entry there holds only inside one of these. An address or network inside a \
+                  network named here, a host name or *.domain inside a name named here. Unset: no \
+                  outer limit. It does not limit BRUTOR_OUTBOUND_ALLOW_HOSTS. Set the same value on \
+                  the Control Plane, the Core Gateway, KB Connector Sync and the MCP Registry: each \
+                  applies it itself.",
+    example: "10.20.0.0/16,*.corp.example",
+    accepted: "comma-separated host names, *.domain, IP addresses and CIDR ranges (no port, \
+               scheme or path)",
+};
+
+pub static BRUTOR_OUTBOUND_OWN_SERVICES: EnvVar = EnvVar {
+    name: "BRUTOR_OUTBOUND_OWN_SERVICES",
+    kind: Kind::List,
+    default: None,
+    required: false,
+    secret: false,
+    edition: Edition::Both,
+    description: "Outbound policy. The installation's own services (database, Redis, object store, \
+                  Qdrant, internal services) and networks, which no entry of Allowed addresses in \
+                  the Admin Console ever opens. Each service knows the ones its own settings name; \
+                  list here the others: those that only another service connects to, replicas, and \
+                  the node and pod networks of a cluster. The download packages and the chart fill \
+                  it in. Set the same value on the Control Plane, the Core Gateway, KB Connector \
+                  Sync and the MCP Registry.",
+    example: "postgres,redis,minio,10.244.0.0/16",
+    accepted: "comma-separated host names, *.domain, IP addresses and CIDR ranges (no port, \
+               scheme or path)",
+};
+
 pub static BRUTOR_OUTBOUND_PROXY: EnvVar = EnvVar {
     name: "BRUTOR_OUTBOUND_PROXY",
     kind: Kind::String,
@@ -2361,6 +2398,8 @@ pub static REGISTRY: Registry = Registry {
         &BRUTOR_SKILL_RUNNER_SANDBOX_TIMEOUT_SECS,
         &BRUTOR_SKILL_RUNNER_TRUSTED_TIMEOUT_SECS,
         &BRUTOR_OUTBOUND_ALLOW_HOSTS,
+        &BRUTOR_OUTBOUND_LIST_LIMITS,
+        &BRUTOR_OUTBOUND_OWN_SERVICES,
         &BRUTOR_OUTBOUND_PROXY,
         &BRUTOR_OUTBOUND_PROXY_CREDENTIALS_FILE,
         &BRUTOR_OUTBOUND_NO_PROXY,

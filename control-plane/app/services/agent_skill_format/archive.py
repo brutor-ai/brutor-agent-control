@@ -82,6 +82,8 @@ class InspectedSkill:
     directory: str
     skill_md: Optional[SkillMd] = None
     settings: Optional[SkillSettings] = None
+    #: The SKILL.md's bytes as the zip holds them.
+    skill_md_bytes: bytes = b""
     has_sidecar: bool = False
     files: List[ArchiveFile] = field(default_factory=list)
     diagnostics: List[Diagnostic] = field(default_factory=list)
@@ -296,6 +298,7 @@ def _inspect_skill(zf: zipfile.ZipFile, folder: str, directory: str, infos: List
     parsed, md_found = skill_md_format.check_skill_md(contents[prefix + SKILL_MD], directory=directory)
     found.extend(md_found)
     skill.skill_md = parsed
+    skill.skill_md_bytes = contents[prefix + SKILL_MD]
     if prefix + SIDECAR_FILENAME in contents:
         skill.has_sidecar = True
         settings, side_found = sidecar_format.check_sidecar(contents[prefix + SIDECAR_FILENAME])

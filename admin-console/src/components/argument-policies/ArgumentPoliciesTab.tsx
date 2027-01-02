@@ -10,12 +10,13 @@
  * two Governance pages have a single visual vocabulary.
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useState } from 'react';
 import { TABLE_TH_TYPE } from '../ui/tableStyles';
 import {
     AlertCircle,
     Code2,
     Edit,
+    Eye,
     Loader2,
     Plus,
     RefreshCw,
@@ -25,6 +26,9 @@ import {
     Trash2,
     XCircle,
 } from 'lucide-react';
+import { featureWritable } from '../../app/featureWritable';
+import { PlanContext } from '../../app/plan';
+import { useSlot } from '../../app/slots';
 import { useGateway } from '../../hooks/useGateway';
 import { useConfigOwnership } from '../../hooks/useConfigOwnership';
 import { ManagedAsCodeBadge } from '../common/ManagedAsCode';
@@ -41,6 +45,7 @@ import {
 } from '../../lib/argumentPolicyTypes';
 import { errorMessage } from '../../lib/narrow';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
+import { RoleButton } from '../common/RoleButton';
 
 
 const ArgumentPoliciesTab: React.FC = () => {
@@ -68,6 +73,17 @@ const ArgumentPoliciesTab: React.FC = () => {
     // The severities each surface takes, as the list answers them: what the form offers.
     const [severitiesBySurface, setSeveritiesBySurface] = useState<SeveritiesBySurface>({});
     const [createSurfaces, setCreateSurfaces] = useState<string[]>([]);
+
+    // A surface can be a feature's own: its policies are changed only while
+    // the tenant's plan has the feature on, and are there to look at otherwise.
+    const { plan } = useContext(PlanContext);
+    const featureSurfaces = useSlot('argument-policies.surfaces');
+    const heldBy = (policy: ArgumentPolicy | null) => {
+        const surface = policy && featureSurfaces.find((one) => one.id === (policy.surface as string));
+        const { reason } = surface ? featureWritable(plan, surface.edition, surface.featureName) : { reason: null };
+        return surface && reason !== null ? { reason, surface: { value: surface.id, label: surface.label, help: surface.help } } : null;
+    };
+    const editingHeld = heldBy(editing);
 
     const loadPolicies = useCallback(async () => {
         setLoading(true);
@@ -205,13 +221,13 @@ const ArgumentPoliciesTab: React.FC = () => {
                     >
                         <RefreshCw className={`w-5 h-5 ${loading ? 'animate-spin' : ''}`} />
                     </button>
-                    <button
+                    <RoleButton needs="argument_policy:create"
                         onClick={() => { setEditing(null); setFormOpen(true); }}
                         className="flex items-center space-x-2 px-4 py-2 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors"
                     >
                         <Plus className="w-4 h-4" />
                         <span>New Policy</span>
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 
@@ -294,13 +310,13 @@ const ArgumentPoliciesTab: React.FC = () => {
                                 Create your first argument policy to apply AST-aware checks on tool
                                 and skill arguments — block writes, prevent SSRF, restrict shell commands.
                             </p>
-                            <button
+                            <RoleButton needs="argument_policy:create"
                                 onClick={() => { setEditing(null); setFormOpen(true); }}
                                 className="inline-flex items-center space-x-2 px-5 py-2.5 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors"
                             >
                                 <Plus className="w-4 h-4" />
                                 <span>Create First Policy</span>
-                            </button>
+                            </RoleButton>
                         </>
                     ) : (
                         <>
@@ -435,20 +451,30 @@ const ArgumentPoliciesTab: React.FC = () => {
                                     {/* ── Actions ──── */}
                                     <td className="px-6 py-4 whitespace-nowrap text-right">
                                         <div className="flex items-center justify-end space-x-1">
-                                            <button
-                                                onClick={() => managed.guard(ownership.ownerOf(policy.id), 'edit', () => { setEditing(policy); setFormOpen(true); })}
-                                                className="p-1.5 text-muted hover:text-secondary hover:bg-surface-raised rounded-lg transition-colors"
-                                                title="Edit policy"
-                                            >
-                                                <Edit className="w-4 h-4" />
-                                            </button>
-                                            <button
+                                            {heldBy(policy) ? (
+                                                <button
+                                                    onClick={() => { setEditing(policy); setFormOpen(true); }}
+                                                    className="p-1.5 text-muted hover:text-secondary hover:bg-surface-raised rounded-lg transition-colors"
+                                                    title="View policy"
+                                                >
+                                                    <Eye className="w-4 h-4" />
+                                                </button>
+                                            ) : (
+                                                <button
+                                                    onClick={() => managed.guard(ownership.ownerOf(policy.id), 'edit', () => { setEditing(policy); setFormOpen(true); })}
+                                                    className="p-1.5 text-muted hover:text-secondary hover:bg-surface-raised rounded-lg transition-colors"
+                                                    title="Edit policy"
+                                                >
+                                                    <Edit className="w-4 h-4" />
+                                                </button>
+                                            )}
+                                            <RoleButton needs="argument_policy:delete"
                                                 onClick={() => managed.guard(ownership.ownerOf(policy.id), 'delete', () => { setDeleteTarget(policy); setDeleteError(null); })}
                                                 className="p-1.5 text-muted hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
                                                 title="Delete policy"
                                             >
                                                 <Trash2 className="w-4 h-4" />
-                                            </button>
+                                            </RoleButton>
                                         </div>
                                     </td>
                                 </tr>
@@ -463,9 +489,12 @@ const ArgumentPoliciesTab: React.FC = () => {
             {/* ============ FORM MODAL ============ */}
             {formOpen && (
                 <ArgumentPolicyForm
+                    key={editing?.id ?? 'new'}
                     policy={editing}
                     severitiesBySurface={severitiesBySurface}
                     createSurfaces={createSurfaces}
+                    fixedSurface={editingHeld?.surface}
+                    heldBecause={editingHeld?.reason}
                     onClose={(saved) => {
                         if (saved) {
                             runBackground(handleFormSaved(), 'form saved');

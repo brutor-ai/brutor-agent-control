@@ -206,7 +206,7 @@ def get_models():
             "model_name": "nomic-embed-text",
             "parameters": 0.14,
             "name": "Ollama Nomic Embed Text",
-            "description": "Nomic Embed Text v1.5. High-quality local embeddings. Default embedding model for semantic cache and Knowledge Base RAG.",
+            "description": "Nomic Embed Text v1.5. High-quality local embeddings, for the semantic cache and Knowledge Base RAG without a provider key.",
             "usage": "Text embeddings, semantic search, RAG — local, no API key needed",
             "mode": "embedding",
             # Pre-enabled because this is the platform's default

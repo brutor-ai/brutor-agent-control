@@ -33,6 +33,7 @@ use super::{
 };
 use crate::services::run_facts::FactsKeys;
 use crate::services::run_policy::{CompiledPolicy, RecordKeys};
+use crate::services::tenant_limits::{self, Share, Shares};
 
 /// The job states.
 pub mod state {
@@ -530,6 +531,7 @@ pub async fn start_job(
     store: &JobStore,
     db: &sqlx::PgPool,
     spec: JobSpec,
+    shares: Shares,
 ) -> Result<Value, StartRefused> {
     let Ok(permit) = super::slots().jobs.clone().try_acquire_owned() else {
         return Err(StartRefused::Busy);
@@ -554,7 +556,7 @@ pub async fn start_job(
     let db = db.clone();
     tokio::spawn(async move {
         let _permit = permit;
-        run_job(&store, &db, &spec).await;
+        run_job(&store, &db, &spec, &shares).await;
     });
     Ok(job)
 }
@@ -570,7 +572,7 @@ impl Drop for AbortOnDrop {
 }
 
 /// Run a job to its end.
-async fn run_job(store: &JobStore, db: &sqlx::PgPool, spec: &JobSpec) {
+async fn run_job(store: &JobStore, db: &sqlx::PgPool, spec: &JobSpec, shares: &Shares) {
     let beat = {
         let store = store.clone();
         let (tenant, id) = (spec.tenant_id.clone(), spec.job_id.clone());
@@ -587,11 +589,22 @@ async fn run_job(store: &JobStore, db: &sqlx::PgPool, spec: &JobSpec) {
             }
         }))
     };
+    // The tenant's share first: what waits for it waits in no slot of
+    // everybody's. A job that was cancelled meanwhile ends in `execute`.
+    let share = tenant_limits::wait_for(
+        shares,
+        db,
+        &spec.tenant_id,
+        Share::BACKTESTS,
+        std::time::Duration::from_secs(1),
+    )
+    .await;
     let Ok(_slot) = super::slots().runs.clone().acquire_owned().await else {
         return;
     };
     let mut reads = WindowReads::default();
     let outcome = execute(store, db, spec, &mut reads).await;
+    share.give_back().await;
     drop(beat);
     tracing::debug!(
         job_id = %spec.job_id,

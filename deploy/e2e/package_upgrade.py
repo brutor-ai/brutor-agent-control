@@ -44,9 +44,13 @@ from pathlib import Path
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import person  # noqa: E402 - beside this file
+
 COMMUNITY = Path(__file__).resolve().parents[1] / "compose"
 PORTS = {"BRUTOR_ADMIN_CONSOLE_PORT": "23012", "BRUTOR_CONTROL_PLANE_PORT": "25060",
          "BRUTOR_GATEWAY_PORT": "28110", "DB_PORT": "25442", "WITNESS_PORT": "28310"}
+BASE = f"http://localhost:{PORTS['BRUTOR_CONTROL_PLANE_PORT']}"
 
 
 def _isolate(src: Path, dst: Path, prefix: str, version: str | None) -> None:
@@ -86,11 +90,9 @@ def _call(method: str, path: str, token: str = "", body: dict | None = None) -> 
         return error.code, {}
 
 
-def _sign_in(password: str) -> str:
-    status, body = _call("POST", "/v1/admin/users/tenant/login", body={
-        "username": "admin", "password": password, "tenant_id": "default"})
-    assert status == 200, status
-    return body["access_token"]
+def _sign_in(password: str, keep: Path) -> str:
+    # The administrator has a second factor, before the upgrade and after it.
+    return person.sign_in(BASE, "admin", password, str(keep))
 
 
 def _groups(token: str) -> list[str]:
@@ -111,7 +113,7 @@ def upgrade(source: Path, images: str, tmp_path: Path) -> None:
         done = _run(old)
         assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
         old_password = _value(old, "BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD")
-        status, _ = _call("POST", "/v1/admin/resource-groups", _sign_in(old_password),
+        status, _ = _call("POST", "/v1/admin/resource-groups", _sign_in(old_password, tmp_path / "authenticator"),
                           {"name": "upgrade-probe", "display_name": "Upgrade probe", "description": "before"})
         assert status in (200, 201)
         subprocess.run(["docker", "compose", "down"], cwd=old, capture_output=True, check=True)
@@ -145,7 +147,7 @@ def upgrade(source: Path, images: str, tmp_path: Path) -> None:
         backups = list((old / "upgrade-backups").iterdir())
         assert len(backups) == 1 and list(backups[0].glob("postgres-*.dump"))
         assert _value(new, "BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD") == old_password
-        assert "upgrade-probe" in _groups(_sign_in(old_password))
+        assert "upgrade-probe" in _groups(_sign_in(old_password, tmp_path / "authenticator"))
         labels = subprocess.run(["docker", "volume", "inspect", "-f", '{{index .Labels "ai.brutor.installation"}}',
                                  f"{prefix}-postgres-data"], capture_output=True, text=True).stdout.strip()
         assert labels == _value(new, "BRUTOR_DEPLOYMENT_ID")

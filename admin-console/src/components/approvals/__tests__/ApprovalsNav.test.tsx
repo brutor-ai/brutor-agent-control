@@ -62,7 +62,7 @@ describe('Approvals in the sidebar', () => {
     });
 
     it('is absent for one who may not', () => {
-        render(<AppSidebar {...baseProps} hasPermission={() => false} />);
+        render(<AppSidebar {...baseProps} hasPermission={(p: string) => p !== TOOL_APPROVAL_READ} />);
         expect(screen.queryByText('Approvals')).not.toBeInTheDocument();
         // the rest of Mission Control is still there
         expect(screen.getByText('Inbox')).toBeInTheDocument();

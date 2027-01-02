@@ -15,6 +15,7 @@ import {
 
 import { useAuth } from '../../hooks/useAuth';
 import { useGateway } from '../../hooks/useGateway';
+import InstallationOnlyNotice from './InstallationOnlyNotice';
 import { useInstallationOperator } from './useInstallationOperator';
 import { PERM_OPERATE } from './systemPermissions';
 import { TABLE_TH_TYPE, TABLE_THEAD, TABLE_TBODY } from '../ui/tableStyles';
@@ -44,9 +45,9 @@ import { asyncHandler, runBackground } from '../../lib/asyncSafe';
  * operator is the system administrator where the installation has
  * one, and the tenant administrator where it has none. The session's
  * own answer says which the signed-in administrator is
- * (`useInstallationOperator`). To anyone else
- * the buttons are disabled and say why; the Control Plane refuses the
- * action itself, and its sentence is shown as it words it.
+ * (`useInstallationOperator`); a session that does not say is not taken
+ * for the operator. The Control Plane answers nobody else, not even the
+ * list, so anyone else is told whose the page is and nothing is asked.
  *
  * Why a confirm modal: schedulers control long-running side effects
  * (KB sync writes documents into the index; audit export ships
@@ -64,7 +65,6 @@ import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 const POLL_INTERVAL_MS = 15_000;
 
 const NEEDS_PERMISSION = 'Requires the system:operate permission';
-const NEEDS_SYSTEM_ADMINISTRATOR = 'For the system administrator: a scheduler runs once for the whole installation';
 
 type ActionKind = 'trigger' | 'pause' | 'resume';
 
@@ -73,14 +73,22 @@ interface PendingAction {
     kind: ActionKind;
 }
 
+/** The schedulers, for who operates the installation: each runs once for every tenant, and nobody else is answered. */
 const SystemTasksPane: React.FC = () => {
+    if (!useInstallationOperator()) {
+        return (
+            <InstallationOnlyNotice section="system-tasks" title="The background tasks belong to the installation">
+                Each runs once for every tenant, so seeing, triggering, pausing and resuming one is for the system administrator.
+            </InstallationOnlyNotice>
+        );
+    }
+    return <Schedulers />;
+};
+
+const Schedulers: React.FC = () => {
     const { hasPermission } = useAuth();
     const { gatewayClient } = useGateway();
-    // The session says whether the signed-in administrator operates what
-    // the installation shares; a session that does not say is not taken
-    // for the operator.
-    const isInstallationOperator = useInstallationOperator();
-    const whyBlocked = !isInstallationOperator ? NEEDS_SYSTEM_ADMINISTRATOR : !hasPermission(PERM_OPERATE) ? NEEDS_PERMISSION : null;
+    const whyBlocked = hasPermission(PERM_OPERATE) ? null : NEEDS_PERMISSION;
 
     const [items, setItems] = useState<SchedulerStatus[]>([]);
     const [loading, setLoading] = useState(true);
@@ -237,12 +245,6 @@ const SystemTasksPane: React.FC = () => {
                     Refresh
                 </button>
             </header>
-
-            {!isInstallationOperator && (
-                <p data-testid="system-tasks-operator-note" className="text-xs text-secondary">
-                    A scheduler runs once for the whole installation, so triggering, pausing and resuming one is for the system administrator.
-                </p>
-            )}
 
             {feedback && (
                 <div

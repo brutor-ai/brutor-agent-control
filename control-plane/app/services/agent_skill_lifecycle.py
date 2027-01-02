@@ -304,7 +304,7 @@ def pin_of(db: Session, tenant_id: str, name: str, group_id: str) -> Optional[Di
     pinned = next((r.agent_skill_id for r in rows if r.version_pinned), None)
     if pinned is None:
         return None
-    version = db.query(AgentSkill.version).filter(AgentSkill.id == pinned).scalar()
+    version = db.query(AgentSkill.version).filter(AgentSkill.tenant_id == tenant_id, AgentSkill.id == pinned).scalar()
     return {"skill_name": name, "group_id": group_id, "skill_id": pinned, "version": version}
 
 

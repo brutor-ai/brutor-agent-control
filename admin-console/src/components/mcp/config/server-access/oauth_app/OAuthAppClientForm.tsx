@@ -8,6 +8,7 @@ import { AlertCircle, Shield, X } from 'lucide-react';
 import { errorMessage } from '../../../../../lib/narrow';
 import { asyncHandler } from '../../../../../lib/asyncSafe';
 import { CLIENT_CREDENTIALS, clientCredentialsProblem, tokenAudienceProblem } from '../../../../../lib/serviceClient';
+import { RoleButton } from '../../../../common/RoleButton';
 
 /** The grants an administrator chooses among, as the Control Plane names them. */
 const GRANTS: readonly { value: string; label: string; hint: string }[] = [
@@ -435,13 +436,13 @@ const OAuthAppClientForm: React.FC<Props> = ({ client, idps, onSave, onCancel })
                     >
                         Cancel
                     </button>
-                    <button
+                    <RoleButton needs={client ? 'oauth:client:update' : 'oauth:client:create'}
                         onClick={asyncHandler(handleSubmit, 'click')}
                         disabled={saving}
                         className="px-4 py-2 bg-primary-500 hover:bg-primary-600 text-white rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                         {saving ? 'Saving...' : client ? 'Update Client' : 'Create Client'}
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
         </div>

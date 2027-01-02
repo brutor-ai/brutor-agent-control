@@ -5,13 +5,13 @@
 // cli/api-coverage.yaml. Do not edit: change the API or the ledger, then
 // regenerate (cli/scripts/regen-api.sh runs the whole order).
 
-#![doc = " The control_plane client, generated from `control-plane/tests/fixtures/openapi_snapshot_community.json` (SHA-256 of its canonical text without `info.version`: `be96924350a7478da805a962cd1952c9cfddefacaba246f6d7c19f056f7e01ff`)."]
+#![doc = " The control_plane client, generated from `control-plane/tests/fixtures/openapi_snapshot_community.json` (SHA-256 of its canonical text without `info.version`: `85de79784cc51d780e01cdcb2e7433df792574c1b18b4be83898a54c46be770c`)."]
 #[doc = r" The recorded document this module is generated from, from the repository root."]
 pub const DOCUMENT: &str = "control-plane/tests/fixtures/openapi_snapshot_community.json";
 #[doc = r" The digest a server reports on `/version` for the document it serves;"]
 #[doc = r" equal when the server serves this document."]
 pub const DOCUMENT_SHA256: &str =
-    "be96924350a7478da805a962cd1952c9cfddefacaba246f6d7c19f056f7e01ff";
+    "85de79784cc51d780e01cdcb2e7433df792574c1b18b4be83898a54c46be770c";
 #[doc = r" The bound operations' descriptors."]
 pub mod operations {
     #[doc = " `GET /`."]
@@ -557,7 +557,7 @@ pub mod operations {
         method: crate::Method::Post,
         path: "/v1/admin/contracts/{contract_id}/reject",
         success: &[200u16],
-        refusals: &[401u16, 422u16, 428u16],
+        refusals: &[401u16, 403u16, 422u16, 428u16],
         pagination: None,
         marked_idempotent: false,
     };
@@ -1713,6 +1713,9 @@ pub mod types {
         #[doc = "Paths of its binary assets"]
         #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
         pub asset_filenames: ::std::vec::Vec<::std::string::String>,
+        #[doc = "Set while the block list has a live entry for the version's content or its repository: it is not published, switched on, distributed or exported. A version that was running before a repository was blocked goes on until it is revoked."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub blocked: ::std::option::Option<SkillBlockMark>,
         #[doc = "sha256:<hex>: the portable bundle digest (SKILL.md and every file) that every export and distribution of the version carries. Null while a draft."]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub bundle_digest: ::std::option::Option<::std::string::String>,
@@ -1774,6 +1777,9 @@ pub mod types {
         #[doc = "How the version was made: manual (written in the console or the API), zip (imported), git (a skill source) or new_version (a copy of parent_version_id). Admission rules are per origin; a new version is judged by its lineage's origin (zip, git or manual, from source_digest)."]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub origin_type: ::std::option::Option<::std::string::String>,
+        #[doc = "sha256:<hex>: the digest of the files the version was imported from, as they came, before the frontmatter was written anew. Null for a draft, for a version that was not imported or was changed after its import, and for an import that did not keep it."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub original_digest: ::std::option::Option<::std::string::String>,
         #[doc = "The version this one was made from; null for an original or a deleted parent."]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub parent_version_id: ::std::option::Option<::std::string::String>,
@@ -1787,6 +1793,12 @@ pub mod types {
         pub published_at: ::std::option::Option<::std::string::String>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub published_by: ::std::option::Option<::std::string::String>,
+        #[doc = "Whether the repository it came from still holds its files. Only for the newest version a skill source has of a skill, once it is published; null for any other."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub repository: ::std::option::Option<SkillRepositoryState>,
+        #[doc = "Set while the newest scan of a published version has findings the admission policy blocks and no exception accepts."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub rescan_finding: ::std::option::Option<SkillRescanFinding>,
         #[doc = "Paths of its reference files"]
         #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
         pub resource_filenames: ::std::vec::Vec<::std::string::String>,
@@ -1817,6 +1829,9 @@ pub mod types {
         #[doc = "Where it was imported from, redacted: zip:<file name> or the repository URL."]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub source_locator: ::std::option::Option<::std::string::String>,
+        #[doc = "The one key of the repository the lineage was synchronised from (github.com/owner/repository), which the block list compares; null for any other."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub source_repository: ::std::option::Option<::std::string::String>,
         pub status: ::std::string::String,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub tenant_governance:
@@ -4227,6 +4242,112 @@ pub mod types {
         pub missing: i64,
         pub none: i64,
         pub ok: i64,
+    }
+    #[doc = "What an entry names. CONTENT_HASH: one exact version, by its content\nhash. REPOSITORY: a repository, or everything of an owner, by its key\n(`app/services/repository_identity.py`)."]
+    #[derive(
+        :: serde :: Deserialize,
+        :: serde :: Serialize,
+        Clone,
+        Copy,
+        Debug,
+        Eq,
+        Hash,
+        Ord,
+        PartialEq,
+        PartialOrd,
+    )]
+    pub enum BlockKind {
+        #[serde(rename = "content_hash")]
+        ContentHash,
+        #[serde(rename = "repository")]
+        Repository,
+    }
+    impl ::std::fmt::Display for BlockKind {
+        fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+            match *self {
+                Self::ContentHash => f.write_str("content_hash"),
+                Self::Repository => f.write_str("repository"),
+            }
+        }
+    }
+    impl ::std::str::FromStr for BlockKind {
+        type Err = self::error::ConversionError;
+        fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+            match value {
+                "content_hash" => Ok(Self::ContentHash),
+                "repository" => Ok(Self::Repository),
+                _ => Err("invalid value".into()),
+            }
+        }
+    }
+    impl ::std::convert::TryFrom<&str> for BlockKind {
+        type Error = self::error::ConversionError;
+        fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+            value.parse()
+        }
+    }
+    impl ::std::convert::TryFrom<::std::string::String> for BlockKind {
+        type Error = self::error::ConversionError;
+        fn try_from(
+            value: ::std::string::String,
+        ) -> ::std::result::Result<Self, self::error::ConversionError> {
+            value.parse()
+        }
+    }
+    #[doc = "How an entry matches a version. CONTENT_HASH: it is the very version.\nFILES: a version with the same files (its `bundle_digest`: SKILL.md and\nevery other file, byte for byte, or the files it was imported from) and\nanother version number or settings.\nREPOSITORY: it came from there."]
+    #[derive(
+        :: serde :: Deserialize,
+        :: serde :: Serialize,
+        Clone,
+        Copy,
+        Debug,
+        Eq,
+        Hash,
+        Ord,
+        PartialEq,
+        PartialOrd,
+    )]
+    pub enum BlockMatch {
+        #[serde(rename = "content_hash")]
+        ContentHash,
+        #[serde(rename = "files")]
+        Files,
+        #[serde(rename = "repository")]
+        Repository,
+    }
+    impl ::std::fmt::Display for BlockMatch {
+        fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+            match *self {
+                Self::ContentHash => f.write_str("content_hash"),
+                Self::Files => f.write_str("files"),
+                Self::Repository => f.write_str("repository"),
+            }
+        }
+    }
+    impl ::std::str::FromStr for BlockMatch {
+        type Err = self::error::ConversionError;
+        fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+            match value {
+                "content_hash" => Ok(Self::ContentHash),
+                "files" => Ok(Self::Files),
+                "repository" => Ok(Self::Repository),
+                _ => Err("invalid value".into()),
+            }
+        }
+    }
+    impl ::std::convert::TryFrom<&str> for BlockMatch {
+        type Error = self::error::ConversionError;
+        fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+            value.parse()
+        }
+    }
+    impl ::std::convert::TryFrom<::std::string::String> for BlockMatch {
+        type Error = self::error::ConversionError;
+        fn try_from(
+            value: ::std::string::String,
+        ) -> ::std::result::Result<Self, self::error::ConversionError> {
+            value.parse()
+        }
     }
     #[doc = "`BodyConformanceOfUploadsV1AdminAgentSkillsConformancePost`"]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -7305,6 +7426,9 @@ pub mod types {
         #[doc = "Last login timestamp (ISO format)"]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub last_login: ::std::option::Option<::std::string::String>,
+        #[doc = "How many passkeys the administrator has (said by the lists and the single administrator)"]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub passkeys: ::std::option::Option<i64>,
         #[doc = "The account's password was generated for it (the first administrator of a tenant created without credentials) and must be changed, with `POST /v1/admin/users/me/change-password`, before any other admin route answers it."]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub password_change_required: ::std::option::Option<bool>,
@@ -7319,7 +7443,7 @@ pub mod types {
         #[doc = "Tenant ID (only for tenant admins)"]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub tenant_id: ::std::option::Option<::std::string::String>,
-        #[doc = "Whether the administrator has a second factor (a 2FA reset applies)"]
+        #[doc = "Whether the administrator has an authenticator app"]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub totp_enabled: ::std::option::Option<bool>,
         #[doc = "Username"]
@@ -12625,6 +12749,8 @@ pub mod types {
     #[doc = "`OffendingCredential`"]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct OffendingCredential {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub api_key_name: ::std::option::Option<::std::string::String>,
         pub calls: i64,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub credential_assurance: ::std::option::Option<::std::string::String>,
@@ -17439,7 +17565,7 @@ pub mod types {
             value.parse()
         }
     }
-    #[doc = "Why a scan ran: asked for (`manual`, a rescan included) or by a\nskill source's automatic publication (`sync`)."]
+    #[doc = "Why a scan ran: asked for (`manual`, a rescan included), by a skill\nsource's automatic publication (`sync`), or because the newest evidence\nof a published version is old (`scheduled`,\n`app/services/agent_skill_rescan_sweep.py`)."]
     #[derive(
         :: serde :: Deserialize,
         :: serde :: Serialize,
@@ -17457,12 +17583,15 @@ pub mod types {
         Manual,
         #[serde(rename = "sync")]
         Sync,
+        #[serde(rename = "scheduled")]
+        Scheduled,
     }
     impl ::std::fmt::Display for ScanTrigger {
         fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
             match *self {
                 Self::Manual => f.write_str("manual"),
                 Self::Sync => f.write_str("sync"),
+                Self::Scheduled => f.write_str("scheduled"),
             }
         }
     }
@@ -17472,6 +17601,7 @@ pub mod types {
             match value {
                 "manual" => Ok(Self::Manual),
                 "sync" => Ok(Self::Sync),
+                "scheduled" => Ok(Self::Scheduled),
                 _ => Err("invalid value".into()),
             }
         }
@@ -18340,7 +18470,7 @@ pub mod types {
             value.parse()
         }
     }
-    #[doc = "What a sign-in step answers, for every administrator principal (the\ntenant administrator's `POST /tenant/login`, the system administrator's\n`POST /system/login`, `POST /login/2fa` and the enrolment's\n`POST /login/2fa/enroll/verify`). Members present depend on the step; a\nmember the step does not carry is absent, not null.\n\n* Session issued by a password step: `access_token`, `token_type`,\n  `expires_in`, `session_kind`, `admin_type`, `admin`; a tenant\n  administrator's also the tenant members and `password_change_required`.\n* Session issued by the second step: `token` (a Console session) or\n  `access_token` (a CLI session), `admin`, `session_kind` and the tenant\n  members.\n* Session issued by the enrolment at sign-in: the password step's members\n  and `recovery_codes`, shown this once.\n* A CLI session (`client_kind: cli`), at any of those steps: `access_token`\n  is its opaque `bcs_` token, `session_kind` is `cli`, with `session_id`,\n  `session_expires_at` (its absolute end), `idle_timeout_seconds` and\n  `scope` (null: every permission the person holds).\n* Second factor owed: `requires_2fa` and `temp_token`, with `admin_type`,\n  `admin` (user name and email) and, for a tenant administrator,\n  `tenant_id` and `tenant_display_name`.\n* Enrolment owed (the tenant requires 2FA of administrators and this one\n  has none): `requires_2fa_enrollment` and `temp_token`, with the same\n  members as a challenge.\n\nA browser (a request with a listed `Origin`) gets no token member: the\nsession is an HttpOnly cookie, and `csrf_token` and `session_expires_at`\nare carried instead (a second step's `temp_token` is a cookie too). A\nbrowser is never issued a CLI session."]
+    #[doc = "What a sign-in step answers, for every administrator principal (the\ntenant administrator's `POST /tenant/login`, the system administrator's\n`POST /system/login`, `POST /login/2fa` and the enrolment's\n`POST /login/2fa/enroll/verify`). Members present depend on the step; a\nmember the step does not carry is absent, not null.\n\n* Session issued by a password step: `access_token`, `token_type`,\n  `expires_in`, `session_kind`, `admin_type`, `admin`; a tenant\n  administrator's also the tenant members and `password_change_required`.\n* Session issued by the second step: `token` (a Console session) or\n  `access_token` (a CLI session), `admin`, `session_kind` and the tenant\n  members.\n* Session issued by the enrolment at sign-in: the password step's members\n  and `recovery_codes`, shown this once.\n* A CLI session (`client_kind: cli`), at any of those steps: `access_token`\n  is its opaque `bcs_` token, `session_kind` is `cli`, with `session_id`,\n  `session_expires_at` (its absolute end), `idle_timeout_seconds` and\n  `scope` (null: every permission the person holds).\n* Second factor owed: `requires_2fa` and `temp_token`, with `admin_type`,\n  `admin` (user name and email) and, for a tenant administrator,\n  `tenant_id` and `tenant_display_name`.\n* Enrolment owed (administrators must have a second factor and this one\n  has none, or has no passkey where only those are taken):\n  `requires_2fa_enrollment`, `enroll_with` and `temp_token`, with the same\n  members as a challenge.\n\nA browser (a request with a listed `Origin`) gets no token member: the\nsession is an HttpOnly cookie, and `csrf_token` and `session_expires_at`\nare carried instead (a second step's `temp_token` is a cookie too). A\nbrowser is never issued a CLI session."]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct SignInResponse {
         #[doc = "The session token: the session JWT of a password step, or a CLI session's opaque `bcs_` token at any step (not sent to a browser)"]
@@ -18353,6 +18483,9 @@ pub mod types {
         #[doc = "Browsers only: the token to send as the CSRF header"]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub csrf_token: ::std::option::Option<::std::string::String>,
+        #[doc = "With `requires_2fa_enrollment`: what can be set up, best first (`passkey`, `totp`)"]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub enroll_with: ::std::option::Option<::std::vec::Vec<::std::string::String>>,
         #[doc = "Seconds the session lasts at the most"]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub expires_in: ::std::option::Option<i64>,
@@ -18361,21 +18494,30 @@ pub mod types {
         pub idle_timeout_seconds: ::std::option::Option<i64>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub is_trial: ::std::option::Option<bool>,
+        #[doc = "With `requires_2fa`: other addresses of the console the person has passkeys at; they work only there"]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub passkeys_at: ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+        #[doc = "With `requires_2fa`: administrators here use passkeys only; a code only lets one add a passkey"]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub passkeys_only: ::std::option::Option<bool>,
         #[doc = "A generated password: change it before anything else"]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub password_change_required: ::std::option::Option<bool>,
         #[doc = "The enrolment at sign-in: the new recovery codes, shown this once"]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub recovery_codes: ::std::option::Option<::std::vec::Vec<::std::string::String>>,
-        #[doc = "A code of the second factor is owed: send it to `POST /login/2fa`"]
+        #[doc = "A second factor is owed: send it to `POST /login/2fa`"]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub requires_2fa: ::std::option::Option<bool>,
-        #[doc = "The administrator has to enrol a second factor first"]
+        #[doc = "The administrator has to set up a second factor first"]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub requires_2fa_enrollment: ::std::option::Option<bool>,
         #[doc = "A CLI session: the permissions it may use; null for every permission the person holds"]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub scope: ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+        #[doc = "With `requires_2fa`: what it can be given with here, best first (`passkey`, `totp`, `recovery_code`)"]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub second_factors: ::std::option::Option<::std::vec::Vec<::std::string::String>>,
         #[doc = "When the session ends at the latest (ISO 8601): a CLI session's absolute end, or a browser's cookie session"]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub session_expires_at: ::std::option::Option<::std::string::String>,
@@ -18622,6 +18764,20 @@ pub mod types {
             value.parse()
         }
     }
+    #[doc = "The live entry of the block list that holds for a version or a source."]
+    #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+    pub struct SkillBlockMark {
+        pub created_at: ::std::string::String,
+        pub created_by: ::std::string::String,
+        #[doc = "skb-<ULID> (GET /skill-admission/block-list/{id})"]
+        pub id: ::std::string::String,
+        pub kind: BlockKind,
+        #[doc = "content_hash: this very version. files: a blocked version has the same files, byte for byte, under another version number or with other settings. repository: it came from there."]
+        pub matched_by: BlockMatch,
+        pub reason: ::std::string::String,
+        #[doc = "The content hash, or the key of the repository or owner"]
+        pub value: ::std::string::String,
+    }
     #[doc = "`SkillConformanceArchive`"]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct SkillConformanceArchive {
@@ -18864,6 +19020,84 @@ pub mod types {
         ) -> ::std::result::Result<Self, self::error::ConversionError> {
             value.parse()
         }
+    }
+    #[doc = "Whether a version's repository still holds its files."]
+    #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+    pub struct SkillRepositoryState {
+        #[doc = "When it was read (RFC 3339)."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub checked_at: ::std::option::Option<::std::string::String>,
+        #[doc = "The commit read last."]
+        pub commit_sha: ::std::string::String,
+        #[doc = "The skill source that reads the repository."]
+        pub source_id: ::std::string::String,
+        pub source_name: ::std::string::String,
+        #[doc = "same: at the commit read last, the skill's own files are this version's. changed: they are not (a file was changed, added or removed, or the skill is no longer there)."]
+        pub state: SkillRepositoryStateState,
+    }
+    #[doc = "same: at the commit read last, the skill's own files are this version's. changed: they are not (a file was changed, added or removed, or the skill is no longer there)."]
+    #[derive(
+        :: serde :: Deserialize,
+        :: serde :: Serialize,
+        Clone,
+        Copy,
+        Debug,
+        Eq,
+        Hash,
+        Ord,
+        PartialEq,
+        PartialOrd,
+    )]
+    pub enum SkillRepositoryStateState {
+        #[serde(rename = "same")]
+        Same,
+        #[serde(rename = "changed")]
+        Changed,
+    }
+    impl ::std::fmt::Display for SkillRepositoryStateState {
+        fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+            match *self {
+                Self::Same => f.write_str("same"),
+                Self::Changed => f.write_str("changed"),
+            }
+        }
+    }
+    impl ::std::str::FromStr for SkillRepositoryStateState {
+        type Err = self::error::ConversionError;
+        fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+            match value {
+                "same" => Ok(Self::Same),
+                "changed" => Ok(Self::Changed),
+                _ => Err("invalid value".into()),
+            }
+        }
+    }
+    impl ::std::convert::TryFrom<&str> for SkillRepositoryStateState {
+        type Error = self::error::ConversionError;
+        fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+            value.parse()
+        }
+    }
+    impl ::std::convert::TryFrom<::std::string::String> for SkillRepositoryStateState {
+        type Error = self::error::ConversionError;
+        fn try_from(
+            value: ::std::string::String,
+        ) -> ::std::result::Result<Self, self::error::ConversionError> {
+            value.parse()
+        }
+    }
+    #[doc = "A published version whose newest complete scan has findings the\nadmission policy blocks: it would not be published now."]
+    #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+    pub struct SkillRescanFinding {
+        #[doc = "The scan evidence (GET /agent-skills/{id}/scans)"]
+        pub evidence_id: ::std::string::String,
+        pub findings_count: i64,
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub max_severity: ::std::option::Option<::std::string::String>,
+        pub scanned_at: ::std::string::String,
+        pub scanner_id: ::std::string::String,
+        #[doc = "The version was switched off for it (the policy's on_bad_rescan) and is still off. Copies already distributed are not recalled."]
+        pub switched_off: bool,
     }
     #[doc = "Response from skill validation"]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -19311,10 +19545,15 @@ pub mod types {
         pub to_stage: ::std::string::String,
     }
     #[doc = "`TwoFactorLoginRequest`"]
-    #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+    #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
     pub struct TwoFactorLoginRequest {
         #[doc = "A 6-digit TOTP code, or a recovery code (`XXXX-XXXX-XXXX`; dashes, spaces and case do not matter)"]
-        pub code: ::std::string::String,
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub code: ::std::option::Option<::std::string::String>,
+        #[doc = "Instead of a code: the browser's answer to `POST /v1/admin/users/login/2fa/passkey`"]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub passkey:
+            ::std::option::Option<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
         #[doc = "Temporary token from password login. A browser sends none: its token is the second-step cookie the password step set."]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub temp_token: ::std::option::Option<::std::string::String>,
@@ -21663,7 +21902,7 @@ impl<T: crate::Transport> Client<T> {
         let response = crate::support::send(&self.transport, request).await?;
         crate::support::decode_json(OP, response)
     }
-    #[doc = " `POST /v1/admin/users/login/2fa`: Complete login with 2FA code."]
+    #[doc = " `POST /v1/admin/users/login/2fa`: Complete login with a passkey or a 2FA code."]
     #[doc = ""]
     #[doc = " Bound for `brutor login`."]
     pub async fn post_users_login_2fa(

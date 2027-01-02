@@ -45,6 +45,8 @@ import type {
 } from '../../lib/agentSkillTypes';
 import { TABLE_TH_TYPE, TABLE_THEAD } from '../ui/tableStyles';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
+import { RoleButton } from '../common/RoleButton';
+import SkillBlockNotice from './SkillBlockNotice';
 
 interface Props {
     /** Optional callback when a sync completes — parent can refresh
@@ -220,13 +222,13 @@ export const SkillSourcesTab: React.FC<Props> = ({ onSyncComplete }) => {
                         in PUBLISHED state).
                     </p>
                 </div>
-                <button
+                <RoleButton needs="agent_skill:create"
                     onClick={() => setCreating(true)}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium bg-primary text-white rounded-md hover:bg-primary-600"
                 >
                     <Plus className="w-4 h-4" />
                     Register source
-                </button>
+                </RoleButton>
             </div>
 
             {error && (
@@ -306,7 +308,13 @@ export const SkillSourcesTab: React.FC<Props> = ({ onSyncComplete }) => {
                                             )}
                                             {STATUS_LABEL[s.status]}
                                         </span>
-                                        {s.sync_error && (
+                                        {s.blocked && (
+                                            <div className="mt-1 max-w-md">
+                                                <SkillBlockNotice compact block={s.blocked} />
+                                                <p className="text-xs text-muted">Not synchronised until the entry of the block list is lifted.</p>
+                                            </div>
+                                        )}
+                                        {s.sync_error && !s.blocked && (
                                             <div
                                                 className="text-xs text-rose-700 dark:text-rose-300 mt-1 max-w-md truncate"
                                                 title={s.sync_error}
@@ -337,14 +345,14 @@ export const SkillSourcesTab: React.FC<Props> = ({ onSyncComplete }) => {
                                     </td>
                                     <td className="px-3 py-2 align-top">
                                         <div className="flex items-center justify-end gap-1">
-                                            <button
+                                            <RoleButton needs="agent_skill:update"
                                                 onClick={asyncHandler(() => handleRefresh(s.id), 'click')}
                                                 disabled={s.status === 'syncing'}
                                                 className="p-1 text-muted hover:text-default disabled:opacity-30"
                                                 title="Trigger immediate sync"
                                             >
                                                 <RefreshCw className="w-4 h-4" />
-                                            </button>
+                                            </RoleButton>
                                             <button
                                                 onClick={() => setEditing(s)}
                                                 className="p-1 text-muted hover:text-default"
@@ -352,13 +360,13 @@ export const SkillSourcesTab: React.FC<Props> = ({ onSyncComplete }) => {
                                             >
                                                 <Pencil className="w-4 h-4" />
                                             </button>
-                                            <button
+                                            <RoleButton needs="agent_skill:delete"
                                                 onClick={asyncHandler(() => handleDelete(s), 'click')}
                                                 className="p-1 text-muted hover:text-rose-600"
                                                 title="Delete"
                                             >
                                                 <Trash2 className="w-4 h-4" />
-                                            </button>
+                                            </RoleButton>
                                         </div>
                                     </td>
                                 </tr>
@@ -642,13 +650,13 @@ const SkillSourceEditModal: React.FC<ModalProps> = ({
                     >
                         Cancel
                     </button>
-                    <button
+                    <RoleButton needs={isEdit ? 'agent_skill:update' : 'agent_skill:create'}
                         onClick={asyncHandler(handleSave, 'click')}
                         disabled={saving || !name || !repoUrl}
                         className="px-3 py-1.5 text-sm font-medium bg-primary text-white rounded hover:bg-primary-600 disabled:opacity-50"
                     >
                         {saving ? 'Saving…' : isEdit ? 'Save' : 'Register'}
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
         </div>

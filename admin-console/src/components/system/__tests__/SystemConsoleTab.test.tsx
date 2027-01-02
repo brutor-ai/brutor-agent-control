@@ -35,8 +35,9 @@ import { render, screen, fireEvent } from '@testing-library/react';
 // and a real fetch mock for the user profile load).
 const mockHasPermission = vi.fn();
 let principal: unknown = null;
+let user: { is_installation_operator?: boolean } | null = null;
 vi.mock('../../../hooks/useAuth', () => ({
-    useAuth: () => ({ hasPermission: mockHasPermission, principal }),
+    useAuth: () => ({ hasPermission: mockHasPermission, principal, user }),
 }));
 
 // Mock every real pane so this suite stays focused on dispatch
@@ -69,6 +70,7 @@ vi.mock('../SystemMaintenancePane', () => ({
     default: () => <div data-testid="mock-maintenance-pane" />,
 }));
 
+import { PlanProvider } from '../../../app/PlanProvider';
 import SystemConsoleTab from '../SystemConsoleTab';
 import { SUB_SECTIONS } from '../systemConsoleSections';
 import { PERM_READ } from '../systemPermissions';
@@ -84,6 +86,7 @@ describe('SystemConsoleTab', () => {
     beforeEach(() => {
         mockHasPermission.mockReset();
         principal = null;
+        user = { is_installation_operator: true };
     });
 
     it('asks an administrator of no tenant which tenant to show before it shows a pane', () => {
@@ -176,7 +179,7 @@ describe('SystemConsoleTab', () => {
     describe('the catalogue', () => {
         it('holds what the tab strip and the header read, and no action of its own', () => {
             for (const section of SUB_SECTIONS) {
-                expect(Object.keys(section).sort()).toEqual(['description', 'icon', 'id', 'label', 'routeId']);
+                expect(Object.keys(section).filter((key) => key !== 'ofInstallation').sort()).toEqual(['description', 'icon', 'id', 'label', 'routeId']);
             }
         });
 
@@ -223,6 +226,39 @@ describe('SystemConsoleTab', () => {
             expect(
                 screen.queryByTestId('system-permission-denied')
             ).toBeNull();
+        });
+    });
+
+    describe('for an administrator who does not operate the installation', () => {
+        it.each([[{ is_installation_operator: false }], [{}], [null]])('has no tab of the whole installation (%o)', (who) => {
+            user = who;
+            grant([PERM_READ]);
+            render(<SystemConsoleTab activeTab="system-overview" onTabChange={() => {}} />);
+            for (const id of ['connections', 'tasks', 'logs']) expect(screen.queryByTestId(`system-tab-${id}`)).toBeNull();
+            expect(screen.getByTestId('system-tab-sessions')).toBeInTheDocument();
+        });
+
+        it('opens the page of an old address, which says whose it is', () => {
+            user = { is_installation_operator: false };
+            grant([PERM_READ]);
+            render(<SystemConsoleTab activeTab="system-logs" onTabChange={() => {}} />);
+            expect(screen.getByTestId('mock-logs-pane')).toBeInTheDocument();
+        });
+    });
+
+    describe('for a tenant that has a plan', () => {
+        it('has no tab and no page of the whole installation', () => {
+            grant([PERM_READ]);
+            render(
+                <PlanProvider plan={{ features: {}, plansUrl: null }} pending={false}>
+                    <SystemConsoleTab activeTab="system-logs" onTabChange={() => {}} />
+                </PlanProvider>
+            );
+            for (const id of ['connections', 'tasks', 'logs']) expect(screen.queryByTestId(`system-tab-${id}`)).toBeNull();
+            expect(screen.getByTestId('system-tab-sessions')).toBeInTheDocument();
+            // An address of a page that is not there leads to the first.
+            expect(screen.queryByTestId('mock-logs-pane')).toBeNull();
+            expect(screen.getByTestId('mock-overview-pane')).toBeInTheDocument();
         });
     });
 });

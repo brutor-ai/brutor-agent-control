@@ -9,6 +9,7 @@ import type { SkillEgressRule } from '../../lib/agentSkillTypes';
 import { rowsToRules, toRows, type EgressRow as Row } from '../../lib/skillEgress';
 import { asyncHandler } from '../../lib/asyncSafe';
 import { TABLE_CONTAINER, TABLE_TBODY, TABLE_TH, TABLE_THEAD } from '../ui/tableStyles';
+import { RoleButton } from '../common/RoleButton';
 
 /**
  * A skill version's egress allow-list: where its scripts may connect.
@@ -154,14 +155,14 @@ const SkillEgressEditor: React.FC<Props> = ({ rules, readOnly, saving, onSave, s
                         <Plus className="w-3.5 h-3.5" /><span>Add destination</span>
                     </button>
                     {onSave && (
-                        <button
+                        <RoleButton needs="agent_skill:update"
                             type="button"
                             onClick={asyncHandler(save, 'click')}
                             disabled={saving || !dirty}
                             className="px-4 py-2 text-sm font-medium bg-primary text-white rounded-md hover:bg-primary-600 disabled:opacity-50 flex items-center space-x-1"
                         >
                             <Globe className="w-4 h-4" /><span>{saving ? 'Saving…' : saveLabel}</span>
-                        </button>
+                        </RoleButton>
                     )}
                 </div>
             )}

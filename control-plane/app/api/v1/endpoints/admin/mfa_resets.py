@@ -9,8 +9,8 @@ Resetting another administrator's second factor.
     POST /v1/admin/mfa-resets/{id}/approve    approve one (a second administrator)
     POST /v1/admin/mfa-resets/{id}/cancel     cancel one
 
-For the administrator who lost both the authenticator app and the recovery
-codes. Every step takes the permission `admin:mfa:reset`.
+For the administrator who lost everything: the passkeys or the authenticator
+app, and the recovery codes. Every step takes the permission `admin:mfa:reset`.
 
 * A tenant administrator's request is PENDING until a second administrator
   approves it: dual control. The approver is neither the requester nor the
@@ -23,7 +23,7 @@ codes. Every step takes the permission `admin:mfa:reset`.
   system administrator resets a system administrator's.
 * At most one request per administrator is pending.
 
-A completed reset removes the secret and every recovery code, ends the
+A completed reset removes the app, the passkeys and every recovery code, ends the
 administrator's sessions and tells them by e-mail; if the tenant's policy
 requires 2FA, their next sign-in enrols it again. Requests, approvals and
 cancellations are in the audit trail, and every row of `admin_mfa_resets`
@@ -44,7 +44,7 @@ from pydantic import ConfigDict, Field
 from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
-from app.api.v1.endpoints.admin.mfa import principal_name, remove_second_factor
+from app.api.v1.endpoints.admin.mfa import principal_name
 from app.composition.principals import PRINCIPALS
 from app.core.admin_user.dependencies import (
     get_current_admin,
@@ -68,7 +68,7 @@ from app.database.models.admin_mfa import (
 )
 from app.middleware import rate_limit
 from app.services import admin_audit
-from app.services.mfa import notify
+from app.services.mfa import factors, notify
 
 PENDING_HOURS = 24
 
@@ -119,7 +119,7 @@ RESET_PAGE_MAX = 500
 def complete_reset(db: Session, reset: AdminMfaReset, target: Any, now: datetime) -> int:
     """Remove the target's second factor and end its sessions; mark the reset
     completed. Returns how many sessions ended. The caller commits."""
-    remove_second_factor(db, target, reset.principal)
+    factors.remove_all(db, reset.principal, target)
     ended = deactivate_admin_sessions(db, target, "mfa_reset")
     reset.status = RESET_COMPLETED
     reset.completed_at = now
@@ -228,7 +228,7 @@ def create_mfa_reset_router() -> APIRouter:
                 403, "mfa_reset_of_self",
                 "An administrator does not reset their own second factor; disable it with a current code instead.",
             )
-        if not target.totp_enabled:
+        if not factors.of(db, spec.name, target).any:
             raise Refusal(409, "mfa_not_enabled", "This administrator has no second factor to reset.")
         now = datetime.now(timezone.utc)
         expire_stale(db, now)

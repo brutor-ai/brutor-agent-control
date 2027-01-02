@@ -261,6 +261,7 @@ docker run -d --name "$STUB" --network "$NETWORK" --read-only --cap-drop ALL \
   --security-opt no-new-privileges:true --user 65534:65534 -e STUB_MODEL_KEY \
   -v "$HERE/stub_model.py:/stub/stub_model.py:ro" "$python_image" python -I /stub/stub_model.py >/dev/null
 wait_for 60 "the stub model" docker compose exec -T core curl -fsS "http://$STUB:8080/health"
+docker compose cp "$HERE/person.py" control-plane:/tmp/e2e_person.py
 docker compose cp "$HERE/control_plane.py" control-plane:/tmp/e2e_control_plane.py
 # The key by name from this environment, never on a command line.
 docker compose exec -T -e STUB_MODEL_KEY control-plane python -I /tmp/e2e_control_plane.py model "$STUB_URL"
@@ -411,7 +412,9 @@ out=$(pop call "$MTLS")
 expect_call "$out" call end 200
 pass "grace (readiness 200, critical Inbox item, served), stale (the handshake refused; 503 past it), ok again"
 : > "$WORK/go"; rm -f "$WORK/go" "$WORK/leaf.pem"
-pop hold "$MTLS" /work > "$WORK/hold.out" 2>&1 &
+# The two outputs stay apart: Compose writes its own lines to stderr, which once
+# fell into the middle of an answer.
+pop hold "$MTLS" /work > "$WORK/hold.out" 2> "$WORK/hold.err" &
 holder=$!
 wait_for 120 "the holding connection" test -s "$WORK/leaf.pem"
 control distrust
@@ -444,13 +447,13 @@ pass "distrusted on an open connection and a new one (the agent's handshake refu
 
 step "9. The deny list"
 rm -f "$WORK/go" "$WORK/leaf.pem"
-pop hold "$MTLS" /work > "$WORK/hold.out" 2>&1 &
+pop hold "$MTLS" /work > "$WORK/hold.out" 2> "$WORK/hold.err" &
 holder=$!
 wait_for 120 "the holding connection" test -s "$WORK/leaf.pem"
 docker compose cp "$WORK/leaf.pem" control-plane:/tmp/e2e-leaf.pem
 control deny /tmp/e2e-leaf.pem
 : > "$WORK/go"
-wait "$holder" || { cat "$WORK/hold.out"; fail "the sample agent's next SVID was not served"; }
+wait "$holder" || { cat "$WORK/hold.out" "$WORK/hold.err"; fail "the sample agent's next SVID was not served"; }
 held=$(cat "$WORK/hold.out")
 printf '%s\n' "$held" | sed 's/^/   | /'
 expect_call "$held" open-connection open-connection 401 certificate_denied

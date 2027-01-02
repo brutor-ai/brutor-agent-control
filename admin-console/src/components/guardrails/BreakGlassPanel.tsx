@@ -27,6 +27,7 @@ import type { BreakGlassState } from '../../lib/guardrailTypes';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { RoleButton } from '../common/RoleButton';
 
 const MIN_REASON = 10;
 
@@ -164,14 +165,14 @@ const BreakGlassPanel: React.FC = () => {
                             </div>
                         </dl>
                     </div>
-                    <button
+                    <RoleButton needs="guardrail:update"
                         type="button"
                         onClick={asyncHandler(deactivate, 'click')}
                         disabled={busy}
                         className="shrink-0 rounded-md bg-red-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-700 disabled:opacity-50"
                     >
                         Restore enforcement
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
         );
@@ -196,14 +197,14 @@ const BreakGlassPanel: React.FC = () => {
                     </div>
                 </div>
                 {!showForm && (
-                    <button
+                    <RoleButton needs="guardrail:update"
                         type="button"
                         onClick={() => setShowForm(true)}
                         className="shrink-0 rounded-md border border-red-300 px-3 py-1.5 text-sm font-medium text-red-700 hover:bg-red-50"
                         data-testid="bg-declare"
                     >
                         Declare outage…
-                    </button>
+                    </RoleButton>
                 )}
             </div>
 
@@ -245,7 +246,7 @@ const BreakGlassPanel: React.FC = () => {
                         />
                     </label>
                     <div className="flex gap-2">
-                        <button
+                        <RoleButton needs="guardrail:update"
                             type="button"
                             onClick={asyncHandler(activate, 'click')}
                             disabled={busy || reason.trim().length < MIN_REASON}
@@ -253,7 +254,7 @@ const BreakGlassPanel: React.FC = () => {
                             data-testid="bg-confirm"
                         >
                             Declare outage
-                        </button>
+                        </RoleButton>
                         <button
                             type="button"
                             onClick={() => setShowForm(false)}

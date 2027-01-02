@@ -51,18 +51,20 @@ export function originsOf(url) {
  * The values the template's placeholders take.
  *
  * @param {object} settings
- * @param {string} settings.controlPlaneUrl     BRUTOR_CONTROL_PLANE_PUBLIC_URL
+ * @param {string} settings.controlPlaneUrl     BRUTOR_CONTROL_PLANE_PUBLIC_URL, or `/`
  * @param {boolean} settings.reportOnly         BRUTOR_CSP_REPORT_ONLY_ENABLED
  * @param {boolean} settings.hstsPreload        BRUTOR_HSTS_PRELOAD_ENABLED
  * @param {string} settings.nonce               the nonce of this response (nginx: `$request_id`)
  */
 export function placeholders({ controlPlaneUrl, reportOnly, hstsPreload, nonce }) {
-    const { origin, websocket } = originsOf(controlPlaneUrl);
+    // `/`: the console's own address, whichever that is for this visitor.
+    const own = controlPlaneUrl === '/';
+    const { origin, websocket } = own ? { origin: "'self'", websocket: "'self'" } : originsOf(controlPlaneUrl);
     return {
         CSP_HEADER: reportOnly ? 'Content-Security-Policy-Report-Only' : 'Content-Security-Policy',
         CONTROL_PLANE_ORIGIN: origin,
         CONTROL_PLANE_WS_ORIGIN: websocket,
-        REPORT_URI: `${origin}${REPORT_PATH}`,
+        REPORT_URI: own ? REPORT_PATH : `${origin}${REPORT_PATH}`,
         HSTS_PRELOAD: hstsPreload ? '; preload' : '',
         NONCE: nonce,
     };

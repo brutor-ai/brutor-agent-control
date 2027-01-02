@@ -39,7 +39,7 @@ class AgentSkillDistributionClearance(Base):
     admitted = Column(Boolean, nullable=False,
                       comment="Admission allows distribution (every requirement but separation of duties)")
     policy_version = Column(Integer, nullable=False, comment="The tenant's admission policy version decided under")
-    scanner_versions = Column(JSON, nullable=False, comment="The scanner versions pinned when decided")
+    scanner_versions = Column(JSON, nullable=False, comment="The scanner versions and the content check's version when decided")
     refused = Column(JSON, nullable=False, server_default=text("'[]'"),
                      comment="The unsatisfied requirements: requirement, state, detail")
     decided_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())

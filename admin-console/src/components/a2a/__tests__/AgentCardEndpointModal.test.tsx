@@ -19,6 +19,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 
+import * as ownAddress from '../../../app/ownAddress';
 import AgentCardEndpointModal from '../AgentCardEndpointModal';
 
 const PROPS = {
@@ -69,6 +70,15 @@ describe('AgentCardEndpointModal — URLs', () => {
             true
         );
         expect(urls().some((u) => u?.includes('Sales Bot/v2'))).toBe(false);
+    });
+
+    it("says `self` for the tenant at a tenant's own address", () => {
+        // There the host says whose the card is, and no address holds an id.
+        const at = vi.spyOn(ownAddress, 'addressIs').mockReturnValue('tenant');
+        setup();
+        at.mockRestore();
+        expect(urls()).toContain('https://gw.example.com/a2a/self/revenue-sentinel/message:send');
+        expect(urls().every((u) => !u?.includes('/default/'))).toBe(true);
     });
 
     it('does not double the slash when the base URL has a trailing one', () => {

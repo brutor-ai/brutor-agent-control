@@ -439,8 +439,8 @@ async fn version_features_are_the_enterprise_features_of_the_boundary_each_with_
         .expect("features must be a JSON object");
     assert_eq!(
         features.len(),
-        13,
-        "expected the 13 Enterprise features of editions.yaml, got {}: {:?}",
+        14,
+        "expected the 14 Enterprise features of editions.yaml, got {}: {:?}",
         features.len(),
         features.keys().collect::<Vec<_>>()
     );

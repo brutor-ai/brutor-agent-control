@@ -34,6 +34,8 @@ from app.middleware.maintenance import MaintenanceMiddleware
 # Core services
 from app.core.logging_system import BrutorLogger, setup_logging
 
+from app.services.email import choice as mail_choice
+
 # Middleware
 from app.middleware.tenant import TenantMiddleware
 from app.middleware.cors import CORSMiddleware
@@ -109,6 +111,10 @@ def create_app(
     # Enterprise Edition's extension brings its own variables.
     enterprise = any(extension.env_vars for extension in (extensions or ()))
     env_registry.check(enterprise, missing=False)
+    # The mail service: one, and whole (`app/services/email/choice.py`).
+    mail_problems = mail_choice.start_problems()
+    if mail_problems:
+        raise env_registry.EnvError(mail_problems)
 
     if logger is None:
         # The path Gunicorn takes: the log is set up here, from the

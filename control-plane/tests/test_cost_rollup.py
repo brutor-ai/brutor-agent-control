@@ -533,3 +533,19 @@ def test_without_redis_the_watermark_cannot_be_read(monkeypatch):
 def test_an_unreachable_redis_keeps_days_open(monkeypatch):
     monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:1/0")
     assert cost_rollup.audit_written_through(NOW) is None
+
+
+def test_a_cost_row_takes_no_name_from_another_tenants_skill(db):
+    """The audit log names the skill by a text without a foreign key."""
+    from app.database.models.agent_skill import AgentSkill
+
+    if db.get(Tenant, "t-other") is None:
+        db.add(Tenant(id="t-other", name="t-other", display_name="Other", primary_contact_email="a@other.example"))
+        db.flush()
+    db.add(AgentSkill(id="skill-other", tenant_id="t-other", name="secret-skill", description="x",
+                      skill_md_content="# x", skill_md_hash="h"))
+    at = _at(date(2026, 3, 3))
+    db.add(priced(at, kind="skill", skill_id="skill-other"))
+    db.commit()
+    rows = cost_rollup.live_rows(db, TENANT, at - timedelta(hours=1), at + timedelta(hours=1))
+    assert [(r.target_id, r.target_name) for r in rows] == [("skill-other", None)]

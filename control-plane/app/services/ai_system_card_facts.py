@@ -145,14 +145,14 @@ def _chains(
     return full, resource
 
 
-def _bindings(db: Session, table, item_col: str, model, group_ids: Set[str]) -> Dict[str, Set[str]]:
+def _bindings(db: Session, tenant_id: str, table, item_col: str, model, group_ids: Set[str]) -> Dict[str, Set[str]]:
     """`{group_id: {enabled item ids}}` for one additive association table."""
     if not group_ids:
         return {}
     rows = (
         db.query(table.c.resource_group_id, getattr(table.c, item_col))
         .join(model, model.id == getattr(table.c, item_col))
-        .filter(table.c.resource_group_id.in_(group_ids), model.enabled.is_(True))
+        .filter(model.tenant_id == tenant_id, table.c.resource_group_id.in_(group_ids), model.enabled.is_(True))
         .all()
     )
     out: Dict[str, Set[str]] = {}
@@ -189,9 +189,9 @@ def reachable_resources(
         _, resource_chains = _chains(db, tenant_id, ids)
     resource_chain_ids: Set[str] = {gid for chain in resource_chains.values() for gid in chain}
 
-    models = _bindings(db, resource_group_llm_models, "llm_model_id", LLModel, resource_chain_ids)
-    skills = _bindings(db, resource_group_agent_skills, "agent_skill_id", AgentSkill, resource_chain_ids)
-    delegates = _bindings(db, resource_group_agent_cards, "agent_card_id", AgentCard, resource_chain_ids)
+    models = _bindings(db, tenant_id, resource_group_llm_models, "llm_model_id", LLModel, resource_chain_ids)
+    skills = _bindings(db, tenant_id, resource_group_agent_skills, "agent_skill_id", AgentSkill, resource_chain_ids)
+    delegates = _bindings(db, tenant_id, resource_group_agent_cards, "agent_card_id", AgentCard, resource_chain_ids)
     # MCP servers the system's tools come from. Platform system servers
     # (`http://system/…`: the Agent Skills and Search VMCPs) are plumbing —
     # the Agent Skills one is auto-bound with every skill — so they are not
@@ -204,6 +204,7 @@ def reachable_resources(
             .join(ServerConfig, ServerConfig.id == resource_group_server_configs.c.server_config_id)
             .outerjoin(MCPServer, MCPServer.id == ServerConfig.mcp_server_id)
             .filter(
+                ServerConfig.tenant_id == tenant_id,
                 resource_group_server_configs.c.resource_group_id.in_(resource_chain_ids),
                 ServerConfig.enabled.is_(True),
                 (MCPServer.id.is_(None))
@@ -396,9 +397,9 @@ def card_facts(
         resources = reachable_resources(db, tenant_id, ids, resource_chains=resource_chains)
 
     # ── Gateway: guardrails + policies (additive, enabled only) ─────────
-    guardrails = _bindings(db, resource_group_guardrails, "guardrail_config_id", GuardrailConfig, chain_ids)
-    arg_policies = _bindings(db, resource_group_argument_policies, "argument_policy_id", ArgumentPolicy, chain_ids)
-    sem_policies = _bindings(db, resource_group_semantic_policies, "semantic_policy_id", SemanticPolicy, chain_ids)
+    guardrails = _bindings(db, tenant_id, resource_group_guardrails, "guardrail_config_id", GuardrailConfig, chain_ids)
+    arg_policies = _bindings(db, tenant_id, resource_group_argument_policies, "argument_policy_id", ArgumentPolicy, chain_ids)
+    sem_policies = _bindings(db, tenant_id, resource_group_semantic_policies, "semantic_policy_id", SemanticPolicy, chain_ids)
     response_policies = dict(
         db.query(AISystemResponsePolicy.ai_system_id, func.count())
         .filter(
@@ -415,7 +416,7 @@ def card_facts(
         row[0]: dict(zip(_LIMIT_COLUMNS, row[1:]))
         for row in db.query(
             ResourceGroup.id, *[getattr(ResourceGroup, c) for c in _LIMIT_COLUMNS]
-        ).filter(ResourceGroup.id.in_(chain_ids)).all()
+        ).filter(ResourceGroup.tenant_id == tenant_id, ResourceGroup.id.in_(chain_ids)).all()
     }
     # Per-binding limits on the system's own bindings (`limits` JSON on the
     # association row) — keyed by binding so two models' caps are two limits.

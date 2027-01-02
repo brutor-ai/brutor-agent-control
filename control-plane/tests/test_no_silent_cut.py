@@ -56,6 +56,13 @@ ALLOWED = {
     "enterprise/brutor_enterprise/discovery/endpoints/discovery.py::list_agent_events": (
         "a ranking: the TOP_MCP_SERVERS_RANKED most-called MCP servers beside `top_mcp_servers_total`"
     ),
+    "enterprise/brutor_enterprise/multi_tenant/invitations/recovery.py::listed": (
+        "every request that has not ended, whole, and the ENDED_LISTED newest of the others beside `ended_total`"
+    ),
+    "enterprise/brutor_enterprise/multi_tenant/support/grants.py::listed": (
+        "every permission that holds, whole, and the LISTED newest of the others beside `ended_total`"
+    ),
+    "enterprise/brutor_enterprise/multi_tenant/export/store.py::listed": "the LISTED newest beside `total`",
     # -- the bound is the rule, not a cut ---------------------------------
     "app/services/ai_system_assurance.py::_recent_runs": (
         "the liveness rule reads exactly the latest DOWN_AFTER_CONSECUTIVE_FAILURES evidence runs: 'down after "
@@ -93,6 +100,9 @@ ALLOWED = {
     ),
     "app/services/integrations/expiry.py::run_once": (
         "one run handles at most MAX_PER_RUN credentials, nearest expiry first; the rest wait for the next run"
+    ),
+    "enterprise/brutor_enterprise/multi_tenant/export/build.py::_pages": (
+        "DOCUMENTS_AT_ONCE rows a turn; the next turn begins after the last of them, until there are fewer"
     ),
     # -- not a query -------------------------------------------------------
     "enterprise/brutor_enterprise/licence/endpoints/licence.py::get_licence": (

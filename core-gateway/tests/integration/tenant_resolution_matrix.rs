@@ -1067,6 +1067,7 @@ pub(crate) fn portal_path(path: &str) -> bool {
         "/v1/runtime-hooks/",
         "/v1/internal/runtime-hooks/",
         "/v1/internal/prompt-cache/",
+        "/v1/internal/tenant-data/",
     ]
     .iter()
     .any(|prefix| path.starts_with(prefix))

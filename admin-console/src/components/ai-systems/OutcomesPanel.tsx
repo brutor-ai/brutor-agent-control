@@ -52,6 +52,8 @@ import {
     type OutcomesResponse,
     type VariantDraft,
 } from '../../lib/runOutcomes';
+import { RoleButton } from '../common/RoleButton';
+import { RoleFields } from '../common/RoleFields';
 
 interface OutcomesPanelProps {
     aiSystemId: string;
@@ -263,7 +265,7 @@ export function OutcomesPanel({ aiSystemId, onChanged }: OutcomesPanelProps) {
                         <RotateCcw className="w-4 h-4" />
                         Discard changes
                     </button>
-                    <button
+                    <RoleButton needs="resourcegroup:update"
                         type="button"
                         disabled={busy || !dirty}
                         onClick={() => void save()}
@@ -272,7 +274,7 @@ export function OutcomesPanel({ aiSystemId, onChanged }: OutcomesPanelProps) {
                     >
                         <Save className="w-4 h-4" />
                         Save outcomes
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 
@@ -294,14 +296,16 @@ export function OutcomesPanel({ aiSystemId, onChanged }: OutcomesPanelProps) {
                     <div className="p-3 border border-default rounded-lg bg-surface" data-testid="delegate-basis-health-block">
                         <ReadFailureNotice failure={groupFailure('group')} onRetry={() => setGroupAsked((n) => n + 1)} compact />
                         <label className="flex items-center gap-2 text-sm text-default">
-                            <input
-                                type="checkbox"
-                                role="switch"
-                                checked={basisHealth}
-                                disabled={basisHealthBusy}
-                                onChange={(e) => void toggleBasisHealth(e.target.checked)}
-                                data-testid="delegate-basis-health"
-                            />
+                            <RoleFields needs="resourcegroup:update">
+                                <input
+                                    type="checkbox"
+                                    role="switch"
+                                    checked={basisHealth}
+                                    disabled={basisHealthBusy}
+                                    onChange={(e) => void toggleBasisHealth(e.target.checked)}
+                                    data-testid="delegate-basis-health"
+                                />
+                            </RoleFields>
                             Count basis deviations in this system’s health
                         </label>
                         <p className="mt-1 ml-6 text-[11px] text-muted" data-testid="delegate-basis-health-help">
@@ -321,14 +325,16 @@ export function OutcomesPanel({ aiSystemId, onChanged }: OutcomesPanelProps) {
 
                     <div className="p-3 border border-default rounded-lg bg-surface" data-testid="enforce-declared-skills-block">
                         <label className="flex items-center gap-2 text-sm text-default">
-                            <input
-                                type="checkbox"
-                                role="switch"
-                                checked={enforceSkills}
-                                disabled={enforceSkillsBusy}
-                                onChange={(e) => void toggleEnforceSkills(e.target.checked)}
-                                data-testid="enforce-declared-skills"
-                            />
+                            <RoleFields needs="resourcegroup:update">
+                                <input
+                                    type="checkbox"
+                                    role="switch"
+                                    checked={enforceSkills}
+                                    disabled={enforceSkillsBusy}
+                                    onChange={(e) => void toggleEnforceSkills(e.target.checked)}
+                                    data-testid="enforce-declared-skills"
+                                />
+                            </RoleFields>
                             Refuse undeclared skill versions
                         </label>
                         <p className="mt-1 ml-6 text-[11px] text-muted" data-testid="enforce-declared-skills-help">
@@ -393,7 +399,7 @@ export function OutcomesPanel({ aiSystemId, onChanged }: OutcomesPanelProps) {
                     ))}
 
                     <div className="flex items-center justify-between gap-3">
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             type="button"
                             disabled={busy || drafts.length >= MAX_OUTCOMES}
                             onClick={() => edit([...drafts, emptyOutcomeDraft()])}
@@ -402,7 +408,7 @@ export function OutcomesPanel({ aiSystemId, onChanged }: OutcomesPanelProps) {
                         >
                             <Plus className="w-4 h-4" />
                             Add outcome
-                        </button>
+                        </RoleButton>
                         {typedIds.length > 0 && (
                             <p className="text-[11px] text-muted text-right" data-testid="outcomes-reportable">
                                 The agent may report: <span className="font-mono">{typedIds.join(' · ')}</span>

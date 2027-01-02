@@ -19,7 +19,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 
 import { composeAdmin } from '../extensions';
 import { FALLBACK_SCREEN, renderScreen, resolveScreen } from '../screens';
@@ -59,7 +59,7 @@ describe('the registry renders what is recorded', () => {
 
     it('every id the registry lists has a row, and every row is an id the registry lists', () => {
         // Resource Groups is held by the deep-link block below: what it renders depends on the id.
-        const listed = SCREENS.flatMap((s) => s.ids ?? []).filter((id) => !['groups', 'groups-create'].includes(id));
+        const listed = SCREENS.flatMap((s) => s.ids ?? []).filter((id) => !['groups', 'groups-create', 'groups-create-ai-system'].includes(id));
         expect([...listed].sort()).toEqual(COMMUNITY_ROWS.map((r) => r.id).sort());
     });
 
@@ -147,6 +147,7 @@ describe('deep links', () => {
         expect(detail.props.initialGovernanceSection).toBeUndefined();
 
         expect(render('groups-create').props).toMatchObject({ selectedGroupId: undefined, showCreateModal: true });
+        expect(render('groups-create-ai-system').props).toMatchObject({ showCreateModal: true, createType: 'ai_system' });
     });
 
     it('groups:<id>:governance:<sub-tab> opens a Governance sub-tab, never a General section', () => {
@@ -168,6 +169,17 @@ describe('deep links', () => {
         expect(context.setActiveTab).toHaveBeenNthCalledWith(1, 'groups:u-2');
         expect(context.setActiveTab).toHaveBeenNthCalledWith(2, 'groups');
         expect(el.props.onGroupTreeChanged).toBe(context.refreshGroupTree);
+    });
+
+    it('opens a new AI System on its Lifecycle, which says what comes next, and any other group on General', () => {
+        const context = ctx('groups-create-ai-system');
+        const made = element(renderScreen(SCREENS, context)).props.onCreated as (id: string, type: string) => void;
+        made('s-1', 'ai_system');
+        made('g-1', 'team');
+        expect(vi.mocked(context.setActiveTab).mock.calls).toEqual([['ai-systems:s-1:lifecycle'], ['groups:g-1:general']]);
+        // Both are pages.
+        expect(render('ai-systems:s-1:lifecycle').props).toMatchObject({ initialDrilldownId: 's-1', initialSection: 'lifecycle' });
+        expect(render('groups:g-1:general').props).toMatchObject({ selectedGroupId: 'g-1', initialDetailTab: 'general' });
     });
 
     it('llm-models:<id> opens LLM Models focused on a model, behind the models flag', () => {
@@ -256,11 +268,11 @@ describe('the app shell routes through the registry', () => {
     // The registry is the one place a tab id is mapped to a screen. A `case`
     // in `App.tsx` would be a screen the registry, and anything that extends
     // it, cannot see.
-    it('App.tsx renders the active tab with renderScreen and has no case labels of its own', () => {
+    it('App.tsx renders the active tab with renderScreenByPlan and has no case labels of its own', () => {
         const app = readFileSync(path.resolve(__dirname, '../../App.tsx'), 'utf8');
         // The list is the built-in screens composed with the extensions given
         // to <App>; with none it is SCREENS.
-        expect(app).toMatch(/renderScreen\(composition\.screens, \{ activeTab, /);
+        expect(app).toMatch(/renderScreenByPlan\(composition\.screens, \{ activeTab, /);
         expect(app).toMatch(/const composition = React\.useMemo\(\(\) => composeAdmin\(extensions\), \[extensions\]\);/);
         expect(app).not.toMatch(/^\s*case\s+['"`]/m);
     });

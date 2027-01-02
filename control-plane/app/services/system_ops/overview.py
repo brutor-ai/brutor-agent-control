@@ -288,15 +288,22 @@ SKILL_RUNNER_CARD_STATUS = {
 def skill_runner_card(status: Dict[str, Any]) -> Dict[str, Any]:
     """The skill runner's card from its state (`skill_runner_status`): what
     it means for skills, then why. The detail names kernel features and the
-    runner's own settings, never an address."""
+    runner's own settings, never an address. A runner that is ready with a
+    scanner that does not work there is `degraded`: scripts run, and versions
+    that need the scanner cannot be published."""
     state = status.get("state", "unknown")
     detail = status.get("detail") or ""
     effect = status.get("effect") or ""
+    broken = [s for s in status.get("scanners") or [] if s.get("state") == "broken"]
+    card_status = SKILL_RUNNER_CARD_STATUS.get(state, "unknown")
+    if broken and state == "ready":
+        card_status = "degraded"
+        detail = " ".join(f"Scanner {s['id']}: {s['detail']}" for s in broken)
     return dependency_card(
         kind="skill_runner",
         card_id="skill_runner",
         label="Skill runner",
-        status=SKILL_RUNNER_CARD_STATUS.get(state, "unknown"),
+        status=card_status,
         detail=detail if state == "ready" else f"{effect} Cause: {detail}",
         latency_ms=None,
         target_route="agent-skills",
@@ -545,12 +552,40 @@ async def _hooked_probe(probe, logger: BrutorLogger) -> Optional[Dict[str, Any]]
         return None
 
 
+async def _infrastructure_cards(db: Session, logger: BrutorLogger) -> List[Dict[str, Any]]:
+    """What the installation runs on: the database, Redis, and the dependencies
+    an Enterprise Edition feature brings with it (the vector database), which
+    are behaviour hooks (`composition/hooks.py`), then the skill runner. Probed
+    in parallel; a composition without a dependency does not probe it."""
+    db_card, redis_card, runner_card, *extra_cards = await asyncio.gather(
+        _probe_database(db),
+        _probe_redis(),
+        _probe_skill_runner(),
+        *[_hooked_probe(probe, logger) for probe in HOOKS.all(SYSTEM_OPS_DEPENDENCY_PROBES)],
+        return_exceptions=False,
+    )
+    cards: List[Dict[str, Any]] = [db_card]
+    if redis_card is not None:
+        cards.append(with_limits_store(db, redis_card))
+    # The stores and the dependencies an edition brings first, then the skill
+    # runner (a service of the installation, not a store).
+    cards.extend(card for card in extra_cards if card is not None)
+    cards.append(runner_card)
+    return cards
+
+
 async def build_overview(
     db: Session,
     tenant_id: str,
     logger: BrutorLogger,
+    *,
+    installation: bool,
 ) -> Dict[str, Any]:
     """Compose the Overview payload.
+
+    `installation`: with what the installation runs on. Without it that is
+    neither probed, nor shown, nor counted: a tenant whose installation
+    somebody else operates is told of its own models and servers alone.
 
     The infra probes (DB, Redis and the registered dependency probes) run
     in parallel.
@@ -565,25 +600,7 @@ async def build_overview(
     mcp_cards = _mcp_cards(db, tenant_id)
     maintenance = _maintenance(db, tenant_id)
 
-    # Run the live probes in parallel: the database, Redis, and the
-    # dependencies an Enterprise Edition feature brings with it (the
-    # vector database), which are behaviour hooks (`composition/hooks.py`).
-    # A composition without them probes what it uses and nothing else.
-    db_card, redis_card, runner_card, *extra_cards = await asyncio.gather(
-        _probe_database(db),
-        _probe_redis(),
-        _probe_skill_runner(),
-        *[_hooked_probe(probe, logger) for probe in HOOKS.all(SYSTEM_OPS_DEPENDENCY_PROBES)],
-        return_exceptions=False,
-    )
-
-    cards: List[Dict[str, Any]] = [db_card]
-    if redis_card is not None:
-        cards.append(with_limits_store(db, redis_card))
-    # The stores and the dependencies an edition brings first, then the skill
-    # runner (a service of the installation, not a store).
-    cards.extend(card for card in extra_cards if card is not None)
-    cards.append(runner_card)
+    cards = await _infrastructure_cards(db, logger) if installation else []
     # Sort LLM + MCP alphabetically within their kind so the grid
     # is stable across reloads (avoids cards reshuffling on every
     # poll).

@@ -36,6 +36,7 @@ import {
 
 import { useGateway } from '../../hooks/useGateway';
 import InfoBanner from '../common/InfoBanner';
+import AddressReach from '../common/AddressReach';
 import { useToast } from '../common/Toast';
 import type {
     AgentCardBulkImportItem,
@@ -45,6 +46,7 @@ import type {
 } from '../../lib/a2aTypes';
 import { errorMessage } from '../../lib/narrow';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
+import { RoleButton } from '../common/RoleButton';
 
 type Mode = 'catalog' | 'url';
 
@@ -326,7 +328,7 @@ const AgentCardImportModal: React.FC<Props> = ({ onClose, onImported }) => {
                             {results ? 'Done' : 'Cancel'}
                         </button>
                         {!results && mode === 'catalog' && (
-                            <button
+                            <RoleButton needs="a2a:card:import"
                                 onClick={asyncHandler(submitCatalog, 'click')}
                                 disabled={picked.size === 0 || submitting}
                                 className="flex items-center space-x-1.5 px-4 py-1.5 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors"
@@ -337,10 +339,10 @@ const AgentCardImportModal: React.FC<Props> = ({ onClose, onImported }) => {
                                     <Download className="w-4 h-4" />
                                 )}
                                 <span>Import {picked.size > 0 ? picked.size : ''}</span>
-                            </button>
+                            </RoleButton>
                         )}
                         {!results && mode === 'url' && (
-                            <button
+                            <RoleButton needs="a2a:card:import"
                                 onClick={asyncHandler(submitUrl, 'click')}
                                 disabled={!url.trim() || submitting}
                                 className="flex items-center space-x-1.5 px-4 py-1.5 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors"
@@ -351,7 +353,7 @@ const AgentCardImportModal: React.FC<Props> = ({ onClose, onImported }) => {
                                     <Download className="w-4 h-4" />
                                 )}
                                 <span>Import</span>
-                            </button>
+                            </RoleButton>
                         )}
                     </div>
                 </div>
@@ -584,6 +586,7 @@ const UrlPanel: React.FC<{
                 <code>/.well-known/agent.json</code> (legacy 0.2.x). You can also
                 paste either full URL directly.
             </p>
+            <AddressReach className="mt-3" urls={[url]} />
         </div>
         <div>
             <label className="block text-xs font-medium text-secondary mb-1">

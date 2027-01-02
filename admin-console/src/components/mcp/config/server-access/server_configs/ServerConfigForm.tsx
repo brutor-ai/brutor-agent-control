@@ -15,6 +15,7 @@ import FormTabBar from '../../../../common/FormTabBar';
 import { errorMessage } from '../../../../../lib/narrow';
 import { asyncHandler } from '../../../../../lib/asyncSafe';
 import { serverIdpPairing } from '../../../../../lib/oauthPairing';
+import { RoleButton } from '../../../../common/RoleButton';
 
 /**
  * What the form hands to `onSave`. The backend (one of the two server ids)
@@ -632,13 +633,13 @@ const ServerConfigForm: React.FC<ServerConfigFormProps> = ({
                     >
                         Cancel
                     </button>
-                    <button
+                    <RoleButton needs={config ? 'server:config:update' : 'server:config:create'}
                         onClick={asyncHandler(handleSubmit, 'click')}
                         disabled={saving}
                         className="px-4 py-2 text-sm font-medium text-white bg-primary-600 rounded-md hover:bg-primary-700 disabled:opacity-50"
                     >
                         {saving ? 'Saving...' : config ? 'Update Configuration' : 'Create Configuration'}
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
         </div>

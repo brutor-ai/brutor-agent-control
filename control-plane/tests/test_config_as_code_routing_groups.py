@@ -206,7 +206,7 @@ class TestRoundTrip:
         # The tier map, written after its member models.
         assert _tiers(h, g) == [("complex", big, 0), ("complex", small, 1), ("simple", small, 0)]
         # The virtual model the group makes callers address is not a Model document.
-        assert _row(h, LLModel, id=f"rg-{g}") is not None
+        assert _row(h, LLModel, tenant_id="t1", routing_group_id=g, mode="routing") is not None
         assert _apply(h, docs, stack).json()["committed"] is False
         exported = _export(h, "RoutingGroup", "Model", stack=stack)
         by = {(d["kind"], d["metadata"]["name"]): d for d in exported}
@@ -402,6 +402,14 @@ class TestChecks:
         r = _plan(h, [_group(g, contextWindowFallbacks=[_gref(g)])], stack)
         assert r.status_code == 422 and (f"RoutingGroup/{g}", "spec.contextWindowFallbacks[0].routingGroupRef", "reference_cycle") in _problems(r)
 
+    def test_two_groups_of_one_display_name_are_refused_and_nothing_is_applied(self, h):
+        stack = _stack()
+        r = _apply(h, [_group(f"a-{stack}", displayName=f"Pool {stack}"), _group(f"b-{stack}", displayName=f"Pool {stack}")],
+                   stack)
+        assert r.status_code == 409, r.text
+        assert f"A routing group with the name 'Pool {stack}' already exists" in r.text and "integrity" not in r.text
+        assert _row(h, LLMRoutingGroup, id=f"a-{stack}") is None and _row(h, LLMRoutingGroup, id=f"b-{stack}") is None
+
     def test_the_mode_of_a_group_with_models_is_fixed(self, h):
         stack = _stack()
         g, a = f"pool-{stack}", f"a-{stack}"
@@ -418,9 +426,12 @@ class TestChecks:
         assert r.status_code == 422 and (f"Model/a-{stack}", "spec.routingGroup", "reference_unresolved") in _problems(r)
         r = _plan(h, [_group(f"g-{stack}", fallbackModels=[_gref("t2-pool")])], stack)
         assert r.status_code == 422 and (f"RoutingGroup/g-{stack}", "spec.fallbackModels[0].routingGroupRef", "reference_unresolved") in _problems(r)
-        # Its id is the key across tenants: it cannot be taken here.
-        r = _plan(h, [_group("t2-pool")], stack)
-        assert r.status_code == 422 and ("RoutingGroup/t2-pool", "metadata.name", "name_taken") in _problems(r)
+        # Its id says nothing here, and is free.
+        assert _apply(h, [_group("t2-pool")], f"{stack}-own").status_code == 200
+        assert {_row(h, LLMRoutingGroup, id="t2-pool", tenant_id=t).tenant_id for t in ("t1", "t2")} == {"t1", "t2"}
+        assert _apply(h, [], f"{stack}-own", prune=True).status_code == 200
+        assert _row(h, LLMRoutingGroup, id="t2-pool", tenant_id="t1") is None
+        assert _row(h, LLMRoutingGroup, id="t2-pool", tenant_id="t2") is not None
         # And another tenant's stack never sees this tenant's groups.
         assert _apply(h, [_group(f"mine-{stack}")], stack).status_code == 200
         other = _post(h, "plan", [_model(f"x-{stack}", f"mine-{stack}")], stack, headers=h.headers("t2"))
@@ -472,7 +483,7 @@ class TestDeletes:
         assert r.status_code == 200, r.text
         assert [(x["kind"], x["name"]) for x in r.json()["resources"] if x["action"] == "delete"][0] == ("Model", a)
         assert _row(h, LLMRoutingGroup, id=g) is None and _row(h, LLMRoutingGroup, id=peer) is None
-        assert _model_row(h, a) is None and _row(h, LLModel, id=f"rg-{g}") is None
+        assert _model_row(h, a) is None and _row(h, LLModel, tenant_id="t1", routing_group_id=g, mode="routing") is None
 
     def test_a_model_a_kept_tier_map_names_is_not_deleted(self, h):
         stack, other = _stack(), _stack()
@@ -646,7 +657,7 @@ class TestModelFallbackChecks:
         stack = _stack()
         g, peer = f"g-{stack}", f"peer-{stack}"
         assert _apply(h, [_group(peer)], stack).status_code == 200
-        virtual = _row(h, LLModel, id=f"rg-{peer}")
+        virtual = _row(h, LLModel, tenant_id="t1", routing_group_id=peer, mode="routing")
         r = _plan(h, [_group(peer), _group(g, fallbackModels=[_mref(virtual.name)])], stack)
         assert r.status_code == 422 and (f"RoutingGroup/{g}", "spec.fallbackModels[0].modelRef",
                                          "fallback_is_routing_group") in _problems(r)
@@ -662,13 +673,13 @@ class TestModelFallbackChecks:
                 ([f"gpt-t2only-{stack}"], "names no routing group and no model"),
                 ([f"shared-{stack}"], "names 2 models"),
                 ([_model_row(h, a).id, _model_row(h, a).id], "twice"),
-                ([f"rg-{g}"], "own fallback"),
                 ([g], "own fallback")):
             r = _api_group(h, g, fallback_models=entries)
             assert r.status_code == 422 and words in r.text, (entries, r.text)
             assert _row(h, LLMRoutingGroup, id=g) is None
         assert _api_group(h, f"peer-{stack}").status_code == 201
-        r = _api_group(h, g, default_fallbacks=[f"rg-peer-{stack}"])
+        r = _api_group(h, g, default_fallbacks=[
+            _row(h, LLModel, tenant_id="t1", routing_group_id=f"peer-{stack}", mode="routing").id])
         assert r.status_code == 422 and "virtual model" in r.text, r.text
         assert _api_group(h, g).status_code == 201
         r = h.client.patch(f"{API}/{g}", json={"default_fallbacks": ["no-such-model"]}, headers=h.headers("t1"))

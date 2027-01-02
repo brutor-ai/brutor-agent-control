@@ -1,0 +1,75 @@
+# What cisco-ai-skill-scanner 2.3.2 declares, or its dependencies do, and the image leaves
+# out: the runner never uses the parts of the scanner that need it. Found by
+# tracing what the scanner opens while it scans, never by guessing; check.py
+# holds the image to this list. One name a line; the reason stands above.
+
+# --use-llm, --adjudicate and --use-behavioral, which call a model (litellm and what only it and the model clients need)
+litellm
+openai
+anthropic
+aiohttp
+aiohappyeyeballs
+aiosignal
+boto3
+botocore
+charset-normalizer
+distro
+docstring-parser
+fastuuid
+filelock
+frozenlist
+fsspec
+h2
+hf-xet
+hpack
+httpcore2
+httpx2
+huggingface-hub
+hyperframe
+importlib-metadata
+jinja2
+jiter
+jmespath
+jsonschema
+jsonschema-specifications
+markupsafe
+multidict
+opentelemetry-api
+propcache
+python-dateutil
+referencing
+regex
+requests
+rpds-py
+s3transfer
+six
+tiktoken
+tokenizers
+tqdm
+truststore
+yarl
+zipp
+
+# skill-scanner-api, a web server the runner never starts
+fastapi
+starlette
+uvicorn
+uvloop
+httptools
+watchfiles
+websockets
+python-multipart
+pydantic
+pydantic-core
+pydantic-settings
+annotated-types
+annotated-doc
+typing-inspection
+
+# the policy editor in the terminal, which the runner never opens
+textual
+platformdirs
+mdit-py-plugins
+
+# GPL-3.0, which no Brutor image ships; oletools imports it only to disassemble VBA P-code and goes on without it
+pcodedmp

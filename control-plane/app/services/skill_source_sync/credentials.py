@@ -92,6 +92,13 @@ class RepoAccess:
     permissions: List[str]
     token_scopes: Optional[List[str]]
     expires_at: Optional[str]
+    #: `owner/repository` as GitHub says it now: another one than was asked
+    #: for when the repository was renamed or moved.
+    full_name: Optional[str] = None
+
+    @property
+    def canonical_url(self) -> Optional[str]:
+        return f"https://github.com/{self.full_name}" if self.full_name else None
 
     def scope(self, repository: str, token: str) -> Dict[str, Any]:
         """The scope as it is stored on the source and shown. The token's
@@ -216,6 +223,7 @@ def interpret_repo_response(resp: httpx.Response, url: str) -> RepoAccess:
         permissions=permissions,
         token_scopes=token_scopes,
         expires_at=resp.headers.get("github-authentication-token-expiration"),
+        full_name=data.get("full_name") if isinstance(data.get("full_name"), str) else None,
     )
 
 

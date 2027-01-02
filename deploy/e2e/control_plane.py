@@ -4,7 +4,8 @@
 """The end-to-end run's calls to the Control Plane, made inside the
 control-plane container as the administrator of the first sign-in (the
 password is in that container's environment and never leaves it; nothing
-secret is printed).
+secret is printed). The runs copy person.py beside it (PERSON): the
+administrator has an authenticator app.
 
     model <api url>     register the stub model (STUB_MODEL_KEY is its key)
                         and enable it; again on every run
@@ -46,6 +47,7 @@ Standard library only. Exit 0 when every expectation held.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import sys
@@ -54,6 +56,8 @@ import urllib.request
 
 BASE = "http://localhost:5050"
 SESSION = "/tmp/e2e_control_plane.session"
+PERSON = "/tmp/e2e_person.py"
+AUTHENTICATOR = "/tmp/e2e_control_plane.authenticator"
 TENANT = "default"
 MODEL = "brutor-e2e-stub"
 
@@ -83,14 +87,15 @@ def call(method, path, body=None, token=None):
 
 
 def login():
-    status, body = call("POST", "/v1/admin/users/tenant/login", {
-        "username": os.environ.get("BRUTOR_DEFAULT_TENANT_ADMIN_USERNAME", "admin"),
-        "password": os.environ["BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD"],
-        "tenant_id": TENANT,
-    })
-    if status != 200 or not isinstance(body, dict) or not body.get("access_token"):
-        raise Failed(f"the administrator's sign-in was refused (HTTP {status})")
-    return body["access_token"]
+    """As the person the run plays: with an authenticator app (person.py)."""
+    spec = importlib.util.spec_from_file_location("e2e_person", PERSON)
+    person = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(person)
+    try:
+        return person.sign_in(BASE, os.environ.get("BRUTOR_DEFAULT_TENANT_ADMIN_USERNAME", "admin"),
+                              os.environ["BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD"], AUTHENTICATOR, tenant_id=TENANT)
+    except person.Refused as refused:
+        raise Failed(str(refused)) from None
 
 
 def rows(body, key):

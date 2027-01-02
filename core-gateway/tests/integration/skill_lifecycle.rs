@@ -253,6 +253,31 @@ async fn a_pin_to_a_disabled_version_fails_closed(pool: PgPool) {
     assert_eq!(reached(&pool, "report", RG).await, None);
 }
 
+/// What the Control Plane's `on_bad_rescan = switch_off` does to a version
+/// (`agent_skill_admin.switch_off`: `enabled = false`, still published): the
+/// gateway serves it by neither its name nor its id.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_published_version_switched_off_is_refused_by_name_and_by_id(pool: PgPool) {
+    world(&pool).await;
+    version(&pool, "sk-1", "report", "1.0.0", 3).await;
+    assign(&pool, "sk-1", RG, false).await;
+    assert_eq!(
+        reached(&pool, "report", RG).await.as_deref(),
+        Some("1.0.0"),
+        "it was served"
+    );
+    skill_orchestrator::resolve_skill(&pool, T, Some("sk-1"), None)
+        .await
+        .expect("by id, while it is on");
+    set(&pool, "sk-1", "enabled = false").await;
+    assert_eq!(reached(&pool, "report", RG).await, None);
+    let err = skill_orchestrator::resolve_skill(&pool, T, Some("sk-1"), None)
+        .await
+        .expect_err("switched off, by id");
+    assert_eq!(err.status_code, 403, "{}", err.message);
+    assert!(err.message.contains("disabled"), "{}", err.message);
+}
+
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn an_inherited_pin_to_a_revoked_version_fails_closed_too(pool: PgPool) {
     world(&pool).await;

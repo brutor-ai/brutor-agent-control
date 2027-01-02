@@ -175,6 +175,7 @@ SCHEDULER_MODULES = {
     "app/services/issuer_keys.py": "issuer_key_lifecycle",
     "app/services/compliance/scheduler.py": "compliance_evidence",
     "app/services/agent_skill_clearance_sweep.py": "skill_distribution_clearance",
+    "app/services/agent_skill_rescan_sweep.py": "skill_rescan",
 }
 
 

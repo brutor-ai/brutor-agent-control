@@ -223,3 +223,46 @@ async fn an_execution_with_no_recorded_starter_is_read_by_nobody(pool: PgPool) {
         .expect("forget the starter");
     refused_as_missing(&pool, &id, &key, "the caller").await;
 }
+
+/// The execution's row says who ran it and in which run: what the Control
+/// Plane's "who used this version" answers from.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn an_execution_names_its_caller_and_its_run(pool: PgPool) {
+    let _serial = SERIAL.lock().await;
+    let _runner = runner().await;
+    topology(&pool).await;
+    let key = common::seed_api_key(&pool, T, RG, Some(9741), "exec-named").await;
+    let principal = common::principal_of_key(&pool, &key).await;
+    let id = start_as(&pool, &key).await;
+    let (caller, run): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT principal_ref, root_task_id FROM agent_skill_executions WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&pool)
+    .await
+    .expect("execution row");
+    assert_eq!(caller.as_deref(), Some(principal.as_str()));
+    let run = run.expect("the run");
+    let logged: Option<String> = {
+        let mut found = None;
+        for _ in 0..50 {
+            found = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT root_task_id FROM proxy_logs WHERE skill_execution_id = $1",
+            )
+            .bind(&id)
+            .fetch_optional(&pool)
+            .await
+            .expect("proxy log");
+            if found.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        found.flatten()
+    };
+    assert_eq!(
+        logged.as_deref(),
+        Some(run.as_str()),
+        "the run of its log row"
+    );
+}

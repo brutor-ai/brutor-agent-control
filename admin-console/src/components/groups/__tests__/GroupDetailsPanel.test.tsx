@@ -60,7 +60,7 @@ import {
 } from '../../../test/groups/groupDetailsPanel';
 import { SlotProvider } from '../../../app/SlotProvider';
 import type { SlotRegistry } from '../../../app/slots';
-import type { ResourceGroup, UsageAlertInfo } from '../../../lib/groupTypes';
+import { GroupType, type ResourceGroup, type UsageAlertInfo } from '../../../lib/groupTypes';
 
 function alert(overrides: Partial<UsageAlertInfo> = {}): UsageAlertInfo {
     return {
@@ -92,6 +92,15 @@ describe('GroupDetailsPanel — the header', () => {
         expect(screen.getByText(/Resource Group - Engineering/)).toBeInTheDocument();
         expect(screen.getByText('(Department)')).toBeInTheDocument();
         expect(screen.getByText('acme/engineering')).toBeInTheDocument();
+    });
+
+    it('says of an AI System that it is switched on: "active" is a stage of its lifecycle', () => {
+        const system = group({ group_type: GroupType.AI_SYSTEM });
+        const { rerender } = renderPanel({ group: system });
+        expect(screen.getByText('Switched on')).toBeInTheDocument();
+        expect(screen.queryByText('Active')).not.toBeInTheDocument();
+        rerender(<GroupDetailsPanel group={{ ...system, is_active: false }} onUpdate={vi.fn()} onDelete={vi.fn()} />);
+        expect(screen.getByText('Switched off')).toBeInTheDocument();
     });
 
     it('states whether the group is active', () => {

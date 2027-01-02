@@ -41,6 +41,7 @@ def create(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: st
     """Create a run policy of `system` (`rule` as `RunPolicyBody.rule()`
     gives it). Answers the row, with its `warnings`, `checks` and
     `references`."""
+    policies_service.require_in_plan(db, tenant_id, rule, request=request, admin=admin, admin_type=admin_type)
     try:
         row = policies_service.create_policy(db, tenant_id, system.id, rule, enabled=enabled)
     except RunPolicyRefusal as refusal:
@@ -58,6 +59,7 @@ def update(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: st
            policy_id: str, rule: Dict[str, Any], enabled: bool) -> RunPolicy:
     """Replace a run policy of `system` whole; its `version` moves when what
     it decides changed."""
+    policies_service.require_in_plan(db, tenant_id, rule, request=request, admin=admin, admin_type=admin_type)
     before = admin_audit.snapshot(policies_service.get_policy(db, tenant_id, system.id, policy_id))
     try:
         row = policies_service.update_policy(db, tenant_id, system.id, policy_id, rule, enabled=enabled)

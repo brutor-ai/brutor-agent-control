@@ -194,6 +194,30 @@ pub fn apparmor_userns_hint(sysctl: Option<&str>, error: &str) -> Option<&'stati
     )
 }
 
+/// What init puts before a refused `unshare`.
+pub const UNSHARE_FAILURE: &str = "unshare (user namespaces may be disabled on this host): ";
+
+/// What to do when `unshare` was refused with `EPERM`: Docker's default
+/// seccomp profile and Kubernetes' RuntimeDefault allow it only with
+/// CAP_SYS_ADMIN, which the runner never has. gVisor does the same from
+/// release 20261123.1 on, which holds a container's profile inside its
+/// sandbox (`runsc --oci-seccomp`); earlier releases ignored it.
+pub fn unshare_hint(error: &str) -> Option<&'static str> {
+    if !error.contains(UNSHARE_FAILURE)
+        || !error.contains("(os error 1)")
+        || error.contains("skill-runner-seccomp.json")
+    {
+        return None; // not unshare's, or already explained (by init)
+    }
+    Some(
+        "the container's seccomp profile most likely refuses unshare, which the sandbox needs \
+         for its own namespaces (Docker's default and Kubernetes' RuntimeDefault do; gVisor \
+         holds the profile too from release 20261123.1 on): run the runner with the profile \
+         shipped beside the package's compose file (skill-runner-seccomp.json) or the Helm \
+         chart's (skillRunner.seccompProfile)",
+    )
+}
+
 /// What init puts before a failure to build the private root.
 pub const PRIVATE_ROOT_FAILURE: &str = "private root: ";
 
@@ -305,6 +329,18 @@ pub fn gvisor_evidence(kernel_log: Option<&[u8]>, release: &str) -> Option<&'sta
 pub const READ_EXEC_PATHS: [&str; 7] = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt", "/etc"];
 /// Device files a script may read and write.
 pub const DEVICE_FILES: [&str; 4] = ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"];
+/// What the kernel says of the processor: which it is and which exist. In
+/// the private root they are read-only copies, and all there is of `/proc`
+/// and `/sys`. Numeric libraries read them as they load (onnxruntime and
+/// PyTorch, through cpuinfo) and take their absence badly: onnxruntime
+/// 1.32.0 on aarch64 under gVisor dies of SIGSEGV, and with it the Cisco
+/// scanner and every skill that imports it. They name no process, no
+/// tenant and nothing of the runner.
+pub const CPU_FACTS: [&str; 3] = [
+    "/proc/cpuinfo",
+    "/sys/devices/system/cpu/possible",
+    "/sys/devices/system/cpu/present",
+];
 
 /// The resource limits of one script, set (soft and hard) on its process
 /// before it starts, and inherited by every process it starts: CPU seconds,
@@ -360,6 +396,8 @@ pub struct InitSpec {
     pub gid: u32,
     pub read_exec: Vec<PathBuf>,
     pub devices: Vec<PathBuf>,
+    /// Those of [`CPU_FACTS`] this host has: read, never written.
+    pub facts: Vec<PathBuf>,
     pub backend: Backend,
     pub mode: Mode,
     /// Set on the script's process before it starts.
@@ -628,6 +666,11 @@ impl Sandbox {
                 .filter(existing)
                 .map(|p| PathBuf::from(*p))
                 .collect(),
+            facts: CPU_FACTS
+                .iter()
+                .filter(existing)
+                .map(|p| PathBuf::from(*p))
+                .collect(),
             backend: self.backend,
             mode,
             limits: self.limits,
@@ -694,7 +737,7 @@ fn current_gid() -> u32 {
     }
 }
 
-fn now_rfc3339() -> String {
+pub(crate) fn now_rfc3339() -> String {
     // Seconds since the epoch as RFC 3339 UTC without a date library.
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -924,6 +967,7 @@ mod imp {
     /// caused it.
     fn explained(error: String) -> String {
         match apparmor_userns_hint(apparmor_sysctl().as_deref(), &error)
+            .or_else(|| unshare_hint(&error))
             .or_else(|| private_root_hint(&error))
         {
             Some(hint) => format!("{error}; {hint}"),
@@ -1304,7 +1348,7 @@ mod imp {
             report_setup_failure(
                 &control,
                 &explained(format!(
-                    "unshare (user namespaces may be disabled on this host): {}",
+                    "{UNSHARE_FAILURE}{}",
                     std::io::Error::last_os_error()
                 )),
             );
@@ -1690,6 +1734,33 @@ mod tests {
             format!("{PRIVATE_ROOT_FAILURE}mount /tmp/w: Operation not permitted (os error 1)");
         let hint = private_root_hint(&error).expect("a remedy");
         format!("sandbox set-up failed: {error}; {hint}\n")
+    }
+
+    #[test]
+    fn a_refused_unshare_names_the_seccomp_profile_and_gvisors_release() {
+        let error = format!("{UNSHARE_FAILURE}Operation not permitted (os error 1)");
+        let hint = unshare_hint(&error).expect("a remedy");
+        for named in [
+            "seccomp profile",
+            "RuntimeDefault",
+            "20261123.1",
+            "skill-runner-seccomp.json",
+            "skillRunner.seccompProfile",
+        ] {
+            assert!(hint.contains(named), "{named}: {hint}");
+        }
+        // Explained once, and only what it explains.
+        assert_eq!(unshare_hint(&format!("{error}; {hint}")), None);
+        assert_eq!(
+            unshare_hint(&format!(
+                "{UNSHARE_FAILURE}No space left on device (os error 28)"
+            )),
+            None
+        );
+        assert_eq!(
+            unshare_hint("id maps: Operation not permitted (os error 1)"),
+            None
+        );
     }
 
     #[test]

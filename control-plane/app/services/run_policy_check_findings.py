@@ -35,6 +35,7 @@ from app.database.models.assurance_inbox import DISPOSITION_FIXED, INBOX_STATE_R
 from app.database.models.resource_group import GroupType, ResourceGroup
 from app.database.models.run_policy import RunPolicy
 from app.services.assurance_inbox import AssuranceInboxService
+from app.services.tenant import plan_pause, standing
 
 log = logging.getLogger("brutor.run-policy-checks")
 
@@ -145,11 +146,14 @@ def sweep(db: Session) -> Dict[str, int]:
     the rest; each commits on its own."""
     totals = {"raised": 0, "resolved": 0}
     with_rules = {
-        (t, g) for t, g in db.query(RunPolicy.tenant_id, RunPolicy.group_id)
+        (t, g) for t, g in plan_pause.running(standing.working(
+            db.query(RunPolicy.tenant_id, RunPolicy.group_id), RunPolicy.tenant_id, standing.START_WORK), RunPolicy.group_id)
         .filter(RunPolicy.enabled.is_(True), RunPolicy.mode == "enforce").distinct()
     }
     with_items = {
-        (t, s) for t, s in db.query(AssuranceInboxItem.tenant_id, AssuranceInboxItem.ai_system_id)
+        (t, s) for t, s in plan_pause.running(standing.working(
+            db.query(AssuranceInboxItem.tenant_id, AssuranceInboxItem.ai_system_id), AssuranceInboxItem.tenant_id,
+            standing.START_WORK), AssuranceInboxItem.ai_system_id)
         .filter(AssuranceInboxItem.category == INBOX_CATEGORY, AssuranceInboxItem.state != INBOX_STATE_RESOLVED,
                 AssuranceInboxItem.fingerprint.like(_PREFIX + ":%")).distinct()
     }

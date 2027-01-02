@@ -48,6 +48,7 @@
 
 use crate::services::db_errors::DbResultExt;
 use crate::services::outbound_policy;
+use crate::services::tenant_limits::TenantLimits;
 use base64::Engine as _;
 use brutor_cose::sign1::CoseSign1;
 /// Receipt grading is pure and lives in `brutor-verify`, so the gateway,
@@ -55,7 +56,7 @@ use brutor_cose::sign1::CoseSign1;
 /// (tests: `crates/brutor-verify/src/receipt.rs`).
 pub use brutor_verify::receipt::{Graded, grade_rfc3161, grade_scitt, head_grade};
 use sqlx::PgPool;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 pub const RETRY_INTERVAL_SECS: u64 = 300;
@@ -124,15 +125,44 @@ impl Egress {
         )
     }
 
-    /// The process's: the switch as configured now, the process-wide
-    /// policy and its client (built once).
+    /// The process's: the switch as configured now, the policy of work of no
+    /// tenant as it is now, and its client (built again when that changes).
     pub fn process() -> Self {
-        static BASE: OnceLock<Egress> = OnceLock::new();
-        let base = BASE.get_or_init(|| Egress::new(true, outbound_policy::policy().clone()));
+        static BASE: RwLock<Option<Egress>> = RwLock::new(None);
+        let policy = outbound_policy::now();
+        let held = BASE.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let base = held
+            .filter(|base| base.policy == policy)
+            .unwrap_or_else(|| {
+                let base = Egress::new(true, policy.as_ref().clone());
+                *BASE.write().unwrap_or_else(PoisonError::into_inner) = Some(base.clone());
+                base
+            });
         Self {
             enabled: egress_enabled(),
-            ..base.clone()
+            ..base
         }
+    }
+
+    /// The way to `witness` for a head of `tenant_id`, where each tenant has
+    /// an outbound policy of its own ([`of_tenants`]): the tenant's, for a
+    /// witness of the tenant's; for the installation's own, that witness.
+    async fn towards(&self, pool: &PgPool, tenant_id: &str, witness: &WitnessRow) -> Self {
+        let Some(limits) = LIMITS.get().filter(|limits| limits.on()) else {
+            return self.clone();
+        };
+        let policy = if witness.of_the_platform {
+            let host = reqwest::Url::parse(&witness.url)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_string));
+            outbound_policy::OutboundPolicy::with_allowed(host.as_slice()).unwrap_or_default()
+        } else {
+            let read = limits.allowance(pool, tenant_id).await;
+            let own = read.ok().and_then(|allowance| allowance.outbound.clone());
+            let own = own.unwrap_or_else(|| limits.outbound_unread());
+            own.as_ref().clone()
+        };
+        Self::new(self.enabled, policy)
     }
 
     /// Whether heads are submitted.
@@ -147,12 +177,20 @@ impl Egress {
     }
 }
 
+static LIMITS: OnceLock<Arc<dyn TenantLimits>> = OnceLock::new();
+
+/// Reach each tenant's witnesses under the tenant's own outbound policy.
+pub fn of_tenants(limits: Arc<dyn TenantLimits>) {
+    let _ = LIMITS.set(limits);
+}
+
 #[derive(Debug, sqlx::FromRow)]
 struct WitnessRow {
     id: String,
     kind: String,
     url: String,
     pinned_key: Option<String>,
+    of_the_platform: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -190,7 +228,7 @@ pub async fn register_head_with(egress: &Egress, pool: PgPool, head_id: String) 
     // Background work: a failed read is logged and counted and this head is
     // left for `retry_loop`, which re-drives every unwitnessed head.
     let witnesses: Vec<WitnessRow> = sqlx::query_as(
-        "SELECT id, kind, url, pinned_key FROM witnesses \
+        "SELECT id, kind, url, pinned_key, scope = 'platform' AS of_the_platform FROM witnesses \
          WHERE enabled AND (scope = 'platform' OR tenant_id = $1)",
     )
     .bind(&tenant_id)
@@ -223,11 +261,15 @@ pub async fn register_head_with(egress: &Egress, pool: PgPool, head_id: String) 
         if already.is_some() {
             continue;
         }
-        let outcome = match w.kind.as_str() {
-            "scitt" => scitt_register(egress, &w.url, &statement).await,
-            "rfc3161" => rfc3161_register(egress, &w.url, &statement).await,
-            other => Err(format!("witness kind {other} not supported")),
-        };
+        let of_its_owner = egress.towards(&pool, &tenant_id, &w).await;
+        let outcome = async {
+            match w.kind.as_str() {
+                "scitt" => scitt_register(&of_its_owner, &w.url, &statement).await,
+                "rfc3161" => rfc3161_register(&of_its_owner, &w.url, &statement).await,
+                other => Err(format!("witness kind {other} not supported")),
+            }
+        }
+        .await;
         match outcome {
             Ok(reg) => {
                 let graded = if w.kind == "rfc3161" {
@@ -470,6 +512,34 @@ pub async fn retry_pending_with(egress: &Egress, pool: &PgPool) {
     if !egress.enabled() {
         return;
     }
+    // Each tenant's heads by themselves: a witness that never answers holds
+    // up its own tenant's heads and nobody else's.
+    use futures::StreamExt as _;
+    let tenants: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT DISTINCT tenant_id FROM evidence_tree_heads \
+          WHERE issued_at > now() - interval '30 days'",
+    )
+    .fetch_all(pool)
+    .await;
+    let tenants = match tenants {
+        Ok(tenants) => tenants,
+        Err(e) => {
+            // The next pass reads again.
+            crate::services::db_errors::record(&e);
+            return;
+        }
+    };
+    futures::stream::iter(tenants)
+        .for_each_concurrent(TENANTS_AT_ONCE, |tenant_id| async move {
+            retry_tenant(egress, pool, &tenant_id).await;
+        })
+        .await;
+}
+
+/// How many tenants' heads a pass re-drives at the same time.
+const TENANTS_AT_ONCE: usize = 16;
+
+async fn retry_tenant(egress: &Egress, pool: &PgPool, tenant_id: &str) {
     // Every head due, oldest first, in batches walked by (issued_at, id): a
     // head a witness keeps refusing stays due, so a pass that took only the
     // oldest batch would never reach a newer head while those stood.
@@ -478,7 +548,7 @@ pub async fn retry_pending_with(egress: &Egress, pool: &PgPool) {
         let (after_at, after_id) = after.clone().unzip();
         let pending: Vec<(String, brutor_time::UtcDateTime)> = sqlx::query_as(
             "SELECT h.id, h.issued_at FROM evidence_tree_heads h \
-             WHERE h.issued_at > now() - interval '30 days' \
+             WHERE h.tenant_id = $4 AND h.issued_at > now() - interval '30 days' \
                AND ($1::timestamptz IS NULL OR (h.issued_at, h.id) > ($1, $2)) \
                AND EXISTS (SELECT 1 FROM witnesses w WHERE w.enabled \
                            AND (w.scope = 'platform' OR w.tenant_id = h.tenant_id) \
@@ -490,6 +560,7 @@ pub async fn retry_pending_with(egress: &Egress, pool: &PgPool) {
         .bind(after_at)
         .bind(after_id)
         .bind(RETRY_BATCH)
+        .bind(tenant_id)
         .fetch_all(pool)
         .await
         // Degrade (logged and counted): background; retry_loop re-drives the head.

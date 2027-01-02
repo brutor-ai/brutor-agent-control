@@ -39,7 +39,7 @@ import RecordDialog from '../RecordDialog';
 import VerifyPanel from '../VerifyPanel';
 import { formatWhen } from '../complianceFormat';
 import type { CompliancePageProps } from '../complianceSections';
-import { fetchEveryAISystem } from '../../../lib/aiSystemList';
+import { useAISystemChoices } from '../useAISystemChoices';
 
 const PAGE_LIMIT = 50;
 /** Disclosures per page (the route allows up to 200). */
@@ -65,7 +65,7 @@ interface LedgerData {
 }
 
 export default function EvidenceLedgerPage({ framework, frameworks }: CompliancePageProps) {
-    const { gatewayClient, fetchAISystems } = useGateway();
+    const { gatewayClient } = useGateway();
     const [filters, setFilters] = useState<FilterState>(EMPTY_FILTERS);
     const [applied, setApplied] = useState<FilterState>(EMPTY_FILTERS);
     const [offset, setOffset] = useState(0);
@@ -73,8 +73,7 @@ export default function EvidenceLedgerPage({ framework, frameworks }: Compliance
     const [chainRecord, setChainRecord] = useState<string | null>(null);
 
     // The system list only names rows; a failure leaves ids on screen.
-    const systemsLoader = useCallback(() => fetchEveryAISystem(fetchAISystems), [fetchAISystems]);
-    const systems = useKeyedLoad('systems', systemsLoader).data?.systems ?? [];
+    const systems = useAISystemChoices();
     const [disclosuresOffset, setDisclosuresOffset] = useState(0);
     const disclosuresLoader = useCallback(
         () => gatewayClient.listEvidenceDisclosures({ limit: DISCLOSURES_PAGE, offset: disclosuresOffset }),

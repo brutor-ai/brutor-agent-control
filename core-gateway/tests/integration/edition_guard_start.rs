@@ -224,6 +224,14 @@ pub(crate) const CONSTRAINED: &[(&str, &str, &str)] = &[
         "now() + interval '1 hour'",
     ),
     ("portal_email_outbox", "kind", "'account_exists'"),
+    ("tenant_addresses", "role", "'main'"),
+    ("cloud_jobs", "kind", "'export'"),
+    ("tenant_call_counts", "kind", "'governed'"),
+    ("admin_invitations", "kind", "'first'"),
+    ("admin_invitations", "email", "'ada@example.test'"),
+    ("support_grants", "mode", "'read'"),
+    ("support_grants", "area", "'all'"),
+    ("support_grants", "ends_at", "now() + interval '1 hour'"),
     // A decision names one of the hook points and hashes its request.
     ("hook_decisions", "point", "'pre_tool_call'"),
     (
@@ -288,6 +296,17 @@ pub(crate) const CONSTRAINED: &[(&str, &str, &str)] = &[
     ),
     ("acs_policy_attachments", "position", "n"),
     ("acs_policy_attachments", "version", "n"),
+    // An open address needs its network, a closed one does not; a bridge that
+    // works; a token with the public half of its key.
+    ("private_network_addresses", "state", "'closed'"),
+    ("private_network_addresses", "ports", "ARRAY[443]"),
+    ("network_bridges", "state", "'active'"),
+    (
+        "network_bridge_enrolments",
+        "public_key",
+        "'ZQX' || n::text",
+    ),
+    ("network_bridge_enrolments", "uses_left", "1"),
     // A step of a run: its phase, decision, durability, facts and
     // sequence number.
     ("run_event_facts", "phase", "'request'"),
@@ -548,14 +567,14 @@ async fn a_community_assembly_refuses_a_database_with_the_marker(pool: PgPool) {
 // Every direct check
 // ---------------------------------------------------------------------------
 
-/// Each of the 62 checks alone, with no marker: the database is refused for
+/// Each of the 78 checks alone, with no marker: the database is refused for
 /// that kind and names it and its count, and starts again once it is gone.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_community_assembly_refuses_each_kind_of_enterprise_data(pool: PgPool) {
     seed_community_data(&pool).await;
     assert_eq!(start_community(&pool).await, Ok(()));
     let checks = edition_guard::direct_checks();
-    assert_eq!(checks.len(), 62);
+    assert_eq!(checks.len(), 78);
     for check in &checks {
         let what = format!("{} {}", check.kind.as_str(), check.subject);
         // As little as is a finding: one row, or the second tenant.
@@ -715,7 +734,7 @@ async fn a_community_assembly_refuses_a_database_without_the_schema(pool: PgPool
         .expect("create schema");
     let refusal = start_community(&pool).await.expect_err("no schema");
     assert!(refusal.found.is_empty());
-    assert_eq!(refusal.undecided.len(), 63, "the marker and the 62 checks");
+    assert_eq!(refusal.undecided.len(), 79, "the marker and the 78 checks");
     assert!(
         refusal
             .undecided
@@ -804,8 +823,8 @@ async fn each_check_that_cannot_be_made_is_a_refusal(pool: PgPool) {
     }
     assert_eq!(
         tables.len(),
-        58,
-        "52 tables, tenants, the four tables of the values, the marker"
+        74,
+        "68 tables, tenants, the four tables of the values, the marker"
     );
     for table in tables {
         // The test's own SQL text.
@@ -1030,7 +1049,7 @@ async fn the_refusal_lists_kinds_and_counts_and_nothing_of_the_data(pool: PgPool
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[0], REFUSAL_FIRST_LINE);
     assert_eq!(lines[1], REFUSAL_FOUND_LINE);
-    let found = &lines[2..2 + 62];
+    let found = &lines[2..2 + 78];
     assert_eq!(found[0], format!("  - {MARKER_LINE}"));
     assert!(found.iter().all(|l| l.starts_with("  - ")));
     assert_eq!(
@@ -1038,7 +1057,7 @@ async fn the_refusal_lists_kinds_and_counts_and_nothing_of_the_data(pool: PgPool
             .iter()
             .filter(|l| l.contains("Enterprise table ") && l.ends_with(": 2 rows"))
             .count(),
-        51
+        67
     );
     assert_eq!(
         found
@@ -1048,12 +1067,12 @@ async fn the_refusal_lists_kinds_and_counts_and_nothing_of_the_data(pool: PgPool
             .count(),
         4
     );
-    assert_eq!(lines[64], REFUSAL_UNDECIDED_LINE);
+    assert_eq!(lines[80], REFUSAL_UNDECIDED_LINE);
     assert_eq!(
-        lines[65],
+        lines[81],
         "  - Enterprise table kb_chunks: the check failed (UndefinedTable)"
     );
-    assert_eq!(lines[66..].join("\n"), REFUSAL_WAYS_FORWARD);
+    assert_eq!(lines[82..].join("\n"), REFUSAL_WAYS_FORWARD);
     assert!(text.contains("  1. Start the Enterprise Edition on this database."));
     assert!(text.contains("python main.py edition-reset"));
     // The error the process exits with is this text and no more.

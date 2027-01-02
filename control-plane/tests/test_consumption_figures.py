@@ -175,9 +175,10 @@ class TestCounts:
     def test_decisions_outside_the_system_the_tenant_the_kind_or_the_period_are_left_out(self, h):
         _group(h, SYS, ai_system=True, stage="active")
         _group(h, "sys-other", ai_system=True, stage="active")
+        _group(h, "sys-t2", tenant="t2", ai_system=True, stage="active")
         _seed(
             h,
-            policies=[_policy("pol"), _policy("pol", system="sys-other"), _policy("pol", tenant="t2")],
+            policies=[_policy("pol"), _policy("pol", system="sys-other"), _policy("pol", system="sys-t2", tenant="t2")],
             decisions=[
                 _decision("pol", "deny", reason="expired", seq=1),
                 _decision("pol", "deny", reason="expired", seq=2, system="sys-other"),

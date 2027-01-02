@@ -48,6 +48,7 @@ from app.database import get_db
 from app.database.models.compliance_report import REPORT_CADENCES, ComplianceReport
 from app.database.models.evidence_bundle import EvidenceBundle
 from app.database.models.resource_mixins import actor_name
+from app.database.tenant_rows import of_tenant
 from app.services.compliance import reports as svc
 
 
@@ -139,16 +140,15 @@ def create_compliance_reports_router(logger: BrutorLogger) -> APIRouter:
     router = APIRouter(prefix="/admin/compliance", tags=["Compliance Reports"])
 
     def _load(db: Session, tenant: str, report_id: str) -> ComplianceReport:
-        row = db.get(ComplianceReport, report_id)
-        if row is None or row.tenant_id != tenant:
+        row = of_tenant(db, ComplianceReport, tenant, report_id)
+        if row is None:
             raise HTTPException(status_code=404, detail="Report not found")
         return row
 
     def _bundle(db: Session, row: ComplianceReport) -> Optional[EvidenceBundle]:
         if not row.bundle_id:
             return None
-        b = db.get(EvidenceBundle, row.bundle_id)
-        return b if b is not None and b.tenant_id == row.tenant_id else None
+        return of_tenant(db, EvidenceBundle, row.tenant_id, row.bundle_id)
 
     @router.get(
         "/reports",

@@ -60,7 +60,13 @@ UNAVAILABLE = {
     "backend": "native",
     "failed_checks": {"landlock": "fail: x", "seccomp": "fail: x"},
     "checked_at": "2026-12-02T10:00:00Z",
+    "scanners": [],
 }
+BROKEN = {
+    "id": "cisco-skill-scanner", "state": "broken", "checked_at": "2026-12-02T10:00:20Z",
+    "detail": "It does not work on the machine the skill runner is on: it ends without a report.",
+}
+WORKS = {"id": "skillspector", "state": "works", "detail": "It scanned the runner's test skill.", "checked_at": None}
 READY = {
     "state": "ready",
     "detail": "every sandbox check passed (native backend)",
@@ -180,3 +186,23 @@ def test_the_route_is_not_a_skill_id(h, core):
 def test_the_route_needs_a_credential(h, core):
     core.answer = _health(READY)
     assert h.client.get(ROUTE).status_code in (401, 403)
+
+
+def test_the_route_says_which_scanner_does_not_work(h, core):
+    core.answer = _health({**READY, "scanners": [
+        BROKEN, WORKS, {"id": "x", "state": "sideways", "detail": ""}, {"id": 7, "state": "works", "detail": ""}, "no",
+    ]})
+    r = h.client.get(ROUTE, headers=h.headers())
+    assert r.status_code == 200, r.text
+    assert r.json()["state"] == "ready"
+    assert r.json()["scanners"] == [BROKEN, WORKS]
+
+
+def test_a_broken_scanner_degrades_the_card_of_a_ready_runner_only():
+    card = overview.skill_runner_card({**READY, "scanners": [WORKS]})
+    assert (card["status"], card["detail"]) == ("healthy", READY["detail"])
+    card = overview.skill_runner_card({**READY, "scanners": [BROKEN, WORKS]})
+    assert card["status"] == "degraded"
+    assert card["detail"] == f"Scanner cisco-skill-scanner: {BROKEN['detail']}"
+    card = overview.skill_runner_card({**UNAVAILABLE, "scanners": [BROKEN]})
+    assert card["status"] == "down" and card["detail"].startswith(REFUSED)

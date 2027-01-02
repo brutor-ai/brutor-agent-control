@@ -54,11 +54,31 @@ _DRY_RUN = (
 )
 
 #: Routes that change nothing, with what they do instead.
+_PASSKEY_QUESTION = (
+    "what a browser is asked for a passkey: a sealed challenge, stored nowhere. A POST because a browser names its "
+    "origin on those; the answer to it is audited where it is taken"
+)
+
 CHANGES_NOTHING = {
+    ("POST", "/v1/admin/skill-admission/block-list/preview"): (
+        "shows what an entry of the block list would hold for, before it is added; it writes nothing"
+    ),
+    ("POST", "/v1/admin/allowed-addresses/test"): (
+        "says what the outbound policy answers about an address: it looks a name up, connects to nothing and "
+        "stores nothing"
+    ),
     ("POST", "/v1/admin/auth/device"): (
         "a sign-in's first step, anonymous: it stores a pending request (the codes' hashes, what the client "
         "said of itself) that opens nothing until a person approves it in the Console; the approval, the "
         "denial and the session taken are audited with all it holds"
+    ),
+    ("POST", "/v1/admin/users/login/passkey/options"): _PASSKEY_QUESTION,
+    ("POST", "/v1/admin/users/login/2fa/passkey"): _PASSKEY_QUESTION,
+    ("POST", "/v1/admin/users/me/passkeys/options"): _PASSKEY_QUESTION,
+    ("POST", "/v1/admin/users/me/proof/passkey"): _PASSKEY_QUESTION,
+    ("POST", "/v1/admin/private-networks/proof"): (
+        "a second factor shown again, remembered in the caller's own session for ten minutes: it changes no "
+        "object; a wrong one is audited (`fresh_proof_refused`), and so is every change it lets through"
     ),
     ("POST", "/v1/admin/users/audit-logs/facets"): _QUERY,
     ("POST", "/v1/admin/users/audit-logs/search"): _QUERY,
@@ -90,9 +110,6 @@ CHANGES_NOTHING = {
     ("POST", "/v1/admin/knowledge-base/collections/{collection_id}/search"): _QUERY,
     ("POST", "/v1/admin/mcp-registries/{registry_id}/search"): _QUERY,
     ("POST", "/v1/admin/mcp-registries/search-all"): _QUERY,
-    ("POST", "/v1/admin/agent-skills/{skill_id}/export"): (
-        "an export: it builds the skill's bundle from its stored files and returns it; it changes nothing"
-    ),
     ("POST", "/v1/admin/end-users/{user_id}/claude-desktop-config"): (
         "an export: it builds a client configuration from the user's stored access and returns it; it "
         "stores nothing and issues no credential (the key is the caller's)"
@@ -136,7 +153,6 @@ CHANGES_NOTHING = {
     ("POST", "/v1/admin/guardrails/providers/test"): _PROBE,
     ("POST", "/v1/admin/idps/{idp_id}/test"): _PROBE,
     ("POST", "/v1/admin/llm-router/test"): _PROBE,
-    ("POST", "/v1/admin/llms/test-connection"): _PROBE,
     ("POST", "/v1/admin/mcp-registries/test"): _PROBE,
     ("POST", "/v1/admin/mcp-registries/{registry_id}/test"): _PROBE,
     ("POST", "/v1/admin/mcp-servers/test-connection"): _PROBE,

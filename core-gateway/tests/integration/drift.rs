@@ -32,6 +32,7 @@ use brutor_gateway_core::services::drift::{
 };
 
 use super::common;
+use brutor_gateway_core::services::tenant_gate::NoTenantGate;
 
 // ---------------------------------------------------------------------------
 // Seeding
@@ -140,7 +141,7 @@ async fn the_candidate_query_runs_against_the_real_schema(pool: PgPool) {
     common::seed_tenant(&pool, t).await;
     seed_system(&pool, t, "sys-a", "agent").await;
 
-    let mine: Vec<_> = sweeper::load_candidates(&pool, 14)
+    let mine: Vec<_> = sweeper::load_candidates(&pool, &NoTenantGate, 14)
         .await
         .into_iter()
         .filter(|c| c.tenant_id == t)
@@ -171,7 +172,7 @@ async fn opted_out_and_inactive_systems_are_not_swept(pool: PgPool) {
         .await
         .unwrap();
 
-    let ids: Vec<String> = sweeper::load_candidates(&pool, 14)
+    let ids: Vec<String> = sweeper::load_candidates(&pool, &NoTenantGate, 14)
         .await
         .into_iter()
         .filter(|c| c.tenant_id == t)
@@ -192,7 +193,7 @@ async fn ordinary_resource_groups_are_not_ai_systems(pool: PgPool) {
     common::seed_tenant(&pool, t).await;
     common::seed_resource_group(&pool, "plain-rg", t).await;
 
-    let mine: Vec<_> = sweeper::load_candidates(&pool, 14)
+    let mine: Vec<_> = sweeper::load_candidates(&pool, &NoTenantGate, 14)
         .await
         .into_iter()
         .filter(|c| c.tenant_id == t)
@@ -821,7 +822,7 @@ async fn the_full_sweep_walks_every_candidate(pool: PgPool) {
     seed_history(&pool, t, "sys-quiet", now, 120, None).await;
     seed_history(&pool, t, "sys-moved", now, 160, Some(5.0)).await;
 
-    let outcome = sweeper::sweep(&pool).await;
+    let outcome = sweeper::sweep(&pool, &NoTenantGate).await;
 
     assert!(outcome.checked >= 2, "both systems must be visited");
     assert!(outcome.baselines_written > 0);

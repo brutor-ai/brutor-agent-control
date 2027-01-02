@@ -87,6 +87,21 @@ bounded() {
   return "$status"
 }
 
+# The administrator's authenticator app (person.py) lives in the control plane's
+# container, and a container that is made again has an empty /tmp: the account
+# then asks for a code nobody can give any more. So the run keeps the file
+# itself, readable by its owner alone, and gives it back to the new container.
+AUTHENTICATOR=/tmp/e2e_control_plane.authenticator
+kept_authenticator=""
+keep_authenticator() {
+  kept_authenticator=$(mktemp)
+  docker compose exec -T control-plane cat "$AUTHENTICATOR" >"$kept_authenticator"
+  [ -s "$kept_authenticator" ] || fail "the control plane's container holds no authenticator to keep"
+}
+give_back_authenticator() {
+  docker compose exec -T control-plane sh -c "umask 077; cat >$AUTHENTICATOR" <"$kept_authenticator"
+}
+
 built_wheel=""
 spire_log=""
 finish() {
@@ -100,6 +115,7 @@ finish() {
   fi
   [ -z "$built_wheel" ] || rm -f "$built_wheel"
   [ -z "$spire_log" ] || rm -f "$spire_log"
+  [ -z "$kept_authenticator" ] || rm -f "$kept_authenticator"
   if [ "${BRUTOR_E2E_KEEP:-0}" != "1" ]; then
     docker rm -f "$STUB" >/dev/null 2>&1 || true
     docker compose --profile spire down -v --remove-orphans >/dev/null 2>&1 || true
@@ -149,6 +165,7 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 docker compose exec -T core curl -fsS "http://$STUB:8080/health" >/dev/null || fail "the stub model does not answer"
+docker compose cp "$HERE/person.py" control-plane:/tmp/e2e_person.py
 docker compose cp "$HERE/control_plane.py" control-plane:/tmp/e2e_control_plane.py
 docker compose exec -T -e STUB_MODEL_KEY control-plane python -I /tmp/e2e_control_plane.py model "$STUB_URL"
 pass "registered"
@@ -157,6 +174,11 @@ step "A SPIFFE issuer over plain http is refused"
 docker compose exec -T control-plane python -I /tmp/e2e_control_plane.py refuse-http
 
 step "./docker-start.sh --with-spire"
+# Compose makes the control plane's container again when its image is another
+# one, which a second build gives on some machines and not on others. Here it is
+# always made again, so the run is the same everywhere.
+keep_authenticator
+docker compose rm --stop --force control-plane >/dev/null
 set +e
 # Shown as it runs, and kept for the checks below.
 spire_log=$(mktemp)
@@ -218,7 +240,9 @@ set -e
 pass "refused without the CA (curl exit 60); no plain http on 8008; plain http on 8443 is 400"
 
 step "A certificate of an unknown CA on the bundle endpoint is refused"
+docker compose cp "$HERE/person.py" control-plane:/tmp/e2e_person.py
 docker compose cp "$HERE/control_plane.py" control-plane:/tmp/e2e_control_plane.py
+give_back_authenticator
 source_error() {
   docker compose exec -T control-plane python -I /tmp/e2e_control_plane.py status \
     | python3 -c 'import json,sys; s=json.load(sys.stdin); print(s["state"], s["sources"][0].get("last_error") or "-")'

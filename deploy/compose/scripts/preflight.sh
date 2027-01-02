@@ -68,6 +68,24 @@ preflight_info() { PREFLIGHT_INFO+=("$1"); }
 
 pf_compose() { docker compose ${PREFLIGHT_COMPOSE[@]+"${PREFLIGHT_COMPOSE[@]}"} "$@"; }
 
+# The `docker compose ...` a person types to reach everything this start
+# started: its files (those of COMPOSE_FILE too, which a new terminal does not
+# have) and its profiles. Compose stops only what it is told about.
+pf_typed_compose() {
+  local flags="${PREFLIGHT_COMPOSE[*]-}"
+  case " $flags " in
+    *" -f "*) ;;
+    *) [ -z "${COMPOSE_FILE:-}" ] || flags="-f ${COMPOSE_FILE//:/ -f }${flags:+ $flags}" ;;
+  esac
+  if [ "${WITH_SPIRE:-0}" = 1 ]; then
+    case " $flags " in
+      *" --profile spire "*) ;;
+      *) flags="${flags:+$flags }--profile spire" ;;
+    esac
+  fi
+  echo "docker compose${flags:+ $flags}"
+}
+
 # version_at_least <have> <need>: dotted numbers, compared part by part
 # (a suffix such as -desktop.1 or -ce is ignored).
 version_at_least() {
@@ -322,6 +340,19 @@ preflight_remove_new_networks() {
   done
 }
 
+# The skill runner's image, when it is not on this machine yet: pulled here,
+# with Docker's own progress on the terminal, because the throwaway container's
+# start says nothing while it waits for it. A pull that fails is told there.
+# (An image that is built from source is not pulled.)
+preflight_pull_runner() {
+  local image
+  image=$(pf_compose config --images skill-runner 2>/dev/null | head -n 1 || true)
+  [ -n "$image" ] || return 0
+  ! docker image inspect "$image" >/dev/null 2>&1 || return 0
+  echo "  pulling the skill runner's image, the largest one (a few minutes on a slow line)..."
+  pf_compose pull --ignore-buildable skill-runner || true
+}
+
 # The skill runner's self-test, in a throwaway container with the service's
 # options (seccomp profile, read-only root, tmpfs, no capabilities, limits,
 # runtime), removed after. Also reads the free disk from inside it. A runner
@@ -342,6 +373,7 @@ preflight_sandbox() {
   name="brutor-sandbox-check-$$"
   networks_before=$(docker network ls -q 2>/dev/null | sort || true)
   echo "  checking the skill sandbox (pulls the skill runner's image the first time)..."
+  preflight_pull_runner
   if ! pf_compose run -d --rm --no-deps --name "$name" skill-runner >/dev/null 2>"${TMPDIR:-/tmp}/$name.err"; then
     local why
     why=$(tail -n 3 "${TMPDIR:-/tmp}/$name.err" | tr '\n' ' ')
@@ -552,7 +584,7 @@ stack_summary() {
   echo "  Core Gateway logs:   docker compose logs -f core"
   echo "  Control Plane logs:  docker compose logs -f control-plane"
   echo "  Skill runner logs:   docker compose logs -f skill-runner"
-  echo "  Stop services:       docker compose down"
+  echo "  Stop services:       $(pf_typed_compose) down"
   echo "  Restart:             docker compose restart"
   echo "  Database backup:     docker compose exec -T postgres pg_dump -U ${SUMMARY_DB_USER:-brutor} ${SUMMARY_DB_NAME:-brutor} > backup.sql"
   echo "  Remove everything:   ./docker-cleanup.sh  (asks first; the containers, all data, the networks and the package's images)"

@@ -28,6 +28,7 @@ import { errorMessage } from '../../lib/narrow';
 import { asyncHandler } from '../../lib/asyncSafe';
 import type { ConformanceUploadReport } from '../../lib/skillAdmission';
 import { ConformanceUploadReportView } from './ConformanceDiagnostics';
+import { RoleButton } from '../common/RoleButton';
 
 interface AgentSkillImportModalProps {
     onClose: () => void;
@@ -455,7 +456,7 @@ const AgentSkillImportModal: React.FC<AgentSkillImportModalProps> = ({
                                     <span>Check format</span>
                                 </button>
                             )}
-                            <button
+                            <RoleButton needs="agent_skill:create"
                                 onClick={asyncHandler(handleImport, 'click')}
                                 disabled={!canImport}
                                 className="px-4 py-2 text-sm font-medium text-white bg-primary-600 rounded-lg hover:bg-primary-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center space-x-2"
@@ -471,7 +472,7 @@ const AgentSkillImportModal: React.FC<AgentSkillImportModalProps> = ({
                                         <span>Import {selectedFiles.length} Skill{selectedFiles.length !== 1 ? 's' : ''}</span>
                                     </>
                                 )}
-                            </button>
+                            </RoleButton>
                         </>
                     ) : (
                         <button

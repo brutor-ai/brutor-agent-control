@@ -18,6 +18,7 @@ import InfoBanner from '../../common/InfoBanner';
 import SkillLimitsForm from './SkillLimitsForm';
 import { errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     group: ResourceGroup;
@@ -114,7 +115,7 @@ const GroupSkillLimitsTab: React.FC<Props> = ({ group, onUpdate }) => {
                             <X className="w-4 h-4" />
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             onClick={asyncHandler(handleSave, 'click')}
                             disabled={saving}
                             className="px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 transition-colors flex items-center space-x-2"
@@ -130,7 +131,7 @@ const GroupSkillLimitsTab: React.FC<Props> = ({ group, onUpdate }) => {
                                     Save Changes
                                 </>
                             )}
-                        </button>
+                        </RoleButton>
                     </div>
                 )}
             </div>

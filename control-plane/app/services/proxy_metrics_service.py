@@ -7,7 +7,7 @@ Query and analyze proxy metrics written by the Rust proxy.
 """
 
 from datetime import datetime, timedelta, timezone
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Iterable, Any, Optional
 from collections import defaultdict
 
 from sqlalchemy.orm import Session
@@ -35,6 +35,13 @@ def _top_ranked(ranked: List[Dict[str, Any]]) -> tuple:
     """The first TOP_RANKED rows of a ranking, most called first, and how
     many rows it holds."""
     return ranked[:TOP_RANKED], len(ranked)
+
+
+def _named(db: Session, model: Any, tenant_id: Optional[str], ids: Iterable[str], *columns: Any) -> List[Any]:
+    """The id and `columns` of these rows of `model`, of the tenant asked for
+    (None: the system administrator's view over all tenants)."""
+    query = db.query(model.id, *columns).filter(model.id.in_(list(ids)))
+    return (query if tenant_id is None else query.filter(model.tenant_id == tenant_id)).all()
 
 
 def source_for_plane(plane: Optional[str]) -> Optional[str]:
@@ -598,13 +605,13 @@ class UnifiedProxyMetricsService:
             missing_mcp = [sid for sid in mcp_server_counts if sid not in mcp_server_names]
             if missing_mcp:
                 from app.database.models.mcp_server import MCPServer
-                for srv in db.query(MCPServer.id, MCPServer.name).filter(MCPServer.id.in_(missing_mcp)).all():
+                for srv in _named(db, MCPServer, tenant_id, missing_mcp, MCPServer.name):
                     mcp_server_names[srv.id] = srv.name
 
             llm_model_names = {}
             if llm_model_counts:
                 from app.database.models.llm_model import LLModel
-                for m in db.query(LLModel.id, LLModel.name, LLModel.model_name).filter(LLModel.id.in_(list(llm_model_counts.keys()))).all():
+                for m in _named(db, LLModel, tenant_id, llm_model_counts, LLModel.name, LLModel.model_name):
                     llm_model_names[m.id] = {"name": m.name, "model_name": m.model_name}
 
             top_mcp_servers, top_mcp_servers_total = _top_ranked([
@@ -897,9 +904,7 @@ class UnifiedProxyMetricsService:
         card_ids = sorted({r[0] for r in card_rows if r[0] and r[0] != 'unknown'})
         card_names: Dict[str, str] = {}
         if card_ids:
-            for c in db.query(AgentCard.id, AgentCard.name).filter(
-                AgentCard.id.in_(card_ids)
-            ).all():
+            for c in _named(db, AgentCard, tenant_id, card_ids, AgentCard.name):
                 card_names[c.id] = c.name
 
         a2a_agents = [

@@ -24,7 +24,8 @@ vi.mock('../ServiceAccounts', () => ({
     default: () => <div>panel: service accounts</div>,
     SERVICE_ACCOUNT_READ: 'service_account:read',
 }));
-const granted = new Set<string>();
+const READS_ADMINISTRATORS = ['admin:user:read', 'roles:read'];
+const granted = new Set(READS_ADMINISTRATORS);
 vi.mock('../../../hooks/useAuth', () => ({ useAuth: () => ({ hasPermission: (p: string) => granted.has(p) }) }));
 
 import AdminUserAndRoleManagement from '../AdminUserAndRoleManagement';
@@ -33,6 +34,19 @@ describe('AdminUserAndRoleManagement', () => {
     afterEach(() => {
         cleanup();
         granted.clear();
+        READS_ADMINISTRATORS.forEach((permission) => granted.add(permission));
+    });
+
+    it.each([
+        ['roles:read', ['Roles & Permissions'], 'panel: roles'],
+        ['service_account:read', ['Service Accounts'], 'panel: service accounts'],
+        ['admin:user:read', ['Admin Users', 'Tenant Admin Sessions'], 'panel: admins for nobody'],
+    ])('has only the tabs of a role that holds %s, and opens on the first', (permission, tabs, panel) => {
+        granted.clear();
+        granted.add(permission);
+        render(<AdminUserAndRoleManagement />);
+        expect(screen.getAllByRole('button').map((tab) => tab.textContent)).toEqual(tabs);
+        expect(screen.getByText(panel)).toBeInTheDocument();
     });
 
     it('opens on admin users and passes the signed-in admin through', () => {

@@ -66,6 +66,7 @@ from app.services.ai_system_composition import (
     SEVERITY_WARNING,
     CompositionIndex,
 )
+from app.services.tenant import standing
 
 log = logging.getLogger("brutor.assurance-checks.composition")
 
@@ -329,7 +330,8 @@ def run_composition_checks_all(db: Session) -> Dict[str, int]:
     the rest; each tenant commits on its own."""
     totals = {"raised": 0, "resolved": 0}
     tenants = [
-        t for (t,) in db.query(ResourceGroup.tenant_id)
+        t for (t,) in standing.working(
+            db.query(ResourceGroup.tenant_id), ResourceGroup.tenant_id, standing.START_WORK)
         .filter(ResourceGroup.group_type == GroupType.AI_SYSTEM)
         .distinct()
         .all()

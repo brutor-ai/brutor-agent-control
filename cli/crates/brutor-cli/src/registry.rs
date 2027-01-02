@@ -117,7 +117,8 @@ pub enum CommandError {
     /// The command wrote its document, and that document is a verdict a
     /// script branches on: a failed gate (9), changes (8), pending (10), a
     /// report of what the server refused (7: a skill that does not conform)
-    /// or left alone (6: a skill version that already exists).
+    /// or left alone (6: a skill version that already exists), a check that
+    /// could not look at everything (13).
     /// Nothing is written to stderr beyond the command's own notes.
     #[error("the verdict is {}", .0.name())]
     Verdict(Exit),

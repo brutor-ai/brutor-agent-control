@@ -354,7 +354,7 @@ describe('a credential without a reference', () => {
 
     it('is read among the offending credentials', () => {
         expect(offendingCredentialsOf({ offending_credentials: [{ credential_ref: null, credential_kind: 'anonymous', credential_assurance: null, calls: 2, last_seen: null }], offending_total: 1 })).toEqual({
-            items: [{ credential_ref: null, credential_kind: 'anonymous', credential_assurance: null, calls: 2, last_seen: null }],
+            items: [{ credential_ref: null, credential_kind: 'anonymous', credential_assurance: null, calls: 2, last_seen: null, api_key_name: null }],
             total: 1,
         });
     });
@@ -372,7 +372,7 @@ describe('offendingCredentialsOf', () => {
             offending_total: 3,
         };
         expect(offendingCredentialsOf(requirement)).toEqual({
-            items: [{ credential_ref: 'api_key:k-1', credential_kind: 'api_key', credential_assurance: 'key', calls: 40, last_seen: '2026-11-17T08:00:00Z' }],
+            items: [{ credential_ref: 'api_key:k-1', credential_kind: 'api_key', credential_assurance: 'key', calls: 40, last_seen: '2026-11-17T08:00:00Z', api_key_name: null }],
             total: 3,
         });
     });
@@ -390,7 +390,7 @@ describe('offendingCredentialsOf', () => {
                     { nonsense: true },
                 ],
             }),
-        ).toEqual({ items: [{ credential_ref: 'api_key:k-1', credential_kind: 'api_key', credential_assurance: 'key', calls: 1, last_seen: null }], total: 1 });
+        ).toEqual({ items: [{ credential_ref: 'api_key:k-1', credential_kind: 'api_key', credential_assurance: 'key', calls: 1, last_seen: null, api_key_name: null }], total: 1 });
     });
 });
 

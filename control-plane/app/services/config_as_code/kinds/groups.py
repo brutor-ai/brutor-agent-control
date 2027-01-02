@@ -74,6 +74,7 @@ from app.database.models.resource_group import (
     resource_group_server_configs,
 )
 from app.database.models.server_config import ServerConfig
+from app.database.tenant_rows import of_tenant
 from app.services.config_as_code.kinds import closed, doc_case, references
 from app.services.config_as_code.kinds.base import (
     Context,
@@ -377,13 +378,13 @@ def _version_key(version: str) -> Tuple[Tuple[int, int, int], str]:
     return semver_key(version), version
 
 
-def _assignments(db: Any, group_id: str) -> Dict[str, List[Tuple[AgentSkill, Any]]]:
+def _assignments(db: Any, group: ResourceGroup) -> Dict[str, List[Tuple[AgentSkill, Any]]]:
     """The group's skill assignments by name: (version, assignment row),
     lowest version first."""
     out: Dict[str, List[Tuple[AgentSkill, Any]]] = {}
     for r in db.execute(select(resource_group_agent_skills).where(
-            resource_group_agent_skills.c.resource_group_id == group_id)):
-        skill = db.get(AgentSkill, r.agent_skill_id)
+            resource_group_agent_skills.c.resource_group_id == group.id)):
+        skill = of_tenant(db, AgentSkill, group.tenant_id, r.agent_skill_id)
         if skill is not None:
             out.setdefault(skill.name, []).append((skill, r))
     for rows in out.values():
@@ -640,7 +641,7 @@ class GroupKind(KindHandler):
                 resource_group_llm_models.c.resource_group_id == row.id)):
             if b.auto_bound or b.bound_via_routing_group_id is not None:
                 continue
-            model = db.get(LLModel, b.llm_model_id)
+            model = of_tenant(db, LLModel, row.tenant_id, b.llm_model_id)
             if model is None:
                 continue
             entry = {"portalVisible": bool(b.portal_visible), "limits": item_to_file(b.limits),
@@ -656,7 +657,7 @@ class GroupKind(KindHandler):
         servers = []
         for b in db.execute(select(resource_group_server_configs).where(
                 resource_group_server_configs.c.resource_group_id == row.id)):
-            config = db.get(ServerConfig, b.server_config_id)
+            config = of_tenant(db, ServerConfig, row.tenant_id, b.server_config_id)
             if config is None or (config.mcp_server is None and config.virtual_server is None):
                 continue
             caps = [{"type": c.capability_type, "name": c.capability_name, "access": c.access,
@@ -678,7 +679,7 @@ class GroupKind(KindHandler):
         # Skills: the assigned versions of each name, its pin, the limits
         # and governance of the assignment.
         out["skills"] = []
-        for skill_name, rows in sorted(_assignments(db, row.id).items()):
+        for skill_name, rows in sorted(_assignments(db, row).items()):
             limits = {_canon(r.limits) for _, r in rows}
             governance = {_canon(r.governance) for _, r in rows}
             if len(limits) > 1 or len(governance) > 1:
@@ -702,6 +703,32 @@ class GroupKind(KindHandler):
         return out
 
     # -- the desired document ----------------------------------------------
+
+    def _check_portal_choices(self, ctx: Context, own: Optional[ResourceGroup], spec: Any, document: str) -> None:
+        """A `portalVisible` the document states (not one it leaves to the
+        default) and that differs from what the binding has, or would have
+        without it, is a choice for the Portal: refused (403 `not_in_plan`)
+        where the tenant's plan does not have the Portal on."""
+        from app.database.models.llm_model import LLModel
+        from app.services.model_binding_defaults import require_portal_choice
+
+        for part, bindings, column, ref in (
+            ("models", spec.models, LLModel.name, "model_ref"),
+            ("routingGroups", spec.routing_groups, LLModel.routing_group_id, "routing_group_ref"),
+        ):
+            for i, binding in enumerate(bindings):
+                if "portal_visible" not in binding.model_fields_set:
+                    continue
+                name = getattr(binding, ref).name
+                model = ctx.db.query(LLModel).filter(LLModel.tenant_id == ctx.tenant_id, column == name)
+                if part == "routingGroups":
+                    model = model.filter(LLModel.mode == "routing")
+                planned = ctx.planned.get(("Model", name)) if part == "models" else None
+                require_portal_choice(
+                    ctx.db, ctx.tenant_id, own, model.first() or planned, binding.portal_visible,
+                    what=f"{document}: spec.{part}[{i}].portalVisible", request=ctx.request, admin=ctx.admin,
+                    admin_type=ctx.admin_type,
+                )
 
     def check_common(self, ctx: Context, name: str, spec: Any, problems: List[Problem]) -> Dict[str, Any]:
         """The shared parts of a document, checked as the admin API checks
@@ -807,6 +834,8 @@ class GroupKind(KindHandler):
         out["governance"] = {k: to_file("governance", k, v) for k, v in product["governance"].items()}
 
         out["identityPolicy"] = doc_case.to_file(policy) if policy is not None else None
+
+        self._check_portal_choices(ctx, own, spec, document)
 
         # Bindings, resolved as an apply will (references by name).
         for i, b in enumerate(spec.models):
@@ -1171,7 +1200,8 @@ class GroupKind(KindHandler):
         def routing_model(name: str, path: str) -> str:
             from app.services import routing_groups
 
-            return routing_groups.virtual_model_id(references.resolve_id(ctx, "RoutingGroup", name, path))
+            return routing_groups.virtual_model_id(
+                ctx.db, ctx.tenant_id, references.resolve_id(ctx, "RoutingGroup", name, path))
 
         for part, ref, id_of in (("models", "modelRef",
                                   lambda n, p: references.resolve_id(ctx, "Model", n, p)),
@@ -1288,7 +1318,7 @@ class GroupKind(KindHandler):
 
         args = (ctx.request, ctx.db, ctx.admin, ctx.admin_type, ctx.tenant_id)
         want = {s["skillRef"]["name"]: s for s in desired["skills"]}
-        live = _assignments(ctx.db, row.id)
+        live = _assignments(ctx.db, row)
         waiting = ctx.planned.get(("group_deferred_pins", self.kind, row.name), set())
         for skill_name in sorted(set(live) | set(want)):
             have = live.get(skill_name, [])
@@ -1313,7 +1343,7 @@ class GroupKind(KindHandler):
             tail = (ctx.audit, ctx.logger)
             limits = item_to_product(target["limits"], document, "", sink)
             governance = item_to_product(target["governance"], document, "", sink)
-            for skill, r in _assignments(ctx.db, row.id).get(skill_name, []):
+            for skill, r in _assignments(ctx.db, row).get(skill_name, []):
                 if _canon(r.limits) != _canon(limits):
                     if limits is None:
                         rg.clear_skill_limits(*group_args, skill.id, *tail)

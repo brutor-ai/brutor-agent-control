@@ -227,7 +227,7 @@ const ExchangeRatesTab: React.FC = () => {
         return (
             <div className="app-column h-full">
                 <div className="px-6 pt-6">
-                    <h1 className="text-2xl font-bold text-default">Exchange rates</h1>
+                    <h1 className="text-2xl font-bold text-default">Exchange Rates</h1>
                     <div data-testid="rates-permission-denied" className="mt-4 max-w-2xl bg-surface rounded-lg border border-default p-6 text-secondary">
                         Seeing exchange rates needs the <span className="font-mono">{PERM_CURRENCY_RATE_READ}</span> permission. Ask an
                         administrator who can change your role.
@@ -274,7 +274,7 @@ const ExchangeRatesTab: React.FC = () => {
             <div className="px-6 pt-6 pb-4">
                 <div className="flex items-center space-x-3 mb-2">
                     <ArrowLeftRight className="w-7 h-7 text-primary" />
-                    <h1 className="text-2xl font-bold text-default">Exchange rates</h1>
+                    <h1 className="text-2xl font-bold text-default">Exchange Rates</h1>
                 </div>
                 <p className="text-secondary max-w-3xl">
                     Every price is charged in US dollars. A price declared in another currency is converted when it is saved, at the

@@ -202,6 +202,7 @@ async fn a_dropped_denial_notification_is_applied_by_the_30_s_poll(pool: PgPool)
     tokio::spawn(brutor_gateway_core::mtls::bundles::run(
         replica.bundles.clone(),
         pool.clone(),
+        std::sync::Arc::new(brutor_gateway_core::services::tenant_gate::NoTenantGate),
         shutdown.clone(),
     ));
     let loaded = tokio::time::timeout(Duration::from_secs(5), async {

@@ -3804,6 +3804,27 @@
         "title": "AddServerConfigToGroupRequest",
         "type": "object"
       },
+      "AddedPasskey": {
+        "properties": {
+          "passkey": {
+            "$ref": "#/components/schemas/Passkey"
+          },
+          "recovery_codes": {
+            "description": "With the first second factor: new recovery codes, shown this once. Else empty: the old ones go on",
+            "items": {
+              "type": "string"
+            },
+            "title": "Recovery Codes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "passkey",
+          "recovery_codes"
+        ],
+        "title": "AddedPasskey",
+        "type": "object"
+      },
       "AdminAccessInfo": {
         "description": "Information about the admin who accessed the resource",
         "properties": {
@@ -4095,6 +4116,18 @@
             "description": "Last login timestamp (ISO format)",
             "title": "Last Login"
           },
+          "passkeys": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How many passkeys the administrator has (said by the lists and the single administrator)",
+            "title": "Passkeys"
+          },
           "password_change_required": {
             "default": false,
             "description": "The account's password was generated for it (the first administrator of a tenant created without credentials) and must be changed, with `POST /v1/admin/users/me/change-password`, before any other admin route answers it.",
@@ -4147,7 +4180,7 @@
           },
           "totp_enabled": {
             "default": false,
-            "description": "Whether the administrator has a second factor (a 2FA reset applies)",
+            "description": "Whether the administrator has an authenticator app",
             "title": "Totp Enabled",
             "type": "boolean"
           },
@@ -4313,6 +4346,16 @@
             "title": "Max Exception Days",
             "type": "integer"
           },
+          "on_bad_rescan": {
+            "default": "alert",
+            "description": "What happens when a new result means the version would not be admitted now because of its findings: alert (an alert and an audit entry) or switch_off (also enabled=false on the version, so the gateway refuses it by name and by id). A scan that fails switches nothing off. Copies already distributed are not recalled.",
+            "enum": [
+              "alert",
+              "switch_off"
+            ],
+            "title": "On Bad Rescan",
+            "type": "string"
+          },
           "origins": {
             "additionalProperties": {
               "$ref": "#/components/schemas/OriginRule"
@@ -4323,6 +4366,14 @@
             },
             "title": "Origins",
             "type": "object"
+          },
+          "rescan_days": {
+            "default": 7,
+            "description": "A published, enabled version is scanned again when the newest evidence of a scanner its origin requires is older than this many days, or was made by another scanner version. 0: never by itself. Longer than max_evidence_age_days, the evidence is stale before the scan.",
+            "maximum": 365.0,
+            "minimum": 0.0,
+            "title": "Rescan Days",
+            "type": "integer"
           },
           "trusted_origins": {
             "description": "The origins whose versions may be published at all; a version of another origin never is.",
@@ -9496,6 +9547,17 @@
             "title": "Asset Filenames",
             "type": "array"
           },
+          "blocked": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SkillBlockMark"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set while the block list has a live entry for the version's content or its repository: it is not published, switched on, distributed or exported. A version that was running before a repository was blocked goes on until it is revoked."
+          },
           "bundle_digest": {
             "anyOf": [
               {
@@ -9724,6 +9786,18 @@
             "title": "Origin Type",
             "type": "string"
           },
+          "original_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "sha256:<hex>: the digest of the files the version was imported from, as they came, before the frontmatter was written anew. Null for a draft, for a version that was not imported or was changed after its import, and for an import that did not keep it.",
+            "title": "Original Digest"
+          },
           "parent_version_id": {
             "anyOf": [
               {
@@ -9781,6 +9855,28 @@
               }
             ],
             "title": "Published By"
+          },
+          "repository": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SkillRepositoryState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the repository it came from still holds its files. Only for the newest version a skill source has of a skill, once it is published; null for any other."
+          },
+          "rescan_finding": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SkillRescanFinding"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set while the newest scan of a published version has findings the admission policy blocks and no exception accepts."
           },
           "resource_filenames": {
             "description": "Paths of its reference files",
@@ -9908,6 +10004,18 @@
             ],
             "description": "Where it was imported from, redacted: zip:<file name> or the repository URL.",
             "title": "Source Locator"
+          },
+          "source_repository": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The one key of the repository the lineage was synchronised from (github.com/owner/repository), which the block list compares; null for any other.",
+            "title": "Source Repository"
           },
           "status": {
             "title": "Status",
@@ -11318,6 +11426,165 @@
           "status"
         ],
         "title": "AlertAcknowledgeResponse",
+        "type": "object"
+      },
+      "AllowAddressIn": {
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "description": "A host name, *.domain, an IP address or a CIDR range (from /16, IPv6 /48)",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Address",
+            "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "From when it holds no more; without it, it does not end",
+            "title": "Expires At"
+          },
+          "proof": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FreshProof"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "description": "What it is for. It is shown in the list and in the audit trail",
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "address",
+          "reason"
+        ],
+        "title": "AllowAddressIn",
+        "type": "object"
+      },
+      "AllowedAddressOut": {
+        "properties": {
+          "added_at": {
+            "format": "date-time",
+            "title": "Added At",
+            "type": "string"
+          },
+          "added_by": {
+            "title": "Added By",
+            "type": "string"
+          },
+          "address": {
+            "description": "A host name, *.domain, an IP address or a CIDR range",
+            "title": "Address",
+            "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "From when it holds no more; null: it does not end",
+            "title": "Expires At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "problem": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Problem"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "state": {
+            "description": "in_force, expired, or not_in_force (`problem` says why)",
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "address",
+          "reason",
+          "added_by",
+          "added_at",
+          "state"
+        ],
+        "title": "AllowedAddressOut",
+        "type": "object"
+      },
+      "AllowedAddressesOut": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/AllowedAddressOut"
+            },
+            "title": "Entries",
+            "type": "array"
+          },
+          "from_configuration": {
+            "description": "What BRUTOR_OUTBOUND_ALLOW_HOSTS allows; changed there only",
+            "items": {
+              "type": "string"
+            },
+            "title": "From Configuration",
+            "type": "array"
+          },
+          "limits": {
+            "description": "An entry holds only inside one of these; empty: no limit",
+            "items": {
+              "type": "string"
+            },
+            "title": "Limits",
+            "type": "array"
+          },
+          "locked": {
+            "description": "The operator has locked the list: it can be read and not changed",
+            "title": "Locked",
+            "type": "boolean"
+          },
+          "most": {
+            "description": "The most entries the list holds",
+            "title": "Most",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "entries",
+          "from_configuration",
+          "limits",
+          "locked",
+          "most"
+        ],
+        "title": "AllowedAddressesOut",
         "type": "object"
       },
       "ApiDocument": {
@@ -16497,6 +16764,524 @@
         "title": "BindServerConfig",
         "type": "object"
       },
+      "BlockAdded": {
+        "properties": {
+          "created": {
+            "description": "False: there was a live entry for it, which stays as it was written",
+            "title": "Created",
+            "type": "boolean"
+          },
+          "distribution_ended": {
+            "description": "Of both, the ones no longer distributed",
+            "items": {
+              "$ref": "#/components/schemas/NamedVersion"
+            },
+            "title": "Distribution Ended",
+            "type": "array"
+          },
+          "entry": {
+            "$ref": "#/components/schemas/BlockEntry"
+          },
+          "left_running": {
+            "description": "Published or deprecated versions of the repository that go on running until each is revoked",
+            "items": {
+              "$ref": "#/components/schemas/NamedVersion"
+            },
+            "title": "Left Running",
+            "type": "array"
+          },
+          "revoked": {
+            "description": "Revoked now. Final.",
+            "items": {
+              "$ref": "#/components/schemas/NamedVersion"
+            },
+            "title": "Revoked",
+            "type": "array"
+          },
+          "same_files_running": {
+            "description": "Published or deprecated versions with the same files as the blocked one, which go on running until each is revoked: an entry never revokes them",
+            "items": {
+              "$ref": "#/components/schemas/NamedVersion"
+            },
+            "title": "Same Files Running",
+            "type": "array"
+          }
+        },
+        "required": [
+          "entry",
+          "created",
+          "revoked",
+          "left_running",
+          "same_files_running",
+          "distribution_ended"
+        ],
+        "title": "BlockAdded",
+        "type": "object"
+      },
+      "BlockDetail": {
+        "properties": {
+          "entry": {
+            "$ref": "#/components/schemas/BlockEntry"
+          },
+          "files_known": {
+            "description": "kind content_hash: false when no version here has the hash, so versions with the same files cannot be told and are not refused",
+            "title": "Files Known",
+            "type": "boolean"
+          },
+          "same_files": {
+            "description": "kind content_hash: versions that are not the one named and have the same files, the first 200, those served first. The entry refuses them and never revokes them: one that is served goes on running and is no longer distributed.",
+            "items": {
+              "$ref": "#/components/schemas/MatchedVersion"
+            },
+            "title": "Same Files",
+            "type": "array"
+          },
+          "same_files_served_total": {
+            "title": "Same Files Served Total",
+            "type": "integer"
+          },
+          "same_files_total": {
+            "title": "Same Files Total",
+            "type": "integer"
+          },
+          "served_total": {
+            "description": "Of all of them, how many are published or deprecated",
+            "title": "Served Total",
+            "type": "integer"
+          },
+          "sources": {
+            "description": "The skill sources that stop synchronising",
+            "items": {
+              "$ref": "#/components/schemas/MatchedSource"
+            },
+            "title": "Sources",
+            "type": "array"
+          },
+          "versions": {
+            "description": "The first 200, those served first",
+            "items": {
+              "$ref": "#/components/schemas/MatchedVersion"
+            },
+            "title": "Versions",
+            "type": "array"
+          },
+          "versions_total": {
+            "title": "Versions Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "versions",
+          "versions_total",
+          "served_total",
+          "same_files",
+          "same_files_total",
+          "same_files_served_total",
+          "files_known",
+          "sources",
+          "entry"
+        ],
+        "title": "BlockDetail",
+        "type": "object"
+      },
+      "BlockEntry": {
+        "properties": {
+          "bundle_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "kind content_hash: the digest of the version's files, and versions with the same files are refused too. Null: no version here had this content hash when the entry was added, so its files are not known and only the hash itself is refused.",
+            "title": "Bundle Digest"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "created_by": {
+            "title": "Created By",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/BlockKind"
+          },
+          "lift_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lift Reason"
+          },
+          "lifted_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lifted At"
+          },
+          "lifted_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lifted By"
+          },
+          "live": {
+            "title": "Live",
+            "type": "boolean"
+          },
+          "original_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "kind content_hash: the digest of the files the version was imported from, as they came. The entry holds for them too, also on a computer (`brutor skills check`). Null: the version was not imported, or its import did not keep the digest.",
+            "title": "Original Digest"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "tenant_id": {
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "value": {
+            "description": "The content hash, or the key of the repository or owner",
+            "title": "Value",
+            "type": "string"
+          },
+          "versions": {
+            "description": "kind content_hash: the version here that has it, revoked or not; empty when there is none, and for a repository",
+            "items": {
+              "$ref": "#/components/schemas/NamedVersion"
+            },
+            "title": "Versions",
+            "type": "array"
+          },
+          "whole_owner": {
+            "description": "The key names an owner: everything of it is blocked",
+            "title": "Whole Owner",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "tenant_id",
+          "kind",
+          "value",
+          "whole_owner",
+          "versions",
+          "reason",
+          "live",
+          "created_by",
+          "created_at"
+        ],
+        "title": "BlockEntry",
+        "type": "object"
+      },
+      "BlockKind": {
+        "description": "What an entry names. CONTENT_HASH: one exact version, by its content\nhash. REPOSITORY: a repository, or everything of an owner, by its key\n(`app/services/repository_identity.py`).",
+        "enum": [
+          "content_hash",
+          "repository"
+        ],
+        "title": "BlockKind",
+        "type": "string"
+      },
+      "BlockLifted": {
+        "properties": {
+          "distribution_decided": {
+            "description": "Versions with standard distribution on, whose clearance was decided again",
+            "items": {
+              "$ref": "#/components/schemas/NamedVersion"
+            },
+            "title": "Distribution Decided",
+            "type": "array"
+          },
+          "entry": {
+            "$ref": "#/components/schemas/BlockEntry"
+          }
+        },
+        "required": [
+          "entry",
+          "distribution_decided"
+        ],
+        "title": "BlockLifted",
+        "type": "object"
+      },
+      "BlockList": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/BlockEntry"
+            },
+            "title": "Entries",
+            "type": "array"
+          },
+          "limit": {
+            "description": "The largest number of items this page holds",
+            "minimum": 1.0,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "offset": {
+            "description": "How many matching items come before this page",
+            "minimum": 0.0,
+            "title": "Offset",
+            "type": "integer"
+          },
+          "total": {
+            "description": "Every item that matches, over all pages",
+            "minimum": 0.0,
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "limit",
+          "offset",
+          "entries"
+        ],
+        "title": "BlockList",
+        "type": "object"
+      },
+      "BlockMatch": {
+        "description": "How an entry matches a version. CONTENT_HASH: it is the very version.\nFILES: a version with the same files (its `bundle_digest`: SKILL.md and\nevery other file, byte for byte, or the files it was imported from) and\nanother version number or settings.\nREPOSITORY: it came from there.",
+        "enum": [
+          "content_hash",
+          "files",
+          "repository"
+        ],
+        "title": "BlockMatch",
+        "type": "string"
+      },
+      "BlockPreview": {
+        "properties": {
+          "existing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BlockEntry"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The live entry for exactly this, if there is one"
+          },
+          "files_known": {
+            "description": "kind content_hash: false when no version here has the hash, so versions with the same files cannot be told and are not refused",
+            "title": "Files Known",
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/BlockKind"
+          },
+          "same_files": {
+            "description": "kind content_hash: versions that are not the one named and have the same files, the first 200, those served first. The entry refuses them and never revokes them: one that is served goes on running and is no longer distributed.",
+            "items": {
+              "$ref": "#/components/schemas/MatchedVersion"
+            },
+            "title": "Same Files",
+            "type": "array"
+          },
+          "same_files_served_total": {
+            "title": "Same Files Served Total",
+            "type": "integer"
+          },
+          "same_files_total": {
+            "title": "Same Files Total",
+            "type": "integer"
+          },
+          "served_total": {
+            "description": "Of all of them, how many are published or deprecated",
+            "title": "Served Total",
+            "type": "integer"
+          },
+          "sources": {
+            "description": "The skill sources that stop synchronising",
+            "items": {
+              "$ref": "#/components/schemas/MatchedSource"
+            },
+            "title": "Sources",
+            "type": "array"
+          },
+          "value": {
+            "description": "What the entry would hold",
+            "title": "Value",
+            "type": "string"
+          },
+          "versions": {
+            "description": "The first 200, those served first",
+            "items": {
+              "$ref": "#/components/schemas/MatchedVersion"
+            },
+            "title": "Versions",
+            "type": "array"
+          },
+          "versions_total": {
+            "title": "Versions Total",
+            "type": "integer"
+          },
+          "whole_owner": {
+            "title": "Whole Owner",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "versions",
+          "versions_total",
+          "served_total",
+          "same_files",
+          "same_files_total",
+          "same_files_served_total",
+          "files_known",
+          "sources",
+          "kind",
+          "value",
+          "whole_owner"
+        ],
+        "title": "BlockPreview",
+        "type": "object"
+      },
+      "BlockRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "content_hash": {
+            "anyOf": [
+              {
+                "pattern": "^(sha256:)?[0-9A-Fa-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "kind content_hash: the version's content hash. It covers the name, the version number, every file and every setting. When a version here has it, the entry also refuses versions with the same files under another version number (`bundle_digest`), and the files it was imported from (`original_digest`).",
+            "title": "Content Hash"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/BlockKind"
+          },
+          "reason": {
+            "description": "Why: shown with every refusal and on every version it revokes",
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "repository": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "kind repository: its address in any form (https, ssh, git@host:owner/repository). It is kept as one key, host/owner/repository in lower case, without scheme, user, port or .git.",
+            "title": "Repository"
+          },
+          "revoke_versions": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Revoke the published and deprecated versions it matches. A content_hash always does (false is refused). For a repository the default is false: they go on running and the answer names them. Revoking is final: lifting the entry brings no version back.",
+            "title": "Revoke Versions"
+          },
+          "whole_owner": {
+            "default": false,
+            "description": "kind repository: every repository of the owner (or of the group) the address names. An address without a repository is refused (repository_is_owner) unless this is set.",
+            "title": "Whole Owner",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "kind",
+          "reason"
+        ],
+        "title": "BlockRequest",
+        "type": "object"
+      },
+      "BlockTarget": {
+        "additionalProperties": false,
+        "description": "What an entry names.",
+        "properties": {
+          "content_hash": {
+            "anyOf": [
+              {
+                "pattern": "^(sha256:)?[0-9A-Fa-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "kind content_hash: the version's content hash. It covers the name, the version number, every file and every setting. When a version here has it, the entry also refuses versions with the same files under another version number (`bundle_digest`), and the files it was imported from (`original_digest`).",
+            "title": "Content Hash"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/BlockKind"
+          },
+          "repository": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "kind repository: its address in any form (https, ssh, git@host:owner/repository). It is kept as one key, host/owner/repository in lower case, without scheme, user, port or .git.",
+            "title": "Repository"
+          },
+          "whole_owner": {
+            "default": false,
+            "description": "kind repository: every repository of the owner (or of the group) the address names. An address without a repository is refused (repository_is_owner) unless this is set.",
+            "title": "Whole Owner",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "BlockTarget",
+        "type": "object"
+      },
       "BoardObligation": {
         "properties": {
           "aliases": {
@@ -16845,6 +17630,22 @@
           "reason"
         ],
         "title": "BreakGlassActivateRequest",
+        "type": "object"
+      },
+      "BrowserOptions": {
+        "description": "For the browser, as WebAuthn's JSON writes it (bytes in Base64url).",
+        "properties": {
+          "options": {
+            "additionalProperties": true,
+            "description": "The `publicKey` of `navigator.credentials.create()` or `.get()`",
+            "title": "Options",
+            "type": "object"
+          }
+        },
+        "required": [
+          "options"
+        ],
+        "title": "BrowserOptions",
         "type": "object"
       },
       "BuildSuiteRequest": {
@@ -20493,6 +21294,46 @@
           "trigger"
         ],
         "title": "CertificateIdentity",
+        "type": "object"
+      },
+      "ChangeAddressIn": {
+        "additionalProperties": false,
+        "properties": {
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "From when it holds no more; null: it does not end",
+            "title": "Expires At"
+          },
+          "proof": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FreshProof"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Needed when the entry is to hold longer than before"
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "ChangeAddressIn",
         "type": "object"
       },
       "ChangeOptions": {
@@ -29004,6 +29845,18 @@
             "description": "Last login timestamp (ISO format)",
             "title": "Last Login"
           },
+          "passkeys": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How many passkeys the administrator has (said by the lists and the single administrator)",
+            "title": "Passkeys"
+          },
           "password_change_required": {
             "default": false,
             "description": "The account's password was generated for it (the first administrator of a tenant created without credentials) and must be changed, with `POST /v1/admin/users/me/change-password`, before any other admin route answers it.",
@@ -29056,7 +29909,7 @@
           },
           "totp_enabled": {
             "default": false,
-            "description": "Whether the administrator has a second factor (a 2FA reset applies)",
+            "description": "Whether the administrator has an authenticator app",
             "title": "Totp Enabled",
             "type": "boolean"
           },
@@ -34321,6 +35174,43 @@
         "title": "EndUserListPage",
         "type": "object"
       },
+      "EnrollPasskeyRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "credential": {
+            "additionalProperties": true,
+            "description": "What the browser answered",
+            "title": "Credential",
+            "type": "object"
+          },
+          "name": {
+            "description": "The person's own name for it",
+            "maxLength": 60,
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+            "title": "Name",
+            "type": "string"
+          },
+          "temp_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Of the password step. A browser sends none: it is in a cookie",
+            "title": "Temp Token"
+          }
+        },
+        "required": [
+          "name",
+          "credential"
+        ],
+        "title": "EnrollPasskeyRequest",
+        "type": "object"
+      },
       "EnrollmentSetupRequest": {
         "additionalProperties": false,
         "properties": {
@@ -36148,10 +37038,12 @@
         "type": "object"
       },
       "ExceptionKind": {
-        "description": "What an admission exception waives, for one scanner and one content\nhash, until it expires.\n\nFINDINGS: findings at or above the policy's threshold are accepted.\nSCANNER_FAILURE: the scanner's error, timeout, partial analysis or not\nrunning is accepted (the version has no clean result).\n\nNo exception waives separation of duties, the trusted origins, or any\nruntime rule.",
+        "description": "What an admission exception waives, for one scanner (or the content\ncheck) and one content hash, until it expires.\n\nFINDINGS: findings at or above the policy's threshold are accepted.\nSCANNER_FAILURE: the scanner's error, timeout, partial analysis or not\nrunning is accepted (the version has no clean result).\n\nCOMMANDS_ON_LOAD and PREAPPROVED_SHELLS: what the content check\n(`CONTENT_CHECK`) found is accepted; each is waived on its own.\n\nNo exception waives separation of duties, the trusted origins, content\nthe content check cannot read, or any runtime rule.",
         "enum": [
           "findings",
-          "scanner_failure"
+          "scanner_failure",
+          "commands_on_load",
+          "preapproved_shells"
         ],
         "title": "ExceptionKind",
         "type": "string"
@@ -36182,7 +37074,8 @@
             "type": "string"
           },
           "kind": {
-            "$ref": "#/components/schemas/ExceptionKind"
+            "$ref": "#/components/schemas/ExceptionKind",
+            "description": "findings or scanner_failure for a scanner; commands_on_load or preapproved_shells for the content check"
           },
           "reason": {
             "maxLength": 2000,
@@ -36191,6 +37084,7 @@
             "type": "string"
           },
           "scanner_id": {
+            "description": "A scanner's id, or brutor-content-check for the content check",
             "maxLength": 64,
             "title": "Scanner Id",
             "type": "string"
@@ -38109,6 +39003,55 @@
           "obligation_count"
         ],
         "title": "FrameworkOut",
+        "type": "object"
+      },
+      "FreshProof": {
+        "additionalProperties": false,
+        "description": "One of the three. Which ones a person has: `methods` of the refusal, or\n`GET /v1/admin/users/me/2fa/status`.",
+        "properties": {
+          "code": {
+            "anyOf": [
+              {
+                "maxLength": 20,
+                "minLength": 6,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A code of the authenticator app not used before, or a recovery code",
+            "title": "Code"
+          },
+          "current_password": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The current password, from somebody without a second factor",
+            "title": "Current Password"
+          },
+          "passkey": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The browser's answer to `POST /v1/admin/users/me/proof/passkey`, asked for this act",
+            "title": "Passkey"
+          }
+        },
+        "title": "FreshProof",
         "type": "object"
       },
       "FunctionDefinition": {
@@ -42788,22 +43731,6 @@
           "ai_settings"
         ],
         "title": "HealthCheckConfigResponse",
-        "type": "object"
-      },
-      "HealthCheckRequest": {
-        "additionalProperties": false,
-        "description": "Request to perform health check on model",
-        "properties": {
-          "model_id": {
-            "description": "Model ID to health check",
-            "title": "Model Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "model_id"
-        ],
-        "title": "HealthCheckRequest",
         "type": "object"
       },
       "HealthCheckResponse": {
@@ -57199,6 +58126,22 @@
         "title": "LifecycleResponse",
         "type": "object"
       },
+      "LiftRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "reason": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "LiftRequest",
+        "type": "object"
+      },
       "LimitCapacityInfo": {
         "description": "Capacity breakdown against the budget this group draws on: the nearest\nancestor that actually sets limits, what the other groups drawing on it\nhave already claimed, and what is left.\n\nThe holder is not always the immediate parent. Estates commonly set a\nbudget once at the organisation and leave the departments between it\nand an AI system unset; computing this against the immediate parent\nalone reported nothing at exactly the depth where operators configure.",
         "properties": {
@@ -62372,6 +63315,120 @@
         "title": "MaintenanceStateResponse",
         "type": "object"
       },
+      "MatchedSource": {
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "repo_url": {
+            "title": "Repo Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "repo_url",
+          "enabled"
+        ],
+        "title": "MatchedSource",
+        "type": "object"
+      },
+      "MatchedVersion": {
+        "properties": {
+          "content_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content Hash"
+          },
+          "distribution_enabled": {
+            "title": "Distribution Enabled",
+            "type": "boolean"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "recent_use": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RecentUse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null: no record in the window, or a draft"
+          },
+          "served": {
+            "description": "Published or deprecated",
+            "title": "Served",
+            "type": "boolean"
+          },
+          "skill_id": {
+            "title": "Skill Id",
+            "type": "string"
+          },
+          "source_repository": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Repository"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "systems": {
+            "description": "The AI Systems and resource groups it is assigned to",
+            "items": {
+              "$ref": "#/components/schemas/UseSystem"
+            },
+            "title": "Systems",
+            "type": "array"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "skill_id",
+          "name",
+          "version",
+          "status",
+          "enabled",
+          "distribution_enabled",
+          "served",
+          "systems"
+        ],
+        "title": "MatchedVersion",
+        "type": "object"
+      },
       "McpDataLimitsDocument": {
         "additionalProperties": false,
         "description": "How much a call may carry.",
@@ -64527,6 +65584,29 @@
         "title": "NamedAction",
         "type": "object"
       },
+      "NamedVersion": {
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "skill_id": {
+            "title": "Skill Id",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "skill_id",
+          "name",
+          "version"
+        ],
+        "title": "NamedVersion",
+        "type": "object"
+      },
       "NetworkBoundChange": {
         "properties": {
           "after": {
@@ -64935,6 +66015,31 @@
           "statement"
         ],
         "title": "NetworkFindingsGuardrail",
+        "type": "object"
+      },
+      "NewPasskeyRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "credential": {
+            "additionalProperties": true,
+            "description": "What the browser answered",
+            "title": "Credential",
+            "type": "object"
+          },
+          "name": {
+            "description": "The person's own name for it",
+            "maxLength": 60,
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "credential"
+        ],
+        "title": "NewPasskeyRequest",
         "type": "object"
       },
       "NoCurrentTenant": {
@@ -66962,6 +68067,17 @@
       },
       "OffendingCredential": {
         "properties": {
+          "api_key_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Key Name"
+          },
           "calls": {
             "title": "Calls",
             "type": "integer"
@@ -67145,6 +68261,16 @@
         "additionalProperties": false,
         "description": "What a version of one origin needs.",
         "properties": {
+          "commands_on_load": {
+            "default": "block",
+            "description": "Commands in SKILL.md that some hosts run when they load the skill, before the model sees it, as Brutor's content check finds them: report (shown with the decision) or block. Block also refuses content the check cannot read. An exception of the kind commands_on_load accepts them for one content hash.",
+            "enum": [
+              "report",
+              "block"
+            ],
+            "title": "Commands On Load",
+            "type": "string"
+          },
           "dependency_pinning": {
             "default": "off",
             "description": "What the version's dependency inventory needs: off (nothing), pinned (every declared or locked dependency pinned to one version, or resolved by a lockfile of its directory) or pinned_and_hashed (also hashed). Both need a complete inventory: a manifest that is not supported or does not parse blocks. No exception waives it.",
@@ -67154,6 +68280,16 @@
               "pinned_and_hashed"
             ],
             "title": "Dependency Pinning",
+            "type": "string"
+          },
+          "preapproved_shells": {
+            "default": "report",
+            "description": "Entries of allowed-tools that pre-approve a shell, an interpreter, a package runner or a downloader without limits (Bash, Bash(*), Bash(node:*), npx, curl): report or block, as for commands_on_load. An exception of the kind preapproved_shells accepts them.",
+            "enum": [
+              "report",
+              "block"
+            ],
+            "title": "Preapproved Shells",
             "type": "string"
           },
           "required_scanners": {
@@ -68249,6 +69385,141 @@
           "store"
         ],
         "title": "PassOut",
+        "type": "object"
+      },
+      "Passkey": {
+        "properties": {
+          "address": {
+            "description": "The host of the console it was made at. It works there and nowhere else",
+            "title": "Address",
+            "type": "string"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "last_used_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Used At"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "synced": {
+            "description": "Whether the device keeps a copy with its maker's account, for the person's other devices",
+            "title": "Synced",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "address",
+          "synced"
+        ],
+        "title": "Passkey",
+        "type": "object"
+      },
+      "PasskeyList": {
+        "properties": {
+          "console_address": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The host of the tenant's main address today, where tenants have one each",
+            "title": "Console Address"
+          },
+          "most": {
+            "description": "How many a person can have",
+            "title": "Most",
+            "type": "integer"
+          },
+          "passkeys": {
+            "items": {
+              "$ref": "#/components/schemas/Passkey"
+            },
+            "title": "Passkeys",
+            "type": "array"
+          }
+        },
+        "required": [
+          "passkeys",
+          "most"
+        ],
+        "title": "PasskeyList",
+        "type": "object"
+      },
+      "PasskeysOnly": {
+        "properties": {
+          "app_until": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "While it is on: until when password and app let somebody add the first passkey (ISO 8601)",
+            "title": "App Until"
+          },
+          "days": {
+            "description": "How many days that is, or would be",
+            "title": "Days",
+            "type": "integer"
+          },
+          "must_first": {
+            "description": "User names of administrators without a passkey here who can reset another's second factor: they need one before it can be switched on",
+            "items": {
+              "type": "string"
+            },
+            "title": "Must First",
+            "type": "array"
+          },
+          "on": {
+            "title": "On",
+            "type": "boolean"
+          },
+          "others_without": {
+            "description": "User names of the other active administrators without a passkey here",
+            "items": {
+              "type": "string"
+            },
+            "title": "Others Without",
+            "type": "array"
+          }
+        },
+        "required": [
+          "on",
+          "days",
+          "must_first",
+          "others_without"
+        ],
+        "title": "PasskeysOnly",
         "type": "object"
       },
       "PerModelCapacityInfo": {
@@ -69818,6 +71089,48 @@
         "title": "ProofOfWork",
         "type": "object"
       },
+      "ProofRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "about": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The id of the one thing it is about, where the act names one (`download_export`: the export). It proves nothing about another",
+            "title": "About"
+          },
+          "act": {
+            "description": "What it is to prove. It proves nothing else",
+            "enum": [
+              "add_passkey",
+              "remove_passkey",
+              "set_up_app",
+              "remove_app",
+              "new_recovery_codes",
+              "change_policy",
+              "approve_recovery",
+              "download_export",
+              "private_networks",
+              "allow_address"
+            ],
+            "title": "Act",
+            "type": "string"
+          }
+        },
+        "required": [
+          "act"
+        ],
+        "title": "ProofRequest",
+        "type": "object"
+      },
       "Proposal": {
         "properties": {
           "drafts": {
@@ -70610,6 +71923,46 @@
         "title": "RecentRunsVerdict",
         "type": "object"
       },
+      "RecentUse": {
+        "properties": {
+          "days": {
+            "description": "The window, up to now",
+            "title": "Days",
+            "type": "integer"
+          },
+          "distributions": {
+            "title": "Distributions",
+            "type": "integer"
+          },
+          "last_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last At"
+          },
+          "loads": {
+            "title": "Loads",
+            "type": "integer"
+          },
+          "script_runs": {
+            "title": "Script Runs",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "days",
+          "loads",
+          "script_runs",
+          "distributions"
+        ],
+        "title": "RecentUse",
+        "type": "object"
+      },
       "RecommendedControl": {
         "properties": {
           "control": {
@@ -71151,23 +72504,6 @@
         "title": "RecordedBasisAge",
         "type": "object"
       },
-      "RecoveryCodesRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "code": {
-            "description": "Current TOTP code to confirm",
-            "maxLength": 8,
-            "minLength": 6,
-            "title": "Code",
-            "type": "string"
-          }
-        },
-        "required": [
-          "code"
-        ],
-        "title": "RecoveryCodesRequest",
-        "type": "object"
-      },
       "RecycledConnection": {
         "additionalProperties": false,
         "properties": {
@@ -71457,6 +72793,23 @@
           "end_user_ids"
         ],
         "title": "RemoveMembersRequest",
+        "type": "object"
+      },
+      "RenameRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 60,
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "RenameRequest",
         "type": "object"
       },
       "RenewIntegrationCredential": {
@@ -77495,6 +78848,7 @@
             {
               "created_at": "2025-01-01T00:00:00Z",
               "description": "Full administrative access within tenant",
+              "for_administrators": true,
               "id": "role-tenant-admin",
               "is_system": true,
               "name": "Tenant Admin",
@@ -77548,6 +78902,7 @@
         "example": {
           "created_at": "2025-01-01T00:00:00Z",
           "description": "Full administrative access within tenant",
+          "for_administrators": true,
           "id": "role-tenant-admin",
           "is_system": true,
           "name": "Tenant Admin",
@@ -77577,6 +78932,11 @@
             ],
             "description": "Role description",
             "title": "Description"
+          },
+          "for_administrators": {
+            "description": "Whether an administrator can have it. False for the built-in role of the Portal's people",
+            "title": "For Administrators",
+            "type": "boolean"
           },
           "id": {
             "description": "Role ID",
@@ -77629,6 +78989,7 @@
           "tenant_id",
           "name",
           "is_system",
+          "for_administrators",
           "permissions",
           "permission_count",
           "created_at"
@@ -84328,10 +85689,11 @@
         "type": "string"
       },
       "ScanTrigger": {
-        "description": "Why a scan ran: asked for (`manual`, a rescan included) or by a\nskill source's automatic publication (`sync`).",
+        "description": "Why a scan ran: asked for (`manual`, a rescan included), by a skill\nsource's automatic publication (`sync`), or because the newest evidence\nof a published version is old (`scheduled`,\n`app/services/agent_skill_rescan_sweep.py`).",
         "enum": [
           "manual",
-          "sync"
+          "sync",
+          "scheduled"
         ],
         "title": "ScanTrigger",
         "type": "string"
@@ -85249,6 +86611,65 @@
           }
         },
         "title": "SearchProviderConfig",
+        "type": "object"
+      },
+      "SecondFactorStatus": {
+        "description": "How the caller proves who they are, and what is asked of them.",
+        "properties": {
+          "enabled": {
+            "description": "Whether the caller has an authenticator app",
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "passkeys": {
+            "description": "How many passkeys the caller has, at every address of the console",
+            "title": "Passkeys",
+            "type": "integer"
+          },
+          "passkeys_only": {
+            "description": "Whether administrators here use passkeys only",
+            "title": "Passkeys Only",
+            "type": "boolean"
+          },
+          "prove_with": {
+            "description": "What a fresh proof can be given with, best first: passkey, totp, recovery_code, password",
+            "items": {
+              "type": "string"
+            },
+            "title": "Prove With",
+            "type": "array"
+          },
+          "recovery_codes_remaining": {
+            "title": "Recovery Codes Remaining",
+            "type": "integer"
+          },
+          "required": {
+            "description": "Whether the caller must have a second factor",
+            "title": "Required",
+            "type": "boolean"
+          },
+          "verified_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Since when (ISO 8601)",
+            "title": "Verified At"
+          }
+        },
+        "required": [
+          "enabled",
+          "passkeys",
+          "recovery_codes_remaining",
+          "required",
+          "passkeys_only",
+          "prove_with"
+        ],
+        "title": "SecondFactorStatus",
         "type": "object"
       },
       "SectionFact": {
@@ -89057,8 +90478,49 @@
         "title": "SignInMethod",
         "type": "object"
       },
+      "SignInPasskeyRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "admin_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whose sign-in page this is: `tenant` or `system`; the passkey must be of one",
+            "title": "Admin Type"
+          },
+          "credential": {
+            "additionalProperties": true,
+            "description": "What the browser answered",
+            "title": "Credential",
+            "type": "object"
+          },
+          "tenant_id": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The tenant typed, if one was; the passkey must be of it",
+            "title": "Tenant Id"
+          }
+        },
+        "required": [
+          "credential"
+        ],
+        "title": "SignInPasskeyRequest",
+        "type": "object"
+      },
       "SignInResponse": {
-        "description": "What a sign-in step answers, for every administrator principal (the\ntenant administrator's `POST /tenant/login`, the system administrator's\n`POST /system/login`, `POST /login/2fa` and the enrolment's\n`POST /login/2fa/enroll/verify`). Members present depend on the step; a\nmember the step does not carry is absent, not null.\n\n* Session issued by a password step: `access_token`, `token_type`,\n  `expires_in`, `session_kind`, `admin_type`, `admin`; a tenant\n  administrator's also the tenant members and `password_change_required`.\n* Session issued by the second step: `token` (a Console session) or\n  `access_token` (a CLI session), `admin`, `session_kind` and the tenant\n  members.\n* Session issued by the enrolment at sign-in: the password step's members\n  and `recovery_codes`, shown this once.\n* A CLI session (`client_kind: cli`), at any of those steps: `access_token`\n  is its opaque `bcs_` token, `session_kind` is `cli`, with `session_id`,\n  `session_expires_at` (its absolute end), `idle_timeout_seconds` and\n  `scope` (null: every permission the person holds).\n* Second factor owed: `requires_2fa` and `temp_token`, with `admin_type`,\n  `admin` (user name and email) and, for a tenant administrator,\n  `tenant_id` and `tenant_display_name`.\n* Enrolment owed (the tenant requires 2FA of administrators and this one\n  has none): `requires_2fa_enrollment` and `temp_token`, with the same\n  members as a challenge.\n\nA browser (a request with a listed `Origin`) gets no token member: the\nsession is an HttpOnly cookie, and `csrf_token` and `session_expires_at`\nare carried instead (a second step's `temp_token` is a cookie too). A\nbrowser is never issued a CLI session.",
+        "description": "What a sign-in step answers, for every administrator principal (the\ntenant administrator's `POST /tenant/login`, the system administrator's\n`POST /system/login`, `POST /login/2fa` and the enrolment's\n`POST /login/2fa/enroll/verify`). Members present depend on the step; a\nmember the step does not carry is absent, not null.\n\n* Session issued by a password step: `access_token`, `token_type`,\n  `expires_in`, `session_kind`, `admin_type`, `admin`; a tenant\n  administrator's also the tenant members and `password_change_required`.\n* Session issued by the second step: `token` (a Console session) or\n  `access_token` (a CLI session), `admin`, `session_kind` and the tenant\n  members.\n* Session issued by the enrolment at sign-in: the password step's members\n  and `recovery_codes`, shown this once.\n* A CLI session (`client_kind: cli`), at any of those steps: `access_token`\n  is its opaque `bcs_` token, `session_kind` is `cli`, with `session_id`,\n  `session_expires_at` (its absolute end), `idle_timeout_seconds` and\n  `scope` (null: every permission the person holds).\n* Second factor owed: `requires_2fa` and `temp_token`, with `admin_type`,\n  `admin` (user name and email) and, for a tenant administrator,\n  `tenant_id` and `tenant_display_name`.\n* Enrolment owed (administrators must have a second factor and this one\n  has none, or has no passkey where only those are taken):\n  `requires_2fa_enrollment`, `enroll_with` and `temp_token`, with the same\n  members as a challenge.\n\nA browser (a request with a listed `Origin`) gets no token member: the\nsession is an HttpOnly cookie, and `csrf_token` and `session_expires_at`\nare carried instead (a second step's `temp_token` is a cookie too). A\nbrowser is never issued a CLI session.",
         "properties": {
           "access_token": {
             "anyOf": [
@@ -89099,6 +90561,21 @@
             "description": "Browsers only: the token to send as the CSRF header",
             "title": "Csrf Token"
           },
+          "enroll_with": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `requires_2fa_enrollment`: what can be set up, best first (`passkey`, `totp`)",
+            "title": "Enroll With"
+          },
           "expires_in": {
             "anyOf": [
               {
@@ -89133,6 +90610,33 @@
               }
             ],
             "title": "Is Trial"
+          },
+          "passkeys_at": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `requires_2fa`: other addresses of the console the person has passkeys at; they work only there",
+            "title": "Passkeys At"
+          },
+          "passkeys_only": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `requires_2fa`: administrators here use passkeys only; a code only lets one add a passkey",
+            "title": "Passkeys Only"
           },
           "password_change_required": {
             "anyOf": [
@@ -89170,7 +90674,7 @@
                 "type": "null"
               }
             ],
-            "description": "A code of the second factor is owed: send it to `POST /login/2fa`",
+            "description": "A second factor is owed: send it to `POST /login/2fa`",
             "title": "Requires 2Fa"
           },
           "requires_2fa_enrollment": {
@@ -89182,7 +90686,7 @@
                 "type": "null"
               }
             ],
-            "description": "The administrator has to enrol a second factor first",
+            "description": "The administrator has to set up a second factor first",
             "title": "Requires 2Fa Enrollment"
           },
           "scope": {
@@ -89199,6 +90703,21 @@
             ],
             "description": "A CLI session: the permissions it may use; null for every permission the person holds",
             "title": "Scope"
+          },
+          "second_factors": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `requires_2fa`: what it can be given with here, best first (`passkey`, `totp`, `recovery_code`)",
+            "title": "Second Factors"
           },
           "session_expires_at": {
             "anyOf": [
@@ -89739,6 +91258,51 @@
           "versions"
         ],
         "title": "SkillAdmissionPolicyVersions",
+        "type": "object"
+      },
+      "SkillBlockMark": {
+        "description": "The live entry of the block list that holds for a version or a source.",
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "created_by": {
+            "title": "Created By",
+            "type": "string"
+          },
+          "id": {
+            "description": "skb-<ULID> (GET /skill-admission/block-list/{id})",
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/BlockKind"
+          },
+          "matched_by": {
+            "$ref": "#/components/schemas/BlockMatch",
+            "description": "content_hash: this very version. files: a blocked version has the same files, byte for byte, under another version number or with other settings. repository: it came from there."
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "value": {
+            "description": "The content hash, or the key of the repository or owner",
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "value",
+          "matched_by",
+          "reason",
+          "created_by",
+          "created_at"
+        ],
+        "title": "SkillBlockMark",
         "type": "object"
       },
       "SkillBulkDeleteRequest": {
@@ -90882,6 +92446,101 @@
         "title": "SkillOrigin",
         "type": "string"
       },
+      "SkillRepositoryState": {
+        "description": "Whether a version's repository still holds its files.",
+        "properties": {
+          "checked_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When it was read (RFC 3339).",
+            "title": "Checked At"
+          },
+          "commit_sha": {
+            "description": "The commit read last.",
+            "title": "Commit Sha",
+            "type": "string"
+          },
+          "source_id": {
+            "description": "The skill source that reads the repository.",
+            "title": "Source Id",
+            "type": "string"
+          },
+          "source_name": {
+            "title": "Source Name",
+            "type": "string"
+          },
+          "state": {
+            "description": "same: at the commit read last, the skill's own files are this version's. changed: they are not (a file was changed, added or removed, or the skill is no longer there).",
+            "enum": [
+              "same",
+              "changed"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "source_id",
+          "source_name",
+          "commit_sha"
+        ],
+        "title": "SkillRepositoryState",
+        "type": "object"
+      },
+      "SkillRescanFinding": {
+        "description": "A published version whose newest complete scan has findings the\nadmission policy blocks: it would not be published now.",
+        "properties": {
+          "evidence_id": {
+            "description": "The scan evidence (GET /agent-skills/{id}/scans)",
+            "title": "Evidence Id",
+            "type": "string"
+          },
+          "findings_count": {
+            "title": "Findings Count",
+            "type": "integer"
+          },
+          "max_severity": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Severity"
+          },
+          "scanned_at": {
+            "title": "Scanned At",
+            "type": "string"
+          },
+          "scanner_id": {
+            "title": "Scanner Id",
+            "type": "string"
+          },
+          "switched_off": {
+            "description": "The version was switched off for it (the policy's on_bad_rescan) and is still off. Copies already distributed are not recalled.",
+            "title": "Switched Off",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "scanner_id",
+          "evidence_id",
+          "findings_count",
+          "scanned_at",
+          "switched_off"
+        ],
+        "title": "SkillRescanFinding",
+        "type": "object"
+      },
       "SkillRunnerStatusResponse": {
         "additionalProperties": false,
         "description": "GET /v1/admin/agent-skills/runner-status: the skill runner's state, as\nthe Core Gateway sees it (the only service that reaches the runner).",
@@ -90928,6 +92587,14 @@
             "title": "Failed Checks",
             "type": "object"
           },
+          "scanners": {
+            "description": "Each skill scanner, and whether it works there. It never changes `state`: scripts run without a scanner. Empty when the runner did not say.",
+            "items": {
+              "$ref": "#/components/schemas/SkillScannerStatus"
+            },
+            "title": "Scanners",
+            "type": "array"
+          },
           "state": {
             "description": "ready: Agent Skill scripts run. unavailable: the runner's sandbox self-test fails, so every script is refused (sandbox_unavailable) while LLM, MCP and A2A traffic is governed as usual. unreachable: the gateway cannot reach the runner. not_configured: no runner is configured. unknown: the gateway did not answer.",
             "enum": [
@@ -90947,6 +92614,52 @@
           "effect"
         ],
         "title": "SkillRunnerStatusResponse",
+        "type": "object"
+      },
+      "SkillScannerStatus": {
+        "additionalProperties": false,
+        "description": "Whether a skill scanner works where the skill runner is.",
+        "properties": {
+          "checked_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the runner last tried it (RFC 3339).",
+            "title": "Checked At"
+          },
+          "detail": {
+            "description": "What that means and why, in one or two sentences.",
+            "title": "Detail",
+            "type": "string"
+          },
+          "id": {
+            "description": "The scanner, as an admission policy names it.",
+            "title": "Id",
+            "type": "string"
+          },
+          "state": {
+            "description": "works: it found what the runner's own test skill holds. broken: it did not, so scans with it fail (scanner_broken) and no version whose origin requires it can be published. not_checked: the runner has not tried it yet. not_installed: it is not in the runner's image.",
+            "enum": [
+              "works",
+              "broken",
+              "not_checked",
+              "not_installed"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "detail"
+        ],
+        "title": "SkillScannerStatus",
         "type": "object"
       },
       "SkillSourceCreate": {
@@ -91261,6 +92974,17 @@
             "title": "Auto Publish",
             "type": "boolean"
           },
+          "blocked": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SkillBlockMark"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The entry of the block list that holds for this repository: the source is not synchronised until it is lifted"
+          },
           "created_at": {
             "anyOf": [
               {
@@ -91526,6 +93250,60 @@
         "title": "SkillSourceUpdate",
         "type": "object"
       },
+      "SkillSourceVersionRequest": {
+        "additionalProperties": false,
+        "description": "Which skill to make a new version of.",
+        "properties": {
+          "skill_id": {
+            "description": "A published, deprecated, archived or revoked version that this source brought in.",
+            "maxLength": 255,
+            "title": "Skill Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "skill_id"
+        ],
+        "title": "SkillSourceVersionRequest",
+        "type": "object"
+      },
+      "SkillSourceVersionResponse": {
+        "description": "The new draft.",
+        "properties": {
+          "commit_sha": {
+            "description": "The commit it was read at.",
+            "title": "Commit Sha",
+            "type": "string"
+          },
+          "groups_carried": {
+            "description": "Whether it has the groups and switches of the version it follows. Not for a renamed skill, nor when the source publishes automatically.",
+            "title": "Groups Carried",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "The skill's name. Another one than before when the repository renamed the skill.",
+            "title": "Name",
+            "type": "string"
+          },
+          "skill_id": {
+            "title": "Skill Id",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "skill_id",
+          "name",
+          "version",
+          "commit_sha",
+          "groups_carried"
+        ],
+        "title": "SkillSourceVersionResponse",
+        "type": "object"
+      },
       "SkillUsageInfo": {
         "description": "Per-skill usage rollup for the Skills panel.",
         "properties": {
@@ -91604,6 +93382,59 @@
           }
         },
         "title": "SkillUsageMetrics",
+        "type": "object"
+      },
+      "SkillUse": {
+        "properties": {
+          "content_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null for a draft, which nobody can use",
+            "title": "Content Hash"
+          },
+          "distributions": {
+            "$ref": "#/components/schemas/UseCount",
+            "description": "Answers that handed the files to a host that runs them itself. What it did is not seen."
+          },
+          "exports": {
+            "$ref": "#/components/schemas/UseCount",
+            "description": "Downloads of the version by an administrator (the audit trail's agent_skill_export). The callers are administrators; the audit trail names them. None from before the trail recorded them, and a draft's are not here."
+          },
+          "loads": {
+            "$ref": "#/components/schemas/UseCount",
+            "description": "The content was handed to an agent through the gateway"
+          },
+          "records": {
+            "$ref": "#/components/schemas/UseRecords"
+          },
+          "script_runs": {
+            "$ref": "#/components/schemas/UseCount",
+            "description": "Executions in the skill runner, whatever became of them"
+          },
+          "versions": {
+            "description": "The versions with this content now; none when deleted",
+            "items": {
+              "$ref": "#/components/schemas/NamedVersion"
+            },
+            "title": "Versions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "loads",
+          "script_runs",
+          "distributions",
+          "exports",
+          "records",
+          "versions"
+        ],
+        "title": "SkillUse",
         "type": "object"
       },
       "SkillValidationResponse": {
@@ -91963,6 +93794,25 @@
           }
         },
         "title": "StepErrorSignal",
+        "type": "object"
+      },
+      "StepRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "temp_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Of the password step. A browser sends none: it is in a cookie",
+            "title": "Temp Token"
+          }
+        },
+        "title": "StepRequest",
         "type": "object"
       },
       "StepRunCount": {
@@ -93281,6 +95131,33 @@
           "reason"
         ],
         "title": "SuspendIntegrationCredential",
+        "type": "object"
+      },
+      "SwitchOff": {
+        "additionalProperties": false,
+        "properties": {
+          "proof": {
+            "$ref": "#/components/schemas/FreshProof"
+          }
+        },
+        "required": [
+          "proof"
+        ],
+        "title": "SwitchOff",
+        "type": "object"
+      },
+      "SwitchOn": {
+        "additionalProperties": false,
+        "properties": {
+          "proof": {
+            "$ref": "#/components/schemas/FreshProof",
+            "description": "With `passkey`: nothing else will do"
+          }
+        },
+        "required": [
+          "proof"
+        ],
+        "title": "SwitchOn",
         "type": "object"
       },
       "SystemAlertResolveRequest": {
@@ -94998,7 +96875,7 @@
                 "type": "null"
               }
             ],
-            "description": "Two-factor policy of the tenant. `optional`: nobody is required to have 2FA. `required_admins`: every administrator of the tenant must have 2FA; one without it gets no session at sign-in until they enrol. `required_all`: the same, and Portal users too. A tenant administrator can set a value other than `optional` only when their own account has 2FA (409 otherwise). Making the policy stricter signs out the people it now covers who have no 2FA. Omit to leave unchanged.",
+            "description": "Two-factor policy of the tenant. `optional`: nobody is required to have 2FA. `required_admins`: every administrator of the tenant must have 2FA; one without it gets no session at sign-in until they enrol. `required_all`: the same, and Portal users too. A tenant administrator can set a value other than `optional` only when their own account has 2FA (409 otherwise). Making the policy stricter signs out the people it now covers who have no 2FA; making it less strict takes `proof`. Omit to leave unchanged.",
             "title": "Mfa Policy"
           },
           "network_bound_keys_in_production": {
@@ -95071,6 +96948,17 @@
               }
             ],
             "title": "Primary Contact Name"
+          },
+          "proof": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FreshProof"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Needed when `mfa_policy` becomes less strict: a proof of now that it is you (`act`: `change_policy`). Not stored."
           },
           "settings": {
             "anyOf": [
@@ -95339,6 +97227,70 @@
           }
         },
         "title": "TerminalStateSignal",
+        "type": "object"
+      },
+      "TestAddressIn": {
+        "additionalProperties": false,
+        "properties": {
+          "destination": {
+            "description": "A host name, an IP address or an http(s) URL. A name is looked up; nothing is connected to",
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Destination",
+            "type": "string"
+          }
+        },
+        "required": [
+          "destination"
+        ],
+        "title": "TestAddressIn",
+        "type": "object"
+      },
+      "TestAddressOut": {
+        "properties": {
+          "add": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What to add to the list to allow it; null: no entry would",
+            "title": "Add"
+          },
+          "allowed": {
+            "title": "Allowed",
+            "type": "boolean"
+          },
+          "because": {
+            "title": "Because",
+            "type": "string"
+          },
+          "by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What allows it: public, configuration or list",
+            "title": "By"
+          },
+          "host": {
+            "title": "Host",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host",
+          "allowed",
+          "because"
+        ],
+        "title": "TestAddressOut",
         "type": "object"
       },
       "TestSendResponse": {
@@ -96573,23 +98525,6 @@
           "tool_name"
         ],
         "title": "ToolUsageInfo",
-        "type": "object"
-      },
-      "TotpDisableRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "code": {
-            "description": "Current TOTP code to confirm",
-            "maxLength": 8,
-            "minLength": 6,
-            "title": "Code",
-            "type": "string"
-          }
-        },
-        "required": [
-          "code"
-        ],
-        "title": "TotpDisableRequest",
         "type": "object"
       },
       "TotpVerifyRequest": {
@@ -98478,11 +100413,31 @@
         "additionalProperties": false,
         "properties": {
           "code": {
+            "anyOf": [
+              {
+                "maxLength": 20,
+                "minLength": 6,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "description": "A 6-digit TOTP code, or a recovery code (`XXXX-XXXX-XXXX`; dashes, spaces and case do not matter)",
-            "maxLength": 20,
-            "minLength": 6,
-            "title": "Code",
-            "type": "string"
+            "title": "Code"
+          },
+          "passkey": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Instead of a code: the browser's answer to `POST /v1/admin/users/login/2fa/passkey`",
+            "title": "Passkey"
           },
           "temp_token": {
             "anyOf": [
@@ -98497,9 +100452,6 @@
             "title": "Temp Token"
           }
         },
-        "required": [
-          "code"
-        ],
         "title": "TwoFactorLoginRequest",
         "type": "object"
       },
@@ -99874,6 +101826,269 @@
           }
         },
         "title": "UsageSummary",
+        "type": "object"
+      },
+      "UseCaller": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "agent",
+              "user",
+              "api_key",
+              "other"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when it is gone or has none",
+            "title": "Name"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "title": "UseCaller",
+        "type": "object"
+      },
+      "UseCount": {
+        "properties": {
+          "callers": {
+            "description": "How many different callers are known",
+            "title": "Callers",
+            "type": "integer"
+          },
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "first_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "First At"
+          },
+          "last_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last At"
+          }
+        },
+        "required": [
+          "count",
+          "callers"
+        ],
+        "title": "UseCount",
+        "type": "object"
+      },
+      "UseEntries": {
+        "properties": {
+          "by": {
+            "enum": [
+              "system",
+              "caller",
+              "run"
+            ],
+            "title": "By",
+            "type": "string"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/UseEntry"
+            },
+            "title": "Entries",
+            "type": "array"
+          },
+          "limit": {
+            "description": "The largest number of items this page holds",
+            "minimum": 1.0,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "offset": {
+            "description": "How many matching items come before this page",
+            "minimum": 0.0,
+            "title": "Offset",
+            "type": "integer"
+          },
+          "total": {
+            "description": "Every item that matches, over all pages",
+            "minimum": 0.0,
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "limit",
+          "offset",
+          "by",
+          "entries"
+        ],
+        "title": "UseEntries",
+        "type": "object"
+      },
+      "UseEntry": {
+        "description": "One AI System, caller or run. What is null was not recorded.",
+        "properties": {
+          "caller": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UseCaller"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "callers": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "by=system, by=run: how many different known callers",
+            "title": "Callers"
+          },
+          "distributions": {
+            "title": "Distributions",
+            "type": "integer"
+          },
+          "first_at": {
+            "title": "First At",
+            "type": "string"
+          },
+          "last_at": {
+            "title": "Last At",
+            "type": "string"
+          },
+          "loads": {
+            "title": "Loads",
+            "type": "integer"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "by=run: GET /v1/admin/runs/{run_id}",
+            "title": "Run Id"
+          },
+          "script_runs": {
+            "title": "Script Runs",
+            "type": "integer"
+          },
+          "system": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UseSystem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "systems": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "by=caller: in how many AI Systems and groups",
+            "title": "Systems"
+          }
+        },
+        "required": [
+          "loads",
+          "script_runs",
+          "distributions",
+          "first_at",
+          "last_at"
+        ],
+        "title": "UseEntry",
+        "type": "object"
+      },
+      "UseRecords": {
+        "properties": {
+          "log_days": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Distributions, and loads by a caller without a principal, are read from the proxy log, which keeps this many days (the tenant's data retention); null: until somebody deletes them. Other loads and script runs are kept as long as the tenant.",
+            "title": "Log Days"
+          }
+        },
+        "title": "UseRecords",
+        "type": "object"
+      },
+      "UseSystem": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "is_ai_system": {
+            "description": "False: a resource group outside any AI System",
+            "title": "Is Ai System",
+            "type": "boolean"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when it is gone",
+            "title": "Name"
+          }
+        },
+        "required": [
+          "id",
+          "is_ai_system"
+        ],
+        "title": "UseSystem",
         "type": "object"
       },
       "UsedBy": {
@@ -107038,7 +109253,7 @@
     },
     "/v1/admin/agent-skills/runner-status": {
       "get": {
-        "description": "Whether Agent Skill scripts can run: the skill runner's state as the\n        Core Gateway sees it (`ready`, `unavailable`, `unreachable`,\n        `not_configured`; `unknown` when the gateway does not answer), why,\n        and what it means. `unavailable` is a runner whose sandbox self-test\n        fails (a kernel without Landlock, for one): every script is refused\n        (`sandbox_unavailable`) and the detail names the remedy. Kept for\n        ten seconds.",
+        "description": "Whether Agent Skill scripts can run: the skill runner's state as the\n        Core Gateway sees it (`ready`, `unavailable`, `unreachable`,\n        `not_configured`; `unknown` when the gateway does not answer), why,\n        and what it means. `unavailable` is a runner whose sandbox self-test\n        fails (a kernel without Landlock, for one): every script is refused\n        (`sandbox_unavailable`) and the detail names the remedy. `scanners`\n        says of each skill scanner whether it works there. Kept for ten\n        seconds.",
         "operationId": "get_runner_status_v1_admin_agent_skills_runner_status_get",
         "responses": {
           "200": {
@@ -107324,7 +109539,7 @@
     },
     "/v1/admin/agent-skills/{skill_id}/admission": {
       "get": {
-        "description": "The admission decision for the version under the policy in force, with the caller as the would-be publisher: each requirement (content identity, trusted origin, each required scanner, dependency pinning when the policy asks it, separation of duties), each scanner's state (not_scanned, stale, clean, findings, error, timeout, not_run, incomplete) and the dependency inventory's summary. Not scanned is never clean.",
+        "description": "The admission decision for the version under the policy in force, with the caller as the would-be publisher: each requirement (content identity, trusted origin, each required scanner, dependency pinning, commands on load and pre-approved shells when the policy asks it, separation of duties), each scanner's state (not_scanned, stale, clean, findings, error, timeout, not_run, incomplete), the dependency inventory's summary and what the content check found (content_check: commands that run when a host loads the skill and shells that allowed-tools pre-approves without limits, by file and line, never their text). Not scanned is never clean.",
         "operationId": "admission_status_v1_admin_agent_skills__skill_id__admission_get",
         "parameters": [
           {
@@ -107435,7 +109650,7 @@
         }
       },
       "post": {
-        "description": "Waive one scanner requirement (kind findings: accept findings at or above the threshold; scanner_failure: accept an error, timeout, partial analysis or a scan that did not run) for the version's current content hash only, with a reason, until an expiry within the policy's max_exception_days. The granter is none of the version's authors. It never waives separation of duties, the trusted origins or any runtime rule. Audited.",
+        "description": "Waive one scanner requirement (kind findings: accept findings at or above the threshold; scanner_failure: accept an error, timeout, partial analysis or a scan that did not run), or one of the content check's (scanner_id brutor-content-check, kind commands_on_load or preapproved_shells: accept what it found), for the version's current content hash only, with a reason, until an expiry within the policy's max_exception_days. The granter is none of the version's authors. It never waives separation of duties, the trusted origins or any runtime rule. Audited.",
         "operationId": "grant_exception_v1_admin_agent_skills__skill_id__admission_exceptions_post",
         "parameters": [
           {
@@ -109661,6 +111876,163 @@
         "x-brutor-permission": {
           "any_of": [
             "agent_skill:update"
+          ],
+          "requires": "permission"
+        }
+      }
+    },
+    "/v1/admin/agent-skills/{skill_id}/use": {
+      "get": {
+        "description": "Loads, script runs and distributions, counted on their own, with the first and last of each and how far back the records go (`records`). Only calls that were answered count. Never arguments or output.",
+        "operationId": "version_use_v1_admin_agent_skills__skill_id__use_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "skill_id",
+            "required": true,
+            "schema": {
+              "title": "Skill Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillUse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Who used an Agent Skill version",
+        "tags": [
+          "Agent Skills Block List"
+        ],
+        "x-brutor-permission": {
+          "any_of": [
+            "agent_skill:read"
+          ],
+          "requires": "permission"
+        }
+      }
+    },
+    "/v1/admin/agent-skills/{skill_id}/use/entries": {
+      "get": {
+        "description": "One page of the uses, the latest first, grouped by AI System (`by=system`; a group outside any AI System stands for itself), by caller (`by=caller`: agent, user or key) or by run (`by=run`, to open; a use that recorded no run is left out).",
+        "operationId": "version_use_entries_v1_admin_agent_skills__skill_id__use_entries_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "skill_id",
+            "required": true,
+            "schema": {
+              "title": "Skill Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "by",
+            "required": false,
+            "schema": {
+              "default": "system",
+              "enum": [
+                "system",
+                "caller",
+                "run"
+              ],
+              "title": "By",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UseEntries"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Who used an Agent Skill version, by AI System, caller or run",
+        "tags": [
+          "Agent Skills Block List"
+        ],
+        "x-brutor-pagination": {
+          "items": "entries",
+          "limit_max": 200,
+          "style": "offset"
+        },
+        "x-brutor-permission": {
+          "any_of": [
+            "agent_skill:read"
           ],
           "requires": "permission"
         }
@@ -119449,6 +121821,305 @@
         "x-brutor-permission": {
           "any_of": [
             "resourcegroup:read"
+          ],
+          "requires": "permission"
+        }
+      }
+    },
+    "/v1/admin/allowed-addresses": {
+      "get": {
+        "operationId": "listed_v1_admin_allowed_addresses_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AllowedAddressesOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "The private addresses allowed for the installation",
+        "tags": [
+          "Allowed addresses"
+        ],
+        "x-brutor-permission": {
+          "any_of": [
+            "allowed_address:read"
+          ],
+          "requires": "permission"
+        }
+      },
+      "post": {
+        "description": "It holds in every service within about five seconds, with no restart. Takes a fresh proof.",
+        "operationId": "allow_v1_admin_allowed_addresses_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AllowAddressIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AllowedAddressOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "`proof_wrong`: the proof is not right, or was used before; or no session"
+          },
+          "409": {
+            "description": "`list_locked`: the operator locked the list; or `address_is_listed`, `list_is_full`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "428": {
+            "description": "`fresh_proof_required`: send a proof of now, by one of `methods`"
+          },
+          "429": {
+            "description": "Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Allow a private address",
+        "tags": [
+          "Allowed addresses"
+        ],
+        "x-brutor-permission": {
+          "any_of": [
+            "allowed_address:manage"
+          ],
+          "requires": "permission"
+        }
+      }
+    },
+    "/v1/admin/allowed-addresses/test": {
+      "post": {
+        "description": "Nothing is connected to, and no address that a name resolves to is told.",
+        "operationId": "test_v1_admin_allowed_addresses_test_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestAddressIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestAddressOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "429": {
+            "description": "Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "What the outbound policy says of an address",
+        "tags": [
+          "Allowed addresses"
+        ],
+        "x-brutor-permission": {
+          "any_of": [
+            "allowed_address:manage"
+          ],
+          "requires": "permission"
+        }
+      }
+    },
+    "/v1/admin/allowed-addresses/{entry_id}": {
+      "delete": {
+        "description": "New calls to it are refused in every service within about five seconds.",
+        "operationId": "remove_v1_admin_allowed_addresses__entry_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "maxLength": 36,
+              "pattern": "^[0-9a-f-]+$",
+              "title": "Entry Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "`address_not_found`"
+          },
+          "409": {
+            "description": "`list_locked`: the operator locked the list; or `address_is_listed`, `list_is_full`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Take an allowed address back",
+        "tags": [
+          "Allowed addresses"
+        ],
+        "x-brutor-permission": {
+          "any_of": [
+            "allowed_address:manage"
+          ],
+          "requires": "permission"
+        }
+      },
+      "put": {
+        "operationId": "change_v1_admin_allowed_addresses__entry_id__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "maxLength": 36,
+              "pattern": "^[0-9a-f-]+$",
+              "title": "Entry Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeAddressIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AllowedAddressOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "`proof_wrong`: the proof is not right, or was used before; or no session"
+          },
+          "404": {
+            "description": "`address_not_found`"
+          },
+          "409": {
+            "description": "`list_locked`: the operator locked the list; or `address_is_listed`, `list_is_full`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "428": {
+            "description": "`fresh_proof_required`: send a proof of now, by one of `methods`"
+          },
+          "429": {
+            "description": "Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Change why an address is allowed, or until when",
+        "tags": [
+          "Allowed addresses"
+        ],
+        "x-brutor-permission": {
+          "any_of": [
+            "allowed_address:manage"
           ],
           "requires": "permission"
         }
@@ -130029,6 +132700,9 @@
           "401": {
             "description": "`step_up_failed`: the code is wrong or was used already; or no session"
           },
+          "403": {
+            "description": "`step_up_in_console`: the person has a passkey and no app to send a code of; or no permission"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -140157,62 +142831,6 @@
         "x-brutor-permission": {
           "any_of": [
             "ai:model:read"
-          ],
-          "requires": "permission"
-        }
-      }
-    },
-    "/v1/admin/llms/test-connection": {
-      "post": {
-        "description": "Test connection to an LLM.",
-        "operationId": "test_llm_connection_v1_admin_llms_test_connection_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/HealthCheckRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HealthCheckResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          },
-          {
-            "APIKeyCookie": []
-          }
-        ],
-        "summary": "Test connection to LLM",
-        "tags": [
-          "LLM Admin"
-        ],
-        "x-brutor-permission": {
-          "any_of": [
-            "ai:model:test"
           ],
           "requires": "permission"
         }
@@ -156985,6 +159603,366 @@
         }
       }
     },
+    "/v1/admin/skill-admission/block-list": {
+      "get": {
+        "description": "The tenant's entries, the newest first: content hashes and repositories no skill may come from. A lifted entry stays in the list with who lifted it, when and why. `state`: live, lifted or all.",
+        "operationId": "list_entries_v1_admin_skill_admission_block_list_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "default": "live",
+              "enum": [
+                "live",
+                "lifted",
+                "all"
+              ],
+              "title": "State",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/BlockKind"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Kind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BlockList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "The block list for skills",
+        "tags": [
+          "Agent Skills Block List"
+        ],
+        "x-brutor-pagination": {
+          "items": "entries",
+          "limit_max": 200,
+          "style": "offset"
+        },
+        "x-brutor-permission": {
+          "any_of": [
+            "agent_skill:read"
+          ],
+          "requires": "permission"
+        }
+      },
+      "post": {
+        "description": "From then on a matching version is not published, switched on, distributed or exported, none is imported or synchronised, and no source of the repository is created or synchronised (409 skill_blocked, skill_source_blocked, with the reason). No admission exception waives it: only lifting the entry does. In the same transaction, the published and deprecated versions with a blocked content hash are revoked, and those of a repository when `revoke_versions` is true; otherwise they go on running and `left_running` names them. An entry for a content hash also holds for versions with the same files (`bundle_digest`): it refuses them, never revokes them, and `same_files_running` names those that go on running. Revoking is final, and lifting the entry brings no version back. Copies that were distributed or exported are not recalled. Safe to repeat: a live entry for the same is found (200, created false), and versions are revoked as asked. Needs agent_skill:admission:manage and agent_skill:update.",
+        "operationId": "add_entry_v1_admin_skill_admission_block_list_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BlockRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BlockAdded"
+                }
+              }
+            },
+            "description": "There was a live entry for it"
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BlockAdded"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Block a skill's content or a repository",
+        "tags": [
+          "Agent Skills Block List"
+        ],
+        "x-brutor-permission": {
+          "all_of": [
+            {
+              "any_of": [
+                "agent_skill:admission:manage"
+              ]
+            },
+            {
+              "any_of": [
+                "agent_skill:update"
+              ]
+            }
+          ],
+          "requires": "permission"
+        }
+      }
+    },
+    "/v1/admin/skill-admission/block-list/preview": {
+      "post": {
+        "description": "Writes nothing. The value the entry would have, a live entry there is already, the versions it matches with their status, the AI Systems they are assigned to and their use in the last 30 days, and the skill sources that would stop synchronising. 422 repository_invalid or repository_is_owner for an address that names no repository.",
+        "operationId": "preview_v1_admin_skill_admission_block_list_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BlockTarget"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BlockPreview"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "What an entry of the block list would hold for",
+        "tags": [
+          "Agent Skills Block List"
+        ],
+        "x-brutor-permission": {
+          "any_of": [
+            "agent_skill:read"
+          ],
+          "requires": "permission"
+        }
+      }
+    },
+    "/v1/admin/skill-admission/block-list/{entry_id}": {
+      "get": {
+        "description": "The entry, live or lifted, with the versions and sources it matches now.",
+        "operationId": "get_entry_v1_admin_skill_admission_block_list__entry_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "title": "Entry Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BlockDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "An entry of the block list",
+        "tags": [
+          "Agent Skills Block List"
+        ],
+        "x-brutor-permission": {
+          "any_of": [
+            "agent_skill:read"
+          ],
+          "requires": "permission"
+        }
+      }
+    },
+    "/v1/admin/skill-admission/block-list/{entry_id}/lift": {
+      "post": {
+        "description": "The entry no longer holds; it stays in the list with who lifted it, when and why. Sources of the repository synchronise again, and matching versions may be published again if admission admits them. A version that was revoked stays revoked. 409 skill_block_lifted when it was lifted already. Needs agent_skill:admission:manage.",
+        "operationId": "lift_entry_v1_admin_skill_admission_block_list__entry_id__lift_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "title": "Entry Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LiftRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BlockLifted"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Lift an entry of the block list",
+        "tags": [
+          "Agent Skills Block List"
+        ],
+        "x-brutor-permission": {
+          "any_of": [
+            "agent_skill:admission:manage"
+          ],
+          "requires": "permission"
+        }
+      }
+    },
     "/v1/admin/skill-admission/dependencies": {
       "get": {
         "description": "The versions whose current content's stored inventory has the package `name` (normalised: PEP 503 for pypi, lower case for npm), optionally of one `ecosystem`. A version is in it once its inventory has been stored (on its first read, scan or admission decision).",
@@ -157120,7 +160098,7 @@
         }
       },
       "put": {
-        "description": "Stores the policy as the next version. `expected_version` must be the version in force (409 policy_changed otherwise). The whole policy is given: every origin's rule (required_scanners, separation_of_duties, dependency_pinning), trusted_origins, block_severity, max_evidence_age_days, max_exception_days. Audited with the policy before and after.",
+        "description": "Stores the policy as the next version. `expected_version` must be the version in force (409 policy_changed otherwise). The whole policy is given: every origin's rule (required_scanners, separation_of_duties, dependency_pinning, commands_on_load, preapproved_shells), trusted_origins, block_severity, max_evidence_age_days, max_exception_days, rescan_days, on_bad_rescan. Audited with the policy before and after.",
         "operationId": "put_policy_v1_admin_skill_admission_policy_put",
         "requestBody": {
           "content": {
@@ -157201,6 +160179,169 @@
         "tags": [
           "Agent Skills Admission"
         ],
+        "x-brutor-permission": {
+          "any_of": [
+            "agent_skill:read"
+          ],
+          "requires": "permission"
+        }
+      }
+    },
+    "/v1/admin/skill-admission/use": {
+      "get": {
+        "description": "Loads, script runs and distributions, counted on their own, with the first and last of each and how far back the records go (`records`). Only calls that were answered count. Never arguments or output. By content hash: also for a version that was deleted.",
+        "operationId": "content_use_v1_admin_skill_admission_use_get",
+        "parameters": [
+          {
+            "description": "The content hash",
+            "in": "query",
+            "name": "content_hash",
+            "required": true,
+            "schema": {
+              "description": "The content hash",
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Content Hash",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillUse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Who used a skill's content",
+        "tags": [
+          "Agent Skills Block List"
+        ],
+        "x-brutor-permission": {
+          "any_of": [
+            "agent_skill:read"
+          ],
+          "requires": "permission"
+        }
+      }
+    },
+    "/v1/admin/skill-admission/use/entries": {
+      "get": {
+        "description": "One page of the uses, the latest first, grouped by AI System (`by=system`; a group outside any AI System stands for itself), by caller (`by=caller`: agent, user or key) or by run (`by=run`, to open; a use that recorded no run is left out).",
+        "operationId": "content_use_entries_v1_admin_skill_admission_use_entries_get",
+        "parameters": [
+          {
+            "description": "The content hash",
+            "in": "query",
+            "name": "content_hash",
+            "required": true,
+            "schema": {
+              "description": "The content hash",
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Content Hash",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "by",
+            "required": false,
+            "schema": {
+              "default": "system",
+              "enum": [
+                "system",
+                "caller",
+                "run"
+              ],
+              "title": "By",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UseEntries"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Who used a skill's content, by AI System, caller or run",
+        "tags": [
+          "Agent Skills Block List"
+        ],
+        "x-brutor-pagination": {
+          "items": "entries",
+          "limit_max": 200,
+          "style": "offset"
+        },
         "x-brutor-permission": {
           "any_of": [
             "agent_skill:read"
@@ -157747,6 +160888,73 @@
         "x-brutor-permission": {
           "any_of": [
             "agent_skill:update"
+          ],
+          "requires": "permission"
+        }
+      }
+    },
+    "/v1/admin/skill-sources/{source_id}/versions": {
+      "post": {
+        "description": "Read the skill `skill_id` from the source's repository now and write\n        what is there as a new draft. The version addressed stays as it is.\n        The number is the one the repository's brutor.skill.yaml states when\n        it is higher than every version of the skill, else the next patch.\n        The draft takes the version's groups and switches, unless the source\n        publishes automatically: then it is in no group and switched off, so\n        that no later commit reaches callers without a person. Until it is\n        published, the draft follows the repository. Whoever asks for it is\n        one of its authors.",
+        "operationId": "new_version_from_source_v1_admin_skill_sources__source_id__versions_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "source_id",
+            "required": true,
+            "schema": {
+              "title": "Source Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SkillSourceVersionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillSourceVersionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Make a new version of a skill from its repository",
+        "tags": [
+          "Skill Sources Admin"
+        ],
+        "x-brutor-permission": {
+          "any_of": [
+            "agent_skill:create"
           ],
           "requires": "permission"
         }
@@ -158548,7 +161756,7 @@
     },
     "/v1/admin/system/audit": {
       "get": {
-        "description": "Faceted search across `system_operation_log`. Every filter is AND-across, multi-value OR-within. `q` searches the JSONB payload + before/after state + scope_id via ILIKE. Requires `system:read`.",
+        "description": "Faceted search across `system_operation_log`. Every filter is AND-across, multi-value OR-within. `q` searches the JSONB payload + before/after state + scope_id via ILIKE. Where the installation has a system administrator, a tenant's administrator gets the tenant's own part only: nothing of the installation is shown, named or counted. Requires `system:read`.",
         "operationId": "list_audit_endpoint_v1_admin_system_audit_get",
         "parameters": [
           {
@@ -158726,7 +161934,7 @@
     },
     "/v1/admin/system/audit/export": {
       "get": {
-        "description": "Streams audit rows matching the same envelope as `/audit`. Auditors with wide windows can hit hundreds of thousands of rows; the response is generator-streamed so worker memory stays flat. Schema-versioned meta-comment header on top of the CSV for downstream tooling. Requires `system:read`.",
+        "description": "Streams audit rows matching the same envelope as `/audit`. Auditors with wide windows can hit hundreds of thousands of rows; the response is generator-streamed so worker memory stays flat. Schema-versioned meta-comment header on top of the CSV for downstream tooling. Where the installation has a system administrator, a tenant's administrator gets the tenant's own part only: nothing of the installation is shown, named or counted. Requires `system:read`.",
         "operationId": "export_audit_csv_endpoint_v1_admin_system_audit_export_get",
         "parameters": [
           {
@@ -158868,7 +162076,7 @@
     },
     "/v1/admin/system/audit/facets": {
       "get": {
-        "description": "Returns top-N (value, count) for every facetable audit column (action / scope_kind / actor_admin_id / actor_type), scoped to the same filter envelope the list endpoint sees. Shared scope is the contract that keeps the FacetSidebar's counts in lock-step with the table. Requires `system:read`.",
+        "description": "Returns top-N (value, count) for every facetable audit column (action / scope_kind / actor_admin_id / actor_type), scoped to the same filter envelope the list endpoint sees. Shared scope is the contract that keeps the FacetSidebar's counts in lock-step with the table. Where the installation has a system administrator, a tenant's administrator gets the tenant's own part only: nothing of the installation is shown, named or counted. Requires `system:read`.",
         "operationId": "list_audit_facets_endpoint_v1_admin_system_audit_facets_get",
         "parameters": [
           {
@@ -159024,7 +162232,7 @@
     },
     "/v1/admin/system/caches": {
       "get": {
-        "description": "Returns one entry per cache layer. Semantic-layer hit/miss counts come from `proxy_logs.llm_cache_hit` over the last 60 minutes; the other 4 layers (policy / group / tool / response) live in the gateway-core in-process moka stores and surface zero-valued counters with a truthful `detail` string until the fan-out reply round-trip ships. `last_flushed_at` is read from the system_operation_log so the Caches and Audit tabs stay consistent. Requires the `system:read` permission.",
+        "description": "Returns one entry per cache layer. Semantic-layer hit/miss counts come from `proxy_logs.llm_cache_hit` over the last 60 minutes; the other 4 layers (policy / group / tool / response) live in the gateway-core in-process moka stores and surface zero-valued counters with a truthful `detail` string until the fan-out reply round-trip ships. `last_flushed_at` is read from the system_operation_log so the Caches and Audit tabs stay consistent. Where the installation has a system administrator, a tenant's administrator gets the tenant's own part only: nothing of the installation is shown, named or counted. Requires the `system:read` permission.",
         "operationId": "list_caches_endpoint_v1_admin_system_caches_get",
         "responses": {
           "200": {
@@ -159114,7 +162322,7 @@
     },
     "/v1/admin/system/connections": {
       "get": {
-        "description": "Returns one entry per outbound dependency the control plane knows about: Postgres (real SQLAlchemy pool stats), Redis (honest 'unknown' until a persistent client lands), Qdrant (single client per request \u2014 most-recent latency comes from `system_alerts`), and one entry per configured LLM provider with a pointer to the Rust proxy's /metrics for the actual pool numbers. Requires `system:read`.",
+        "description": "Returns one entry per outbound dependency the control plane knows about: Postgres (real SQLAlchemy pool stats), Redis (honest 'unknown' until a persistent client lands), Qdrant (single client per request \u2014 most-recent latency comes from `system_alerts`), and one entry per configured LLM provider with a pointer to the Rust proxy's /metrics for the actual pool numbers. This belongs to the installation, not to a tenant: it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's. Requires `system:read`.",
         "operationId": "list_connections_endpoint_v1_admin_system_connections_get",
         "responses": {
           "200": {
@@ -159345,7 +162553,7 @@
     },
     "/v1/admin/system/counters/release-cooldown": {
       "post": {
-        "description": "Ends every cooldown of the subject: on the shared counters in one atomic script and in each replica's own state (for a model, the router's cooldown too). Every live gateway replica carries the action out and acknowledges it: the replicas are counted first (the application names of their listener connections), the action is sent, and their answers are collected until each answered or the deadline (5 s) passed. The audit row is written after that, with the count. `status` is `applied` when every live replica carried it out, `partial` when some did (`acknowledgement.missing` names those that did not answer, `failed` those that answered without carrying it out), `not_applied` when none did. 404 for a subject that is not the caller's tenant's; 503, and no audit row, when the action could not be sent. Requires `system:operate`.",
+        "description": "Ends every cooldown of the subject: on the shared counters in one atomic script and in each replica's own state (for a model, the router's cooldown too). Every live gateway replica carries the action out and acknowledges it: the replicas are counted first (the application names of their listener connections), the action is sent, and their answers are collected until each answered or the deadline (5 s) passed. The audit row is written after that, with the count. `status` is `applied` when every live replica carried it out, `partial` when some did (`acknowledgement.missing` names those that did not answer, `failed` those that answered without carrying it out), `not_applied` when none did. 404 for a subject that is not the caller's tenant's; 503, and no audit row, when the action could not be sent. To a tenant's administrator, where the installation has a system administrator, the replicas are `instance-1`, `instance-2`: their names are the operator's. Requires `system:operate`.",
         "operationId": "release_cooldown_v1_admin_system_counters_release_cooldown_post",
         "requestBody": {
           "content": {
@@ -159401,7 +162609,7 @@
     },
     "/v1/admin/system/counters/reset": {
       "post": {
-        "description": "Resets the subject's rate-limit state (the kinds in `limit_types`, or every kind): one atomic script on the shared counters in Redis, and each replica's own state. Every live gateway replica carries the action out and acknowledges it: the replicas are counted first (the application names of their listener connections), the action is sent, and their answers are collected until each answered or the deadline (5 s) passed. The audit row is written after that, with the count. `status` is `applied` when every live replica carried it out, `partial` when some did (`acknowledgement.missing` names those that did not answer, `failed` those that answered without carrying it out), `not_applied` when none did. 404 for a subject that is not the caller's tenant's; 503, and no audit row, when the action could not be sent. Requires `system:operate`.",
+        "description": "Resets the subject's rate-limit state (the kinds in `limit_types`, or every kind): one atomic script on the shared counters in Redis, and each replica's own state. Every live gateway replica carries the action out and acknowledges it: the replicas are counted first (the application names of their listener connections), the action is sent, and their answers are collected until each answered or the deadline (5 s) passed. The audit row is written after that, with the count. `status` is `applied` when every live replica carried it out, `partial` when some did (`acknowledgement.missing` names those that did not answer, `failed` those that answered without carrying it out), `not_applied` when none did. 404 for a subject that is not the caller's tenant's; 503, and no audit row, when the action could not be sent. To a tenant's administrator, where the installation has a system administrator, the replicas are `instance-1`, `instance-2`: their names are the operator's. Requires `system:operate`.",
         "operationId": "reset_counter_v1_admin_system_counters_reset_post",
         "requestBody": {
           "content": {
@@ -159784,7 +162992,7 @@
     },
     "/v1/admin/system/overview": {
       "get": {
-        "description": "Returns the System Operations Overview payload \u2014 one card per dependency (database / Redis / Qdrant / configured LLM upstreams / configured MCP servers), plus aggregate counters and the current maintenance mode. Infrastructure probes run live with a 1.5s cap; LLM and MCP card status reads from the system_alerts table to stay consistent with Mission Control. Requires the `system:read` permission.",
+        "description": "Returns the System Operations Overview payload \u2014 one card per dependency (database / Redis / Qdrant / configured LLM upstreams / configured MCP servers), plus aggregate counters and the current maintenance mode. Infrastructure probes run live with a 1.5s cap; LLM and MCP card status reads from the system_alerts table to stay consistent with Mission Control. Where the installation has a system administrator, a tenant's administrator gets the tenant's own part only: nothing of the installation is shown, named or counted. Requires the `system:read` permission.",
         "operationId": "get_overview_v1_admin_system_overview_get",
         "responses": {
           "200": {
@@ -159957,7 +163165,7 @@
     },
     "/v1/admin/system/tasks": {
       "get": {
-        "description": "Returns one entry per KNOWN_SCHEDULERS constant. Rows that have never been paused appear with default state (paused=False, state='unknown' / 'running' based on recent audit activity). Requires `system:read`.",
+        "description": "Returns one entry per KNOWN_SCHEDULERS constant. Rows that have never been paused appear with default state (paused=False, state='unknown' / 'running' based on recent audit activity). This belongs to the installation, not to a tenant: it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's. Requires `system:read`.",
         "operationId": "list_tasks_endpoint_v1_admin_system_tasks_get",
         "responses": {
           "200": {
@@ -160410,7 +163618,7 @@
         }
       },
       "patch": {
-        "description": "Update the settings of the logged-in admin's tenant: display fields, the two-factor policy, data residency, data retention, the assurance capture interval, the default approval window, the AI System gate policy, the default models and the Portal's Google Drive picker (client id and browser API key, set and cleared together; public values). Any other field is refused. A two-factor policy other than `optional` is refused with 409 unless the caller's own account has 2FA; making the policy stricter signs out the people it now covers who have no 2FA.",
+        "description": "Update the settings of the logged-in admin's tenant: display fields, the two-factor policy, data residency, data retention, the assurance capture interval, the default approval window, the AI System gate policy, the default models and the Portal's Google Drive picker (client id and browser API key, set and cleared together; public values). Any other field is refused. A two-factor policy other than `optional` is refused with 409 unless the caller's own account has 2FA; making the policy stricter signs out the people it now covers who have no 2FA; making it less strict takes a fresh `proof` (428 `fresh_proof_required` without one).",
         "operationId": "update_current_tenant_v1_admin_tenants_current_patch",
         "requestBody": {
           "content": {
@@ -160433,6 +163641,9 @@
             },
             "description": "Successful Response"
           },
+          "401": {
+            "description": "`proof_wrong`: the proof is not right, or was used before; or no session"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -160442,6 +163653,9 @@
               }
             },
             "description": "Validation Error"
+          },
+          "428": {
+            "description": "`fresh_proof_required`: send a proof of now, by one of `methods`"
           }
         },
         "security": [
@@ -160453,6 +163667,175 @@
           }
         ],
         "summary": "Update current tenant",
+        "tags": [
+          "Tenant Settings"
+        ],
+        "x-brutor-permission": {
+          "any_of": [
+            "gateway:config:update"
+          ],
+          "requires": "permission"
+        }
+      }
+    },
+    "/v1/admin/tenants/current/passkeys-only": {
+      "get": {
+        "operationId": "look_v1_admin_tenants_current_passkeys_only_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeysOnly"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Passkeys only: the state",
+        "tags": [
+          "Tenant Settings"
+        ],
+        "x-brutor-permission": {
+          "any_of": [
+            "gateway:config:read"
+          ],
+          "requires": "permission"
+        }
+      },
+      "put": {
+        "description": "Takes a passkey as fresh proof (`act`: `change_policy`). Refused (409 `administrators_without_passkey`) while an administrator who can reset another's second factor has none. Signs out everybody who signed in without a passkey, and every CLI session. Audited, and told to every administrator by e-mail.",
+        "operationId": "switch_on_v1_admin_tenants_current_passkeys_only_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SwitchOn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeysOnly"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "`proof_wrong`: the proof is not right, or was used before; or no session"
+          },
+          "409": {
+            "description": "`administrators_without_passkey`, `nothing_changes`, `passkeys_not_here`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "428": {
+            "description": "`fresh_proof_required`: send a proof of now, by one of `methods`"
+          },
+          "429": {
+            "description": "Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Passkeys only: switch it on",
+        "tags": [
+          "Tenant Settings"
+        ],
+        "x-brutor-permission": {
+          "any_of": [
+            "gateway:config:update"
+          ],
+          "requires": "permission"
+        }
+      }
+    },
+    "/v1/admin/tenants/current/passkeys-only/off": {
+      "post": {
+        "description": "Takes a passkey as fresh proof. Authenticator apps are taken again. Audited, and told to every administrator by e-mail.",
+        "operationId": "switch_off_v1_admin_tenants_current_passkeys_only_off_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SwitchOff"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeysOnly"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "`proof_wrong`: the proof is not right, or was used before; or no session"
+          },
+          "409": {
+            "description": "`nothing_changes`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "428": {
+            "description": "`fresh_proof_required`: send a proof of now, by one of `methods`"
+          },
+          "429": {
+            "description": "Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Passkeys only: switch it off",
         "tags": [
           "Tenant Settings"
         ],
@@ -161386,7 +164769,7 @@
     },
     "/v1/admin/users/login/2fa": {
       "post": {
-        "description": "Second step of 2FA login.\n\nAfter password verification returns requires_2fa=true with a temp_token,\nthe client calls this endpoint with the temp_token and a TOTP or recovery code.\nHandles every registered principal \u2014 the admin_type field\nbaked into the challenge JWT names the principal, which looks up\nits administrator and issues its session.",
+        "description": "Second step of 2FA login.\n\nAfter password verification returns requires_2fa=true with a temp_token,\nthe client calls this endpoint with the temp_token and a TOTP or recovery\ncode, or with a passkey's answer (a browser; asked for with\n`POST /v1/admin/users/login/2fa/passkey`). Where administrators use\npasskeys only, a code issues no session: the answer is\n`requires_2fa_enrollment`, to add a passkey.\nHandles every registered principal \u2014 the admin_type field\nbaked into the challenge JWT names the principal, which looks up\nits administrator and issues its session.",
         "operationId": "login_with_2fa_v1_admin_users_login_2fa_post",
         "requestBody": {
           "content": {
@@ -161433,7 +164816,7 @@
             "description": "Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header"
           }
         },
-        "summary": "Complete login with 2FA code",
+        "summary": "Complete login with a passkey or a 2FA code",
         "tags": [
           "Authentication"
         ],
@@ -161443,9 +164826,141 @@
         }
       }
     },
+    "/v1/admin/users/login/2fa/enroll/passkey": {
+      "post": {
+        "description": "Adds the passkey and completes the sign-in. `recovery_codes` are shown this once.",
+        "operationId": "enrol_v1_admin_users_login_2fa_enroll_passkey_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnrollPasskeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignInResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "`passkey_not_right`, or the step ran out"
+          },
+          "403": {
+            "description": "`origin_not_allowed`: not a page of this console"
+          },
+          "409": {
+            "description": "`passkeys_not_here`: browsers have no passkeys at this address (`message` says why)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "423": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountLockedResponse"
+                }
+              }
+            },
+            "description": "The account is deactivated"
+          },
+          "429": {
+            "description": "Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header"
+          }
+        },
+        "summary": "Set up a passkey at sign-in, and sign in",
+        "tags": [
+          "Authentication"
+        ],
+        "x-brutor-permission": {
+          "credential": "the sign-in's second-step token and the new passkey",
+          "requires": "credential"
+        }
+      }
+    },
+    "/v1/admin/users/login/2fa/enroll/passkey/options": {
+      "post": {
+        "operationId": "ask_to_enrol_v1_admin_users_login_2fa_enroll_passkey_options_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StepRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserOptions"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "`origin_not_allowed`: not a page of this console"
+          },
+          "409": {
+            "description": "`passkeys_not_here`: browsers have no passkeys at this address (`message` says why)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "423": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountLockedResponse"
+                }
+              }
+            },
+            "description": "The account is deactivated"
+          },
+          "429": {
+            "description": "Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header"
+          }
+        },
+        "summary": "Set up a passkey at sign-in: what to ask the browser",
+        "tags": [
+          "Authentication"
+        ],
+        "x-brutor-permission": {
+          "credential": "the sign-in's second-step token",
+          "requires": "credential"
+        }
+      }
+    },
     "/v1/admin/users/login/2fa/enroll/setup": {
       "post": {
-        "description": "First step of the enrolment a password sign-in asks for with `requires_2fa_enrollment` (the tenant's two-factor policy requires 2FA of administrators and this one has none). Takes the `temp_token` of that answer; returns what `POST /admin/users/me/2fa/setup` returns.",
+        "description": "First step of the enrolment a password sign-in asks for with `requires_2fa_enrollment` (administrators must have a second factor and this one has none). Takes the `temp_token` of that answer; returns what `POST /admin/users/me/2fa/setup` returns.",
         "operationId": "enroll_setup_v1_admin_users_login_2fa_enroll_setup_post",
         "requestBody": {
           "content": {
@@ -161559,6 +165074,156 @@
         }
       }
     },
+    "/v1/admin/users/login/2fa/passkey": {
+      "post": {
+        "description": "The answer goes to `POST /v1/admin/users/login/2fa` as `passkey`. 404 when the person has none here.",
+        "operationId": "ask_second_step_v1_admin_users_login_2fa_passkey_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StepRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserOptions"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "`origin_not_allowed`: not a page of this console"
+          },
+          "404": {
+            "description": "`no_passkey_here`"
+          },
+          "409": {
+            "description": "`passkeys_not_here`: browsers have no passkeys at this address (`message` says why)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "429": {
+            "description": "Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header"
+          }
+        },
+        "summary": "The second step with a passkey: what to ask the browser",
+        "tags": [
+          "Authentication"
+        ],
+        "x-brutor-permission": {
+          "credential": "the sign-in's second-step token",
+          "requires": "credential"
+        }
+      }
+    },
+    "/v1/admin/users/login/passkey": {
+      "post": {
+        "description": "A passkey alone signs in, with nothing typed: the device recognised the person. Every refusal is the same `401 passkey_sign_in_failed`, whether we know the passkey or not. Browsers only: the session is a cookie.",
+        "operationId": "sign_in_v1_admin_users_login_passkey_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignInPasskeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignInResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "`passkey_sign_in_failed`"
+          },
+          "403": {
+            "description": "`origin_not_allowed`: not a page of this console"
+          },
+          "409": {
+            "description": "`passkeys_not_here`: browsers have no passkeys at this address (`message` says why)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "429": {
+            "description": "Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header"
+          }
+        },
+        "summary": "Sign in with a passkey",
+        "tags": [
+          "Authentication"
+        ],
+        "x-brutor-permission": {
+          "credential": "a passkey of an administrator",
+          "requires": "credential"
+        }
+      }
+    },
+    "/v1/admin/users/login/passkey/options": {
+      "post": {
+        "description": "The same for everyone, and it writes nothing. The question is good for five minutes, once, and for this browser: a cookie binds it. Browsers only.",
+        "operationId": "ask_anybody_v1_admin_users_login_passkey_options_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserOptions"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "`origin_not_allowed`: not a page of this console"
+          },
+          "409": {
+            "description": "`passkeys_not_here`: browsers have no passkeys at this address (`message` says why)"
+          },
+          "429": {
+            "description": "Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header"
+          }
+        },
+        "summary": "Sign in with a passkey: what to ask the browser",
+        "tags": [
+          "Authentication"
+        ],
+        "x-brutor-permission": {
+          "requires": "none"
+        }
+      }
+    },
     "/v1/admin/users/logout": {
       "post": {
         "description": "Logout and invalidate current session (works for both admin types)",
@@ -161627,12 +165292,13 @@
     },
     "/v1/admin/users/me/2fa/disable": {
       "post": {
+        "description": "Takes a fresh proof. Refused (409 `last_second_factor`) when it is the caller's only second factor and administrators must have one. Every other session of the caller ends.",
         "operationId": "disable_2fa_v1_admin_users_me_2fa_disable_post",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/TotpDisableRequest"
+                "$ref": "#/components/schemas/FreshProof"
               }
             }
           },
@@ -161647,6 +165313,9 @@
             },
             "description": "Successful Response"
           },
+          "401": {
+            "description": "`proof_wrong`: the proof is not right, or was used before; or no session"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -161656,6 +165325,12 @@
               }
             },
             "description": "Validation Error"
+          },
+          "428": {
+            "description": "`fresh_proof_required`: send a proof of now, by one of `methods`"
+          },
+          "429": {
+            "description": "Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header"
           }
         },
         "security": [
@@ -161666,7 +165341,7 @@
             "APIKeyCookie": []
           }
         ],
-        "summary": "Disable 2FA",
+        "summary": "Remove the authenticator app",
         "tags": [
           "Two-Factor Authentication"
         ],
@@ -161677,13 +165352,13 @@
     },
     "/v1/admin/users/me/2fa/recovery-codes": {
       "post": {
-        "description": "Replaces the caller's recovery codes with new ones, shown this once; the old ones, used or not, stop working. Takes a current code from the authenticator app.",
+        "description": "Replaces the caller's recovery codes with new ones, shown this once; the old ones, used or not, stop working. Takes a fresh proof.",
         "operationId": "regenerate_recovery_codes_v1_admin_users_me_2fa_recovery_codes_post",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/RecoveryCodesRequest"
+                "$ref": "#/components/schemas/FreshProof"
               }
             }
           },
@@ -161698,6 +165373,9 @@
             },
             "description": "Successful Response"
           },
+          "401": {
+            "description": "`proof_wrong`: the proof is not right, or was used before; or no session"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -161707,6 +165385,9 @@
               }
             },
             "description": "Validation Error"
+          },
+          "428": {
+            "description": "`fresh_proof_required`: send a proof of now, by one of `methods`"
           },
           "429": {
             "description": "Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header"
@@ -161731,7 +165412,25 @@
     },
     "/v1/admin/users/me/2fa/setup": {
       "post": {
+        "description": "Gives the caller a new secret for an authenticator app, to be confirmed with a code of it (`POST /v1/admin/users/me/2fa/verify`). Takes a fresh proof: the current password from somebody who has no second factor yet, else the one they have.",
         "operationId": "setup_2fa_v1_admin_users_me_2fa_setup_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/FreshProof"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Proof"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "content": {
@@ -161740,6 +165439,25 @@
               }
             },
             "description": "Successful Response"
+          },
+          "401": {
+            "description": "`proof_wrong`: the proof is not right, or was used before; or no session"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "428": {
+            "description": "`fresh_proof_required`: send a proof of now, by one of `methods`"
+          },
+          "429": {
+            "description": "Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header"
           }
         },
         "security": [
@@ -161766,7 +165484,9 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/SecondFactorStatus"
+                }
               }
             },
             "description": "Successful Response"
@@ -161903,6 +165623,386 @@
         "summary": "Change the current admin's own password",
         "tags": [
           "Admin Self-Service"
+        ],
+        "x-brutor-permission": {
+          "requires": "administrator"
+        }
+      }
+    },
+    "/v1/admin/users/me/passkeys": {
+      "get": {
+        "operationId": "list_mine_v1_admin_users_me_passkeys_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Your passkeys",
+        "tags": [
+          "Passkeys"
+        ],
+        "x-brutor-permission": {
+          "requires": "administrator"
+        }
+      },
+      "post": {
+        "description": "The one the browser made for `POST /v1/admin/users/me/passkeys/options`. Audited, and told by e-mail.",
+        "operationId": "add_v1_admin_users_me_passkeys_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewPasskeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AddedPasskey"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "`passkey_not_right`; or no session"
+          },
+          "403": {
+            "description": "`origin_not_allowed`: not a page of this console"
+          },
+          "409": {
+            "description": "`passkeys_not_here`: browsers have no passkeys at this address (`message` says why)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "429": {
+            "description": "Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Add a passkey",
+        "tags": [
+          "Passkeys"
+        ],
+        "x-brutor-permission": {
+          "requires": "administrator"
+        }
+      }
+    },
+    "/v1/admin/users/me/passkeys/options": {
+      "post": {
+        "description": "Takes a fresh proof: the current password from somebody who has no second factor yet, else the one they have. The question is good for five minutes, once, in this session.",
+        "operationId": "ask_to_add_v1_admin_users_me_passkeys_options_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/FreshProof"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Proof"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserOptions"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "`proof_wrong`: the proof is not right, or was used before; or no session"
+          },
+          "403": {
+            "description": "`origin_not_allowed`: not a page of this console"
+          },
+          "409": {
+            "description": "`passkeys_not_here`: browsers have no passkeys at this address (`message` says why)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "428": {
+            "description": "`fresh_proof_required`: send a proof of now, by one of `methods`"
+          },
+          "429": {
+            "description": "Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Add a passkey: what to ask the browser",
+        "tags": [
+          "Passkeys"
+        ],
+        "x-brutor-permission": {
+          "requires": "administrator"
+        }
+      }
+    },
+    "/v1/admin/users/me/passkeys/{passkey_id}": {
+      "patch": {
+        "operationId": "rename_v1_admin_users_me_passkeys__passkey_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "passkey_id",
+            "required": true,
+            "schema": {
+              "title": "Passkey Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenameRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Passkey"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "`passkey_not_found`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Name a passkey",
+        "tags": [
+          "Passkeys"
+        ],
+        "x-brutor-permission": {
+          "requires": "administrator"
+        }
+      }
+    },
+    "/v1/admin/users/me/passkeys/{passkey_id}/remove": {
+      "post": {
+        "description": "Takes a fresh proof. Refused (409 `last_second_factor`) when nothing else would be left that signs the caller in here and administrators must have a second factor. Every other session of the caller ends: whoever has the device is out.",
+        "operationId": "remove_v1_admin_users_me_passkeys__passkey_id__remove_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "passkey_id",
+            "required": true,
+            "schema": {
+              "title": "Passkey Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FreshProof"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "`proof_wrong`: the proof is not right, or was used before; or no session"
+          },
+          "404": {
+            "description": "`passkey_not_found`"
+          },
+          "409": {
+            "description": "`last_second_factor`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "428": {
+            "description": "`fresh_proof_required`: send a proof of now, by one of `methods`"
+          },
+          "429": {
+            "description": "Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Remove a passkey",
+        "tags": [
+          "Passkeys"
+        ],
+        "x-brutor-permission": {
+          "requires": "administrator"
+        }
+      }
+    },
+    "/v1/admin/users/me/proof/passkey": {
+      "post": {
+        "description": "The browser's answer goes, as `passkey`, into the request of the act it was asked for.",
+        "operationId": "ask_for_proof_v1_admin_users_me_proof_passkey_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProofRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserOptions"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "`origin_not_allowed`: not a page of this console"
+          },
+          "404": {
+            "description": "`no_passkey_here`"
+          },
+          "409": {
+            "description": "`passkeys_not_here`: browsers have no passkeys at this address (`message` says why)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "429": {
+            "description": "Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "A fresh proof with a passkey: what to ask the browser",
+        "tags": [
+          "Passkeys"
         ],
         "x-brutor-permission": {
           "requires": "administrator"
@@ -162782,10 +166882,10 @@
             "description": "Not signed in"
           },
           "403": {
-            "description": "Without the permission, or the administrator belongs to another tenant"
+            "description": "Without the permission"
           },
           "404": {
-            "description": "No such tenant administrator"
+            "description": "No such tenant administrator, or it belongs to another tenant"
           },
           "422": {
             "content": {

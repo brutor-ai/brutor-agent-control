@@ -42,6 +42,7 @@ from ulid import ULID
 from app.constants import agent_skill as skill_constants
 from app.constants.agent_skill import ScriptExecutionMode, ScriptLanguage, SkillDisclosureMode, SkillResourceType, SkillStatus
 from app.constants.agent_skill_admission import SkillOrigin
+from app.constants.agent_skill_block_list import BLOCKED_CODE, REQUIREMENT as BLOCK_LIST
 from app.constants.tenant import TenantResourceTypes
 from app.core.refusal import Refusal
 from app.core.sync_bridge import block_on
@@ -50,7 +51,7 @@ from app.database.models.agent_skill_asset import AgentSkillAsset
 from app.database.models.agent_skill_resource import AgentSkillResource
 from app.database.models.agent_skill_script import AgentSkillScript
 from app.database.models.resource_mixins import actor_name
-from app.services import admin_audit, agent_skill_identity, agent_skill_provenance
+from app.services import admin_audit, agent_skill_block_list, agent_skill_identity, agent_skill_original, agent_skill_provenance
 from app.services.agent_skill_format import archive as skill_archive
 from app.services.agent_skill_format.diagnostics import FormatRefused
 from app.services.cache_invalidation import invalidate_proxy_cache
@@ -201,6 +202,8 @@ def version_row(inspected: "skill_archive.InspectedSkill", tenant_id: str, actor
     fields = inspected.skill_md.fields
     settings = inspected.settings
     body = inspected.skill_md.body
+    original = agent_skill_original.original_of(inspected.skill_md_bytes, fields, body,
+                                                [(f.path, f.data) for f in inspected.files])
     now = now or datetime.now(timezone.utc)
     return AgentSkill(
         id=str(ULID()),
@@ -229,6 +232,8 @@ def version_row(inspected: "skill_archive.InspectedSkill", tenant_id: str, actor
         updated_by=actor,
         created_at=now,
         updated_at=now,
+        original_digest=original.digest,
+        original_bundle_digest=original.bundle_digest,
         **provenance.columns(),
     )
 
@@ -304,6 +309,7 @@ def import_inspected(
                             error=f"Skill '{skill_name}' version '{version}' already exists",
                             reason="already_exists")
 
+    agent_skill_block_list.lock(db, tenant_id)
     # One more skill of the tenant's quota, asked as the create route
     # asks it and before anything of this skill is written. A
     # refusal is this file's result; the other files go on.
@@ -382,6 +388,13 @@ def import_inspected(
             resources_count += 1
 
     db.flush()
+
+    entry = agent_skill_block_list.block_of_incoming(db, skill)
+    if entry is not None:
+        db.delete(skill)  # and its files
+        db.flush()
+        return skill_result(zip_filename, root_dir, "refused", skill_name=skill_name,
+                            error=entry.sentence, reason=BLOCKED_CODE)
 
     logger.info("Skill imported from zip", context={
         "skill_id": skill.id,
@@ -558,6 +571,12 @@ def publish(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: s
             db=db,
             **_request_context(request),
         )
+        if refused.decision.block is not None:
+            raise Refusal(409, BLOCKED_CODE,
+                          f"Skill '{skill.name}' v{skill.version} is not published. "
+                          + next(r["detail"] for r in refusal["requirements"] if r["requirement"] == BLOCK_LIST)
+                          + " Only lifting the entry changes that.",
+                          block=refused.decision.block, admission=refusal)
         raise Refusal(
             409, "admission_refused",
             f"The admission policy does not admit this version: {refused}",
@@ -658,6 +677,9 @@ def update(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: st
     }
     if content_changes and agent_skill_versions.require_editable(skill, "its content"):
         changes["status"] = {"old": SkillStatus.VALIDATED.value, "new": SkillStatus.DRAFT.value}
+
+    if update_data.get("enabled") and not skill.enabled:
+        agent_skill_block_list.refuse_if_blocked(db, skill, "switched on")
 
     # Renaming or renumbering must not collide with another skill.
     # name+version is the pair operators and the runtime address a
@@ -771,6 +793,62 @@ def update(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: st
     return auto_bound_server_groups
 
 
+def switch_off(db: Session, skill: AgentSkill, *, actor: str, details: Dict[str, Any]) -> None:
+    """`enabled=False` on a version (locked by the caller) for a background
+    job, `actor`, audited in the tenant's trail as an administrator's update
+    is. The caller commits, and then tells the gateways."""
+    from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
+    from app.constants.admin import AdminType
+
+    before = admin_audit.snapshot(skill)
+    skill.enabled = False
+    skill.updated_by = actor
+    skill.updated_at = datetime.now(timezone.utc)
+    db.flush()
+    UnifiedAdminAuditLogger().log(
+        action="agent_skill_update", db=db, admin_id=None, admin_type=AdminType.TENANT_ADMIN_TYPE,
+        resource_type=TenantResourceTypes.AGENT_SKILLS.value, resource_id=skill.id, tenant_id=skill.tenant_id,
+        details=admin_audit.event(before=before, after=admin_audit.snapshot(skill), request_id=None,
+                                  details={"actor": actor, "skill_name": skill.name, "version": skill.version, **details}),
+    )
+
+
+# =============================================================================
+# Revoke
+# =============================================================================
+
+
+def revoke(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: str, skill: AgentSkill, reason: str,
+           logger: Any, details: Optional[Dict[str, Any]] = None) -> Any:
+    """Revoke a version (locked by the caller) for `reason`
+    (`POST /agent-skills/{id}/revoke`, and an entry of the block list, which
+    adds its `details` to the audit record). Returns the
+    `agent_skill_lifecycle.Revocation`."""
+    from app.services import agent_skill_lifecycle as lifecycle
+
+    before = admin_audit.snapshot(skill)
+    try:
+        result = lifecycle.revoke(db, skill, reason, actor_name(admin))
+    except ValueError as ve:
+        raise Refusal(409, lifecycle.REVOKE_REFUSED_CODE, str(ve))
+    except Exception as exc:
+        refusal = _lifecycle_refusal(exc)
+        if refusal is not None:
+            raise refusal
+        raise
+    _audit_lifecycle(request, db, admin, admin_type, tenant_id, "agent_skill_revoke", skill.id, before, skill, {
+        "skill_name": skill.name, "version": skill.version, "content_hash": skill.content_hash,
+        "reason": skill.revocation_reason, **result.as_dict(), **(details or {}),
+    })
+    logger.info("Agent Skill revoked", context={
+        "skill_id": skill.id, "skill_name": skill.name, "version": skill.version, "tenant_id": tenant_id,
+        "cancelled": len(result.cancelled_execution_ids), "voided": len(result.voided_approval_ids),
+    })
+    _capability_sync(logger).sync_single_skill(db, tenant_id, skill)
+    block_on(invalidate_proxy_cache(request, "skill", tenant_id, skill.id, "revoke"))
+    return result
+
+
 # =============================================================================
 # Delete
 # =============================================================================
@@ -877,6 +955,8 @@ def set_distribution(request: Any, db: Session, admin: Any, admin_type: Any, ten
     decided again. Returns the clearance."""
     from app.services import agent_skill_distribution as distribution
 
+    if enabled and not skill.distribution_enabled:
+        agent_skill_block_list.refuse_if_blocked(db, skill, "distributed")
     before = distribution_recorded(db, skill)
     skill.distribution_enabled = enabled
     db.flush()
@@ -1008,7 +1088,7 @@ def names(db: Session, tenant_id: str) -> List[str]:
 
 __all__: Iterable[str] = (
     "ContentIdentity", "audit_import", "audit_validate", "clear_active", "content_identity_of_inspected",
-    "content_identity_of_row", "delete", "import_inspected", "import_zip", "names", "pin", "publish",
+    "content_identity_of_row", "delete", "import_inspected", "import_zip", "names", "pin", "publish", "revoke",
     "select_active", "set_distribution", "skill_limits", "skill_result", "unpin", "update", "validate",
     "version_row", "versions_of",
 )

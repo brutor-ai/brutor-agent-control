@@ -16,6 +16,10 @@ second-factor code when the person has one enrolled:
 
     X-Brutor-Step-Up: totp=123456
 
+* A person whose only second factor is a passkey has no code to send, and a
+  terminal has no passkey: `403 step_up_in_console`, the decision is made in the
+  Admin Console. (Never "has no code, so needs none".) The same where
+  administrators use passkeys only.
 * Missing or not of that form: `428 step_up_required` (nothing is decided).
 * Checked as the sign-in's code step checks it: the code's time step must be
   later than the last one the account used (`totp_last_step`, RFC 6238
@@ -72,6 +76,7 @@ RESPONSES = {
             f"factor: send `{STEP_UP_HEADER}: totp=<code>` with a code not used before"
         )
     },
+    403: {"description": "`step_up_in_console`: the person has a passkey and no app to send a code of; or no permission"},
     401: {"description": "`step_up_failed`: the code is wrong or was used already; or no session"},
 }
 
@@ -122,10 +127,17 @@ def require_step_up(decision: str):
         if spec is None or not spec.step_up_for_decisions:
             return StepUp(session_kind=kind, channel=channel, outcome=NOT_REQUIRED)
 
-        from app.services.mfa.policy import has_2fa
+        from app.services.mfa import factors
 
-        if not has_2fa(admin):
+        had = factors.of(db, principal.name, admin)
+        if not had.any:
             return StepUp(session_kind=kind, channel=channel, outcome=NOT_ENROLLED)
+        if not had.app or factors.rule_of(db, principal, admin).passkeys_only:
+            raise Refusal(
+                403, "step_up_in_console",
+                "A decision made from the CLI needs a code of an authenticator app, and you sign in with a passkey: "
+                "decide in the Admin Console.",
+            )
 
         code = _code(request)
         if code is None:

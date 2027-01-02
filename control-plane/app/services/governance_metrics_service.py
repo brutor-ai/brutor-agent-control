@@ -220,7 +220,7 @@ class GovernanceMetricsService:
         # (usage_logs.resource_id == llm_model.id).
         unapproved_rows = (
             db.query(UsageLog.model_name, cost, reqs)
-            .join(LLModel, LLModel.id == UsageLog.resource_id)
+            .join(LLModel, (LLModel.id == UsageLog.resource_id) & (LLModel.tenant_id == UsageLog.tenant_id))
             .filter(
                 *base,
                 UsageLog.resource_type == "llm",

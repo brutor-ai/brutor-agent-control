@@ -67,6 +67,29 @@ not suspended. Every registered hook is called; one refuses the tenant by
 raising `HTTPException`. With none registered such a tenant is valid: the
 Community Edition has one tenant and no trial.
 
+`TENANT_REQUEST_CHECKS` — called as `hook(db=..., tenant_id=..., does=...,
+request=...)` by `app/services/tenant/standing.py`, its one caller, for a
+request of a tenant's own credential. `does` is what the request does
+(`read`, `session`, `write`) where the caller knows it; else None, and
+`request` is the request, not yet routed. Every registered hook is called; one
+refuses the request by raising `Refusal`. With none registered a tenant that is
+valid may do everything its administrators may.
+
+`TENANT_WORK_HOLDS` — called as `hook(work=...)` by
+`app/services/tenant/standing.py`, its one caller, where a scheduler picks what
+is due; `work` is the class of the job (that module's words). Returns the
+condition on `tenants` under which that work of a tenant waits, or None. Every
+registered hook is called and each condition holds work back. With none
+registered no work waits for a reason of the installation's.
+
+`TENANT_COUNTED_WRITES` — called as `hook(db=...)` by
+`app/services/tenant/counted_writes.py`, its one caller, before a session
+writes resource groups or identity providers, whoever writes them. For a count
+that a change of a row can raise as well as a new row (an AI System that goes
+into production), so that no route has to ask. Every registered hook is called,
+with what is about to be written in `db.new`, `db.dirty` and `db.deleted`; one
+refuses the write by raising `Refusal`. With none registered nothing is asked.
+
 `LLM_MODEL_SAVE_CHECKS` — called as `hook(provider=..., row=...)` by the
 model create and update endpoints, before anything is written; `provider` is
 the key of the provider the row will have and `row` a mapping of the fields
@@ -90,6 +113,81 @@ welcome email. Returns the Portal's base URL as a browser reaches it,
 without a trailing slash, or None when none is configured. With none
 registered there is no Portal: the Community Edition has none, and reads no
 setting for one (`portal_public_url()` below is how the three places ask).
+
+`TENANT_ADDRESS` — one hook, called as `hook(tenant_id=..., surface=...,
+db=...)` by `app/services/tenant/address.py`, its one caller, where an address
+is written down for a tenant: `surface` is `console`, `gateway` or `portal`,
+`db` a session or None. Returns the tenant's own base URL for it, or None when
+the tenants of this installation have no addresses of their own. With none
+registered none has: the installation's one address is written.
+
+`OWN_AUDIENCES` — one hook, called as `hook(db=..., tenant_id=...)` by
+`app/services/workload_audience.py`, its one caller, when an identity provider
+or a partner's credential is saved and when a partner's token is used. Returns
+what the tenant's outside identities have to be made for (`OwnAudiences`
+there), or None when the tenants of this installation have no addresses of
+their own. With none registered none has: any audience may be written.
+
+`TENANT_ADMINS_NEED_SECOND_FACTOR` — one hook, called as `hook()` by
+`app/services/mfa/policy.py`, its one caller. Returns whether this installation
+demands a second factor of the administrators of every tenant, whatever the
+tenant chose. With none registered the tenant's own policy is the rule.
+
+`TENANT_ADMIN_CREATION_CHECKS` — called as `hook(tenant_id=...)` by the route
+that makes a tenant's administrator with a password that the caller chose
+(`POST /v1/admin/users/tenant`), before it makes one. Every registered hook is
+called; one refuses by raising `Refusal`, where a new administrator chooses
+the password (they are invited). With none registered the caller chooses it.
+
+`TENANT_ADMIN_PASSWORD_CHECKS` — called as `hook(tenant_id=...)` by the route
+that changes a tenant's administrator (`PATCH /v1/admin/users/tenant/{id}`)
+before it sets a password for somebody else. Every registered hook is called;
+one refuses by raising `Refusal`, where administrators choose their own
+password. With none registered the caller sets it.
+
+`TENANT_ADMIN_PASSWORD_CHANGED` — called as `hook(db=..., admin=...)` after an
+administrator changed their own password and it was committed
+(`POST /v1/admin/users/me/change-password`). With none registered nothing more
+happens.
+
+`TENANT_ADMIN_ADDRESS_CHANGED` — called as `hook(db=..., admin=..., before=...,
+by=...)` after the e-mail address of a tenant's administrator was changed
+(`PATCH /v1/admin/users/tenant/{id}`) and it was committed: `before` is the
+address it had, `by` the administrator who changed it. With none registered
+nothing more happens.
+
+`TENANT_PLAN` — one hook, called as `hook(db=..., tenant_id=...)` wherever
+Community code writes or names a part of an Enterprise feature for one tenant
+(`app/services/tenant/plan.py`, the one caller). Returns None when the
+tenants of this installation have no plan: nothing more is asked. Otherwise
+it returns the tenant's plan (`TenantPlan` there): what it gives of each
+feature, and the refusal of what it does not. With none registered no tenant
+has a plan: the Community Edition has no Enterprise feature to ask about.
+
+`TENANT_MAIL` — one hook, called as `hook()` by `app/services/tenant/mails.py`,
+before a mail goes that a tenant's own action causes. Returns what counts the
+tenants' mails (`may_send`, `may_tell`, `may_notify`), or None where nobody
+counts them. With none registered every mail goes.
+
+`TENANT_OUTGOING` — one hook, called as `hook()` by
+`app/services/tenant/outgoing.py`, before the control plane calls an address
+that a tenant typed. Returns what counts those calls (`place`, `more`), or
+None where nobody does. With none registered every call goes.
+
+`TENANT_OUTBOUND` — one hook, called as `hook(tenant_id=...)` by
+`app/services/outbound_policy.py`, its one caller, before anything is connected
+to that a tenant's setting names; `tenant_id` is None for work of no tenant.
+Returns None when the setting `BRUTOR_OUTBOUND_ALLOW_HOSTS` is everybody's.
+Otherwise a `TenantOutbound` (that module): what is allowed this tenant besides
+public addresses, and what nobody is. It does not raise: what cannot be read
+allows nothing. With none registered the setting holds.
+
+`TENANT_NETWORKS` — one hook, called as `hook(tenant_id=...)` by
+`app/services/tenant_networks.py`, before anything is connected to and when an
+address is saved; `tenant_id` is None for work of no tenant. Returns None where
+no address belongs to a private network, else a `Networks` (that module): where
+each address leads. It does not raise: rules that cannot be read stop every
+call. With none registered there are no private networks.
 
 **Value points.** Five points add values to a vocabulary the Community
 Edition owns: names that are stored in the one schema and that an Enterprise
@@ -196,9 +294,13 @@ LLM_PROVIDER_CATALOG_ROW = "llm_provider_catalog.row"
 TENANT_QUOTA_COUNTS = "tenant.quota_counts"
 TENANT_QUOTA_CEILINGS = "tenant.quota_ceilings"
 TENANT_STATUS_CHECKS = "tenant.status_checks"
+TENANT_REQUEST_CHECKS = "tenant.request_checks"
+TENANT_WORK_HOLDS = "tenant.work_holds"
+TENANT_COUNTED_WRITES = "tenant.counted_writes"
 LLM_MODEL_SAVE_CHECKS = "llm_model.save_checks"
 TENANT_SETTINGS_KEPT_KEYS = "tenant.settings_kept_keys"
 PORTAL_ADDRESS = "portal.address"
+TENANT_ADDRESS = "tenant.address"
 GRANT_ACTION_TYPES = "grant.action_types"
 ARGUMENT_POLICY_SURFACES = "argument_policy.surfaces"
 GUARDRAIL_SURFACES = "guardrail.surfaces"
@@ -206,11 +308,27 @@ ASSURANCE_REPORT_SECTIONS = "assurance_report.sections"
 RUN_POLICY_PROVENANCES = "run_policy.provenances"
 RUN_POLICY_FACT_SOURCE_TRUST = "run_policy.fact_source_trust"
 RUN_POLICY_SESSION_PATHS = "run_policy.session_paths"
+TENANT_PLAN = "tenant.plan"
+OWN_AUDIENCES = "tenant.own_audiences"
+TENANT_OUTBOUND = "tenant.outbound"
+TENANT_NETWORKS = "tenant.networks"
+TENANT_MAIL = "tenant.mail"
+TENANT_OUTGOING = "tenant.outgoing"
+TENANT_ADMINS_NEED_SECOND_FACTOR = "tenant.admins_need_second_factor"
+TENANT_ADMIN_CREATION_CHECKS = "tenant.admin_creation_checks"
+TENANT_ADMIN_PASSWORD_CHECKS = "tenant.admin_password_checks"
+TENANT_ADMIN_PASSWORD_CHANGED = "tenant.admin_password_changed"
+TENANT_ADMIN_ADDRESS_CHANGED = "tenant.admin_address_changed"
 
 # point -> does it take one hook only?
 HOOK_POINTS: Dict[str, bool] = {
     MCP_SERVER_DEPLOYMENT_TEARDOWN: False,
     MCP_CATALOG_CONTAINER_GATE: True,
+    TENANT_ADMINS_NEED_SECOND_FACTOR: True,
+    TENANT_ADMIN_CREATION_CHECKS: False,
+    TENANT_ADMIN_PASSWORD_CHECKS: False,
+    TENANT_ADMIN_PASSWORD_CHANGED: False,
+    TENANT_ADMIN_ADDRESS_CHANGED: False,
     MCP_CATALOG_CONTAINER_INSTALL: True,
     SYSTEM_OPS_DEPENDENCY_PROBES: False,
     SYSTEM_OPS_CONNECTION_POOLS: False,
@@ -218,9 +336,13 @@ HOOK_POINTS: Dict[str, bool] = {
     TENANT_QUOTA_COUNTS: False,
     TENANT_QUOTA_CEILINGS: False,
     TENANT_STATUS_CHECKS: False,
+    TENANT_REQUEST_CHECKS: False,
+    TENANT_WORK_HOLDS: False,
+    TENANT_COUNTED_WRITES: False,
     LLM_MODEL_SAVE_CHECKS: False,
     TENANT_SETTINGS_KEPT_KEYS: False,
     PORTAL_ADDRESS: True,
+    TENANT_ADDRESS: True,
     GRANT_ACTION_TYPES: False,
     ARGUMENT_POLICY_SURFACES: False,
     GUARDRAIL_SURFACES: False,
@@ -228,6 +350,12 @@ HOOK_POINTS: Dict[str, bool] = {
     RUN_POLICY_PROVENANCES: False,
     RUN_POLICY_FACT_SOURCE_TRUST: False,
     RUN_POLICY_SESSION_PATHS: False,
+    TENANT_PLAN: True,
+    OWN_AUDIENCES: True,
+    TENANT_OUTBOUND: True,
+    TENANT_NETWORKS: True,
+    TENANT_MAIL: True,
+    TENANT_OUTGOING: True,
 }
 
 
@@ -544,16 +672,21 @@ def assurance_report_sections(*, db: Any, tenant_id: str, system: Any, period: A
 DEFAULT_PORTAL_URL = "http://localhost:3001"
 
 
-def portal_public_url() -> Optional[str]:
+def portal_public_url(tenant_id: Optional[str] = None, db: Any = None) -> Optional[str]:
     """The User Portal's base URL as a browser reaches it, without a
-    trailing slash; None when the composition has no Portal or none is
-    configured."""
+    trailing slash: the tenant's own where tenants have one; None when the
+    composition has no Portal or none is configured."""
+    from app.services.tenant import address
+
+    own = address.public_url(tenant_id, address.PORTAL, db)
+    if own:
+        return own
     hook = HOOKS.one(PORTAL_ADDRESS)
     url = hook() if hook is not None else None
     return url.rstrip("/") if url else None
 
 
-def portal_oauth_callback_url() -> str:
+def portal_oauth_callback_url(tenant_id: Optional[str] = None, db: Any = None) -> str:
     """The OAuth redirect URI an MCP server's client is registered with:
     the Portal's `/callback`."""
-    return f"{portal_public_url() or DEFAULT_PORTAL_URL}/callback"
+    return f"{portal_public_url(tenant_id, db) or DEFAULT_PORTAL_URL}/callback"

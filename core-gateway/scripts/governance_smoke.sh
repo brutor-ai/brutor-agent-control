@@ -114,11 +114,14 @@ hr() { printf '%s\n' "----------------------------------------------------------
 # 1. LOGIN
 # ===========================================================================
 echo "==> Logging in (tenant admin @ $CONTROL_URL)"
-post "$CONTROL_URL/v1/admin/users/tenant/login" -H 'Content-Type: application/json' \
-  -d "{\"username\":\"$ADMIN_USER\",\"password\":\"$ADMIN_PASS\",\"tenant_id\":\"$TENANT_ID\"}"
-ADMIN_TOKEN="$(printf '%s' "$HTTP_BODY" | jget "['access_token']")"
-if [[ -z "$ADMIN_TOKEN" ]]; then
-  echo "FATAL: tenant-admin login failed ($HTTP_CODE): $HTTP_BODY" >&2; exit 1
+# An administrator has a second factor (deploy/e2e/person.py plays the person;
+# the secret of its authenticator app is kept in AUTHENTICATOR), or
+# ADMIN_TOKEN is a service account's token.
+AUTHENTICATOR="${AUTHENTICATOR:-$HOME/.brutor-smoke-authenticator}"
+if [[ -z "${ADMIN_TOKEN:-}" ]]; then
+  ADMIN_TOKEN="$(printf '%s\n' "$ADMIN_PASS" | python3 "$(dirname "$0")/../../deploy/e2e/person.py" sign-in \
+    --base "$CONTROL_URL" --username "$ADMIN_USER" --tenant "$TENANT_ID" --keep "$AUTHENTICATOR")" \
+    || { echo "FATAL: tenant-admin login failed (above)" >&2; exit 1; }
 fi
 echo "    tenant-admin OK"
 

@@ -501,7 +501,7 @@ def project_run_actions(db: Session, tenant_id: str, run: Any, *, may_read_bodie
     ):
         wanted = ids(kind)
         if wanted:
-            for rid, name in db.query(model.id, col).filter(model.id.in_(wanted)):
+            for rid, name in db.query(model.id, col).filter(model.tenant_id == tenant_id, model.id.in_(wanted)):
                 if name:
                     names[(kind, rid)] = name
     systems = {a["system_id"] for a in out if a["system_id"]} | {
@@ -520,7 +520,8 @@ def project_run_actions(db: Session, tenant_id: str, run: Any, *, may_read_bodie
     bodies: Dict[str, Optional[str]] = {}
     if skill_rows:
         for sid, filename in db.query(AgentSkillScript.skill_id, AgentSkillScript.filename).filter(
-            AgentSkillScript.skill_id.in_({a["target_id"] for a in skill_rows})
+            AgentSkillScript.tenant_id == tenant_id,
+            AgentSkillScript.skill_id.in_({a["target_id"] for a in skill_rows}),
         ):
             scripts.setdefault(sid, set()).add(filename)
         with_scripts = [a["id"] for a in skill_rows if scripts.get(a["target_id"])]

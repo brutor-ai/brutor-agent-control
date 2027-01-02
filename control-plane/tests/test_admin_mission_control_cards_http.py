@@ -601,6 +601,7 @@ class TestTokensAndDataTransfer:
 D_E2E = "grp-e2e"
 D_TEAM = "grp-direct-team"
 D_SYS = "sys-direct"
+D_OPEN = "sys-open-runs"
 D_DEFAULT = f"group-default-{TENANT}"   # the harness's system group
 
 _ulog_n = {"n": 0}
@@ -628,6 +629,13 @@ def seed_direct(session):
     _group(session, D_SYS, TENANT, "Direct Bot", parent=D_TEAM,
            gtype=GroupType.AI_SYSTEM, system_kind="agent")
     session.flush()
+
+    # An AI System whose first calls belong to runs that nobody has ended yet.
+    _group(session, D_OPEN, TENANT, "New Bot", gtype=GroupType.AI_SYSTEM, system_kind="agent")
+    session.flush()
+    _ulog(session, D_OPEN, cost=0.02, tokens=70)
+    _ulog(session, D_OPEN, cost=0.03, tokens=30)
+    _ulog(session, D_OPEN, cost=2.0, tokens=5, source="import:openai_enterprise")
 
     # E2ETests: two LLM calls + one MCP call today, one LLM call 5 days ago.
     _ulog(session, D_E2E, cost=0.5, tokens=1000)
@@ -665,6 +673,19 @@ class TestDirectGroupTraffic:
         assert c["data_bytes"] == 2048
         assert sum(c["trend"]) == pytest.approx(0.75)
         assert sum(c["trend_tokens"]) == 1500
+
+    def test_calls_of_a_run_that_is_still_open_cost_something(self, direct_harness):
+        c = by_id(get_cards(direct_harness, window="24h"))[D_OPEN]
+        assert c["spend"] == pytest.approx(0.05 + 2.0)
+        assert c["observed_spend"] == pytest.approx(2.0)
+        assert c["tokens"] == 105
+        assert sum(c["trend"]) == pytest.approx(2.05)
+        assert c["runs"] == 0 and c["cost_per_task"] is None
+
+    def test_finished_runs_are_not_counted_twice(self, direct_harness):
+        c = by_id(get_cards(direct_harness, parent_id=D_TEAM, window="24h"))[D_SYS]
+        assert (c["spend"], c["tokens"], c["runs"]) == (pytest.approx(0.02), 200, 2)
+        assert sum(c["trend_tokens"]) == 200
 
     def test_direct_traffic_is_governed_and_never_a_run(self, direct_harness):
         c = by_id(get_cards(direct_harness, window="24h"))[D_E2E]

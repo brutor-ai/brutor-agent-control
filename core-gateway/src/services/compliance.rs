@@ -851,6 +851,8 @@ mod tests {
             outcome_basis_clear: None,
             outcome_basis_conformance: None,
             run_policy_decisions: None,
+            plan_count: None,
+            plan_counted_at: None,
             run_policy_decision_records: Vec::new(),
             run_events: Vec::new(),
             delegate_event: None,

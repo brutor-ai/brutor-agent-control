@@ -320,7 +320,7 @@ def aggregate(
         )
         .outerjoin(
             AgentSkill,
-            and_(AgentSkill.id == target_id, pl.priced_kind == PRICE_KIND_SKILL),
+            and_(AgentSkill.id == target_id, AgentSkill.tenant_id == pl.tenant_id, pl.priced_kind == PRICE_KIND_SKILL),
         )
         .outerjoin(
             AgentCard,

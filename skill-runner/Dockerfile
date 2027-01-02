@@ -86,6 +86,10 @@ RUN npm ci --prefix /opt/tsx --omit=dev --ignore-scripts --no-audit --no-fund \
 # ships, scanners/third_party_licenses.py), and pip removed. The runner runs
 # only its local static analysers, in the script sandbox, with no network.
 #
+# What a scanner declares for its other parts (the model clients, a web server,
+# an editor) is not installed: scanners/<id>/left-out.txt names each package
+# and why, and scanners/check.py stops the build when the list is not right.
+#
 # NVIDIA SkillSpector 2.13.7 (Apache-2.0, https://github.com/NVIDIA/SkillSpector,
 # tag v2.13.7, commit c323ad4c43e3c8f2de051572cc25b2711d11e648): the same, from
 # scanners/skillspector/constraints.hashes.txt, plus its YARA engine,
@@ -138,7 +142,6 @@ RUN set -eux; \
     python -m venv "$v"; \
     "$v/bin/pip" install --no-cache-dir --root-user-action=ignore --disable-pip-version-check --no-deps --require-hashes --only-binary=:all: -r /build/scanners/skillspector/constraints.hashes.txt; \
     "$v/bin/pip" install --no-cache-dir --root-user-action=ignore --disable-pip-version-check --no-deps --no-index --no-build-isolation /build/wheels/yara_python-4.5.4-cp314-cp314-linux_*.whl; \
-    "$v/bin/pip" check; \
     "$v/bin/pip" uninstall --no-cache-dir --root-user-action=ignore --disable-pip-version-check --yes pip; \
     ! test -e "$v/bin/pip"; \
     "$v/bin/python3" -I /build/scanners/identity.py skillspector skillspector 2.13.7 skillspector /opt/scanners/skillspector/identity.json; \
@@ -148,6 +151,13 @@ RUN set -eux; \
         --check /build/scanners/skillspector/THIRD_PARTY_LICENSES; \
     "$v/bin/python3" -I -B -m skillspector.cli --version | grep -qE ' v2\.13\.7$'; \
     "$v/bin/python3" -I -c 'import yara; assert yara.__version__ == "4.5.4", yara.__version__'
+# Each scanner without the packages of its left-out.txt: complete but for them,
+# and a scan of scanners/check/skill reports what it should (scanners/check.py).
+# With no network, as the runner scans.
+RUN --network=none set -eux; \
+    for s in cisco-skill-scanner skillspector; do \
+        "/opt/scanners/$s/venv/bin/python3" -I -B /build/scanners/check.py "$s"; \
+    done
 
 # ------------------------------------------------------------------------------
 # Runtime: the platform's Python on Debian slim, plus the platform's Node.

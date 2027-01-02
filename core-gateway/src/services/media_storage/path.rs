@@ -84,6 +84,13 @@ impl fmt::Display for MediaKind {
     }
 }
 
+/// The folder of a tenant's prepared whole exports, beside those of its media:
+/// `${tenant_id}/export/${yyyy}/${mm}/${piece}.bin`. It is no [`MediaKind`]: an
+/// upload cannot name it, and no `media_files` row does. What is there is
+/// sealed by the control plane, which writes, reads and deletes it through the
+/// Enterprise gateway's internal routes only.
+pub const EXPORT_FOLDER: &str = "export";
+
 /// Errors from [`ObjectKey::build`]. Each variant maps to a
 /// validation rule documented at the module level.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -155,7 +162,7 @@ impl ObjectKey {
             )));
         };
         validate_tenant_id(tenant_id)?;
-        if MediaKind::from_str_strict(kind).is_none() {
+        if MediaKind::from_str_strict(kind).is_none() && *kind != EXPORT_FOLDER {
             return Err(KeyError::InvalidLayout("unknown kind".into()));
         }
         let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
@@ -197,7 +204,7 @@ impl fmt::Display for ObjectKey {
 // Validators (private — the entry points are `ObjectKey::build` and `ObjectKey::parse`)
 // ---------------------------------------------------------------------------
 
-fn validate_tenant_id(s: &str) -> Result<(), KeyError> {
+pub(super) fn validate_tenant_id(s: &str) -> Result<(), KeyError> {
     let len = s.len();
     if !(2..=255).contains(&len) {
         return Err(KeyError::InvalidTenantId(format!(
@@ -399,6 +406,14 @@ mod tests {
     }
 
     /// Path traversal and every other shape `build` never writes: refused.
+    #[test]
+    fn a_piece_of_an_export_is_a_key_and_no_kind_of_media() {
+        let piece = ObjectKey::parse("ten-1/export/2026/12/exp_01HX1234567890ABCDEF_d_0001.bin");
+        assert_eq!(piece.unwrap().tenant_prefix(), "ten-1");
+        // What an upload may name is one of the kinds.
+        assert_eq!(MediaKind::from_str_strict(EXPORT_FOLDER), None);
+    }
+
     #[test]
     fn parse_refuses_traversal_and_every_other_layout() {
         for bad in [

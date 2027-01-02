@@ -245,16 +245,26 @@ async fn hold_names_its_run(pool: PgPool, surface: Surface) {
         "{surface:?}: the hold must name the step that raised it"
     );
 
-    // The ledger sees the wait: the run is awaiting a human right now.
-    let held = brutor_gateway_core::services::run_ledger::held_ms_between(
-        &pool,
-        T,
-        &root,
-        crate::common::db_now() - brutor_time::SignedDuration::from_hours(1),
-        crate::common::db_now() + brutor_time::SignedDuration::from_secs(1),
-    )
-    .await
-    .expect("held_ms_between");
+    // The ledger sees the wait: the run is awaiting a human right now. An open
+    // hold lasts from the gateway's clock to the database's (`NOW()`): two
+    // machines, or a container beside its host, can be some milliseconds
+    // apart, and until the later one has passed the hold's start it is 0.
+    let mut held = 0;
+    for _ in 0..200 {
+        held = brutor_gateway_core::services::run_ledger::held_ms_between(
+            &pool,
+            T,
+            &root,
+            crate::common::db_now() - brutor_time::SignedDuration::from_hours(1),
+            crate::common::db_now() + brutor_time::SignedDuration::from_secs(1),
+        )
+        .await
+        .expect("held_ms_between");
+        if held > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     assert!(
         held > 0,
         "{surface:?}: the run's hold time must be visible to the ledger, got {held} ms"

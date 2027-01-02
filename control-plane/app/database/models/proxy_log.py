@@ -1458,6 +1458,23 @@ class ProxyLog(Base):
     )
 
     # ==========================================================================
+    # What the tenant's plan counts (Enterprise; NULL elsewhere)
+    # ==========================================================================
+
+    plan_count = Column(
+        Integer,
+        nullable=True,
+        comment="How many governed calls of the tenant's plan this row stands for: 1, or the requests of a "
+                "batch job. Below zero: test calls. NULL: not counted"
+    )
+
+    plan_counted_at = Column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="When they were counted, which says the day and the month they belong to"
+    )
+
+    # ==========================================================================
     # Audit Fields
     # ==========================================================================
 
@@ -1517,6 +1534,13 @@ class ProxyLog(Base):
         CheckConstraint(
             RUN_POLICY_DECISIONS_CHECK, name="ck_proxy_logs_run_policy_decisions_sealed_form"
         ).ddl_if(dialect="postgresql"),
+        # Who was handed one skill content (`app/services/agent_skill_use.py`).
+        Index(
+            'ix_proxy_logs_skill_content',
+            'tenant_id', text("(custom_metadata #>> '{skill,content_hash}')"), 'timestamp',
+            postgresql_where=text(
+                "proxy_subtype IN ('skill_load', 'skill_read', 'skill_render', 'skill_distribution')"),
+        ).ddl_if(dialect='postgresql'),
         # Erasure by record finds the rows that sealed one record id.
         Index(
             'ix_proxy_logs_outcome_basis_records',
@@ -1673,6 +1697,13 @@ class ProxyLog(Base):
             ],
         ),
         # The scheduled export reads in the order rows were written.
+        # What a plan counts: read since the last count that was written down.
+        Index(
+            'ix_proxy_logs_plan_counted',
+            'tenant_id', 'plan_counted_at',
+            postgresql_where=text('plan_count IS NOT NULL'),
+            postgresql_include=['plan_count'],
+        ),
         Index('ix_upl_tenant_created_at', 'tenant_id', 'created_at', 'id'),
         Index('ix_upl_tenant_proxy_timestamp', 'tenant_id', 'proxy_type', 'timestamp'),
 

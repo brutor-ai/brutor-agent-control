@@ -57,6 +57,20 @@ function Invoke-PreflightCompose {
     & docker compose @flags @args 2>$null
 }
 
+# The `docker compose ...` a person types to reach everything this start
+# started: its files (those of COMPOSE_FILE too, which a new terminal does not
+# have) and its profiles. Compose stops only what it is told about.
+function Get-TypedCompose {
+    $flags = @($PreflightCompose)
+    if ($flags -notcontains '-f' -and $env:COMPOSE_FILE) {
+        $separator = [IO.Path]::PathSeparator
+        if ($env:COMPOSE_PATH_SEPARATOR) { $separator = $env:COMPOSE_PATH_SEPARATOR }
+        $flags = @($env:COMPOSE_FILE -split [regex]::Escape($separator) | ForEach-Object { '-f'; $_ }) + $flags
+    }
+    if ($WithSpire -and $flags -notcontains 'spire') { $flags += @('--profile', 'spire') }
+    return (@('docker', 'compose') + $flags) -join ' '
+}
+
 # Dotted numbers, compared part by part (a suffix such as -desktop.1 is
 # ignored).
 function Test-VersionAtLeast([string]$have, [string]$need) {
@@ -306,6 +320,20 @@ function Remove-PreflightNewNetworks($before) {
     }
 }
 
+# The skill runner's image, when it is not on this machine yet: pulled here,
+# with Docker's own progress on the terminal, because the throwaway container's
+# start says nothing while it waits for it. A pull that fails is told there.
+# (An image that is built from source is not pulled.)
+function Save-PreflightRunnerImage {
+    $image = @(Invoke-PreflightCompose config --images skill-runner | Where-Object { $_ }) | Select-Object -First 1
+    if (-not $image) { return }
+    docker image inspect $image *> $null
+    if ($LASTEXITCODE -eq 0) { return }
+    Write-Host "  pulling the skill runner's image, the largest one (a few minutes on a slow line)..."
+    $flags = @($PreflightCompose)
+    & docker compose @flags pull --ignore-buildable skill-runner | Out-Host
+}
+
 # The skill runner's self-test, in a throwaway container with the service's
 # options (seccomp profile, read-only root, tmpfs, no capabilities, limits,
 # runtime), removed after. Also reads the free disk from inside it. A runner
@@ -323,6 +351,7 @@ function Test-PreflightSandbox {
     $name = "brutor-sandbox-check-$PID"
     $before = @(docker network ls -q 2>$null)
     Write-Host "  checking the skill sandbox (pulls the skill runner's image the first time)..."
+    Save-PreflightRunnerImage
     $flags = @($PreflightCompose)
     $started = @(& docker compose @flags run -d --rm --no-deps --name $name skill-runner 2>&1)
     if ($LASTEXITCODE -ne 0) {
@@ -498,7 +527,7 @@ function Write-StackSummary([string]$Title, $Access, [string[]]$SignIn, [scriptb
     Write-Host '  Core Gateway logs:   docker compose logs -f core'
     Write-Host '  Control Plane logs:  docker compose logs -f control-plane'
     Write-Host '  Skill runner logs:   docker compose logs -f skill-runner'
-    Write-Host '  Stop services:       docker compose down'
+    Write-Host "  Stop services:       $(Get-TypedCompose) down"
     Write-Host '  Restart:             docker compose restart'
     Write-Host "  Database backup:     docker compose exec -T postgres pg_dump -U $DbUser $DbName > backup.sql"
     Write-Host "  Remove everything:   .\docker-cleanup.ps1  (asks first; the containers, all data, the networks and the package's images)"

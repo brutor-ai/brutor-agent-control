@@ -26,6 +26,7 @@ from typing import Any, Dict, Optional
 import httpx
 
 from app.services.first_party_http import first_party_request
+from app.services.tenant import share
 from app.constants.proxy import proxy_internal_url, gateway_service_api_key
 
 #: How long an author-time call may take (compile, schema).
@@ -78,6 +79,9 @@ def request(
             headers=_headers(tenant_id),
             timeout=timeout,
         )
+        in_use = share.refusal_in(resp)
+        if in_use is not None:
+            raise in_use
         if resp.status_code not in pass_statuses:
             resp.raise_for_status()
         answer = resp.json()

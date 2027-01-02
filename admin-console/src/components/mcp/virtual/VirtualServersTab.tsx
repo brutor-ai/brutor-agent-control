@@ -39,6 +39,7 @@ import {
     TOOL_METADATA_REVIEW_STALE,
     type MetadataReview,
 } from '../../../lib/toolMetadataReview';
+import { RoleButton } from '../../common/RoleButton';
 
 interface VirtualServersTabProps {
     virtualServers?: VirtualServerConfig[];
@@ -576,7 +577,7 @@ const VirtualServersTab: React.FC<VirtualServersTabProps> = ({
                         <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
                         <span>Refresh</span>
                     </button>
-                    <button
+                    <RoleButton needs="virtual:server:create"
                         onClick={() => setShowAddServer(true)}
                         className="px-4 py-2 bg-primary-500 hover:bg-primary-600 text-white rounded-md transition-colors flex items-center space-x-2 disabled:opacity-50 disabled:cursor-not-allowed"
                         disabled={availableServers.length === 0 || loading}
@@ -584,7 +585,7 @@ const VirtualServersTab: React.FC<VirtualServersTabProps> = ({
                     >
                         <Plus className="w-4 h-4" />
                         <span>Add Virtual Server</span>
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 
@@ -689,7 +690,7 @@ const VirtualServersTab: React.FC<VirtualServersTabProps> = ({
                                 : 'Try adjusting your search or filter criteria to find what you\'re looking for.'}
                         </p>
                         {virtualServers.length === 0 && (
-                            <button
+                            <RoleButton needs="virtual:server:create"
                                 onClick={() => setShowAddServer(true)}
                                 disabled={availableServers.length === 0 || loading}
                                 className="px-4 py-2 bg-primary-500 hover:bg-primary-600 text-white rounded-md transition-colors flex items-center space-x-2 mx-auto disabled:opacity-50 disabled:cursor-not-allowed"
@@ -697,7 +698,7 @@ const VirtualServersTab: React.FC<VirtualServersTabProps> = ({
                             >
                                 <Plus className="w-4 h-4" />
                                 <span>Add First Virtual Server</span>
-                            </button>
+                            </RoleButton>
                         )}
                     </div>
                 </div>

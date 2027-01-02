@@ -98,14 +98,14 @@ describe('exception expiry', () => {
 describe('policy comparison', () => {
     const policy = (over: Partial<AdmissionPolicy> = {}): AdmissionPolicy => ({
         origins: {
-            manual: { required_scanners: [], separation_of_duties: false, dependency_pinning: 'off' },
-            zip: { required_scanners: ['cisco-skill-scanner'], separation_of_duties: true, dependency_pinning: 'off' },
-            git: { required_scanners: ['cisco-skill-scanner'], separation_of_duties: true, dependency_pinning: 'off' },
+            manual: { required_scanners: [], separation_of_duties: false, dependency_pinning: 'off', commands_on_load: 'block', preapproved_shells: 'report' },
+            zip: { required_scanners: ['cisco-skill-scanner'], separation_of_duties: true, dependency_pinning: 'off', commands_on_load: 'block', preapproved_shells: 'report' },
+            git: { required_scanners: ['cisco-skill-scanner'], separation_of_duties: true, dependency_pinning: 'off', commands_on_load: 'block', preapproved_shells: 'report' },
         },
         trusted_origins: ['manual', 'zip', 'git'],
         block_severity: 'high',
         max_evidence_age_days: 30,
-        max_exception_days: 90,
+        max_exception_days: 90, rescan_days: 7, on_bad_rescan: 'alert',
         ...over,
     });
 

@@ -101,11 +101,15 @@ def test_a_narrowed_cli_session_answers_its_scope(h):
     assert set(body["scope"]) <= set(body["admin"]["permissions"])
 
 
+#: How the person can go on (`mfa.with_ways`).
+WAYS = {"second_factors", "passkeys_at", "passkeys_only"}
+
+
 @pytest.mark.parametrize("asked", [{}, CLI], ids=["console", "cli"])
 def test_a_second_factor_owed_keeps_every_member(h, asked):
     enable_totp(h)
     body = _post(h, LOGIN, {**CREDENTIALS, **asked})
-    assert set(body) == {"requires_2fa", "temp_token", "admin_type", "tenant_id", "tenant_display_name", "admin"}
+    assert set(body) == {"requires_2fa", "temp_token", "admin_type", "tenant_id", "tenant_display_name", "admin", *WAYS}
 
 
 @pytest.mark.parametrize("asked", [{}, CLI], ids=["console", "cli"])
@@ -113,7 +117,7 @@ def test_an_enrolment_owed_keeps_every_member(h, asked):
     h.seed(lambda s: s.query(Tenant).filter(Tenant.id == "t1").update({"mfa_policy": "required_all"}))
     body = _post(h, LOGIN, {**CREDENTIALS, **asked})
     assert set(body) == {
-        "requires_2fa_enrollment", "temp_token", "admin_type", "tenant_id", "tenant_display_name", "admin",
+        "requires_2fa_enrollment", "enroll_with", "temp_token", "admin_type", "tenant_id", "tenant_display_name", "admin",
     }
 
 

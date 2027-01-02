@@ -99,6 +99,20 @@ def registered_fact_sources() -> Tuple[str, ...]:
     return tuple(sorted(set(run_policy_action_prefixes().values())))
 
 
+def require_in_plan(db: Session, tenant_id: str, extractor: Any, *, reads: bool = False, request: Any = None,
+                    admin: Any = None, admin_type: Any = None) -> None:
+    """Refuse (403 `not_in_plan`) an extractor of an Enterprise feature's
+    action the tenant's plan does not have on. `reads`: nothing is stored."""
+    from app.composition.edition import feature_of_action
+    from app.services.tenant import plan as tenant_plan
+
+    action = extractor.get("action") if isinstance(extractor, dict) else None
+    feature = feature_of_action(action) if isinstance(action, str) else None
+    if feature is not None:
+        tenant_plan.require(db, tenant_id, feature, what=f"the action {action}", reads=reads, request=request,
+                            admin=admin, admin_type=admin_type)
+
+
 def validate_extractor(extractor: Any, others: Sequence[Dict[str, Any]],
                        registered_sources: Sequence[str] = ()) -> Dict[str, Any]:
     """The extractor as stored, or a refusal. `others` are the system's other
@@ -286,6 +300,7 @@ def create(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: st
     commit. The caller commits. A refusal is the admin API's (`Refusal`)."""
     from app.services.run_policies import refusal_of
 
+    require_in_plan(db, tenant_id, extractor, request=request, admin=admin, admin_type=admin_type)
     try:
         row = create_extractor(db, tenant_id, system.id, extractor)
     except RunPolicyRefusal as refusal:
@@ -302,6 +317,7 @@ def update(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: st
     at the commit. The caller commits."""
     from app.services.run_policies import refusal_of
 
+    require_in_plan(db, tenant_id, extractor, request=request, admin=admin, admin_type=admin_type)
     before = admin_audit.snapshot(get_extractor(db, tenant_id, system.id, extractor_id))
     try:
         row = update_extractor(db, tenant_id, system.id, extractor_id, extractor)

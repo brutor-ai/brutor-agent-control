@@ -21,7 +21,9 @@
 //! * no production source reads the peer address (`ConnectInfo`,
 //!   `peer_addr`, `remote_addr`) outside `src/routes/request.rs`;
 //! * no production source reads the `Host` header: absolute URLs come from
-//!   `BRUTOR_GATEWAY_PUBLIC_URL` only.
+//!   `BRUTOR_GATEWAY_PUBLIC_URL` only. One line is excepted ([`HOST_GATE`]):
+//!   The address gate (an Enterprise mode, off elsewhere) looks the host up in the table of the
+//!   customers' addresses, and what is published comes from the table's row.
 //!
 //! Scanned: the Community `src/` and `crates/`, and the Enterprise `src/`
 //! where this checkout carries it. Test modules inside those files count:
@@ -60,6 +62,28 @@ const PEER_HOME: &str = "src/routes/request.rs";
 
 /// Ways to read the `Host` header (compared lower-cased).
 const HOST: &[&str] = &["get(\"host\")", "header::host)", "typedheader<host>"];
+
+/// The one reading of the `Host` header there may be, as its file and its
+/// line: where each tenant has an address (an Enterprise mode, off elsewhere) the host is the
+/// key that finds the customer in `tenant_addresses`. A name that is not in
+/// the table is refused, and nothing repeats what was sent. This line only: a
+/// second reading in the same file is found.
+const HOST_GATE: (&str, &str) = (
+    "enterprise/src/cloud/addresses/gate.rs",
+    "let mut hosts = request.headers().get_all(header::host).iter();",
+);
+
+/// The readings of the `Host` header in `files`, without [`HOST_GATE`], and
+/// how often that one is there.
+fn host_readings(files: &[(String, String)]) -> (Vec<String>, usize) {
+    let (gate, others): (Vec<_>, Vec<_>) = offenders(files, HOST, None, true)
+        .into_iter()
+        .partition(|found| {
+            found.starts_with(&format!("{}:", HOST_GATE.0))
+                && found.ends_with(&format!(": {}", HOST_GATE.1))
+        });
+    (others, gate.len())
+}
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).expect("read dir") {
@@ -159,12 +183,17 @@ fn no_code_but_the_caller_extractor_reads_the_peer_address() {
 
 #[test]
 fn no_code_reads_the_host_header() {
-    let found = offenders(&sources(), HOST, None, true);
+    let files = sources();
+    let (found, gate) = host_readings(&files);
     assert!(
         found.is_empty(),
         "absolute URLs come from BRUTOR_GATEWAY_PUBLIC_URL, never the Host header; found:\n{}",
         found.join("\n")
     );
+    // The exception is used exactly once where the Enterprise tree is here,
+    // so it cannot outlive its line.
+    let enterprise = files.iter().any(|(p, _)| p.starts_with("enterprise/"));
+    assert_eq!(gate, usize::from(enterprise), "HOST_GATE is stale");
 }
 
 /// The scan catches each shape it forbids, and passes the home files.
@@ -244,6 +273,12 @@ fn the_guard_sees_every_shape_it_forbids() {
             "dpop.rs: {line}"
         );
     }
+    // The excepted line, and only it, only in its file.
+    let line = "    let mut hosts = request.headers().get_all(header::HOST).iter();";
+    assert_eq!(host_readings(&file(HOST_GATE.0, line)), (Vec::new(), 1));
+    assert_eq!(host_readings(&file("src/routes/oauth.rs", line)).0.len(), 1);
+    let second = "let host = headers.get(header::HOST);";
+    assert_eq!(host_readings(&file(HOST_GATE.0, second)).0.len(), 1);
     // not readings: a function called `forwarded`, prose, a comment
     for line in [
         "fn forwarded(headers: &HeaderMap) // never forwarded",

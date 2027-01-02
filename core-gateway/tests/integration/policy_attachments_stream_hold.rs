@@ -96,7 +96,7 @@ impl PolicyAttachments for Scripted {
         })
     }
 
-    fn response_hold(&self, _q: &ResponseScope<'_>) -> Option<ResponseHold> {
+    fn response_hold(&self, _state: &AppState, _q: &ResponseScope<'_>) -> Option<ResponseHold> {
         self.hold.as_ref().map(|(max_bytes, budget)| ResponseHold {
             max_bytes: *max_bytes,
             memory_bytes: *max_bytes,

@@ -167,7 +167,7 @@ describe('a refusal of the Control Plane', () => {
         expect(screen.getByRole('alert')).toHaveTextContent('currency XYZ is not a currency');
     });
 
-    it('for want of an exchange rate links to the Exchange rates page', () => {
+    it('for want of an exchange rate links to the Exchange Rates page', () => {
         renderEditor({
             refusal: { field: 'currency', problem: 'currency_rate_missing', message: 'no rate' },
             stored: { currency: 'USD' },

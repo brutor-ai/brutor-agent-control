@@ -219,6 +219,15 @@ class TestListAudit:
         assert total == 1
         assert rows[0]["id"] == "sol-acme-cache-1"
 
+    def test_free_text_q_of_a_tenant_finds_no_name_of_a_replica(self, session, seed_rows):
+        session.add(SystemOperationLog(
+            id="sol-ack", tenant_id="tenant-acme", actor_admin_id="ada", actor_type="tenant_admin", action="counter_reset",
+            payload={"acknowledgement": {"outcome": "timed_out", "missing": ["gateway-x"], "failed": [], "replica_answers": []}},
+        ))
+        session.commit()
+        assert [list_audit(session, "tenant-acme", q=q, installation=whole)[1]
+                for q, whole in (("gateway-x", True), ("gateway-x", False), ("timed_out", False))] == [1, 0, 1]
+
     def test_free_text_q_searches_scope_id(self, session, seed_rows):
         rows, _ = list_audit(session, "tenant-acme", q="grp-alpha")
         assert {r["id"] for r in rows} == {"sol-acme-reset-1"}

@@ -21,8 +21,10 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
+from app.composition.features import PORTAL
 from app.core.refusal import Refusal
 from app.api.v1.models.admin.tenant_settings import (
     GOOGLE_DRIVE_PICKER_FIELDS,
@@ -42,22 +44,29 @@ from app.core.admin_user.dependencies import (
     get_current_admin,
     require_permission,
 )
+from app.core.admin_user import fresh_proof
+from app.core.admin_user.fresh_proof import FreshProof
 from app.core.admin_user.permissions import Permission
 from app.core.sync_bridge import block_on
 from app.services import identity_policy
 from app.services.cache_invalidation import invalidate_proxy_cache
+from app.services.data_retention.policy import refuse_over_ceiling
+from app.services.tenant import address
+from app.services.tenant import plan as tenant_plan
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.core.logging_system import BrutorLogger
 from app.database import get_db
 from app.database.models.admin import TenantAdmin, TenantAdminSession
+from app.database.models.admin_passkey import AdminPasskey
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.database.models.end_user import EndUser
 from app.database.models.llm_model import LLModel
 from app.database.models.tenant import Tenant
+from app.services.mfa import factors, notify
 from app.services.mfa.policy import (
     MFA_OPTIONAL,
+    always_required,
     effective_mfa_policy,
-    has_2fa,
     is_stricter,
     requires_2fa_for_end_users,
 )
@@ -68,25 +77,61 @@ from app.services.tenant_references import require_in_tenant
 MFA_POLICY_TIGHTENED = "mfa_policy_tightened"
 
 OWN_2FA_FIRST = (
-    "Enable two-factor authentication on your own account first. This policy "
-    "would require it of every administrator, and you would be signed out and "
-    "have to enrol at your next sign-in."
+    "Set up a second factor on your own account first: a passkey, or an "
+    "authenticator app. This policy would require it of every administrator, "
+    "and you would be signed out and have to set one up at your next sign-in."
 )
 
 
 def check_mfa_policy_change(
-        *, new_policy: str, admin: AdminPrincipal, admin_type: AdminType
-) -> None:
-    """Refuse (409) a tenant administrator who requires 2FA without having it.
+        *, db: Session, tenant: Tenant, new_policy: str, admin: AdminPrincipal, admin_type: AdminType,
+        proof: Optional[FreshProof], request: Request, audit: UnifiedAdminAuditLogger,
+) -> Optional[str]:
+    """Refuse a change of the two-factor policy that cannot be made; returns
+    what a looser one was confirmed with.
 
-    The policy would apply to the administrator who sets it: the request that
-    saved it would also end their session. A system administrator is not an
-    account of the tenant and is under no tenant's policy.
+    * 403 `second_factor_is_the_customers`: the staff of an installation whose
+      tenants have an address each, whatever support access they were given.
+    * 409: a tenant administrator who requires 2FA without having it. The
+      policy would apply to the administrator who sets it: the request that
+      saved it would also end their session. A system administrator is not an
+      account of the tenant and is under no tenant's policy.
+    * 409 `second_factor_always_required`: `optional`, where the installation
+      demands a second factor of every administrator.
+    * 428 `fresh_proof_required`: a policy that asks less than the one before.
+      Whoever has a stolen session, and automation, must not be able to switch
+      the protection off.
     """
-    if admin_type != AdminType.TENANT_ADMIN_TYPE:
-        return
-    if effective_mfa_policy(new_policy) != MFA_OPTIONAL and not has_2fa(admin):
+    factors_are_the_customers(admin_type)
+    if new_policy == MFA_OPTIONAL and always_required():
+        raise Refusal(409, "second_factor_always_required",
+                      "Every administrator has a second factor here. This cannot be switched off.")
+    if (
+        admin_type == AdminType.TENANT_ADMIN_TYPE
+        and effective_mfa_policy(new_policy) != MFA_OPTIONAL
+        and not factors.of(db, AdminType.TENANT_ADMIN_TYPE.value, admin).any
+    ):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=OWN_2FA_FIRST)
+    if is_stricter(tenant.mfa_policy, than=new_policy):
+        return fresh_proof.require(request, db, audit, admin, admin_type, proof, fresh_proof.CHANGE_POLICY)
+    return None
+
+
+def factors_are_the_customers(admin_type: Any) -> None:
+    """403 for the operator's staff at their own address: what a customer asks
+    of its administrators' sign-in is never theirs to change, not even with the
+    customer's support access."""
+    here = address.current()
+    if here is not None and here.installation:
+        raise Refusal(403, "second_factor_is_the_customers",
+                      "Support access does not cover how the customer's administrators sign in. They change this themselves.")
+
+
+def tell_administrators(db: Session, tenant_id: str, kind: str, detail: str = "") -> None:
+    """Send a notice to every active administrator of the tenant, after the
+    change was committed."""
+    for one in db.query(TenantAdmin).filter(TenantAdmin.tenant_id == tenant_id, TenantAdmin.is_active.is_(True)).all():
+        notify.send(one, kind, detail, db=db, of_all=True)
 
 
 def end_sessions_the_policy_excludes(db: Session, tenant: Tenant, new_policy: str) -> dict:
@@ -104,10 +149,13 @@ def end_sessions_the_policy_excludes(db: Session, tenant: Tenant, new_policy: st
     it itself on a password change). Whole seconds from this clock, like the
     core's: a token issued in the same second passes.
     """
+    with_a_passkey = db.query(AdminPasskey.admin_id).filter(
+        AdminPasskey.principal == AdminType.TENANT_ADMIN_TYPE.value, AdminPasskey.tenant_id == tenant.id)
     without_2fa = (
         db.query(TenantAdmin.id)
         .filter(TenantAdmin.tenant_id == tenant.id)
         .filter((TenantAdmin.totp_enabled.isnot(True)) | (TenantAdmin.totp_secret.is_(None)))
+        .filter(TenantAdmin.id.notin_(with_a_passkey))
     )
     sessions = (
         db.query(TenantAdminSession)
@@ -266,6 +314,9 @@ def update_tenant_record(
 
         # Update fields
         update_data = updates.dict(exclude_none=True)
+        # Not a setting: what a looser two-factor policy is confirmed with.
+        update_data.pop("proof", None)
+        proof = getattr(updates, "proof", None)
 
         # data_residency: explicit-null is meaningful (it's how the
         # operator turns enforcement OFF). The default exclude_none
@@ -279,6 +330,7 @@ def update_tenant_record(
             )
         # data_retention carries the same explicit-null contract.
         if "data_retention" in updates.model_fields_set:
+            refuse_over_ceiling(db, tenant, updates.data_retention)
             update_data["data_retention"] = (
                 updates.data_retention.model_dump()
                 if updates.data_retention is not None
@@ -306,6 +358,14 @@ def update_tenant_record(
                     "cleared together"
                 ),
             )
+        # The picker is the Portal's: setting it needs the Portal in the
+        # tenant's plan; clearing it, and sending back what is stored, does not.
+        if any(
+            update_data.get(name) and update_data[name] != getattr(tenant, name, None)
+            for name in GOOGLE_DRIVE_PICKER_FIELDS
+        ):
+            tenant_plan.require(db, tenant_id, PORTAL, what=" and ".join(GOOGLE_DRIVE_PICKER_FIELDS),
+                                request=request, admin=admin, admin_type=admin_type)
         update_data.update(also or {})
 
         # AI System assurance. Same explicit-null semantics:
@@ -420,11 +480,14 @@ def update_tenant_record(
         # consequences that are decided before anything is written.
         mfa_policy_before = tenant.mfa_policy
         mfa_policy_changes = (
-            "mfa_policy" in update_data and update_data["mfa_policy"] != mfa_policy_before
+            "mfa_policy" in update_data
+            and update_data["mfa_policy"] != (effective_mfa_policy(mfa_policy_before) if always_required() else mfa_policy_before)
         )
+        loosened_with = None
         if mfa_policy_changes:
-            check_mfa_policy_change(
-                new_policy=update_data["mfa_policy"], admin=admin, admin_type=admin_type
+            loosened_with = check_mfa_policy_change(
+                db=db, tenant=tenant, new_policy=update_data["mfa_policy"], admin=admin, admin_type=admin_type,
+                proof=proof, request=request, audit=audit,
             )
 
         for key, value in update_data.items():
@@ -464,6 +527,25 @@ def update_tenant_record(
             # Same transaction as the policy itself.
             audit_details["mfa_sessions_ended"] = end_sessions_the_policy_excludes(
                 db, tenant, tenant.mfa_policy
+            )
+
+        if loosened_with is not None:
+            # An entry of its own: the protection was taken down.
+            audit.log(
+                action="second_factor_policy_loosened",
+                admin=admin,
+                admin_type=admin_type,
+                tenant_id=tenant_id,
+                success=True,
+                resource_type="tenant",
+                resource_id=tenant_id,
+                details={"before": effective_mfa_policy(mfa_policy_before), "after": effective_mfa_policy(tenant.mfa_policy),
+                         "proved_with": loosened_with},
+                ip_address=client_ip(request),
+                user_agent=request.headers.get('user-agent'),
+                request_method=request.method,
+                request_path=str(request.url.path),
+                db=db
             )
 
         if network_bound_change is not None:
@@ -533,6 +615,9 @@ def update_tenant_record(
             "tenant_id": tenant_id,
             "changes": list(changes.keys())
         })
+
+        if loosened_with is not None:
+            tell_administrators(db, tenant_id, "second_factor_policy_loosened", f"Changed by {admin.username}.")
 
         return response(**tenant.to_dict())
 
@@ -612,6 +697,13 @@ def create_tenant_settings_router(logger: BrutorLogger) -> APIRouter:
         except Exception as exc:  # noqa: BLE001 — never fail the tenant read
             logger.warning("retention floor composition unavailable", context={"error": str(exc)})
             data["data_retention_effective"] = None
+        plan = tenant_plan.plan_of(db, tenant.id)
+        if plan is not None:
+            # Only where tenants have plans, and so not in the API document
+            # every installation shares: the answer is written as it is,
+            # beside what the document's model says of the rest.
+            answer = CurrentTenantResponse.model_validate(data).model_dump(mode="json", by_alias=True)
+            return JSONResponse({**answer, "plan": plan.answer()})
         return data
 
     @router.patch(
@@ -628,8 +720,10 @@ def create_tenant_settings_router(logger: BrutorLogger) -> APIRouter:
             "other field is refused. A two-factor policy other than `optional` "
             "is refused with 409 unless the caller's own account has 2FA; "
             "making the policy stricter signs out the people it now covers "
-            "who have no 2FA."
+            "who have no 2FA; making it less strict takes a fresh `proof` "
+            "(428 `fresh_proof_required` without one)."
         ),
+        responses=fresh_proof.RESPONSES,
         # Residency and retention live here: scoping to the caller's
         # tenant alone let an Auditor switch them off.
         dependencies=[Depends(require_permission(Permission.GATEWAY_CONFIG_UPDATE))],

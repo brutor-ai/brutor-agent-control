@@ -7,6 +7,7 @@ pub mod a2a_task_state;
 pub mod a2a_v1;
 pub mod accepted_callers;
 pub mod action_gate;
+pub mod address;
 pub mod agent_approval;
 pub mod agent_authz;
 pub mod agent_impl;
@@ -82,10 +83,12 @@ pub mod edition_guard;
 pub mod encryption;
 pub mod error_envelope;
 pub mod extension_state;
+pub mod governed_calls;
 pub mod guardrails;
 pub mod icon_cache;
 pub mod identity_policy;
 pub mod installation_limits;
+pub mod installation_list;
 pub mod instance_lease;
 pub mod integration_forward;
 pub mod internal_call;
@@ -98,6 +101,7 @@ pub mod vocabulary;
 // Is this AI System still doing anything at all?
 pub mod egress_proxy;
 pub mod extra_ca;
+pub mod lanes;
 pub mod limits;
 pub mod liveness;
 pub mod llm_adapter;
@@ -114,7 +118,9 @@ pub mod model_metrics_aggregator;
 pub mod multimodal_pipeline;
 pub mod oauth_iss;
 pub mod oauth_token_manager;
+pub mod open_work;
 pub mod outbound_policy;
+pub mod plan_pause;
 pub mod policy_attachments;
 // A delegate's outcome basis: parsed, judged and sealed in one place.
 pub mod outcome_basis;
@@ -167,6 +173,7 @@ pub mod session_budget;
 pub mod session_cookie;
 pub mod skill_activation;
 pub mod skill_bundle;
+pub mod skill_check;
 pub mod skill_contract;
 pub mod skill_distribution;
 pub mod skill_evidence;
@@ -201,6 +208,8 @@ pub mod telemetry;
 pub mod tenant_cache;
 pub mod tenant_features;
 pub mod tenant_gate;
+pub mod tenant_limits;
+pub mod tenant_networks;
 pub mod tenant_paths;
 pub mod token_service;
 pub mod tool_metadata_scan;
@@ -214,6 +223,7 @@ pub mod usage_spool;
 pub mod verified_token_cache;
 pub mod video_pipeline;
 pub mod vmcp_catalog;
+pub mod workload_audience;
 pub mod workload_identity;
 
 // Proof of possession: DPoP proofs (RFC 9449), their replay cache and
@@ -259,7 +269,8 @@ pub struct AppState {
     /// Where an MCP session's `initialize` clientInfo is kept for
     /// the session's later requests, on any replica (Redis when configured).
     pub mcp_sessions: crate::services::agent_impl::SessionStore,
-    pub http_client: reqwest::Client,
+    /// The client of whatever a tenant's setting names ([`Self::http_client`]).
+    http: Arc<outbound_policy::PolicyClient>,
     /// The client of every send to an LLM provider: taken only by
     /// `upstream_send::send`, and it follows no redirect.
     pub provider_client: upstream_send::ProviderClient,
@@ -373,8 +384,18 @@ pub struct AppState {
     /// (`tenant_gate`). The default, as
     /// `AppState::new` leaves it, gates nothing: in the Community Edition
     /// only suspension blocks a tenant. The Enterprise Edition installs its
-    /// trial gate here.
+    /// own here: the trial's, or that of its customers' states.
     pub tenant_gate: std::sync::Arc<dyn tenant_gate::TenantGate>,
+    /// What each tenant may take of what all share, and where its settings
+    /// may lead (`services::tenant_limits`). The default gives everybody
+    /// everything.
+    pub tenant_limits: Arc<dyn tenant_limits::TenantLimits>,
+    /// What a tenant's plan counts of its calls and requests
+    /// (`governed_calls`). The default counts nothing.
+    pub call_meter: Arc<dyn governed_calls::CallMeter>,
+    /// The streams and connections each tenant has open, for a gate that
+    /// ends them (`open_work`).
+    pub open_work: open_work::OpenWork,
     /// Asked before a governed step joins a run and at every run opening
     /// (`run_admission`). The default, as `AppState::new` leaves it, asks
     /// nothing and admits every run; an extension installs its own.
@@ -508,9 +529,38 @@ pub struct AppState {
     /// forwards to. Unconfigured, as `new` leaves it (the builder sets the
     /// one `BRUTOR_CONTROL_PLANE_INTERNAL_URL` configures).
     pub integration_forward: Arc<integration_forward::IntegrationForward>,
+    /// Whose the address of a request is, where addresses belong to tenants
+    /// (`services::address`): it stands in front of the application. `None`:
+    /// the installation has one address for everybody.
+    pub addresses: Option<Arc<dyn address::TenantAddresses>>,
 }
 
 impl AppState {
+    /// The client of whatever a tenant's setting names (an MCP server, an
+    /// agent, an identity provider): the one of the outbound policy this work
+    /// runs under. Take it where the work begins and hand it on: it keeps the
+    /// policy where the work is spawned. `purpose`: what the call is for, by
+    /// which a tenant's private network lets it in.
+    pub fn http_client(&self, purpose: tenant_networks::Purpose) -> reqwest::Client {
+        self.http.now_for(purpose)
+    }
+
+    /// Take `shared` for work of no tenant in place of the client this state
+    /// was made with. A test's: the gateway is made with its own.
+    pub fn use_http_client(&mut self, shared: reqwest::Client) {
+        self.http = Arc::new(outbound_policy::PolicyClient::with_shared(
+            None,
+            shared,
+            outbound_policy::with_gateway_settings,
+        ));
+    }
+
+    /// [`Self::http_client`] for a service that is kept: it asks when it
+    /// calls out ([`outbound_policy::PolicyClient::now_for`]).
+    pub fn http_clients(&self) -> Arc<outbound_policy::PolicyClient> {
+        self.http.clone()
+    }
+
     pub fn new(
         config: AppConfig,
         db: PgPool,
@@ -520,6 +570,12 @@ impl AppState {
         telemetry: TelemetryState,
     ) -> Self {
         let cache_ttl = config.guardrail_cache_ttl_secs;
+        // The same connection settings for every tenant's policy.
+        let http = Arc::new(outbound_policy::PolicyClient::with_shared(
+            None,
+            http_client,
+            outbound_policy::with_gateway_settings,
+        ));
 
         // Loaded from `issuer_signing_keys` at start (`GatewayBuilder`), then on
         // every change and every 30 s: none until then, and no session verifies.
@@ -530,8 +586,7 @@ impl AppState {
 
         let encryption = EncryptionService::new(&config.encryption_key);
         let redis_policy = redis_policy::RedisPolicy::from_env();
-        let token_manager =
-            OAuthTokenManager::new(encryption.clone(), db.clone(), http_client.clone());
+        let token_manager = OAuthTokenManager::new(encryption.clone(), db.clone(), http.clone());
 
         let provider_cache = Arc::new(ProviderCache::new(db.clone()));
         let model_cache = ModelCache::new(db.clone(), encryption.clone(), provider_cache.clone());
@@ -564,7 +619,7 @@ impl AppState {
             db,
             redis: redis.clone(),
             mcp_sessions: crate::services::agent_impl::SessionStore::new(redis.clone()),
-            http_client: http_client.clone(),
+            http,
             provider_client,
             // The writer stamps the audit rows' networks from the
             // classification this state holds (one shared object: the
@@ -583,7 +638,7 @@ impl AppState {
             ),
             semantic_policy_judge: std::sync::Arc::new(
                 crate::services::semantic_policy::SelfCallJudge {
-                    http_client: http_client.clone(),
+                    http_client: internal_call::client(),
                 },
             ),
             run_abort_cache: crate::services::run_intervention::RunAbortCache::new(),
@@ -616,6 +671,9 @@ impl AppState {
             pop,
             tenant_paths: tenant_paths::TenantPaths::community(),
             tenant_gate: Arc::new(tenant_gate::NoTenantGate),
+            tenant_limits: Arc::new(tenant_limits::NoTenantLimits),
+            call_meter: Arc::new(governed_calls::NoCallMeter),
+            open_work: open_work::OpenWork::default(),
             run_admission: Arc::new(run_admission::NoRunAdmission),
             policy_attachments: Arc::new(policy_attachments::NoPolicyAttachments),
             readiness: readiness::ExtensionReadiness::default(),
@@ -646,6 +704,7 @@ impl AppState {
             network_classification,
             instance_name: system_notify::InstanceName::default(),
             integration_forward: Arc::new(integration_forward::IntegrationForward::unconfigured()),
+            addresses: None,
         }
     }
 }

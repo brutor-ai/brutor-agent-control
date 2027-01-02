@@ -48,6 +48,7 @@ import { useEndUserSearch, type EndUserQuery } from '../../hooks/useEndUserSearc
 import EndUserMatchesNote from './EndUserMatchesNote';
 import { refusalCode, refusalMessage } from '../../lib/serverRefusal';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
+import { RoleButton } from '../common/RoleButton';
 
 // -----------------------------------------------------------------------------
 // Types — locally declared rather than imported, to avoid coupling the UI to
@@ -244,13 +245,13 @@ const EndUserGroupsTab: React.FC = () => {
                         <span>Refresh</span>
                     </button>
                 </div>
-                <button
+                <RoleButton needs="endusergroup:create"
                     onClick={() => setShowCreate(true)}
                     className="px-3 py-2 bg-primary-600 hover:bg-primary-700 text-white rounded-md text-sm flex items-center space-x-2"
                 >
                     <Plus className="w-4 h-4" />
                     <span>New User Group</span>
-                </button>
+                </RoleButton>
             </div>
 
             {error && (
@@ -358,7 +359,7 @@ const EndUserGroupsTab: React.FC = () => {
                                             >
                                                 Manage members
                                             </button>
-                                            <button
+                                            <RoleButton needs="endusergroup:delete"
                                                 onClick={(e) => {
                                                     e.stopPropagation();
                                                     setPendingDelete(g);
@@ -367,7 +368,7 @@ const EndUserGroupsTab: React.FC = () => {
                                                 aria-label={`Delete ${g.name}`}
                                             >
                                                 <Trash2 className="w-4 h-4" />
-                                            </button>
+                                            </RoleButton>
                                         </td>
                                     </tr>
                                 ))}
@@ -553,13 +554,13 @@ const CreateGroupModal: React.FC<{
                         >
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs="endusergroup:create"
                             type="submit"
                             disabled={saving}
                             className="px-3 py-2 bg-primary-600 hover:bg-primary-700 text-white rounded text-sm disabled:opacity-50"
                         >
                             {saving ? 'Creating…' : 'Create'}
-                        </button>
+                        </RoleButton>
                     </div>
                 </form>
             </div>
@@ -814,7 +815,7 @@ const GroupDetailPanel: React.FC<{
                                 <h4 className="text-sm font-semibold text-default">
                                     Members ({detail.members.length})
                                 </h4>
-                                <button
+                                <RoleButton needs="endusergroup:members:add"
                                     onClick={openAddMember}
                                     disabled={isReadOnly}
                                     title={
@@ -826,7 +827,7 @@ const GroupDetailPanel: React.FC<{
                                 >
                                     <UserPlus className="w-4 h-4" />
                                     <span>Add</span>
-                                </button>
+                                </RoleButton>
                             </div>
                             {detail.members.length === 0 ? (
                                 <p className="text-sm text-muted italic">
@@ -849,7 +850,7 @@ const GroupDetailPanel: React.FC<{
                                                     </div>
                                                 )}
                                             </div>
-                                            <button
+                                            <RoleButton needs="endusergroup:members:remove"
                                                 onClick={asyncHandler(() =>
                                                     handleRemoveMember(m.id)
                                                 , 'click')}
@@ -863,7 +864,7 @@ const GroupDetailPanel: React.FC<{
                                                 aria-label={`Remove ${m.username}`}
                                             >
                                                 <UserMinus className="w-4 h-4" />
-                                            </button>
+                                            </RoleButton>
                                         </li>
                                     ))}
                                 </ul>
@@ -877,13 +878,13 @@ const GroupDetailPanel: React.FC<{
                                     Resource Group bindings (
                                     {detail.resource_groups.length})
                                 </h4>
-                                <button
+                                <RoleButton needs="resourcegroup:members:add"
                                     onClick={asyncHandler(openAddRg, 'click')}
                                     className="px-2 py-1 border rounded text-sm flex items-center space-x-1 hover:bg-surface-raised"
                                 >
                                     <Plus className="w-4 h-4" />
                                     <span>Bind</span>
-                                </button>
+                                </RoleButton>
                             </div>
                             {detail.resource_groups.length === 0 ? (
                                 <p className="text-sm text-muted italic">
@@ -906,13 +907,13 @@ const GroupDetailPanel: React.FC<{
                                                     {rg.id}
                                                 </div>
                                             </div>
-                                            <button
+                                            <RoleButton needs="resourcegroup:members:remove"
                                                 onClick={asyncHandler(() => handleUnbindRg(rg.id), 'click')}
                                                 className="p-1 text-muted hover:text-red-600"
                                                 aria-label={`Unbind ${rg.name}`}
                                             >
                                                 <X className="w-4 h-4" />
-                                            </button>
+                                            </RoleButton>
                                         </li>
                                     ))}
                                 </ul>
@@ -1002,13 +1003,13 @@ const GroupDetailPanel: React.FC<{
                                 >
                                     Cancel
                                 </button>
-                                <button
+                                <RoleButton needs="endusergroup:members:add"
                                     onClick={asyncHandler(handleAddMembers, 'click')}
                                     disabled={pickedUserIds.size === 0}
                                     className="px-3 py-2 bg-primary-600 hover:bg-primary-700 text-white rounded text-sm disabled:opacity-50"
                                 >
                                     Add {pickedUserIds.size || ''}
-                                </button>
+                                </RoleButton>
                             </div>
                         </div>
                     </div>
@@ -1079,13 +1080,13 @@ const GroupDetailPanel: React.FC<{
                                 >
                                     Cancel
                                 </button>
-                                <button
+                                <RoleButton needs="resourcegroup:members:add"
                                     onClick={asyncHandler(handleBindRgs, 'click')}
                                     disabled={pickedRgIds.size === 0}
                                     className="px-3 py-2 bg-primary-600 hover:bg-primary-700 text-white rounded text-sm disabled:opacity-50"
                                 >
                                     Bind {pickedRgIds.size || ''}
-                                </button>
+                                </RoleButton>
                             </div>
                         </div>
                     </div>

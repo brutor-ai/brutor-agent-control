@@ -46,6 +46,7 @@ use crate::models::auth::AuthContext;
 use crate::models::db::{IdpServer, McpServer};
 use crate::services::SharedState;
 use crate::services::encryption::Row;
+use crate::services::tenant_limits::Places;
 
 /// The `auth_type` of a server called with the gateway's service token.
 pub const AUTH_TYPE: &str = "oauth_client_credentials";
@@ -582,6 +583,23 @@ async fn obtain(
     fp: &str,
 ) -> Result<Obtained, Refusal> {
     let (state, tenant_id, server) = (need.state, need.tenant_id, need.server);
+    // A connection is held while the identity provider is asked: where tenants
+    // are strangers to each other, one tenant's have a few of them and no more.
+    static HOLDING: std::sync::LazyLock<Places> = std::sync::LazyLock::new(|| Places::new(2));
+    let _place = match state.tenant_limits.on() {
+        false => None,
+        true => Some(
+            HOLDING
+                .enter(tenant_id, GRANT_TIMEOUT)
+                .await
+                .ok_or_else(|| {
+                    Refusal::Unavailable(
+                "other identity providers of this account are slow to answer; try again shortly"
+                    .into(),
+            )
+                })?,
+        ),
+    };
     let mut tx = state.db.begin().await.map_err(Refusal::Store)?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("mcp_service_token:{tenant_id}:{}", server.id))
@@ -736,7 +754,7 @@ async fn grant(
         form.push(("resource", aud.to_string()));
     }
     let resp = state
-        .http_client
+        .http_client(crate::services::tenant_networks::Purpose::Identity)
         .post(endpoint)
         .header(axum::http::header::ACCEPT, "application/json")
         .timeout(GRANT_TIMEOUT)

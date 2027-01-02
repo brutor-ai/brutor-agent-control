@@ -20,8 +20,9 @@ observed rather than governed.
 Gateway traffic routed under a group that is not an AI System (custom,
 team, org, the system Unbound/Default groups) has no run-ledger system,
 so it is measured from `usage_logs.group_id` — the ledger that group's
-Usage tab reads — and rolls up the same way. AI System cards keep the
-run ledger as their one source (their gateway rows mirror their runs).
+Usage tab reads — and rolls up the same way. AI System cards take
+runs from the run ledger, and spend and tokens from whichever of the two knows
+more: the ledger has a run only once it is finished.
 
 ## The two rules this endpoint exists to enforce
 
@@ -424,10 +425,14 @@ def _build_estate(db: Session, tenant_id: str, window: str) -> Dict[str, Any]:
     # ledger keys runs by `ai_system_id`, so traffic routed under a
     # custom/team/org group (or the system Unbound/Default group) has no
     # system and no card of its own. That traffic is counted here from the
-    # same ledger the group's Usage tab reads (`usage_logs.group_id`). An AI System's gateway rows
-    # mirror its runs, so for systems the run ledger stays the one source
-    # (counting both would double it). Direct traffic is spend, tokens and
+    # same ledger the group's Usage tab reads (`usage_logs.group_id`). Direct traffic is spend, tokens and
     # MCP payload bytes — never a run or a cost-per-task.
+    #
+    # An AI System's gateway rows mirror its runs, so counting both would
+    # double it. But the run ledger knows a run only once it is finished, and
+    # one that nobody ends stays open for up to 24 hours: from the ledger
+    # alone a new system would cost nothing for its whole first day, while
+    # its Usage tab says otherwise. So of the two, the one that knows more.
     ai_system_ids = {
         g.id for g in groups if g.group_type == GroupType.AI_SYSTEM
     }
@@ -437,8 +442,11 @@ def _build_estate(db: Session, tenant_id: str, window: str) -> Dict[str, Any]:
         UsageLog.group_id.isnot(None),
     ]
 
-    def _counts(gid: str, is_import: Any) -> bool:
-        return bool(is_import) or gid not in ai_system_ids
+    def _add(there: float, more: Any, gid: str, is_import: Any) -> float:
+        """`there` with what the gateway counted: on top, or for an AI System's
+        own calls whichever of the two is larger. Those come before imports."""
+        more = float(more or 0)
+        return there + more if is_import or gid not in ai_system_ids else max(there, more)
 
     usage_q = db.query(
         UsageLog.group_id,
@@ -451,17 +459,15 @@ def _build_estate(db: Session, tenant_id: str, window: str) -> Dict[str, Any]:
         usage_q = usage_q.filter(UsageLog.created_at >= since)
     for gid, is_import, cost, tokens, mbytes in usage_q.group_by(
         UsageLog.group_id, imported
-    ).all():
-        if not _counts(gid, is_import):
-            continue
+    ).order_by(imported).all():
         row = sums.setdefault(gid, dict(_EMPTY_SUMS))
-        row["spend"] += float(cost or 0.0)
-        row["tokens"] += int(tokens or 0)
+        row["spend"] = _add(row["spend"], cost, gid, is_import)
+        row["tokens"] = int(_add(row["tokens"], tokens, gid, is_import))
         if is_import:
             row["observed_spend"] += float(cost or 0.0)
         else:
             # Imported aggregates carry no payload; MCP rows do.
-            row["data_bytes"] += int(mbytes or 0)
+            row["data_bytes"] = int(_add(row["data_bytes"], mbytes, gid, is_import))
 
     # The resolver always assigns a group, so this should be zero — but
     # spend that lands nowhere is money the dashboard would silently lose,
@@ -492,18 +498,17 @@ def _build_estate(db: Session, tenant_id: str, window: str) -> Dict[str, Any]:
         .filter(*usage_filters)
         .filter(UsageLog.created_at >= trend_since)
         .group_by(UsageLog.group_id, imported, obucket)
+        .order_by(imported)
         .all()
     ):
-        if not _counts(gid, is_import):
-            continue
         d = str(day)
         bucket_spend = trends.setdefault(gid, {})
-        bucket_spend[d] = bucket_spend.get(d, 0.0) + float(cost or 0.0)
+        bucket_spend[d] = _add(bucket_spend.get(d, 0.0), cost, gid, is_import)
         bucket_tokens = trends_tokens.setdefault(gid, {})
-        bucket_tokens[d] = bucket_tokens.get(d, 0.0) + float(tokens or 0)
+        bucket_tokens[d] = _add(bucket_tokens.get(d, 0.0), tokens, gid, is_import)
         if not is_import and mbytes:
             bucket_bytes = trends_bytes.setdefault(gid, {})
-            bucket_bytes[d] = bucket_bytes.get(d, 0.0) + float(mbytes)
+            bucket_bytes[d] = _add(bucket_bytes.get(d, 0.0), mbytes, gid, is_import)
 
     return {
         "groups": groups,

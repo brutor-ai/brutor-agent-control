@@ -168,6 +168,34 @@ allf=flags["enterprise"]+flags["community"]+list(flags["split"])
 for f in allf:
     if f'"{f}"' not in src and f"'{f}'" not in src: bad.append(("flag",f))
 print("feature flags listed:",len(allf))
+# The gates of each Enterprise feature for one tenant (`tenant_plan_features`):
+# a feature without a row, or a row without a feature, fails.
+_pf=e["control_plane"]["tenant_plan_features"]
+_pt,_pc=_pf["column"].split(".")
+_pdef=re.search(rf"CREATE TABLE (?:public\.)?{_pt} \((.*?)\n\);",schema,re.S)
+if not _pdef or not re.search(rf"^\s+{_pc} jsonb",_pdef.group(1),re.M): bad.append(("plan features: the column is not in the schema as jsonb",_pf["column"]))
+if f'"{_pf["hook"]}"' not in open(f"{CTL}/app/composition/hooks.py",encoding="utf-8").read(): bad.append(("plan features: hook point",_pf["hook"]))
+if not os.path.isfile(f"{CTL}/{_pf['community_module']}"): bad.append(("plan features: community module",_pf["community_module"]))
+if absent(_pf["table"]): pass
+elif not os.path.isfile(f"{CTL}/{_pf['table']}"): bad.append(("plan features: table not found",_pf["table"]))
+else:
+    _pdoc=yaml.safe_load(open(f"{CTL}/{_pf['table']}",encoding="utf-8"))
+    _prow=_pdoc["features"]
+    if _pdoc["values"]!=["on","read_only","off"]: bad.append(("plan features: values",_pdoc["values"]))
+    for _f in e["enterprise_features"]:
+        if _f not in _prow: bad.append(("plan features: an Enterprise feature has no row",_f))
+    for _f,_r in _prow.items():
+        if _f not in e["enterprise_features"]: bad.append(("plan features: not an Enterprise feature",_f)); continue
+        if set(_r)!={"customer_feature","gateway","jobs","community_parts"} or not isinstance(_r["customer_feature"],bool): bad.append(("plan features: members of a row",_f)); continue
+        for _m in _r["gateway"]:
+            if not os.path.isfile(f"{CORE}/{_m}"): bad.append(("plan features: gateway module",_f,_m))
+        for _j in _r["jobs"]:
+            _src=[f"{CTL}/{EROOT}/brutor_enterprise/lifecycle.py"]+[os.path.join(_d,_n) for _root in (f"{CORE}/{EROOT}/src",os.path.join(HERE,"mcp-registry","src")) for _d,_,_ns in os.walk(_root) for _n in _ns if _n.endswith(".rs")]
+            if not any(f'"{_j}"' in open(_s,encoding="utf-8").read() for _s in _src): bad.append(("plan features: job",_f,_j))
+        for _p in _r["community_parts"]:
+            if spec is not None and not any(_q==_p or _q.startswith(_p+"/") for _q in spec): bad.append(("plan features: community route",_f,_p))
+    if list(_prow)!=list(e["enterprise_features"]) and set(_prow)==set(e["enterprise_features"]): bad.append(("plan features: rows are not in the order of enterprise_features",))
+    print("plan features:",len(_prow))
 # The route chain is assembled in src/app.rs; main.rs calls it.
 main=open(f"{CORE}/src/app.rs").read()
 # A feature that is an extension mounts its own prefixes: they
@@ -1045,7 +1073,8 @@ for b in blocks:
     m=re.search(r"\bedition: '([^']+)'",b)
     edition=m.group(1) if m else None
     for i in ids: claimed[i]=name
-    want={nav_feature[i] for i in ids if i in nav_feature}
+    # A deep link below an entry (`<nav id>:<part>`) is of that entry's feature.
+    want={nav_feature[i.split(":")[0]] for i in ids if i.split(":")[0] in nav_feature}
     if edition is not None:
         tagged_screens+=1
         if edition not in feats: bad.append(("screen edition unknown",name,edition))

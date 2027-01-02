@@ -3198,7 +3198,8 @@ def set_model_governance(
         old_governance = existing.governance
         db.execute(
             resource_group_llm_governance.update().where(
-                resource_group_llm_governance.c.id == existing.id
+                resource_group_llm_governance.c.tenant_id == existing.tenant_id,
+                resource_group_llm_governance.c.id == existing.id,
             ).values(
                 governance=governance_data.governance,
                 updated_at=now,

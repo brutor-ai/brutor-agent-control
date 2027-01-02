@@ -516,7 +516,7 @@ impl RouterState {
     // key carried no TTL), so it grew monotonically and permanently wedged a
     // routing group once `max_parallel_requests` lifetime requests had passed
     // through it. It is now an RAII slot in `usage::acquire_llm_concurrency`
-    // (`LlmConcurrencyGuard`, key `llm:rg:{group_id}`) that releases on Drop
+    // (`LlmConcurrencyGuard`, key `llm:rg:{tenant_id}:{group_id}`) that releases on Drop
     // across success / error / stream-end / cancellation.
     // =========================================================================
 

@@ -51,6 +51,7 @@ import {
 import { errorKind } from '../../lib/narrow';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { RoleButton } from '../common/RoleButton';
 
 /** The one evidence kind that names a dependency edge. */
 const SUPPLIER_KIND: EvidenceKind = 'supplier_information';
@@ -200,7 +201,7 @@ export function EvidencePanel({ aiSystemId, onChanged }: EvidencePanelProps) {
                     <h3 className="text-sm font-semibold text-default">Evidence</h3>
                     <HelpTip text="Externally produced assurance artifacts — impact assessments, evaluation, red-team and pen-test reports, and supplier information (the written agreement with whoever supplies a dependency, EU AI Act Art 25(4)). The document stays in your document system; the platform records where it lives and how to verify it. High-risk systems need an unexpired impact assessment to pass the approval gate." />
                 </div>
-                <button
+                <RoleButton needs="resourcegroup:update"
                     type="button"
                     onClick={() => setAdding((a) => !a)}
                     className="flex items-center gap-2 px-3 py-1.5 text-sm bg-primary-600 hover:bg-primary-700 text-white rounded-lg"
@@ -208,7 +209,7 @@ export function EvidencePanel({ aiSystemId, onChanged }: EvidencePanelProps) {
                 >
                     <Plus className="w-4 h-4" />
                     Attach evidence
-                </button>
+                </RoleButton>
             </div>
 
             {error && (
@@ -375,7 +376,7 @@ export function EvidencePanel({ aiSystemId, onChanged }: EvidencePanelProps) {
                         >
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             type="button"
                             disabled={busy || !canAttach}
                             onClick={() => void attach()}
@@ -383,7 +384,7 @@ export function EvidencePanel({ aiSystemId, onChanged }: EvidencePanelProps) {
                             data-testid="evidence-save"
                         >
                             Attach
-                        </button>
+                        </RoleButton>
                     </div>
                 </div>
             )}

@@ -736,7 +736,7 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
         if run.ai_system_id:
             system = (
                 db.query(ResourceGroup)
-                .filter(ResourceGroup.id == run.ai_system_id)
+                .filter(ResourceGroup.id == run.ai_system_id, ResourceGroup.tenant_id == run.tenant_id)
                 .first()
             )
             system_name = (system.display_name or system.name) if system else None

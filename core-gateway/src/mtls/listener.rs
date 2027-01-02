@@ -18,6 +18,14 @@
 //!    `routes::request::connection_service`: HTTP/1.1 or HTTP/2 as ALPN
 //!    chose, upgrades included (WebSocket routes keep working).
 //!
+//! Where every tenant has an address of its own ([`super::by_tenant`]) the mTLS
+//! listener goes another way through steps 1 and 2: a handshake that finds no
+//! room makes one of who holds the most give way, and between the client's
+//! first message and the request for its certificate the listener looks up
+//! whose the address is. A client that asks for nobody's, or for a tenant's
+//! that is not served, is closed without a word. When the certificate is
+//! proved the connection takes one of the tenant's places, or is closed.
+//!
 //! A connection is closed after its current response when a request on it
 //! found its certificate expired, distrusted, denied or revoked
 //! ([`super::ConnectionState::close_after_response`]). On stop, the
@@ -32,25 +40,69 @@ use axum::Router;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder;
 use hyper_util::service::TowerToHyperService;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc};
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
 use tokio_util::sync::CancellationToken;
 
+use super::by_tenant::{
+    ByTenant, CUT_AFTER, HeldStream, Open, OwnConnection, Turn, TurnedAway, Unfinished,
+};
 use super::server_config::ListenerTls;
 use super::{ConnectionState, HandshakeLimits, Listener, VerifiedPeer};
 use crate::routes::request::connection_service;
+use crate::services::SharedState;
+use crate::services::address::TenantAddresses;
 
 /// A TLS listener ready to serve: its socket, its TLS and its limits.
 pub struct TlsListener {
     tcp: TcpListener,
     tls: Arc<ListenerTls>,
     limits: HandshakeLimits,
+    by_tenant: Option<Arc<ByTenant>>,
 }
 
 impl TlsListener {
     pub fn new(tcp: TcpListener, tls: Arc<ListenerTls>, limits: HandshakeLimits) -> Self {
-        Self { tcp, tls, limits }
+        Self {
+            tcp,
+            tls,
+            limits,
+            by_tenant: None,
+        }
+    }
+
+    /// The mTLS listener of an installation whose tenants have `addresses`.
+    /// `tls` is [`ListenerTls::mtls_by_tenant`].
+    pub fn by_tenant(
+        tcp: TcpListener,
+        tls: Arc<ListenerTls>,
+        limits: HandshakeLimits,
+        addresses: Arc<dyn TenantAddresses>,
+        state: SharedState,
+    ) -> Self {
+        let own = ByTenant::new(addresses, state, limits.max_handshakes_in_flight);
+        Self {
+            by_tenant: Some(Arc::new(own)),
+            ..Self::new(tcp, tls, limits)
+        }
+    }
+
+    /// The connections each tenant has open on it; `None` where the listener
+    /// does not tell tenants apart.
+    pub fn open(&self) -> Option<Arc<Open>> {
+        self.by_tenant.as_ref().map(|own| own.open.clone())
+    }
+
+    /// Its TLS configuration.
+    pub fn tls(&self) -> &Arc<ListenerTls> {
+        &self.tls
+    }
+
+    /// The handshakes in progress on it; `None` as [`Self::open`].
+    pub fn unfinished(&self) -> Option<Arc<Unfinished>> {
+        self.by_tenant.as_ref().map(|own| own.unfinished.clone())
     }
 
     /// The address it is bound to.
@@ -80,9 +132,22 @@ fn refuse(listener: Listener, limit: &'static str) {
     .increment(1);
 }
 
+fn handshake_failed(listener: Listener) {
+    metrics::counter!(
+        "brutor_tls_listener_handshakes_failed_total",
+        "listener" => listener.as_str()
+    )
+    .increment(1);
+}
+
 /// The accept loop; see the module documentation.
 pub async fn serve(listener: TlsListener, router: Router, shutdown: CancellationToken) {
-    let TlsListener { tcp, tls, limits } = listener;
+    let TlsListener {
+        tcp,
+        tls,
+        limits,
+        by_tenant,
+    } = listener;
     let kind = tls.listener();
     let connections = Arc::new(Semaphore::new(limits.max_connections));
     let handshakes = Arc::new(Semaphore::new(limits.max_handshakes_in_flight));
@@ -129,6 +194,21 @@ pub async fn serve(listener: TlsListener, router: Router, shutdown: Cancellation
             drop(stream);
             continue;
         };
+        if let Some(own) = &by_tenant {
+            let accepted = Accepted {
+                stream,
+                peer,
+                slot: connection_slot,
+                turn: own.unfinished.begin(peer.ip()),
+            };
+            let (tls, own) = (tls.clone(), own.clone());
+            let (router, shutdown, alive) = (router.clone(), shutdown.clone(), alive.clone());
+            tokio::spawn(async move {
+                let _alive = alive;
+                tenant_connection(accepted, &tls, limits, router, shutdown, &own).await;
+            });
+            continue;
+        }
         let Ok(handshake_slot) = handshakes.clone().try_acquire_owned() else {
             refuse(kind, "max_handshakes_in_flight");
             drop(stream);
@@ -170,11 +250,7 @@ async fn connection(
         done = handshake => match done {
             Ok(Ok(stream)) => stream,
             Ok(Err(_)) => {
-                metrics::counter!(
-                    "brutor_tls_listener_handshakes_failed_total",
-                    "listener" => kind.as_str()
-                )
-                .increment(1);
+                handshake_failed(kind);
                 return;
             }
             Err(_) => {
@@ -188,10 +264,7 @@ async fn connection(
     let state = Arc::new(ConnectionState::new());
     let certificates = stream.get_ref().1.peer_certificates().unwrap_or(&[]);
     let service = match kind {
-        Listener::Mtls => {
-            let verified = VerifiedPeer::from_handshake(certificates, &limits, state.clone());
-            connection_service(router, peer, kind, Some(Arc::new(verified)), None)
-        }
+        Listener::Mtls => mtls_service(router, peer, certificates, &limits, &state),
         Listener::Proxy => {
             let (Some(leaf), Some(verifier)) = (certificates.first(), tls.proxy_verifier()) else {
                 return;
@@ -218,6 +291,33 @@ async fn connection(
         Listener::Plain => return,
     };
 
+    serve_requests(stream, service, &state, shutdown).await;
+}
+
+/// The application as a connection of the mTLS listener serves it.
+fn mtls_service(
+    router: Router,
+    peer: SocketAddr,
+    certificates: &[rustls::pki_types::CertificateDer<'_>],
+    limits: &HandshakeLimits,
+    state: &Arc<ConnectionState>,
+) -> Router {
+    let verified = VerifiedPeer::from_handshake(certificates, limits, state.clone());
+    connection_service(router, peer, Listener::Mtls, Some(Arc::new(verified)), None)
+        // For the tenant layer: a connection closes with its tenant.
+        .layer(axum::Extension(state.clone()))
+}
+
+/// Serve the requests of an established connection until it ends, or is asked
+/// to: by `state`, or by the listener's stop.
+async fn serve_requests<S>(
+    stream: S,
+    service: Router,
+    state: &ConnectionState,
+    shutdown: CancellationToken,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let mut builder = Builder::new(TokioExecutor::new());
     builder.http2().enable_connect_protocol();
     let connection = builder
@@ -237,6 +337,105 @@ async fn connection(
             }
         }
     }
+}
+
+/// A TCP connection with what it has taken of the listener.
+struct Accepted {
+    stream: TcpStream,
+    peer: SocketAddr,
+    slot: tokio::sync::OwnedSemaphorePermit,
+    turn: Turn,
+}
+
+/// One accepted connection where every tenant has an address of its own: the
+/// client's first message, whose the address is, the handshake against that
+/// tenant's authorities, a place among its connections, then the service.
+async fn tenant_connection(
+    accepted: Accepted,
+    tls: &ListenerTls,
+    limits: HandshakeLimits,
+    router: Router,
+    shutdown: CancellationToken,
+    by_tenant: &ByTenant,
+) {
+    let Accepted {
+        stream,
+        peer,
+        slot,
+        turn,
+    } = accepted;
+    let kind = tls.listener();
+    let _ = stream.set_nodelay(true);
+    let handshake = tokio::time::timeout(
+        limits.handshake_timeout,
+        tenant_handshake(stream, tls, by_tenant, &turn),
+    );
+    let done = tokio::select! {
+        () = shutdown.cancelled() => return,
+        () = turn.gives_way() => return refuse(kind, "max_handshakes_in_flight"),
+        done = handshake => done,
+    };
+    drop(turn);
+    let (mut stream, own) = match done {
+        Ok(Ok(done)) => done,
+        Ok(Err(None)) => return handshake_failed(kind),
+        Ok(Err(Some(away))) => return refuse(kind, away.as_str()),
+        Err(_) => return refuse(kind, "handshake_timeout"),
+    };
+    // Only now: who has proved a certificate of the tenant's may take one of
+    // its places. One that was stopped meanwhile has none.
+    if own.hold.why().is_some() {
+        return refuse(kind, TurnedAway::NotServed.as_str());
+    }
+    let Some(place) = by_tenant.open.take(&own.tenant_id, own.most) else {
+        refuse(kind, "tenant_connections");
+        let _ = tokio::time::timeout(CLOSE_WITHIN, stream.shutdown()).await;
+        drop((stream, slot));
+        return by_tenant.tell_full(&own).await;
+    };
+
+    let state = Arc::new(ConnectionState::opened_for(own.host.clone()));
+    state.serves(&own.tenant_id, &own.hold);
+    let certificates = stream.get_ref().1.peer_certificates().unwrap_or(&[]);
+    let service = mtls_service(router, peer, certificates, &limits, &state);
+    let closing = state.clone();
+    let stream = HeldStream::new(stream, place, slot, own.hold, CUT_AFTER, move || {
+        closing.close_after_response();
+    });
+    serve_requests(stream, service, &state, shutdown).await;
+}
+
+/// How long a connection that is over its tenant's number has to take the
+/// goodbye.
+const CLOSE_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+type TenantStream = (tokio_rustls::server::TlsStream<TcpStream>, OwnConnection);
+
+/// The handshake at a tenant's address. `Err(None)`: TLS failed.
+async fn tenant_handshake(
+    stream: TcpStream,
+    tls: &ListenerTls,
+    by_tenant: &ByTenant,
+    turn: &Turn,
+) -> Result<TenantStream, Option<TurnedAway>> {
+    let hello = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
+        .await
+        .map_err(|_| None)?;
+    let named = hello.client_hello().server_name().map(str::to_string);
+    let own = by_tenant
+        .addresses
+        .connection(&by_tenant.state, named.as_deref())
+        .await
+        .map_err(Some)?;
+    turn.is_for(&own.tenant_id);
+    let config = tls
+        .of_tenant(&own.tenant_id)
+        .ok_or(Some(TurnedAway::Unavailable))?;
+    let stream = tokio::select! {
+        done = hello.into_stream(config) => done.map_err(|_| None)?,
+        _ = own.hold.stopped() => return Err(Some(TurnedAway::NotServed)),
+    };
+    Ok((stream, own))
 }
 
 /// A proxy-listener connection's peer, judged against the pins at each
@@ -315,16 +514,48 @@ fn refusal(listener: &str, error: super::server_config::SetupError) -> StartRefu
     })
 }
 
-/// Bind the TLS listeners `tls` configures (none, the mTLS one, the proxy
-/// one or both), each with its configuration built; logs the start line of
+/// Bind the TLS listeners that `state`'s configuration has (none, the mTLS
+/// one, the proxy one or both), each with its configuration built; logs the start line of
 /// each (counts only). A file that no longer parses or an address that
 /// cannot be bound refuses the start.
-pub async fn bind_all(
-    tls: &crate::config::tls::TlsSettings,
-    trust: Arc<dyn super::CertificateTrust>,
-) -> anyhow::Result<Vec<TlsListener>> {
+pub async fn bind_all(state: &SharedState) -> anyhow::Result<Vec<TlsListener>> {
+    let tls = &state.config.tls;
+    let bundles = state.pop.bundles();
+    let trust: Arc<dyn super::CertificateTrust> = bundles.clone();
     let mut listeners = Vec::new();
-    if let Some(mtls) = &tls.mtls {
+    if let Some(mtls) = &tls.mtls
+        && let Some(addresses) = &state.addresses
+    {
+        bundles.only_by_tenant();
+        let config = ListenerTls::mtls_by_tenant(
+            mtls.cert_file.clone(),
+            mtls.key_file.clone(),
+            trust,
+            tls.limits,
+        )
+        .map_err(|e| refusal("mtls", e))?;
+        let tcp = TcpListener::bind(mtls.listen_addr).await?;
+        tracing::info!(
+            "mTLS listener on {}: each tenant at its own address, with its own authorities",
+            mtls.listen_addr
+        );
+        if let Some(host) = addresses.any_mtls_host()
+            && !config.is_certificate_for(&host)
+        {
+            tracing::error!(
+                %host,
+                "the certificate of BRUTOR_GATEWAY_MTLS_CERT_FILE is not good for the tenants' \
+                 addresses: no agent will connect. It has to be a wildcard for all of them"
+            );
+        }
+        listeners.push(TlsListener::by_tenant(
+            tcp,
+            Arc::new(config),
+            tls.limits,
+            addresses.clone(),
+            state.clone(),
+        ));
+    } else if let Some(mtls) = &tls.mtls {
         let config = ListenerTls::mtls(
             mtls.cert_file.clone(),
             mtls.key_file.clone(),

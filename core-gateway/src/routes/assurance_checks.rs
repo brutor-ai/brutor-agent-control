@@ -43,6 +43,7 @@ use crate::services::assurance_checks::{
     value_matches_output,
 };
 use crate::services::cel_profile;
+use crate::services::tenant_limits;
 
 pub fn router() -> Router<SharedState> {
     Router::new()
@@ -145,6 +146,10 @@ async fn backtest(
     let tenant_id = match authorised_tenant(&state, &headers, tenant.as_ref(), &caller.0).await {
         Ok(t) => t,
         Err(resp) => return resp.into(),
+    };
+    let _share = match tenant_limits::backtest_share(&state, &tenant_id).await {
+        Ok(share) => share,
+        Err(answer) => return answer.into(),
     };
     let Ok(_slot) = backtest_slots().try_acquire() else {
         return (

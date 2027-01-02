@@ -82,6 +82,9 @@ pub mod ops {
     pub static VERSION: Operation = op(Method::Get, "/version", &[200]);
     /// `GET /`: the installation's overview, with the gateway's URL.
     pub static ROOT: Operation = op(Method::Get, "/", &[200]);
+    /// `GET /.well-known/brutor-address`: whose the control plane's address
+    /// is, where every tenant has its own, with the gateway's.
+    pub static ADDRESS: Operation = op(Method::Get, "/.well-known/brutor-address", &[200]);
     /// `GET /v1/version` on the gateway (any valid credential).
     pub static RUNTIME_VERSION: Operation = op(Method::Get, "/v1/version", &[200]);
     /// `GET /v1/auth/info` on the gateway (public).
@@ -544,14 +547,12 @@ impl<'a> Session<'a> {
             .with_detail("profile", sel.name.clone())
             .with_hint("unset BRUTOR_TOKEN, or use a profile that is not read-only"));
         }
-        let account = sel.account()?;
-        // The variable needs no store; a store that cannot open does not hide it.
-        if env.var_os(kind.env_var()).is_some() {
-            let none = credentials::InsecureFile::new(std::path::PathBuf::new());
-            return credentials::resolve(kind, &account, env, &none)
-                .map(|r| r.map(|r| self.adopt(r)))
-                .map_err(credential_error);
+        // The variable needs no store and no control plane; a store that cannot
+        // open does not hide it.
+        if let Some(found) = credentials::from_environment(kind, env).map_err(credential_error)? {
+            return Ok(Some(self.adopt(found)));
         }
+        let account = sel.account()?;
         let store = self
             .host
             .store(sel.storage.policy())

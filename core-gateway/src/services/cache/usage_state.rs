@@ -26,6 +26,7 @@ pub mod audit_watermark;
 mod degraded;
 pub mod depth_floor;
 mod durable;
+mod founded;
 mod mem_kv;
 pub mod run_ledger;
 pub mod scope_ops;
@@ -34,7 +35,7 @@ pub mod store;
 
 pub use admission::{
     Actual, Admission, Dim, DimKind, Fallback, Finish, HOLD_LEASE_MS, HOLD_RENEW_SECS, HoldGuard,
-    Measure, OpenMode, Redirect, Shape, Verdict,
+    Measure, NOT_THERE, OpenMode, Redirect, Shape, Verdict,
 };
 pub use durable::{DurableState, ReservedKey, Settled};
 

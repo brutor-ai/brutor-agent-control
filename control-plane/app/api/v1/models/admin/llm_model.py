@@ -1218,14 +1218,6 @@ class UserAccessibleModelsResponse(BrutorModel):
 # Health Check Models
 # =============================================================================
 
-class HealthCheckRequest(BrutorModel):
-    """Request to perform health check on model"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    model_id: str = Field(..., description="Model ID to health check")
-
-
 class HealthCheckResponse(BrutorModel):
     """Response from health check"""
     model_id: str

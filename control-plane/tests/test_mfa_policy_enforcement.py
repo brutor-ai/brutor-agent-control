@@ -74,6 +74,7 @@ SESSION_KEYS = {
     "session_kind",
 }
 CHALLENGE_KEYS = {
+    "enroll_with",
     "requires_2fa_enrollment", "temp_token", "admin_type", "tenant_id", "tenant_display_name", "admin",
 }
 
@@ -332,7 +333,7 @@ class TestATenantAdminNeedsItsOwn2FAFirst:
     def test_without_2fa_a_requiring_policy_is_refused(self, h, value):
         r = h.client.patch(CURRENT, json={"mfa_policy": value}, headers=h.headers("t1"))
         assert r.status_code == 409, r.text
-        assert "enable two-factor authentication on your own account first" in r.json()["detail"].lower()
+        assert "set up a second factor on your own account first" in r.json()["detail"].lower()
         assert stored_policy(h, "t1") == "optional"
 
     def test_a_setup_that_was_never_verified_is_not_2fa(self, h):
@@ -365,7 +366,7 @@ class TestATenantAdminNeedsItsOwn2FAFirst:
         administrator's session is one issued before that."""
         token = session_token(h)
         set_policy(h, "t1", "required_all")
-        r = h.client.patch(CURRENT, json={"mfa_policy": "optional"}, headers=bearer(token))
+        r = h.client.patch(CURRENT, json={"mfa_policy": "optional", "proof": {"current_password": PASSWORD}}, headers=bearer(token))
         assert r.status_code == 200, r.text
         assert stored_policy(h, "t1") == "optional"
 
@@ -388,7 +389,7 @@ class TestEnrolmentAtSignIn:
         assert not row.totp_enabled
         assert active_sessions(h) == 0
         # The other tenant's admin, signed in, gets the same shape.
-        r2 = h.client.post("/v1/admin/users/me/2fa/setup", headers=h.headers("t2"))
+        r2 = h.client.post("/v1/admin/users/me/2fa/setup", headers=h.headers("t2"), json={"current_password": PASSWORD})
         assert set(r2.json()) == set(body)
 
     def test_setup_alone_does_not_satisfy_the_policy(self, h, challenge):
@@ -573,7 +574,7 @@ class TestThePolicyIsSavedAndReadBack:
         r = h.client.get(CURRENT, headers=bearer(token))
         assert r.json()["mfa_policy"] == value
         # And back.
-        r = h.client.patch(CURRENT, json={"mfa_policy": "optional"}, headers=bearer(token))
+        r = h.client.patch(CURRENT, json={"mfa_policy": "optional", "proof": {"code": next_code(secret)}}, headers=bearer(token))
         assert r.status_code == 200 and r.json()["mfa_policy"] == "optional"
         assert stored_policy(h, "t1") == "optional"
 
@@ -813,7 +814,7 @@ class TestDisablingWhileThePolicyRequires2FA:
         set_policy(h, "t1", stored)
         r = h.client.post(DISABLE, json={"code": next_code(secret)}, headers=bearer(token))
         assert r.status_code == 409, r.text
-        assert "required" in r.json()["detail"].lower()
+        assert r.json()["detail"]["code"] == "last_second_factor"
         row = admin_row(h, "admin_t1")
         assert row.totp_enabled and row.totp_secret
 

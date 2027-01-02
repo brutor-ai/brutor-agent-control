@@ -40,6 +40,7 @@ from app.database.models.ai_system_health import AISystemHealth
 from app.services.assurance_inbox import AssuranceInboxService
 from app.database import SessionLocal
 from app.services.scheduler_leader import run_as_leader
+from app.services.tenant import plan_pause, standing
 
 log = logging.getLogger("brutor-assurance-scheduler")
 
@@ -122,7 +123,9 @@ def run_once() -> int:
     db = SessionLocal()
     try:
         tenants = (
-            db.query(Tenant.id, Tenant.assurance_capture_interval_hours)
+            standing.working(
+                db.query(Tenant.id, Tenant.assurance_capture_interval_hours), Tenant.id, standing.START_WORK
+            )
             .filter(Tenant.assurance_capture_interval_hours.isnot(None))
             .all()
         )
@@ -131,7 +134,7 @@ def run_once() -> int:
 
         intervals = {t.id: t.assurance_capture_interval_hours for t in tenants}
         systems = (
-            db.query(ResourceGroup)
+            plan_pause.running(db.query(ResourceGroup), ResourceGroup.id)
             .filter(
                 ResourceGroup.tenant_id.in_(list(intervals)),
                 ResourceGroup.group_type == GroupType.AI_SYSTEM,

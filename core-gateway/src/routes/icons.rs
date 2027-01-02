@@ -34,8 +34,8 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 
-use crate::services::SharedState;
 use crate::services::url_params::{Path, Query};
+use crate::services::{SharedState, address};
 
 /// Minimum photo capability-token length (hex chars). Mirrors the Python
 /// `app/core/photo_token.py` rule so the `?h=` token is enforced identically
@@ -58,6 +58,15 @@ fn photo_token_ok(stored_hash: &str, token: Option<&str>) -> bool {
         return false;
     }
     stored_hash.as_bytes()[..token.len()] == *token.as_bytes()
+}
+
+/// The key of an image in the cache. At a tenant's own address an image is
+/// that tenant's or none (`services::address`), and its key says whose.
+fn cache_key(kind: &str, own: Option<&str>, id: &str) -> String {
+    match own {
+        Some(tenant_id) => format!("{kind}@{tenant_id}:{id}"),
+        None => format!("{kind}:{id}"),
+    }
 }
 
 /// Static configuration describing one icon source.
@@ -144,7 +153,8 @@ async fn get_end_user_photo(
     headers: HeaderMap,
 ) -> Response {
     let token = params.get("h").map(String::as_str);
-    let cache_key = format!("end-user-photo:{user_id}");
+    let own = address::tenant();
+    let cache_key = cache_key("end-user-photo", own.as_deref(), &user_id);
 
     if let Some((data, mime_type, etag)) = state.icon_cache.get(&cache_key) {
         // Capability check against the cached hash (etag == photo_hash)
@@ -189,9 +199,11 @@ async fn get_end_user_photo(
         sqlx::query_as(
             "SELECT photo_data, photo_mime_type, photo_hash \
          FROM end_users \
-         WHERE id = $1 AND photo_data IS NOT NULL",
+         WHERE id = $1 AND photo_data IS NOT NULL \
+           AND ($2::text IS NULL OR tenant_id = $2)",
         )
         .bind(id)
+        .bind(&own)
         .fetch_optional(&state.db)
         .await;
 
@@ -255,7 +267,8 @@ async fn serve_entity_icon(
     headers: HeaderMap,
     source: IconSource,
 ) -> Response {
-    let cache_key = format!("{}:{entity_id}", source.cache_prefix);
+    let own = address::tenant();
+    let cache_key = cache_key(source.cache_prefix, own.as_deref(), &entity_id);
 
     if let Some((data, mime_type, etag)) = state.icon_cache.get(&cache_key) {
         if let Some(if_none_match) = headers.get(header::IF_NONE_MATCH)
@@ -290,13 +303,15 @@ async fn serve_entity_icon(
     let sql = format!(
         "SELECT icon_data, icon_mime_type, icon_hash \
          FROM {} \
-         WHERE id = $1 AND icon_data IS NOT NULL",
+         WHERE id = $1 AND icon_data IS NOT NULL \
+           AND ($2::text IS NULL OR tenant_id = $2)",
         source.table,
     );
     let row: Result<Option<(Vec<u8>, Option<String>, Option<String>)>, sqlx::Error> =
         // The text is built from constants only; every value is bound.
         sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
             .bind(&entity_id)
+            .bind(&own)
             .fetch_optional(&state.db)
             .await;
 

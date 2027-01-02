@@ -39,6 +39,8 @@ import { useGateway } from '../../hooks/useGateway';
 import { AuditExportDestination, type AuditExportPreset } from '../../lib/types';
 import { asyncHandler } from '../../lib/asyncSafe';
 import StoredTokenField from '../common/StoredTokenField';
+import AddressReach from '../common/AddressReach';
+import { RoleButton } from '../common/RoleButton';
 
 interface AuditExportFormProps {
     destination?: AuditExportDestination | null;
@@ -515,6 +517,7 @@ const AuditExportForm: React.FC<AuditExportFormProps> = ({
                                 <p className="text-xs text-muted mt-1">
                                     For Splunk HEC specifically, switch destination type to "Splunk HEC" — it sends the right auth scheme + event envelope automatically.
                                 </p>
+                                <AddressReach className="mt-3" urls={[formData.webhook_url]} />
                             </div>
 
                             <div className="mb-4">
@@ -560,6 +563,7 @@ const AuditExportForm: React.FC<AuditExportFormProps> = ({
                                     Use the <code className="bg-surface-raised px-1 rounded">/services/collector/event</code> endpoint — Brutor sends the HEC event envelope per record.
                                 </p>
                                 <FieldError name="splunk_url" errors={errors} />
+                                <AddressReach className="mt-3" urls={[formData.splunk_url]} />
                             </div>
 
                             <div className="mb-4">
@@ -641,13 +645,13 @@ const AuditExportForm: React.FC<AuditExportFormProps> = ({
                         >
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs="proxy:management"
                             type="button" onClick={asyncHandler(handleSubmit, 'click')} disabled={submitting}
                             className="px-4 py-2 bg-primary-600 text-white rounded-md hover:bg-primary-700 disabled:opacity-50 flex items-center"
                         >
                             {submitting && <Loader size={14} className="animate-spin mr-2" />}
                             {isEdit ? 'Save Changes' : 'Create Destination'}
-                        </button>
+                        </RoleButton>
                     </div>
                 </div>
             </div>

@@ -10,8 +10,8 @@
       "type": "url",
       "default": "http://localhost:5050",
       "edition": "both",
-      "description": "Base URL of the Control Plane (the admin API), as the browser reaches it. Every /v1/admin/* call goes there. The Control Plane is given the same value under the same name.",
-      "accepted": "an http:// or https:// URL the browser can reach",
+      "description": "Base URL of the Control Plane (the admin API), as the browser reaches it. Every /v1/admin/* call goes there. The Control Plane is given the same value under the same name. `/`: the address the console itself is served at, for a console and a Control Plane behind one address.",
+      "accepted": "an http:// or https:// URL the browser can reach, or /",
       "example": "https://control.example.com"
     },
     {
@@ -21,7 +21,7 @@
       "type": "url",
       "default": "http://localhost:8100",
       "edition": "both",
-      "description": "Base URL of the Core Gateway, as the browser reaches it. Used for the gateway addresses the console shows (MCP, model and agent endpoints) and for the health probes it calls directly. The Core Gateway is given the same value under the same name.",
+      "description": "Base URL of the Core Gateway, as the browser reaches it. Used for the gateway addresses the console shows (MCP, model and agent endpoints) and for the health probes it calls directly. The Core Gateway is given the same value under the same name. `{name}` in it stands for the first label of the host the console is served at.",
       "accepted": "an http:// or https:// URL the browser can reach",
       "example": "https://gateway.example.com"
     },

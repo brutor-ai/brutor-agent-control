@@ -171,7 +171,8 @@ RUN_RULES = [
      "administers the GitHub runner's own machine (its swap, or the SDKs it deletes from its disk)", "runner"),
     # The workflow runs of this commit (ci-gate waits for them): they are on GitHub, never here,
     # and the token does not change that.
-    (re.compile(r"\bgh\s+(?:api\b[^\n]*/actions/(?:workflows/[^\s/]+/)?runs\b|run\s+(?:list|view|watch)\b)"),
+    (re.compile(r"\bgh\s+(?:api\b[^\n]*/actions/(?:workflows/[^\s/]+/)?runs\b|run\s+(?:list|view|watch)\b)"
+                r"|\brelease/export/ci_gate\.py\b"),
      "reads this commit's workflow runs, which exist only on GitHub", "github"),
     (re.compile(r"\bgh\s+(api|pr|run|release|issue|workflow|repo|search)\b"), "reads the GitHub API", "api"),
 ]
@@ -2125,8 +2126,10 @@ def runner_keychain(home, security="/usr/bin/security"):
     with _FileLock(os.path.join(keychains, ".ci-local.lock")):            # parallel native jobs
         if not os.path.exists(path):
             sec("create-keychain", "-p", "", path)    # an empty password: nothing to keep secret
-        sec("set-keychain-settings", path)            # no timeout, no lock on sleep
+        # Unlocked first: it is locked after a restart of the Mac, and changing the settings of a
+        # locked keychain asks the person at the Mac for its password.
         sec("unlock-keychain", "-p", "", path)
+        sec("set-keychain-settings", path)            # no timeout, no lock on sleep
         sec("list-keychains", "-d", "user", "-s", path)
         sec("default-keychain", "-d", "user", "-s", path)
         got = sec("default-keychain", "-d", "user").strip().strip('"')

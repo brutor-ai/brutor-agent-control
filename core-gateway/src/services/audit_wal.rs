@@ -60,6 +60,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -80,6 +82,12 @@ const SEGMENT_PREFIX: &str = "seg-";
 const INTENT_PREFIX: &str = "int-";
 /// An intent file is closed and a new one started past this size.
 const INTENT_ROLL_BYTES: u64 = 4 * 1024 * 1024;
+/// An intent file is closed at this age, too, also when no call comes any
+/// more: a finished call's intent names a tenant, a client's address and its
+/// user agent, and has no further use.
+pub const INTENT_KEEP: Duration = Duration::from_secs(600);
+/// How often a log that nothing is written to looks at its file's age.
+const INTENT_LOOK: Duration = Duration::from_secs(60);
 /// The most intents one group commit writes.
 const GROUP_COMMIT_MAX: usize = 1024;
 const SEGMENT_SUFFIX: &str = ".wal";
@@ -657,6 +665,8 @@ struct IntentFiles {
     number: u64,
     file: Option<File>,
     size: u64,
+    /// When the current file was opened.
+    opened: Instant,
     /// Intents not yet done, per file.
     open: std::collections::HashMap<u64, usize>,
 }
@@ -664,8 +674,9 @@ struct IntentFiles {
 /// The intent log of this process: `int-<n>.wal` in its spill directory.
 /// Intents are appended by one thread in group commits: every intent queued
 /// while a flush runs is written by the next one and flushed once, so a
-/// burst of calls costs one `sync_data`, not one each. A file is deleted once
-/// it is closed and every intent in it is done.
+/// burst of calls costs one `sync_data`, not one each. A file is closed when
+/// it is large or old ([`INTENT_KEEP`]), and deleted once it is closed and
+/// every intent in it is done.
 pub struct IntentLog {
     dir: PathBuf,
     tx: Mutex<std::sync::mpsc::Sender<Job>>,
@@ -685,11 +696,21 @@ impl std::fmt::Debug for IntentLog {
 impl IntentLog {
     /// The intent log in `wal`'s directory. Starts its committer thread.
     pub fn open(wal: std::sync::Arc<AuditWal>) -> io::Result<std::sync::Arc<Self>> {
+        Self::open_keeping(wal, INTENT_KEEP, INTENT_LOOK)
+    }
+
+    /// [`Self::open`] with other times, for a test.
+    fn open_keeping(
+        wal: std::sync::Arc<AuditWal>,
+        keep: Duration,
+        look: Duration,
+    ) -> io::Result<std::sync::Arc<Self>> {
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
         let files = std::sync::Arc::new(Mutex::new(IntentFiles {
             number: 0,
             file: None,
             size: 0,
+            opened: Instant::now(),
             open: Default::default(),
         }));
         let commits = std::sync::Arc::new(AtomicU64::new(0));
@@ -705,7 +726,10 @@ impl IntentLog {
         let dir = wal.dir().to_path_buf();
         std::thread::Builder::new()
             .name("audit-intents".into())
-            .spawn(move || committer(rx, dir, files, wal, commits, committed))?;
+            .spawn(move || {
+                let times = Times { keep, look };
+                committer(rx, dir, files, wal, commits, committed, times)
+            })?;
         Ok(log)
     }
 
@@ -788,8 +812,20 @@ fn committer(
     wal: std::sync::Arc<AuditWal>,
     commits: std::sync::Arc<AtomicU64>,
     committed: std::sync::Arc<AtomicU64>,
+    times: Times,
 ) {
-    while let Ok(first) = rx.recv() {
+    loop {
+        let first = match rx.recv_timeout(times.look) {
+            Ok(job) => job,
+            Err(RecvTimeoutError::Timeout) => {
+                let mut f = files.lock().unwrap_or_else(|e| e.into_inner());
+                if f.file.is_some() && f.opened.elapsed() >= times.keep {
+                    close(&dir, &mut f, &wal);
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         let mut jobs = vec![first];
         while jobs.len() < GROUP_COMMIT_MAX {
             match rx.try_recv() {
@@ -798,7 +834,7 @@ fn committer(
             }
         }
         let mut f = files.lock().unwrap_or_else(|e| e.into_inner());
-        let result = write_jobs(&dir, &mut f, &wal, &jobs);
+        let result = write_jobs(&dir, &mut f, &wal, &jobs, times.keep);
         let file_no = f.number;
         let mut begun = 0u64;
         let mut deletable = Vec::new();
@@ -845,7 +881,35 @@ fn committer(
     }
 }
 
-fn write_jobs(dir: &Path, f: &mut IntentFiles, wal: &AuditWal, jobs: &[Job]) -> Result<(), String> {
+/// How old an intent file gets, and how often a log that nothing is written
+/// to looks.
+#[derive(Clone, Copy)]
+struct Times {
+    keep: Duration,
+    look: Duration,
+}
+
+/// Close the current file: the next record opens another. Deleted now if
+/// nothing in it is open, else by the end of its last open call.
+fn close(dir: &Path, f: &mut IntentFiles, wal: &AuditWal) {
+    let old = f.number;
+    if f.file.take().is_some() && f.open.get(&old).copied().unwrap_or(0) == 0 {
+        f.open.remove(&old);
+        let path = dir.join(format!("{INTENT_PREFIX}{old:020}{SEGMENT_SUFFIX}"));
+        if let Ok(meta) = fs::metadata(&path) {
+            wal.release_bytes(meta.len());
+        }
+        let _ = fs::remove_file(&path);
+    }
+}
+
+fn write_jobs(
+    dir: &Path,
+    f: &mut IntentFiles,
+    wal: &AuditWal,
+    jobs: &[Job],
+    keep: Duration,
+) -> Result<(), String> {
     let mut buf = Vec::new();
     for j in jobs {
         match j {
@@ -856,17 +920,8 @@ fn write_jobs(dir: &Path, f: &mut IntentFiles, wal: &AuditWal, jobs: &[Job]) -> 
     }
     let needed = buf.len() as u64;
     wal.reserve_bytes(needed).map_err(|e| e.to_string())?;
-    if f.file.is_none() || f.size >= INTENT_ROLL_BYTES {
-        // Close the current file; delete it now if nothing in it is open.
-        let old = f.number;
-        if f.file.take().is_some() && f.open.get(&old).copied().unwrap_or(0) == 0 {
-            f.open.remove(&old);
-            let path = dir.join(format!("{INTENT_PREFIX}{old:020}{SEGMENT_SUFFIX}"));
-            if let Ok(meta) = fs::metadata(&path) {
-                wal.release_bytes(meta.len());
-            }
-            let _ = fs::remove_file(&path);
-        }
+    if f.file.is_none() || f.size >= INTENT_ROLL_BYTES || f.opened.elapsed() >= keep {
+        close(dir, f, wal);
         f.number += 1;
         let path = dir.join(format!("{INTENT_PREFIX}{:020}{SEGMENT_SUFFIX}", f.number));
         let file = OpenOptions::new()
@@ -880,6 +935,7 @@ fn write_jobs(dir: &Path, f: &mut IntentFiles, wal: &AuditWal, jobs: &[Job]) -> 
         sync_dir(dir).map_err(|e| e.to_string())?;
         f.file = Some(file);
         f.size = 0;
+        f.opened = Instant::now();
     }
     let size = f.size;
     let file = f.file.as_mut().expect("an intent file is open");
@@ -1207,6 +1263,44 @@ mod tests {
     /// A call classified further once its request was read is read back
     /// with its latest classification; one never classified keeps the one it
     /// was admitted with.
+    /// The intent files of `dir`, and whether one has `needle` in it.
+    fn intent_files_with(dir: &Path, needle: &str) -> (usize, bool) {
+        let files = list_intent_files(dir).unwrap();
+        let found = files.iter().any(|(_, path)| {
+            let bytes = fs::read(path).unwrap();
+            bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+        });
+        (files.len(), found)
+    }
+
+    #[tokio::test]
+    async fn a_finished_calls_intent_leaves_the_disk_when_no_call_comes_any_more() {
+        let root = tmp();
+        let wal = std::sync::Arc::new(AuditWal::open(&root, 1 << 20).unwrap());
+        let (keep, look) = (Duration::from_millis(300), Duration::from_millis(50));
+        let log = IntentLog::open_keeping(wal.clone(), keep, look).unwrap();
+        let (mut ended, mut open) = (intent(1), intent(2));
+        ended.tenant_id = Some("ten-ended".into());
+        open.tenant_id = Some("ten-open".into());
+        let file = log.begin(&ended).await.unwrap();
+        log.done(&ended.id, file);
+        assert!(intent_files_with(wal.dir(), "ten-ended").1);
+        tokio::time::sleep(keep * 4).await;
+        assert_eq!(intent_files_with(wal.dir(), "ten-ended"), (0, false));
+
+        // One that is open stays for the process that comes after this one,
+        // however old it is, and goes with its end.
+        let file = log.begin(&open).await.unwrap();
+        tokio::time::sleep(keep * 4).await;
+        assert!(intent_files_with(wal.dir(), "ten-open").1);
+        assert_eq!(open_intents(wal.dir()).unwrap().0.len(), 1);
+        log.done(&open.id, file);
+        tokio::time::sleep(keep * 4).await;
+        assert_eq!(intent_files_with(wal.dir(), "ten-open"), (0, false));
+        assert_eq!(wal.used_bytes(), 0, "its bytes are given back");
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn an_open_intent_is_read_back_with_its_latest_classification() {
         let root = tmp();

@@ -416,9 +416,9 @@ pub async fn forward_native_streaming(
         // Output-guardrail state machine for this stream.
         let mut stream_guard = crate::services::stream_guard::StreamGuard::new(
             stream_guardrail_configs.into_vec(),
-            state_bg.http_client.clone(),
+            state_bg.http_client(crate::services::tenant_networks::Purpose::Guardrails),
         )
-        .for_run(tenant_id_bg.clone(), run_bg.root_task_id())
+        .for_run(&state_bg, tenant_id_bg.clone(), run_bg.root_task_id())
         .held(held_bg);
         let mut guardrail_blocked = false;
         // Accumulate emitted tool_use blocks across the stream so
@@ -467,6 +467,11 @@ pub async fn forward_native_streaming(
         let byte_stream = passed.stream;
         futures::pin_mut!(byte_stream);
         'outer: while let Some(chunk_result) = byte_stream.next().await {
+            // The tenant was stopped while the stream was open.
+            if stream_guard.ended_with_tenant(&tx).await {
+                guardrail_blocked = true;
+                break 'outer;
+            }
             match chunk_result {
                 Ok(bytes) => {
                     total_response_bytes += bytes.len();

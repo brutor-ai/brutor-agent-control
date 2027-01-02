@@ -21,10 +21,12 @@
  * built-in ones (`builtinSlots.tsx`). Outside a provider every slot is empty.
  */
 
-import { createContext, useContext } from 'react';
+import { createContext, useContext, useMemo } from 'react';
 import type React from 'react';
 
 import type { EnterpriseFeature } from './editions';
+import type { NavMark } from './navigation';
+import { PlanContext, type PlanState } from './plan';
 import type { useAuth } from '../hooks/useAuth';
 import type { PasswordSignIn } from '../lib/gatewayApi/base';
 import type { GatewayApiClient } from '../lib/gatewayApiClient';
@@ -33,6 +35,8 @@ import type { LLModelInfo, ResourceGroup, SystemAlert } from '../lib/groupTypes'
 import type { LLModelCreateRequest } from '../lib/llmTypes';
 import type { CatalogImportRequest, MCPCatalogEntry } from '../lib/mcpCatalogTypes';
 import type { TenantModelOption } from '../lib/tenantModelOptions';
+import type { OwnAudience, WorkloadKind } from '../lib/workloadPresets';
+import { accessTo } from '../lib/tenantPlan';
 import type { ApiSendableBody } from '../lib/api/controlPlaneTypes';
 import type { components } from '../lib/generated/control-plane-api';
 
@@ -44,7 +48,67 @@ export interface SlotItem<P> {
     id: string;
     /** Enterprise feature, or absent for the Community Edition. */
     edition?: EnterpriseFeature;
+    /** There whatever the tenant's plan has: it is about the tenant's account, not a feature a plan can include. */
+    everyPlan?: boolean;
     render: (props: P) => React.ReactNode;
+}
+
+/**
+ * A page of its own for somebody who has no account yet, at a path of the
+ * console: shown instead of the sign-in and everything behind it. It gets no
+ * session and no client of one.
+ */
+export interface VisitorPageSlotItem {
+    /** Unique within the slot. */
+    id: string;
+    /** Enterprise feature, or absent for the Community Edition. */
+    edition?: EnterpriseFeature;
+    /** The path below the console's base, without slashes at its ends. */
+    path: string;
+    /** Whether this console has the page. Asked once, when the console starts. */
+    isHere: () => boolean;
+    Page: React.ComponentType;
+}
+
+/**
+ * How administrators are added where nobody chooses another one's password:
+ * they are invited. On the Admin Users page, in place of the button that makes
+ * an account and of its form. For the same reason somebody who has an account
+ * gets a new password by a link.
+ */
+export interface AdminInvitationsSlotItem {
+    /** Unique within the slot. */
+    id: string;
+    /** Enterprise feature, or absent for the Community Edition. */
+    edition?: EnterpriseFeature;
+    /** There whatever the tenant's plan has. */
+    everyPlan?: boolean;
+    /** Whether administrators are invited in this console. */
+    isHere: () => boolean;
+    /** At the head of the page. */
+    Button: React.ComponentType<{ onOpen: () => void }>;
+    /** On the row of an administrator; nothing where the viewer may not. */
+    PasswordButton: React.ComponentType<{ user: AdministratorOfRow; onOpen: () => void }>;
+    /**
+     * Above the list, for as long as the page is open: the open invitations and links, the form while `inviting`, and
+     * the question while there is a `passwordOf`.
+     */
+    Panel: React.ComponentType<{
+        inviting: boolean;
+        onClose: () => void;
+        roles: ReadonlyArray<components['schemas']['RoleResponse']>;
+        passwordOf: AdministratorOfRow | null;
+        onPasswordClosed: () => void;
+    }>;
+}
+
+/** What such an item is told of the administrator of a row. */
+export interface AdministratorOfRow {
+    id: string;
+    username: string;
+    email: string;
+    is_active: boolean;
+    permissions: string[];
 }
 
 /** A tab contributed to a host page's tab strip. */
@@ -56,6 +120,8 @@ export interface TabSlotItem<P> extends SlotItem<P> {
      * that does not exist: the tab is placed last.
      */
     after?: string;
+    /** The permission its first read asks for: the tab is not there without it. Read by the Settings page. */
+    requiresPermission?: string;
 }
 
 /** What an import source hands the MCP server form to fill itself from. */
@@ -203,6 +269,24 @@ export interface AlertActionProps {
     setBusy: (busy: boolean) => void;
     /** Call when the action has resolved the alert: it leaves the list. */
     onResolved: () => void;
+}
+
+/**
+ * A surface of argument policies that is a feature's own. The Argument
+ * Policies page lists its policies beside the others, and holds what changes
+ * them to the tenant's plan.
+ */
+export interface PolicySurfaceSlotItem {
+    /** The surface, as a policy has it. */
+    id: string;
+    edition: EnterpriseFeature;
+    /** Its policies are listed, and cannot be changed, whatever the plan has. */
+    everyPlan: true;
+    /** What the reader knows the feature as. */
+    featureName: string;
+    /** The surface, and where its check runs, in words. */
+    label: string;
+    help: string;
 }
 
 /** An action offered on a system alert in the Mission Control alerts drawer. */
@@ -387,6 +471,8 @@ export interface CatalogInstallSlotItem {
     request: Partial<CatalogImportRequest>;
     /** How long the import call may take, in milliseconds: installing is one synchronous call. */
     timeoutMs: number;
+    /** Installing changes something, and the item does nothing else: it is gone where its feature is read-only. */
+    onlyWrites?: true;
     /**
      * Mounted while the wizard is open on such an entry. It shows `children`
      * (the wizard) where this installation can install the entry, and
@@ -415,12 +501,25 @@ export interface SignInSlotItem {
     };
     /** The line under the version, at the foot of the console's own form. */
     footer: string;
+    /**
+     * Under the password, at a tenant's own address only: the way for
+     * somebody who forgot it. Absent, or anywhere else, the form has none.
+     */
+    Forgotten?: React.ComponentType;
 }
 
 /** The end user a section of the End Users page is about. */
 export interface EndUserRef {
     id: number;
     username: string;
+}
+
+/** What the identity provider form passes to what it is told about the tenant's own address. */
+export interface OwnAudienceSlotProps {
+    /** The kind of workload issuer chosen, or null. */
+    kind: WorkloadKind | null;
+    /** Call once it is known what the tenant's outside identities are made for. */
+    onKnown: (own: OwnAudience) => void;
 }
 
 export interface SlotItems {
@@ -436,6 +535,8 @@ export interface SlotItems {
     'app.links': LinkSlotItem;
     /** What a console of more than one tenant adds to the sign-in. */
     'app.sign-in': SignInSlotItem;
+    /** Pages for somebody without an account. */
+    'app.visitor-pages': VisitorPageSlotItem;
     /** Banners above the page content, for the signed-in administrator. */
     'app.banners': SlotItem<{ user: ReturnType<typeof useAuth>['user'] }>;
     /**
@@ -444,8 +545,30 @@ export interface SlotItems {
      * words) for as long as it does not know.
      */
     'feature-disabled.reason': SlotItem<{ flag: string; featureName: string; fallback: React.ReactNode }>;
+    /**
+     * What is shown in place of a screen or a tab whose feature the tenant's
+     * plan has off (`children` is null), and around one it can only read.
+     * The first item is used; without one there is nothing in its place.
+     * `marks` is what the entry of such a feature says in the sidebar, and a
+     * tab after its label.
+     */
+    'plan.notice': SlotItem<{ feature: string; access: 'read_only' | 'off'; plansUrl: string | null; children: React.ReactNode }>
+        & { marks?: Readonly<Record<'read_only' | 'off', NavMark>> };
+    /** How administrators are added on the Admin Users page. The first item that is here is used. */
+    'admin-users.invitations': AdminInvitationsSlotItem;
     /** Actions of the End Users list, between Create User and Export. */
     'end-users.actions': ActionSlotItem<unknown, unknown>;
+    /**
+     * Where a tenant has an address of its own: what its outside identities
+     * have to be made for, and how to set that up, on the identity provider
+     * form. Drawn only at a tenant's own address.
+     */
+    'idp-form.own-audience': SlotItem<OwnAudienceSlotProps>;
+    /**
+     * Beside an address of a service in a form: which way it is reached. The
+     * item gets its scheme, host and port (`AddressReach`).
+     */
+    'address.reach': SlotItem<{ url: string }>;
     /**
      * Notices above the End Users list (requests waiting for the viewer's
      * approval, for instance). A notice reads and refreshes what it shows
@@ -495,6 +618,8 @@ export interface SlotItems {
      * has one, the console's navigation (`setActiveTab`).
      */
     'ai-system.governance-tabs': TabSlotItem<{ aiSystemId: string; setActiveTab?: (tab: string) => void }>;
+    /** Surfaces of argument policies that belong to a feature. */
+    'argument-policies.surfaces': PolicySurfaceSlotItem;
     /** Tabs of the Settings page. */
     'settings.tabs': TabSlotItem<void>;
     /** Sub-tabs of the tenant settings page (Settings → Tenant): read-only, or saving themselves. */
@@ -514,9 +639,52 @@ const NO_ITEMS: readonly never[] = [];
 /** Read with `useSlot`; provided by `SlotProvider` (`SlotProvider.tsx`). */
 export const SlotContext = createContext<SlotRegistry>(EMPTY_REGISTRY);
 
-/** The items contributed to a slot, in order. Empty outside a `SlotProvider`. */
+/** An item as the plan reads it, whatever its slot. */
+interface PlannedItem {
+    readonly edition?: EnterpriseFeature;
+    readonly everyPlan?: boolean;
+    readonly onlyWrites?: true;
+    /** A tab has a label and a render. */
+    readonly label?: unknown;
+    readonly render?: (props: unknown) => React.ReactNode;
+}
+
+/**
+ * The items of a slot as the tenant's plan has them (`plan.ts`). An item of
+ * a feature that is off is not there, so nothing of it is mounted and nothing
+ * is asked for it; a tab stays, and shows the notice in its place. An item of
+ * a feature that is read-only is there, but for one that only changes
+ * something; what its controls may still do is theirs to say. Until it is
+ * known whether there is a plan, no item of a feature is there. The very
+ * same list where tenants have no plan.
+ */
+function heldToPlan<T>(items: readonly T[], { plan, pending }: PlanState, notice: SlotItems['plan.notice'] | undefined): readonly T[] {
+    if (plan === null && !pending) return items;
+    return items.flatMap((item) => {
+        const { edition, everyPlan, onlyWrites, label, render } = item as PlannedItem;
+        if (edition === undefined || everyPlan) return [item];
+        const access = pending ? 'none' : accessTo(plan, edition);
+        if (access === 'on') return [item];
+        if (onlyWrites) return [];
+        const isTab = label !== undefined && render !== undefined;
+        if (access === 'none' || !isTab || !notice) return access === 'read_only' ? [item] : [];
+        const held = (props: unknown) =>
+            notice.render({ feature: edition, access, plansUrl: plan?.plansUrl ?? null, children: access === 'off' ? null : render(props) });
+        const mark = notice.marks?.[access];
+        return [{ ...item, render: held, ...(mark && typeof label === 'string' ? { label: `${label} (${mark.text})` } : {}) }];
+    });
+}
+
+/**
+ * The items contributed to a slot, in order, as the tenant's plan has them.
+ * Empty outside a `SlotProvider`.
+ */
 export function useSlot<K extends SlotName>(name: K): readonly SlotItems[K][] {
-    return useContext(SlotContext)[name] ?? NO_ITEMS;
+    const registry = useContext(SlotContext);
+    const plan = useContext(PlanContext);
+    const items: readonly SlotItems[K][] = registry[name] ?? NO_ITEMS;
+    const notice = registry['plan.notice']?.[0];
+    return useMemo(() => (name === 'plan.notice' ? items : heldToPlan(items, plan, notice)), [name, items, plan, notice]);
 }
 
 export interface MergedTabs<H, C> {

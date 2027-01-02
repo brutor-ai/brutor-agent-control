@@ -53,6 +53,7 @@ use sqlx::PgPool;
 use crate::models::auth::AuthContext;
 use crate::models::db::{AgentSkill, AgentSkillExecution, ResourceGroup};
 use crate::models::proxy::SkillExecuteRequest;
+use crate::services::tenant_limits;
 use crate::services::usage;
 
 // =============================================================================
@@ -123,6 +124,23 @@ impl SkillError {
             record: Default::default(),
             error_type: None,
         }
+    }
+
+    /// The tenant has its share of skill runs in use, or used up for the day.
+    fn of_share(why: tenant_limits::NotNow) -> Self {
+        use crate::services::run_controls::RunRefusal;
+        match why {
+            tenant_limits::NotNow::Over(over) => {
+                Self::of_run_refusal(RunRefusal::PlanCalls(Box::new(over.block())))
+            }
+            tenant_limits::NotNow::Unavailable => Self {
+                status_code: 503,
+                ..Self::conflict(
+                    "How many skills this account has running cannot be read. Try again shortly.",
+                )
+            },
+        }
+        .refused(crate::constants::proxy_subtype::SKILL_CONCURRENCY_LIMIT)
     }
 
     pub(crate) fn not_found(msg: impl Into<String>) -> Self {
@@ -329,6 +347,8 @@ pub struct SkillExecutionResult {
     /// The execution the policy attachments judge the output of
     /// (`run_and_settle`); `None` on a gateway whose seam asks nothing.
     pub attachments: Option<crate::services::policy_attachments::StepScope>,
+    /// The execution's part of its tenant's share of skill runs.
+    pub share: tenant_limits::Taken,
 }
 
 impl SkillExecutionResult {
@@ -1046,6 +1066,7 @@ async fn insert_running_execution(
     auth: &AuthContext,
     tenant_id: &str,
     correlation_id: &str,
+    run: &crate::services::run_controls::RunScope,
     request: &SkillExecuteRequest,
     store_skill_content: bool,
 ) -> Result<String, SkillError> {
@@ -1080,14 +1101,14 @@ async fn insert_running_execution(
             request_id, correlation_id, parent_execution_id,
             execution_status, approval_status,
             started_at, running_at, execution_context, created_at,
-            skill_content_hash
+            skill_content_hash, principal_ref, root_task_id
         ) VALUES (
             $1, $2, $3, $4, $5,
             $6, $7, $8, $9,
             $10, $11, $12,
             'RUNNING'::executionstatus, 'NOT_REQUIRED'::approvalstatus,
             $13, $13, $14, $13,
-            $15
+            $15, $16, $17
         )"#,
     )
     .bind(&execution_id)
@@ -1107,6 +1128,9 @@ async fn insert_running_execution(
     // The content the gateway resolved: the database's trigger refuses an
     // execution whose stated hash is not the skill row's.
     .bind(&skill.content_hash)
+    // Who ran it and in which run: what "who used this version" answers from.
+    .bind(&run.principal_ref)
+    .bind(&run.run_id)
     .execute(&mut *conn)
     .await
     .map_err(|e| SkillError::internal(format!("Failed to create execution record: {e}")))?;
@@ -1971,6 +1995,19 @@ pub async fn execute_skill(
     };
     let forwarded_input = transformed_input;
 
+    // The tenant's share of the skill runs at once, held until the runner has
+    // answered (`run_and_settle`).
+    let shares = tenant_limits::Shares::of(state);
+    let share = tenant_limits::take(
+        shares.limits.as_ref(),
+        db,
+        &shares.usage_state,
+        tenant_id,
+        tenant_limits::Share::SKILL_RUNS,
+    )
+    .await
+    .map_err(SkillError::of_share)?;
+
     // 7. Enforce skill quota (execution counts, budget, tokens). Admitted
     // under a hold: committed once the execution exists, given back (the
     // guard's Drop) if a later step refuses it.
@@ -1996,6 +2033,10 @@ pub async fn execute_skill(
         )
         .refused(crate::constants::proxy_subtype::SKILL_QUOTA_EXCEEDED));
     }
+
+    tenant_limits::start_of_the_day(shares.limits.as_ref(), db, &shares.usage_state, tenant_id)
+        .await
+        .map_err(SkillError::of_share)?;
 
     // 8. Record the execution, RUNNING. With a concurrency ceiling the count
     // and the INSERT are serialized per group under `pg_advisory_xact_lock`,
@@ -2059,6 +2100,7 @@ pub async fn execute_skill(
             auth,
             tenant_id,
             correlation_id,
+            run,
             request,
             store_skill_content,
         ))
@@ -2111,6 +2153,7 @@ pub async fn execute_skill(
     }
 
     Ok(SkillExecutionResult {
+        share,
         execution_id,
         skill_id: skill.id.clone(),
         skill_name: skill.name.clone(),
@@ -2303,6 +2346,7 @@ async fn run_and_govern(
             let exec_output =
                 crate::services::skill_runner_client::execute(&state.db, &full_skill, input_params)
                     .await;
+            std::mem::take(&mut result.share).give_back().await;
             result
                 .charge
                 .answered(if exec_output.success {
@@ -2430,7 +2474,14 @@ async fn run_and_govern(
         };
     }
     let surface = crate::constants::guardrail_surface::SKILL;
-    match guardrails::check_output(&out, &configs, surface, &state.http_client).await {
+    match guardrails::check_output(
+        &out,
+        &configs,
+        surface,
+        &state.http_client(crate::services::tenant_networks::Purpose::Guardrails),
+    )
+    .await
+    {
         guardrails::CheckOutcome::Block(violation) => {
             tracing::warn!(
                 check = %violation.check,
@@ -2770,6 +2821,28 @@ async fn scoped_groups(
         g.skill_global_governance = collect_effective_skill_governance(db, g).await?;
     }
     Ok(groups)
+}
+
+/// The one group a caller's skills are scoped to, as the catalog scopes them
+/// ([`get_catalog`]): `None` for a caller scoped to none, `403` where the
+/// group's skill discovery is off.
+pub async fn discovery_group(
+    db: &PgPool,
+    auth: &AuthContext,
+    tenant_id: &str,
+) -> Result<Option<String>, SkillError> {
+    let groups = scoped_groups(db, auth, tenant_id).await?;
+    match (
+        groups.iter().find(|g| !discovery_disabled(g)),
+        groups.first(),
+    ) {
+        (Some(g), _) => Ok(Some(g.id.clone())),
+        (None, Some(g)) => Err(SkillError::forbidden(format!(
+            "Skill discovery turned off for group \"{}\"",
+            g.name
+        ))),
+        (None, None) => Ok(None),
+    }
 }
 
 /// Of `skills` (the caller's, `system_server::caller_skills`), the ones an
@@ -3367,6 +3440,7 @@ mod tests {
     #[test]
     fn execution_result_message() {
         let result = SkillExecutionResult {
+            share: Default::default(),
             execution_id: "exec-2".into(),
             skill_id: "skill-1".into(),
             skill_name: "fast-skill".into(),

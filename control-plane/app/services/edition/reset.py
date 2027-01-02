@@ -381,6 +381,13 @@ def _remove_tenants(db: Session, plan: ResetPlan) -> None:
 
 def _switch_feature_flags_off(db: Session, plan: ResetPlan) -> None:
     tenants = _tables()["tenants"]
+    # What a plan gave of the features goes with them: an Enterprise Edition
+    # that uses this database again finds no plan, not an old one.
+    db.execute(tenants.update().values(plan_features=None, plan_features_seeded=None, plan_limits=None, cloud_state=None))
+    # And what a plan held back: the mark would go on holding without a plan.
+    groups = _tables()["resource_groups"]
+    db.execute(groups.update().where(groups.c.paused_by_plan.isnot(None) | groups.c.plan_keep_order.isnot(None)).values(
+        paused_by_plan=None, plan_keep_order=None))
     for row in db.execute(select(tenants.c.id, tenants.c.features)).all():
         features = dict(row.features or {})
         on = [flag for flag in ENTERPRISE_TENANT_FEATURE_FLAGS if _is_on(features.get(flag))]

@@ -12,6 +12,7 @@
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
+import { TabLink } from '../ui/TabLink';
 import { TABLE_TH_TYPE } from '../ui/tableStyles';
 import {
     Bot, Plus, Trash2, RefreshCw, ShieldOff, ArrowRight,
@@ -38,11 +39,13 @@ import {
 import GrantConstraintsEditor from './GrantConstraintsEditor';
 import McpToolTargetPicker from './McpToolTargetPicker';
 import { errorMessage } from '../../lib/narrow';
+import { RoleButton } from '../common/RoleButton';
 
 const effectClass = (e: string) =>
     e === 'deny' ? 'text-red-600' : e === 'approval_required' ? 'text-yellow-600' : 'text-green-700';
 
-const AgentPoliciesTab: React.FC = () => {
+const AgentPoliciesTab: React.FC<{ setActiveTab?: (tab: string) => void }> = ({ setActiveTab }) => {
+    const toIdentities = <TabLink tab="a2a-identities" setActiveTab={setActiveTab}>Resources → Agents → Identities</TabLink>;
     const { gatewayClient } = useGateway();
     const toast = useToast();
 
@@ -192,7 +195,7 @@ const AgentPoliciesTab: React.FC = () => {
                 <p className="mt-2">
                     Roll out safely with the identity's <strong>dry-run</strong> mode (logs would-block
                     verdicts without blocking), then flip to <strong>enforce</strong>. Identities are
-                    defined under <strong>Resources → Agents → Identities</strong>.
+                    defined under {toIdentities}.
                 </p>
             </InfoBanner>
 
@@ -204,7 +207,7 @@ const AgentPoliciesTab: React.FC = () => {
                     <Bot className="w-12 h-12 text-disabled mx-auto mb-3" />
                     <h3 className="text-lg font-semibold text-secondary mb-1">No agent identities</h3>
                     <p className="text-sm text-muted">
-                        Define an agent under <strong>Resources → Agents → Identities</strong>, then grant it actions here.
+                        Define an agent under {toIdentities}, then grant it actions here.
                     </p>
                 </div>
             ) : (
@@ -256,13 +259,13 @@ const AgentPoliciesTab: React.FC = () => {
                                         <span className={selected.default_deny ? 'text-red-600' : 'text-muted'}>
                                             {selected.default_deny ? 'default-deny' : 'allow-through'}
                                         </span>
-                                        <button
+                                        <RoleButton needs="agent_identity:write"
                                             onClick={asyncHandler(toggleEnforcement, 'click')}
                                             title="Toggle enforce / dry-run"
                                             className={`px-2 py-0.5 rounded font-semibold ${selected.enforcement_mode === 'dry_run' ? 'bg-yellow-100 text-yellow-700' : 'bg-red-100 text-red-700'}`}
                                         >
                                             {selected.enforcement_mode === 'dry_run' ? 'dry-run' : 'enforce'}
-                                        </button>
+                                        </RoleButton>
                                     </div>
                                 </div>
 
@@ -287,7 +290,7 @@ const AgentPoliciesTab: React.FC = () => {
                                     <select value={effect} onChange={e => setEffect(e.target.value as GrantEffect)} className="border border-strong rounded px-2 py-1.5 text-sm bg-surface">
                                         {GRANT_EFFECTS.map(e2 => <option key={e2} value={e2}>{e2}</option>)}
                                     </select>
-                                    <button onClick={asyncHandler(addGrant, 'click')} disabled={!chosenType || !grantTarget} data-testid="grant-add" className="px-3 py-1.5 text-sm text-white bg-primary-500 hover:bg-primary-600 rounded flex items-center gap-1 disabled:opacity-50"><Plus className="w-3 h-3" /> Add grant</button>
+                                    <RoleButton needs="agent_identity:write" onClick={asyncHandler(addGrant, 'click')} disabled={!chosenType || !grantTarget} data-testid="grant-add" className="px-3 py-1.5 text-sm text-white bg-primary-500 hover:bg-primary-600 rounded flex items-center gap-1 disabled:opacity-50"><Plus className="w-3 h-3" /> Add grant</RoleButton>
                                 </div>
                                 {isMcp && (
                                     <p className="text-xs text-muted" data-testid="grant-mcp-target-note">
@@ -357,7 +360,7 @@ const AgentPoliciesTab: React.FC = () => {
                                             </span>
                                             <span className="flex items-center gap-3">
                                                 <span className={`text-xs font-medium ${effectClass(g.effect)}`}>{g.effect}</span>
-                                                <button onClick={asyncHandler(() => delGrant(g.id), 'click')} className="text-red-500 hover:text-red-700"><Trash2 className="w-4 h-4" /></button>
+                                                <RoleButton needs="agent_identity:write" onClick={asyncHandler(() => delGrant(g.id), 'click')} className="text-red-500 hover:text-red-700"><Trash2 className="w-4 h-4" /></RoleButton>
                                             </span>
                                         </div>
                                     ))}

@@ -26,6 +26,7 @@ import { refusalMessage } from '../../lib/serverRefusal';
 import type { IdentityFloorChange } from '../../lib/identityFloorChange';
 import AccessibleDialog, { BUTTON_PRIMARY, BUTTON_SECONDARY } from '../idp/AccessibleDialog';
 import IdentityFloorChangeDialog from './IdentityFloorChangeDialog';
+import { RoleButton } from '../common/RoleButton';
 
 type Write = () => Promise<boolean>;
 type Pending = { changes: IdentityFloorChange[]; write: Write } | { failure: string; write: Write } | null;
@@ -81,9 +82,9 @@ export function useIdentityFloorPreview(): {
                         <button type="button" onClick={cancel} disabled={busy} className={BUTTON_SECONDARY}>
                             Cancel
                         </button>
-                        <button type="button" onClick={asyncHandler(confirm, 'save without a preview')} disabled={busy} className={BUTTON_PRIMARY}>
+                        <RoleButton needs="resourcegroup:update" type="button" onClick={asyncHandler(confirm, 'save without a preview')} disabled={busy} className={BUTTON_PRIMARY}>
                             Save without a preview
-                        </button>
+                        </RoleButton>
                     </>
                 }
             >

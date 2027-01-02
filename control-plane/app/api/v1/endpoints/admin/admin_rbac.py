@@ -20,6 +20,8 @@ from app.core.sync_bridge import block_on
 from app.constants.admin import AdminType
 from app.constants.tenant import TenantResourceTypes
 from app.services import admin_audit
+from app.services.mfa import factors
+from app.services.tenant import address
 from app.services.tenant.tenant_service import TenantService
 from app.services.admin_export import (
     AUDIT_LOG_CSV_HEADERS,
@@ -32,6 +34,12 @@ from app.services.admin_export import (
     stream_jsonl,
 )
 from app.database import get_db
+from app.composition.hooks import (
+    HOOKS,
+    TENANT_ADMIN_ADDRESS_CHANGED,
+    TENANT_ADMIN_CREATION_CHECKS,
+    TENANT_ADMIN_PASSWORD_CHECKS,
+)
 from app.composition.permissions import PERMISSIONS
 from app.core.admin_user.permissions import Permission
 from app.composition.principals import PRINCIPALS
@@ -74,6 +82,7 @@ from app.api.v1.models.admin.audit_log_query import (
     AuditLogSuggestRequest,
     ClientLabel,
 )
+from app.api.v1.endpoints.admin.mfa import with_ways
 from app.api.v1.pagination import offset_pagination
 from app.api.v1.models.admin.in_use import IN_USE_RESPONSE, in_use
 from app.core.logging_system import BrutorLogger
@@ -124,6 +133,42 @@ def refuse_role_beyond_the_caller(admin, role) -> None:
     if role is None:
         return
     refuse_grant_beyond_the_caller(admin, role.get_permissions())
+
+
+def refuse_role_not_for_administrators(role) -> None:
+    """422 when `role` is the built-in one of the Portal's people
+    (`TenantRole.for_administrators`)."""
+    if role is not None and not role.for_administrators:
+        raise Refusal(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "role_not_for_administrators",
+            f"The role {role.name} is for people of the Portal. Choose another role for an administrator.",
+        )
+
+
+def refuse_password_beyond_the_caller(admin, target) -> None:
+    """403 when `target` holds a permission that `admin` does not: whoever
+    decides about another administrator's password could sign in as it."""
+    held = target.role.get_permissions() if target.role else []
+    if any(not admin.has_permission(one) for one in held):
+        raise Refusal(
+            status.HTTP_403_FORBIDDEN,
+            "administrator_beyond_caller",
+            "You can set the password only of an administrator whose permissions you hold.",
+        )
+
+
+def _tenant_admin_in_reach(db: Session, current_admin, admin_type, admin_id: str) -> TenantAdmin:
+    """The tenant administrator `admin_id` names, when the caller may act on
+    its tenant. One of another tenant is answered as one that does not exist
+    (404): the difference would tell which ids are taken."""
+    # Before anything is looked up: a caller that is no registered principal
+    # is refused (403), and learns nothing about the id.
+    tenant_scope(current_admin, admin_type)
+    target = db.query(TenantAdmin).filter(TenantAdmin.id == admin_id).first()
+    if target is None or not may_act_on_tenant(current_admin, admin_type, target.tenant_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Tenant admin '{admin_id}' not found")
+    return target
 
 
 def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
@@ -193,6 +238,8 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
     ):
         """Authenticate tenant administrator"""
 
+        # Where tenants have an address each, the address says which tenant.
+        login_request.tenant_id = address.tenant_to_sign_in(login_request.tenant_id)
         ip_address = client_ip(request)
         user_agent = request.headers.get('user-agent')
         # `client_kind: cli` asks for a CLI session, which a browser never
@@ -271,7 +318,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 request_path=str(request.url.path),
                 db=db
             )
-            return browser_session.deliver(request, result)
+            return browser_session.deliver(request, with_ways(request, db, result))
 
         # Enrolment owed: the password verified, the tenant's policy
         # requires 2FA of administrators and this one has none. Like the
@@ -295,7 +342,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 request_path=str(request.url.path),
                 db=db
             )
-            return browser_session.deliver(request, result)
+            return browser_session.deliver(request, with_ways(request, db, result))
 
         # Get the admin object from result
         admin = db.query(TenantAdmin).filter(TenantAdmin.id == result['admin']['id']).first()
@@ -377,6 +424,10 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 detail="Tenant admins can only create admins for their own tenant"
             )
 
+        # Where administrators are invited, nobody chooses another's password.
+        for check in HOOKS.all(TENANT_ADMIN_CREATION_CHECKS):
+            check(tenant_id=create_request.tenant_id)
+
         # The new administrator's role, named or the default one, holds
         # only permissions the caller holds. A role of another tenant, or a
         # tenant without the default role, is the service's to refuse below.
@@ -391,6 +442,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 TenantRole.name == TenantDefaultRole.ADMIN_USER.value,
                 TenantRole.is_system == True,  # noqa: E712 (SQL expression)
             ).first()
+        refuse_role_not_for_administrators(new_role)
         refuse_role_beyond_the_caller(current_admin, new_role)
 
         # Check tenant quota
@@ -486,7 +538,8 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             admins = query.all()
 
             # Convert to dict
-            admins_list = [admin.to_dict() for admin in admins]
+            passkeys = factors.passkey_counts(db, PRINCIPAL_TENANT, [admin.id for admin in admins])
+            admins_list = [{**admin.to_dict(), "passkeys": passkeys.get(admin.id, 0)} for admin in admins]
 
             logger.debug("Listed tenant admins", context={
                 "requester_id": current_admin_id,
@@ -735,23 +788,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         current_admin_tenant_id = current_admin.tenant_id if hasattr(current_admin, 'tenant_id') else None
 
         try:
-            # Get the target admin
-            target_admin = db.query(TenantAdmin).filter(
-                TenantAdmin.id == admin_id
-            ).first()
-
-            if not target_admin:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Tenant admin '{admin_id}' not found"
-                )
-
-            # Tenant admins can only view admins from their own tenant
-            if not may_act_on_tenant(current_admin, admin_type, target_admin.tenant_id):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Cannot view admin from another tenant"
-                )
+            target_admin = _tenant_admin_in_reach(db, current_admin, admin_type, admin_id)
 
             logger.debug("Retrieved tenant admin details", context={
                 "requester_id": current_admin_id,
@@ -759,7 +796,8 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 "tenant_id": target_admin.tenant_id
             })
 
-            return AdminResponse(**target_admin.to_dict())
+            passkeys = factors.passkey_counts(db, PRINCIPAL_TENANT, [target_admin.id])
+            return AdminResponse(**target_admin.to_dict(), passkeys=passkeys.get(target_admin.id, 0))
 
         except HTTPException:
             raise
@@ -805,23 +843,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         current_admin_tenant_id = current_admin.tenant_id if hasattr(current_admin, 'tenant_id') else None
 
         try:
-            # Get the target admin
-            target_admin = db.query(TenantAdmin).filter(
-                TenantAdmin.id == admin_id
-            ).first()
-
-            if not target_admin:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Tenant admin '{admin_id}' not found"
-                )
-
-            # Tenant admins can only update admins from their own tenant
-            if not may_act_on_tenant(current_admin, admin_type, target_admin.tenant_id):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Cannot update admin from another tenant"
-                )
+            target_admin = _tenant_admin_in_reach(db, current_admin, admin_type, admin_id)
 
             # Self password change must go through the dedicated endpoint
             # (POST /v1/admin/users/me/change-password) that requires the
@@ -837,13 +859,10 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             # Setting another administrator's password is signing in as it:
             # only for an administrator whose permissions the caller holds.
             if 'password' in update_data and target_admin.id != current_admin_id:
-                target_permissions = target_admin.role.get_permissions() if target_admin.role else []
-                if [p for p in target_permissions if not current_admin.has_permission(p)]:
-                    raise Refusal(
-                        status.HTTP_403_FORBIDDEN,
-                        "administrator_beyond_caller",
-                        "You can set the password only of an administrator whose permissions you hold.",
-                    )
+                # Where every administrator chooses their own, for none.
+                for check in HOOKS.all(TENANT_ADMIN_PASSWORD_CHECKS):
+                    check(tenant_id=target_admin.tenant_id)
+                refuse_password_beyond_the_caller(current_admin, target_admin)
 
             # Deactivating or reactivating is never done to one's own account:
             # it is another administrator's decision, and an administrator who
@@ -869,6 +888,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 )
 
             before = admin_audit.snapshot(target_admin)
+            address_before = target_admin.email
             sessions_ended = 0
 
             # Update allowed fields
@@ -920,7 +940,13 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 "updated_fields": list(updated_fields.keys())
             })
 
-            return AdminResponse(**target_admin.to_dict())
+            answer = AdminResponse(**target_admin.to_dict())
+            told = HOOKS.all(TENANT_ADMIN_ADDRESS_CHANGED)
+            if told and address_before and (target_admin.email or "").lower() != address_before.lower():
+                db.commit()  # nobody is told of what may still not happen
+                for hook in told:
+                    hook(db=db, admin=target_admin, before=address_before, by=current_admin)
+            return answer
 
         except HTTPException:
             raise
@@ -966,27 +992,11 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         current_admin_tenant_id = current_admin.tenant_id if hasattr(current_admin, 'tenant_id') else None
 
         try:
-            # Get the target admin
-            target_admin = db.query(TenantAdmin).filter(
-                TenantAdmin.id == admin_id
-            ).first()
-
-            if not target_admin:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Tenant admin '{admin_id}' not found"
-                )
+            target_admin = _tenant_admin_in_reach(db, current_admin, admin_type, admin_id)
 
             # Eager load target admin attributes
             target_admin_id = target_admin.id
             target_admin_tenant_id = target_admin.tenant_id
-
-            # Tenant admins can only delete admins from their own tenant
-            if not may_act_on_tenant(current_admin, admin_type, target_admin_tenant_id):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Cannot delete admin from another tenant"
-                )
 
             # Prevent self-deletion
             if target_admin_id == current_admin_id:
@@ -1010,6 +1020,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 # Hard delete - actually remove from database (its sessions
                 # go with it)
                 sessions_ended = deactivate_admin_sessions(db, target_admin, "deleted")
+                factors.remove_all(db, PRINCIPAL_TENANT, target_admin)
                 db.delete(target_admin)
             else:
                 # Soft delete - deactivate, and end its sessions
@@ -1075,8 +1086,8 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         """,
         responses={
             401: {"description": "Not signed in"},
-            403: {"description": "Without the permission, or the administrator belongs to another tenant"},
-            404: {"description": "No such tenant administrator"},
+            403: {"description": "Without the permission"},
+            404: {"description": "No such tenant administrator, or it belongs to another tenant"},
         },
     )
     def clear_tenant_admin_failed_sign_ins(
@@ -1089,21 +1100,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
     ) -> AdminResponse:
         current_admin, admin_type = current_admin_and_type
 
-        # Before anything is looked up: a caller that is no registered
-        # principal is refused here (403), and learns nothing about the id.
-        tenant_scope(current_admin, admin_type)
-
-        target_admin = db.query(TenantAdmin).filter(TenantAdmin.id == admin_id).first()
-        if not target_admin:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Tenant admin '{admin_id}' not found"
-            )
-        if not may_act_on_tenant(current_admin, admin_type, target_admin.tenant_id):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Cannot act on an administrator of another tenant"
-            )
+        target_admin = _tenant_admin_in_reach(db, current_admin, admin_type, admin_id)
 
         before = admin_audit.snapshot(target_admin)
         cleared = target_admin.failed_login_attempts or 0
@@ -1845,6 +1842,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 name=role.name,
                 description=role.description,
                 is_system=role.is_system,
+                for_administrators=role.for_administrators,
                 permissions=permissions,
                 permission_count=len(permissions),
                 created_at=role.created_at.isoformat(),
@@ -1898,6 +1896,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             name=role.name,
             description=role.description,
             is_system=role.is_system,
+            for_administrators=role.for_administrators,
             permissions=permissions,
             permission_count=len(permissions),
             created_at=role.created_at.isoformat(),
@@ -2014,6 +2013,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             name=role.name,
             description=role.description,
             is_system=role.is_system,
+            for_administrators=role.for_administrators,
             permissions=role.get_permissions(),
             permission_count=len(role_request.permissions),
             created_at=role.created_at.isoformat(),
@@ -2175,6 +2175,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             name=role.name,
             description=role.description,
             is_system=role.is_system,
+            for_administrators=role.for_administrators,
             permissions=role.get_permissions(),
             permission_count=len(role.get_permissions()),
             created_at=role.created_at.isoformat(),
@@ -2318,6 +2319,8 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
 
         if not role:
             raise HTTPException(status_code=404, detail="Role not found")
+
+        refuse_role_not_for_administrators(role)
 
         # A role that holds `system:admin` is handed out only by a caller
         # that holds it.
@@ -2510,7 +2513,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         from app.core.photo_token import photo_token_ok
 
         target = db.query(TenantAdmin).filter(TenantAdmin.id == admin_id).first()
-        if not target or not target.photo_data or not photo_token_ok(target.photo_hash, h):
+        if not target or not target.photo_data or not photo_token_ok(target.photo_hash, h) or not address.shows(target.tenant_id):
             raise HTTPException(404, "Photo not found")
 
         etag = target.photo_hash or ""

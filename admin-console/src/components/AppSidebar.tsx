@@ -20,15 +20,16 @@ import {
 import { BrutorLogo } from './BrutorLogo';
 import { useTenantTheme } from '../context/TenantThemeContext';
 import { useTheme } from '../hooks/useTheme';
-import { GroupHierarchyTree as GroupTree, formatGroupLabel } from '../lib/groupTypes';
+import { GroupHierarchyTree as GroupTree, RESOURCE_GROUP_CREATE, formatGroupLabel } from '../lib/groupTypes';
 import GovernanceTreeBadges from './groups/GovernanceTreeBadges';
 import { resolveGroupIcon, resolveGroupColor } from '../lib/lucideIconMap';
+import { navForViewer } from '../app/access';
 import { useSlot } from '../app/slots';
 import ReadFailureNotice from './common/ReadFailureNotice';
 import type { ReadFailure } from '../hooks/useRead';
 
 import { UserAvatar } from './ui/UserAvatar';
-import { NAV_ITEMS, NAV_SECTIONS, type NavChild, type NavItem, type NavLeaf, type NavSection } from '../app/navigation';
+import { NAV_ITEMS, NAV_SECTIONS, type NavChild, type NavItem, type NavMark, type NavSection } from '../app/navigation';
 
 // The navigation is defined in `app/navigation.tsx`. Re-exported here for the
 // modules that have always read it from the sidebar.
@@ -47,6 +48,8 @@ interface AppSidebarProps {
     tenantId: string;
     tenantDisplayName?: string;
     isTenantAdmin: boolean;
+    /** Whether the person operates the installation. One who is not said to does not. */
+    operatesInstallation?: boolean;
     /**
      * The contributed principal the administrator is signed in as (slot
      * `app.principals`), if any: its id opens the entries that require it,
@@ -67,9 +70,8 @@ interface AppSidebarProps {
     groupTreeFailure?: ReadFailure | null;
     onRefreshGroupTree: () => void;
     /**
-     * Permission check from the auth hook. Used by the visibility
-     * filter when a NavItem declares `requiresPermission`: the
-     * System nav item is hidden from anyone without `system:read`.
+     * Permission check from the auth hook: an entry is shown with the
+     * permission it names (`app/access.ts`), "+" with the one to create a group.
      */
     hasPermission: (permission: string) => boolean;
     /** The control plane's version, as it answered after sign-in; absent, none is shown. */
@@ -104,6 +106,16 @@ function buildAncestorMap(items: NavItem[]): Map<string, string[]> {
     }
     return map;
 }
+
+/** Beside an entry's label: the plan does not have the feature, or has it read-only. */
+const Mark: React.FC<{ mark: NavMark | undefined }> = ({ mark }) => (
+    mark ? (
+        <span title={mark.says} data-testid="nav-mark" className="ml-1 flex-shrink-0 text-muted">
+            <span aria-hidden="true"><mark.icon className="h-3 w-3" /></span>
+            <span className="sr-only">, {mark.says}</span>
+        </span>
+    ) : null
+);
 
 const BUILTIN_ANCESTOR_MAP = buildAncestorMap(NAV_ITEMS);
 
@@ -152,6 +164,7 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
     tenantId,
     tenantDisplayName,
     isTenantAdmin,
+    operatesInstallation = false,
     principal,
     avatarUrl,
     onLogout,
@@ -182,7 +195,9 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
         (gate: string, open: boolean) => setOpenGates((gates) => (gates[gate] === open ? gates : { ...gates, [gate]: open })),
         [],
     );
-    const gateOpen = (gate?: string) => !gate || openGates[gate] === true;
+    // Reachability, not just configuration: the trial compose always sets
+    // BRUTOR_MCP_REGISTRY_INTERNAL_URL, also when the registry is not running.
+    const gateOpen = (gate: string) => openGates[gate] === true;
 
     // ── Dark mode toggle ───────────────────────────────────────────────────
     const { theme: currentTheme, setTheme: setCurrentTheme } = useTheme();
@@ -203,8 +218,10 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
 
     // ── Persisted collapsed state ────────────────────────────────────────────
     const [collapsed, setCollapsed] = useState(() => {
-        try { return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true'; }
-        catch { return false; }
+        // On a phone the wide sidebar leaves no room for the page: it begins narrow there.
+        const narrowScreen = window.innerWidth < 640;
+        try { return (localStorage.getItem(SIDEBAR_COLLAPSED_KEY) ?? String(narrowScreen)) === 'true'; }
+        catch { return narrowScreen; }
     });
 
     useEffect(() => {
@@ -355,38 +372,13 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
     };
 
     /** Is the groups section active (any group selected)? */
-    const isGroupsSectionActive = activeTab === 'groups' || activeTab.startsWith('groups:') || activeTab === 'groups-create';
+    const isGroupsSectionActive = activeTab === 'groups' || activeTab.startsWith('groups:') || activeTab.startsWith('groups-create');
 
-    // ── Visibility filter ────────────────────────────────────────────────────
-    const isVisible = (item: NavItem): boolean => {
-        if (item.requiresTenantAdmin && !isTenantAdmin) return false;
-        if (item.requiresPrincipal && item.requiresPrincipal !== principal?.id) return false;
-        // Reachability, not just configuration: the trial compose always
-        // sets BRUTOR_MCP_REGISTRY_INTERNAL_URL, including when the mcp-registry
-        // profile is not running — only a registry that answers its
-        // health probe earns the nav entry.
-        if (!gateOpen(item.requiresGate)) return false;
-        // Explicit permission gate. Hides the System nav from
-        // anyone without `system:read` (the Tenant Auditor / Read-Only
-        // roles get this; Tenant User does not). The sub-section pages
-        // themselves re-check `system:operate` before enabling any
-        // destructive buttons.
-        if (item.requiresPermission && !hasPermission(item.requiresPermission)) return false;
-        return true;
-    };
-
-    // Per-child permission gate. Children inherit their parent section's
-    // admin gate; this only filters leaves that declare an explicit
-    // `requiresPermission` (e.g. Governance → AI Assets).
-    const isChildVisible = (child: NavChild): boolean => {
-        if (!gateOpen(child.requiresGate)) return false;
-        return !child.requiresPermission || hasPermission(child.requiresPermission);
-    };
-    // A leaf at the third level, or one of a sub-group's own leaves at the
-    // fourth: both are hidden without the permission they name.
-    const isLeafVisible = (leaf: NavLeaf): boolean =>
-        !leaf.requiresPermission || hasPermission(leaf.requiresPermission);
-    const visibleSubLeaves = (leaf: NavLeaf): NavLeaf[] => (leaf.children ?? []).filter(isLeafVisible);
+    // ── What this person may open ────────────────────────────────────────────
+    // An entry is there with the permission its page asks for first, while its
+    // gate is open; a group or a section with nothing left in it is not.
+    const visibleSections = navForViewer(sections, { isTenantAdmin, principalId: principal?.id, hasPermission, operatesInstallation, gateOpen });
+    const mayCreateGroup = hasPermission(RESOURCE_GROUP_CREATE);
 
     // ── Group tree renderer ─────────────────────────────────────────────────
     const renderGroupTreeNodes = (nodes: GroupTree[], level: number): React.ReactNode => {
@@ -515,11 +507,7 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
 
             {/* ── Navigation ──────────────────────────────────────────────── */}
             <nav className="scroll-region overflow-x-hidden py-2 px-2 space-y-0.5">
-                {sections.map((section) => {
-                    const visibleItems = section.items.filter(isVisible);
-                    // A section whose items are all filtered out (role or
-                    // permission) hides its header too — no orphan labels.
-                    if (visibleItems.length === 0) return null;
+                {visibleSections.map((section) => {
                     return (
                         <React.Fragment key={section.label ?? 'root'}>
                             {section.label && (collapsed ? (
@@ -534,7 +522,7 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
                                     <span className="flex-1 border-t border-default min-h-0 min-w-0" aria-hidden="true" />
                                 </div>
                             ))}
-                            {visibleItems.map((item) => {
+                            {section.items.map((item) => {
                     const Icon = item.icon;
                     const hasChildren = !!item.children && item.children.length > 0;
                     const isDynamicParent = !!item.dynamicChildren;
@@ -592,6 +580,7 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
                                     {!collapsed && (
                                         <>
                                             <span className="ml-3 text-[13px] truncate flex-1 text-left min-h-0 min-w-0">{item.label}</span>
+                                            <Mark mark={item.mark} />
                                             {item.id === 'inbox' && inboxBadges && (inboxBadges.critical > 0 || inboxBadges.warning > 0) && (
                                                 <span className="ml-1 flex items-center gap-1 flex-shrink-0" data-testid="inbox-badges">
                                                     {inboxBadges.critical > 0 && (
@@ -627,16 +616,18 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
                                                     >
                                                         <RefreshCw className="w-3 h-3" />
                                                     </span>
-                                                    <span
-                                                        className="p-0.5 rounded hover:bg-surface-inset text-muted hover:text-secondary transition-colors flex-shrink-0 mr-1"
-                                                        title="Create new group"
-                                                        onClick={(e) => {
-                                                            e.stopPropagation();
-                                                            onTabChange('groups-create');
-                                                        }}
-                                                    >
-                                                        <Plus className="w-3.5 h-3.5" />
-                                                    </span>
+                                                    {mayCreateGroup && (
+                                                        <span
+                                                            className="p-0.5 rounded hover:bg-surface-inset text-muted hover:text-secondary transition-colors flex-shrink-0 mr-1"
+                                                            title="Create new group"
+                                                            onClick={(e) => {
+                                                                e.stopPropagation();
+                                                                onTabChange('groups-create');
+                                                            }}
+                                                        >
+                                                            <Plus className="w-3.5 h-3.5" />
+                                                        </span>
+                                                    )}
                                                 </>
                                             )}
                                             {showAsParent && (
@@ -688,19 +679,21 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
                                                         );
                                                     })
                                                 )}
-                                                <div className="border-t border-default mt-1 pt-1">
-                                                    <button
-                                                        onClick={() => { onTabChange('groups-create'); setFlyoutId(null); }}
-                                                        className="flex items-center w-full px-3 py-2 text-sm text-muted hover:text-default hover:bg-surface-alt transition-colors"
-                                                    >
-                                                        <Plus className="w-3.5 h-3.5 mr-2" />
-                                                        <span>New Group</span>
-                                                    </button>
-                                                </div>
+                                                {mayCreateGroup && (
+                                                    <div className="border-t border-default mt-1 pt-1">
+                                                        <button
+                                                            onClick={() => { onTabChange('groups-create'); setFlyoutId(null); }}
+                                                            className="flex items-center w-full px-3 py-2 text-sm text-muted hover:text-default hover:bg-surface-alt transition-colors"
+                                                        >
+                                                            <Plus className="w-3.5 h-3.5 mr-2" />
+                                                            <span>New Group</span>
+                                                        </button>
+                                                    </div>
+                                                )}
                                             </div>
                                         ) : (
                                             /* Static children flyout (unchanged) */
-                                            item.children!.filter(isChildVisible).map(child => {
+                                            item.children!.map(child => {
                                                 const ChildIcon = child.icon;
                                                 if (child.children) {
                                                     return (
@@ -708,7 +701,7 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
                                                             <div className="px-3 pt-3 pb-1 text-[11px] font-semibold text-muted uppercase tracking-wider">
                                                                 {child.label}
                                                             </div>
-                                                            {child.children.filter(isLeafVisible).map(leaf => {
+                                                            {child.children.map(leaf => {
                                                                 const LeafIcon = leaf.icon;
 
                                                                 // 4th-level sub-group in the flyout: render its
@@ -719,7 +712,7 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
                                                                             <div className="px-4 pt-2 pb-0.5 text-[10px] font-semibold text-muted uppercase tracking-wider">
                                                                                 {leaf.label}
                                                                             </div>
-                                                                            {visibleSubLeaves(leaf).map(sub => {
+                                                                            {leaf.children.map(sub => {
                                                                                 const SubIcon = sub.icon;
                                                                                 const subActive = isActive(sub.id);
                                                                                 return (
@@ -733,6 +726,7 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
                                                                                     >
                                                                                         <SubIcon className="w-3.5 h-3.5 mr-2.5 flex-shrink-0" style={{ color: subActive ? primaryColor : undefined }} />
                                                                                         <span>{sub.label}</span>
+                                                                                        <Mark mark={sub.mark} />
                                                                                     </button>
                                                                                 );
                                                                             })}
@@ -752,6 +746,7 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
                                                                     >
                                                                         <LeafIcon className="w-3.5 h-3.5 mr-2.5 flex-shrink-0" style={{ color: leafActive ? primaryColor : undefined }} />
                                                                         <span>{leaf.label}</span>
+                                                                        <Mark mark={leaf.mark} />
                                                                     </button>
                                                                 );
                                                             })}
@@ -770,6 +765,7 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
                                                     >
                                                         <ChildIcon className="w-4 h-4 mr-2.5 flex-shrink-0" style={{ color: childActive ? primaryColor : undefined }} />
                                                         <span>{child.label}</span>
+                                                        <Mark mark={child.mark} />
                                                     </button>
                                                 );
                                             })
@@ -819,7 +815,7 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
                                         opacity: sectionOpen ? 1 : 0,
                                     }}
                                 >
-                                    {item.children!.filter(isChildVisible).map(child => {
+                                    {item.children!.map(child => {
                                         const ChildIcon = child.icon;
                                         const hasGrandchildren = !!child.children;
                                         const childActive = isActive(child.id) || isDescendantActive(child);
@@ -846,6 +842,7 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
                                                 >
                                                     <ChildIcon className="w-4 h-4 flex-shrink-0" style={{ color: childActive ? primaryColor : undefined }} />
                                                     <span className="ml-2.5 truncate flex-1 text-left min-h-0 min-w-0">{child.label}</span>
+                                                    <Mark mark={child.mark} />
                                                     {hasGrandchildren && (
                                                         <ChevronDown className={`w-3 h-3 text-muted transition-transform duration-200 flex-shrink-0 ${subOpen ? 'rotate-180' : ''}`} />
                                                     )}
@@ -861,7 +858,7 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
                                                             opacity: subOpen ? 1 : 0,
                                                         }}
                                                     >
-                                                        {child.children!.filter(isLeafVisible).map(leaf => {
+                                                        {child.children!.map(leaf => {
                                                             const LeafIcon = leaf.icon;
 
                                                             // 4th-level sub-group (e.g. Cache → Response/Prompt):
@@ -885,16 +882,17 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
                                                                         >
                                                                             <LeafIcon className="w-3.5 h-3.5 flex-shrink-0" style={{ color: groupActive ? primaryColor : undefined }} />
                                                                             <span className="ml-2 truncate flex-1 text-left min-h-0 min-w-0">{leaf.label}</span>
+                                                                            <Mark mark={leaf.mark} />
                                                                             <ChevronDown className={`w-3 h-3 text-muted transition-transform duration-200 flex-shrink-0 ${subSubOpen ? 'rotate-180' : ''}`} />
                                                                         </button>
                                                                         <div
                                                                             className="overflow-hidden transition-all duration-200"
                                                                             style={{
-                                                                                maxHeight: subSubOpen ? `${visibleSubLeaves(leaf).length * 34}px` : '0px',
+                                                                                maxHeight: subSubOpen ? `${leaf.children.length * 34}px` : '0px',
                                                                                 opacity: subSubOpen ? 1 : 0,
                                                                             }}
                                                                         >
-                                                                            {visibleSubLeaves(leaf).map(sub => {
+                                                                            {leaf.children.map(sub => {
                                                                                 const SubIcon = sub.icon;
                                                                                 const subActive = isActive(sub.id);
                                                                                 return (
@@ -912,6 +910,7 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
                                                                                     >
                                                                                         <SubIcon className="w-3.5 h-3.5 flex-shrink-0" style={{ color: subActive ? primaryColor : undefined }} />
                                                                                         <span className="ml-2 truncate">{sub.label}</span>
+                                                                                        <Mark mark={sub.mark} />
                                                                                     </button>
                                                                                 );
                                                                             })}
@@ -936,6 +935,7 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
                                                                 >
                                                                     <LeafIcon className="w-3.5 h-3.5 flex-shrink-0" style={{ color: leafActive ? primaryColor : undefined }} />
                                                                     <span className="ml-2 truncate">{leaf.label}</span>
+                                                                    <Mark mark={leaf.mark} />
                                                                 </button>
                                                             );
                                                         })}

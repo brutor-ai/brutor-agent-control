@@ -9,6 +9,7 @@ import type { components } from '../../lib/generated/control-plane-api';
 
 import { TABLE_TH_TYPE } from '../ui/tableStyles';
 import { UserPlus, Shield, AlertCircle, CheckCircle, Loader, Trash2, Edit, Eraser, Eye, EyeOff, X, Check, KeyRound, RotateCcw } from 'lucide-react';
+import { useSlot, type AdministratorOfRow } from '../../app/slots';
 import { useGateway } from '../../hooks/useGateway';
 import { useAuth } from '../../hooks/useAuth';
 import { useConfirm } from '../common/ConfirmationDialog';
@@ -19,6 +20,7 @@ import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { PASSWORD_RULE_HINT, passwordMeetsRule } from '../../lib/passwordRule';
 import type { MfaReset } from '../../lib/gatewayApi/adminUsers';
 import { ADMIN_MFA_RESET, PendingMfaResets, RequestMfaResetDialog } from './MfaResets';
+import { RoleButton } from '../common/RoleButton';
 
 interface AdminUser {
     id: string;
@@ -34,6 +36,8 @@ interface AdminUser {
     failed_sign_ins?: number;
     avatar_url?: string;
     totp_enabled?: boolean;
+    /** How many passkeys the administrator has. */
+    passkeys?: number | null;
     last_login: string | null;
     created_at: string;
     updated_at: string | null;
@@ -79,6 +83,9 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
     /** What the last action did, when it has something to say. Gone at the next load of the list. */
     const [notice, setNotice] = useState('');
     const [showCreateUser, setShowCreateUser] = useState(false);
+    // Where administrators are invited, nobody chooses another one's password.
+    const invitations = useSlot('admin-users.invitations').find((item) => item.isHere());
+    const [passwordOf, setPasswordOf] = useState<AdministratorOfRow | null>(null);
     const [showEditUser, setShowEditUser] = useState<string | null>(null);
     const [showRoleChange, setShowRoleChange] = useState<string | null>(null);
 
@@ -434,18 +441,20 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
     return (
         <div className="p-6 space-y-6">
             {/* Header */}
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                     <h2 className="text-2xl font-bold text-default">Admin Users</h2>
                     <p className="text-secondary mt-1">Manage administrator accounts and their roles</p>
                 </div>
-                <button
-                    onClick={() => setShowCreateUser(true)}
-                    className="flex items-center space-x-2 px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 transition-colors"
-                >
-                    <UserPlus className="w-4 h-4" />
-                    <span>Create Admin User</span>
-                </button>
+                {invitations ? <invitations.Button onOpen={() => setShowCreateUser(true)} /> : (
+                    <RoleButton needs="admin:user:create"
+                        onClick={() => setShowCreateUser(true)}
+                        className="flex items-center space-x-2 px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 transition-colors"
+                    >
+                        <UserPlus className="w-4 h-4" />
+                        <span>Create Admin User</span>
+                    </RoleButton>
+                )}
             </div>
 
             {/* Error Message */}
@@ -476,8 +485,15 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                 />
             )}
 
+            {invitations && (
+                <invitations.Panel
+                    inviting={showCreateUser} onClose={() => setShowCreateUser(false)} roles={roles}
+                    passwordOf={passwordOf} onPasswordClosed={() => setPasswordOf(null)}
+                />
+            )}
+
             {/* Users Table */}
-            <div className="bg-surface rounded-lg border border-default overflow-hidden">
+            <div className="bg-surface rounded-lg border border-default overflow-x-auto">
                 <table className="min-w-full divide-y divide-default">
                     <thead className="bg-surface-alt">
                     <tr>
@@ -502,7 +518,7 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                     {users.length === 0 ? (
                         <tr>
                             <td colSpan={5} className="px-6 py-12 text-center text-muted">
-                                No admin users found. Create your first admin user to get started.
+                                {invitations ? 'No admin users found.' : 'No admin users found. Create your first admin user to get started.'}
                             </td>
                         </tr>
                     ) : (
@@ -552,15 +568,15 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                                 <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
                                     <div className="flex items-center justify-end space-x-2">
                                         {canReactivate && !user.is_active && user.id !== currentAdmin?.id && (
-                                            <button
+                                            <RoleButton needs="admin:user:update"
                                                 onClick={asyncHandler(() => handleReactivate(user), 'click')}
                                                 className="text-green-600 hover:text-green-900"
                                                 title="Reactivate"
                                             >
                                                 <RotateCcw className="w-4 h-4" />
-                                            </button>
+                                            </RoleButton>
                                         )}
-                                        {canResetMfa && user.totp_enabled && user.id !== currentAdmin?.id && (
+                                        {canResetMfa && (user.totp_enabled || (user.passkeys ?? 0) > 0) && user.id !== currentAdmin?.id && (
                                             <button
                                                 onClick={() => setResetTarget(user)}
                                                 className="text-amber-600 hover:text-amber-900"
@@ -569,6 +585,7 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                                                 <KeyRound className="w-4 h-4" />
                                             </button>
                                         )}
+                                        {invitations && <invitations.PasswordButton user={user} onOpen={() => setPasswordOf(user)} />}
                                         {canClearFailedSignIns && (user.failed_sign_ins ?? 0) > 0 && (
                                             <button
                                                 onClick={asyncHandler(() => handleClearFailedSignIns(user.id, user.username), 'click')}
@@ -578,13 +595,13 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                                                 <Eraser className="w-4 h-4" />
                                             </button>
                                         )}
-                                        <button
+                                        <RoleButton needs="roles:assign"
                                             onClick={() => openRoleChangeModal(user)}
                                             className="text-primary-600 hover:text-primary-900"
                                             title="Change Role"
                                         >
                                             <Shield className="w-4 h-4" />
-                                        </button>
+                                        </RoleButton>
                                         <button
                                             onClick={() => openEditModal(user)}
                                             className="text-blue-600 hover:text-blue-900"
@@ -592,13 +609,13 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                                         >
                                             <Edit className="w-4 h-4" />
                                         </button>
-                                        <button
+                                        <RoleButton needs="admin:user:delete"
                                             onClick={asyncHandler(() => handleDeleteUser(user.id, user.username), 'click')}
                                             className="text-red-600 hover:text-red-900"
                                             title="Delete User"
                                         >
                                             <Trash2 className="w-4 h-4" />
-                                        </button>
+                                        </RoleButton>
                                     </div>
                                 </td>
                             </tr>
@@ -618,7 +635,7 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
             )}
 
             {/* Create User Modal */}
-            {showCreateUser && (
+            {showCreateUser && !invitations && (
                 <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
                     <div className="bg-surface rounded-lg p-6 w-full max-w-md">
                         <h3 className="text-lg font-semibold mb-4">Create Admin User</h3>
@@ -784,7 +801,7 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                                     className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500"
                                 >
                                     <option value="">Default (Tenant Admin)</option>
-                                    {roles.map((role) => (
+                                    {roles.filter((role) => role.for_administrators).map((role) => (
                                         <option key={role.id} value={role.id}>
                                             {role.name} {role.is_system && '(System)'} - {role.permission_count} permissions
                                         </option>
@@ -797,7 +814,7 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                         </div>
 
                         <div className="flex space-x-3 mt-6">
-                            <button
+                            <RoleButton needs="admin:user:create"
                                 onClick={asyncHandler(handleCreateUser, 'click')}
                                 disabled={creating || !canSubmit}
                                 className={`flex-1 px-4 py-2 rounded-lg transition-colors min-h-0 min-w-0 ${
@@ -807,7 +824,7 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                                 }`}
                             >
                                 {creating ? 'Creating...' : 'Create User'}
-                            </button>
+                            </RoleButton>
                             <button
                                 onClick={() => {
                                     setShowCreateUser(false);
@@ -871,13 +888,13 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                         </div>
 
                         <div className="flex space-x-3 mt-6">
-                            <button
+                            <RoleButton needs="admin:user:update"
                                 onClick={asyncHandler(() => handleUpdateUser(showEditUser), 'click')}
                                 disabled={updating}
                                 className="flex-1 px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 disabled:opacity-50 min-h-0 min-w-0"
                             >
                                 {updating ? 'Updating...' : 'Update User'}
-                            </button>
+                            </RoleButton>
                             <button
                                 onClick={() => setShowEditUser(null)}
                                 className="px-4 py-2 border border-strong rounded-lg hover:bg-surface-alt"
@@ -906,7 +923,7 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                                     className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500"
                                 >
                                     <option value="">Select a role...</option>
-                                    {roles.map((role) => (
+                                    {roles.filter((role) => role.for_administrators).map((role) => (
                                         <option key={role.id} value={role.id}>
                                             {role.name} {role.is_system && '(System)'} - {role.permission_count} permissions
                                         </option>
@@ -916,13 +933,13 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                         </div>
 
                         <div className="flex space-x-3 mt-6">
-                            <button
+                            <RoleButton needs="roles:assign"
                                 onClick={asyncHandler(() => handleChangeRole(showRoleChange), 'click')}
                                 disabled={updating || !roleChange.role_id}
                                 className="flex-1 px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 disabled:opacity-50 min-h-0 min-w-0"
                             >
                                 {updating ? 'Changing...' : 'Change Role'}
-                            </button>
+                            </RoleButton>
                             <button
                                 onClick={() => {
                                     setShowRoleChange(null);

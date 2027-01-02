@@ -1,0 +1,14 @@
+# What skillspector 2.13.7 declares, or its dependencies do, and the image leaves
+# out: the runner never uses the parts of the scanner that need it. Found by
+# tracing what the scanner opens while it scans, never by guessing; check.py
+# holds the image to this list. One name a line; the reason stands above.
+
+# the Amazon Bedrock provider, a model (--no-llm)
+langchain-aws
+boto3
+botocore
+jmespath
+numpy
+python-dateutil
+s3transfer
+six

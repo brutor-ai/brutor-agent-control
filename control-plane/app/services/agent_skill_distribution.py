@@ -30,9 +30,9 @@ stored decision never outlives its inputs: the database forgets it on new
 evidence, an exception change or a new policy version
 (`app/database/skill_distribution_ddl.py`), `valid_until` is the moment the
 first time-bound input (evidence age, an exception's expiry) runs out, and the
-seed step `skill_distribution_pins` forgets the decisions of other scanner
-versions. A forgotten clearance distributes nothing until it is decided again
-(`refresh`): when distribution is switched on, on request
+seed step `skill_distribution_pins` forgets the decisions made with other
+scanner versions or another version of the content check. A forgotten
+clearance distributes nothing until it is decided again (`refresh`): when distribution is switched on, on request
 (`POST /agent-skills/{id}/distribution/evaluate`), when an administrator
 reads the distribution state, after a policy change and after an exception is
 granted or revoked, and, for whatever else forgot it (above all a scan the
@@ -55,7 +55,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session
 
 from app.constants.agent_skill import SkillStatus
-from app.constants.agent_skill_admission import SCANNER_VERSIONS
+from app.constants.agent_skill_admission import DECISION_PINS
 from app.database.models.agent_skill import AgentSkill
 from app.database.models.agent_skill_admission import AgentSkillAdmissionException, AgentSkillScanEvidence
 from app.database.models.agent_skill_distribution import AgentSkillDistributionClearance
@@ -140,7 +140,7 @@ def refresh(db: Session, skill: AgentSkill, *, decided_by: Optional[str]) -> Opt
     row.content_hash = skill.content_hash
     row.admitted = bool(decision.admitted)
     row.policy_version = decision.policy_version
-    row.scanner_versions = dict(SCANNER_VERSIONS)
+    row.scanner_versions = dict(DECISION_PINS)
     row.refused = [{"requirement": r.requirement, "state": r.state, "detail": r.detail}
                    for r in decision.refused()]
     row.decided_at = datetime.now(timezone.utc)
@@ -173,10 +173,10 @@ def is_current(clearance: Optional[AgentSkillDistributionClearance], skill: Agen
                now: datetime) -> bool:
     """The stored decision is still the decision: for the version's content
     hash, under the policy version in force, with this release's scanner
-    versions, and not past `valid_until`."""
+    versions and content check, and not past `valid_until`."""
     return (clearance is not None and clearance.content_hash == skill.content_hash
             and clearance.policy_version == policy_version
-            and dict(clearance.scanner_versions or {}) == dict(SCANNER_VERSIONS)
+            and dict(clearance.scanner_versions or {}) == dict(DECISION_PINS)
             and (clearance.valid_until is None or _utc(clearance.valid_until) > now))
 
 
@@ -192,10 +192,11 @@ def needs_decision(db: Session, skill: AgentSkill, clearance: Optional[AgentSkil
 
 
 def forget_other_scanner_pins(db: Session) -> int:
-    """Delete every clearance decided with scanner versions other than this
-    release's (`SCANNER_VERSIONS`): its evidence may be stale under the new
-    pins. Returns how many were deleted. Run at start-up."""
-    pins = dict(SCANNER_VERSIONS)
+    """Delete every clearance decided with scanner versions, or a content
+    check, other than this release's (`DECISION_PINS`): under the new pins
+    its evidence may be stale, or its content found wanting.
+    Returns how many were deleted. Run at start-up."""
+    pins = dict(DECISION_PINS)
     stale = [c for c in db.query(AgentSkillDistributionClearance).all() if dict(c.scanner_versions or {}) != pins]
     for c in stale:
         db.delete(c)

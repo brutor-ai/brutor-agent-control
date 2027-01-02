@@ -41,6 +41,7 @@ import {
 } from '../../lib/driftResolution';
 import { errorMessage } from '../../lib/narrow';
 import IncidentWindowDialog from './IncidentWindowDialog';
+import { RoleButton } from '../common/RoleButton';
 
 interface IncidentWindowsPanelProps {
     /** The AI System whose windows to show; omitted = the whole tenant. */
@@ -158,7 +159,7 @@ export function IncidentWindowsPanel({ aiSystemId, onChanged }: IncidentWindowsP
                     <HelpTip text="Declared periods whose runs are excluded from judgement — baselines, drift, envelope terms, conformance and health rates do not grade them — but kept as evidence: recorded, sealed and listed in the assurance report. That period is unmeasured, not passed." />
                 </div>
                 <div className="flex items-center gap-2">
-                    <button
+                    <RoleButton needs="resourcegroup:update"
                         type="button"
                         onClick={() => setEditing('new')}
                         className="flex items-center gap-1.5 px-3 py-1.5 text-sm bg-primary-600 hover:bg-primary-700 text-white rounded-lg"
@@ -166,7 +167,7 @@ export function IncidentWindowsPanel({ aiSystemId, onChanged }: IncidentWindowsP
                     >
                         <Plus className="w-4 h-4" />
                         Declare window
-                    </button>
+                    </RoleButton>
                     <button
                         type="button"
                         onClick={load}
@@ -234,7 +235,7 @@ export function IncidentWindowsPanel({ aiSystemId, onChanged }: IncidentWindowsP
                                     >
                                         <Pencil className="w-4 h-4" />
                                     </button>
-                                    <button
+                                    <RoleButton needs="resourcegroup:update"
                                         type="button"
                                         disabled={busy === w.id}
                                         onClick={() => void withdraw(w)}
@@ -243,7 +244,7 @@ export function IncidentWindowsPanel({ aiSystemId, onChanged }: IncidentWindowsP
                                         data-testid="iw-delete"
                                     >
                                         <Trash2 className="w-4 h-4" />
-                                    </button>
+                                    </RoleButton>
                                 </div>
                             </div>
                             <p className="text-sm text-default" data-testid="iw-reason-text">

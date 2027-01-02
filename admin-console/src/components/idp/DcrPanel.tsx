@@ -28,6 +28,8 @@ import type { IdpDcrSettings } from '../../lib/gatewayApi/idp';
 import { asyncHandler, runBackground, runUserAction } from '../../lib/asyncSafe';
 import { errorMessage } from '../../lib/narrow';
 import { TABLE_CONTAINER, TABLE_ROW_HOVER, TABLE_TBODY, TABLE_TH, TABLE_THEAD } from '../ui/tableStyles';
+import { useCopy } from '../../hooks/useCopy';
+import { CopyRefused } from '../common/CopyRefused';
 
 type Settings = IdpDcrSettings;
 type Mode = Settings['dcr_mode'];
@@ -65,6 +67,7 @@ const DcrPanel: React.FC<DcrPanelProps> = ({ idp, onClose }) => {
     const [issuing, setIssuing] = useState(false);
     const [draft, setDraft] = useState({ label: '', hours: 24, uses: 1 });
     const [issued, setIssued] = useState<Issued | null>(null);
+    const copying = useCopy();
 
     useEffect(() => {
         if (!gatewayClient) return;
@@ -174,18 +177,19 @@ const DcrPanel: React.FC<DcrPanelProps> = ({ idp, onClose }) => {
                                     Copy the token now: it is not shown again. The client sends it as{' '}
                                     <code>Authorization: Bearer &lt;token&gt;</code> when it registers.
                                 </p>
-                                <code className="block break-all text-sm text-default">{issued.token}</code>
+                                <code className="block break-all text-sm text-default select-all">{issued.token}</code>
                                 <div className="flex gap-2">
                                     <button
-                                        onClick={() => runUserAction(navigator.clipboard.writeText(issued.token), 'copy token')}
+                                        onClick={() => copying.copy(issued.token)}
                                         className="flex items-center gap-1 px-3 py-1.5 text-sm border border-strong rounded-md hover:bg-surface-alt text-secondary"
                                     >
-                                        <Copy className="w-3.5 h-3.5" /> Copy token
+                                        <Copy className="w-3.5 h-3.5" /> {copying.said === 'copied' ? 'Copied' : 'Copy token'}
                                     </button>
                                     <button onClick={() => setIssued(null)} className="px-3 py-1.5 text-sm bg-primary-600 text-white rounded-md hover:bg-primary-700">
                                         I've saved it
                                     </button>
                                 </div>
+                                <CopyRefused said={copying.said} what="the token" />
                             </div>
                         )}
 

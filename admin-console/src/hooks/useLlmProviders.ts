@@ -15,9 +15,9 @@
  *     re-render of `LLModelForm` doesn't re-hit the API. The
  *     WeakMap auto-clears when the client is GC'd (i.e. when the
  *     operator switches tenants and the client is recreated).
- *   * `refresh()` invalidates the cache entry and re-fetches —
- *     used after the operator edits providers in the
- *     Providers admin page.
+ *   * `refresh()` drops every list of the client and re-fetches its own —
+ *     used after the operator edits providers in the Providers admin
+ *     page, so that the model form has a new one at once.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 
@@ -109,6 +109,9 @@ export function useLlmProviders(
             }
             setLoading(true);
             setError(null);
+            // The providers were changed: no list of them holds any more,
+            // whatever it was asked with.
+            if (force) cache.delete(api);
             try {
                 const resp = await api.listProviders(optsRef.current);
                 setCached(api, key, {

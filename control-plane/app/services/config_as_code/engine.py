@@ -49,6 +49,8 @@ from ulid import ULID
 
 from app.composition.config_kinds import CONFIG_KINDS
 from app.composition.config_stacks import CONFIG_STACK_MANAGERS
+from app.composition.features import MULTI_TENANT
+from app.composition.principals import PRINCIPALS
 from app.core import audit_attribution, validation_errors
 from app.core.refusal import Refusal, code_of
 from app.database.models.config_ownership import ConfigOwnership
@@ -91,6 +93,7 @@ from app.services.config_as_code.kinds.base import (
     spec_defaults,
 )
 from app.services.keyring.errors import KeyringError
+from app.services.tenant import plan as tenant_plan
 
 #: The problems that are a conflict with what exists, not an error of the
 #: documents: alone, a plan refuses them with 409 and their code.
@@ -246,6 +249,36 @@ def schema_problems(documents: List[Any]) -> List[Problem]:
     return problems
 
 
+# ── The tenant's plan ───────────────────────────────────────────────────────
+
+
+def _kind_access(ctx: Context, feature: Optional[str]) -> str:
+    """What the tenant may do with the kinds of an Enterprise feature: `on`,
+    `read_only` or `off` (`app/services/tenant/plan.py`). A Community kind is
+    `on`; so are the installation's own kinds for its system administrator,
+    who alone writes them."""
+    if feature is None or (feature == MULTI_TENANT and PRINCIPALS.is_platform_wide(ctx.admin_type)):
+        return tenant_plan.ON
+    return tenant_plan.value(ctx.db, ctx.tenant_id, feature)
+
+
+def _require_kinds(ctx: Context, documents: Iterable[Tuple[str, str]], *, reads: bool) -> None:
+    """Refuse (403 `not_in_plan`) documents (`(kind, name)`) of an Enterprise
+    feature the tenant's plan does not have on; `read_only` is enough when
+    nothing is written."""
+    by_feature: Dict[str, List[str]] = {}
+    for kind, name in documents:
+        spec = CONFIG_KINDS.get(kind)
+        if spec is not None and spec.feature is not None:
+            by_feature.setdefault(spec.feature, []).append(f"{kind}/{name}")
+    for feature, named in sorted(by_feature.items()):
+        if _kind_access(ctx, feature) == tenant_plan.ON:
+            continue
+        more = f" and {len(named) - 5} more" if len(named) > 5 else ""
+        tenant_plan.require(ctx.db, ctx.tenant_id, feature, what=", ".join(named[:5]) + more, reads=reads,
+                            request=ctx.request, admin=ctx.admin, admin_type=ctx.admin_type)
+
+
 @dataclass
 class Parsed:
     stack: str
@@ -323,6 +356,8 @@ def parse(ctx: Context, request: ConfigPlanRequest) -> Parsed:
             "These documents' kinds are not configuration kinds of this server: " + ", ".join(sorted(unknown)),
             kinds=sorted(unknown),
         )
+    # Before anything a kind of a feature would read or check.
+    _require_kinds(ctx, [(e.kind, e.name) for e in entries], reads=True)
     if stack_docs > 1:
         problems.append(Problem("Stack", "", "at most one Stack document"))
     for key in request.prune_only or []:
@@ -790,6 +825,14 @@ def build_plan(ctx: Context, request: ConfigPlanRequest, *, lock: bool, parsed: 
             # A kind this composition does not apply (another edition's).
             retained.append(ConfigResourceRef(kind=ownership.kind, name=ownership.name, resource_id=ownership.resource_id))
             continue
+        if _kind_access(ctx, spec.feature) != tenant_plan.ON:
+            # The plan of the tenant does not let it change this kind: what
+            # is there stays, and the plan says so.
+            retained.append(ConfigResourceRef(kind=ownership.kind, name=ownership.name, resource_id=ownership.resource_id))
+            if parsed.prune:
+                warnings.append(f"{ownership.kind}/{ownership.name} is kept: the tenant's plan does not include "
+                                "changes to it, and a prune does not delete it.")
+            continue
         handler = CONFIG_KINDS.handler(ownership.kind)
         row = handler.find_by_id(ctx, ownership.resource_id, lock)
         ref = ConfigResourceRef(kind=ownership.kind, name=ownership.name, resource_id=ownership.resource_id)
@@ -1078,6 +1121,7 @@ def _apply(ctx: Context, request: ConfigApplyRequest,
         raise Refusal(403, "permissions_missing", "The apply needs these permissions", permissions=plan.missing_permissions)
     if before_write is not None:
         before_write(parsed, built)
+    _require_kinds(ctx, [(r.kind, r.name) for r in plan.resources if r.action not in ("noop", "pending")], reads=False)
 
     work = [r for r in plan.resources if r.action not in ("noop", "pending")]
     if not work and not built.forgotten_rows:
@@ -1162,6 +1206,9 @@ def _apply(ctx: Context, request: ConfigApplyRequest,
             ctx.db.delete(ownership)
         ctx.db.flush()
     except HTTPException as e:
+        if code_of(e) == tenant_plan.NOT_IN_PLAN:
+            # The plan's own refusal, with its code, as every other route's.
+            raise
         raise _refusal_of(current or "apply", e) from None
     except IntegrityError as e:
         raise Refusal(409, "config_apply_refused", f"{current or 'apply'}: the database refused the change "
@@ -1297,6 +1344,7 @@ def export(ctx: Context, kinds: Optional[List[str]], stack: Optional[str], full:
         if missing:
             raise Refusal(403, "permissions_missing", "An export needs the read permission of every kind it exports",
                           permissions=missing)
+        _require_kinds(ctx, [(k, "*") for k in wanted], reads=True)
     else:
         wanted = applied
     skipped: List[str] = []
@@ -1308,6 +1356,10 @@ def export(ctx: Context, kinds: Optional[List[str]], stack: Optional[str], full:
         handler = CONFIG_KINDS.handler(kind)
         if not all(ctx.admin.has_permission(p) for p in handler.read_permissions()):
             skipped.append(kind)
+            continue
+        if _kind_access(ctx, CONFIG_KINDS.get(kind).feature) == tenant_plan.OFF:
+            skipped.append(kind)
+            warnings.append(f"{kind} is left out: the tenant's plan does not include it.")
             continue
         for row in handler.list_live(ctx):
             ownership = owners.get((kind, handler.resource_id(row)))

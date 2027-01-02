@@ -54,9 +54,11 @@ from app.constants.integrations import (
     AUTH_METHOD_SECRET,
     INTEGRATION_SCOPES,
 )
+from app.core.refusal import Refusal
 from app.database.models.integration_credential import IntegrationCredential
 from app.database.models.integration_source import IntegrationSource
 from app.services.integrations import clock, oidc_auth
+import app.services.tenant.standing as standing
 
 NAME = "integration"
 #: The prefix of a shared integration secret.
@@ -328,7 +330,8 @@ def platform_service_key(db: Session, value: str) -> bool:
 
 
 def admit(db: Session, credential: IntegrationCredential) -> Tuple[IntegrationCredential, Optional[IntegrationSource]]:
-    """The checks of a proved credential: suspension (403), scope (403).
+    """The checks of a proved credential: suspension (403), what its tenant's
+    standing allows (403), scope (403).
     Returns the credential and its source."""
     if credential.suspended_at is not None:
         raise AuthFailure(
@@ -336,6 +339,11 @@ def admit(db: Session, credential: IntegrationCredential) -> Tuple[IntegrationCr
             "integration_credential_suspended",
             "The integration credential is suspended; an administrator must reinstate it.",
         )
+    try:
+        # A finding is a write; asked once the credential has shown whose it is.
+        standing.require(db, credential.tenant_id, standing.WRITE)
+    except Refusal as refusal:
+        raise AuthFailure(refusal.status_code, refusal.detail["code"], refusal.detail["message"]) from None
     if credential.scope not in INTEGRATION_SCOPES:
         raise AuthFailure(
             403, "integration_scope_insufficient", "The integration credential may not post findings."

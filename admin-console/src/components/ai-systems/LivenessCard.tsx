@@ -41,6 +41,8 @@ import {
 } from '../../lib/aiSystemTypes';
 import { QUIET_UNITS, parseQuietBound, quietBoundParts, type QuietUnit } from '../../lib/runOutcomes';
 import { errorKind, errorMessage } from '../../lib/narrow';
+import { RoleButton } from '../common/RoleButton';
+import { RoleFields } from '../common/RoleFields';
 
 interface LivenessCardProps {
     aiSystemId: string;
@@ -201,27 +203,40 @@ export function LivenessCard({ aiSystemId }: LivenessCardProps) {
                                 }
                             />
                         </label>
-                        <select
-                            aria-label="Liveness mode"
-                            value={status.expectation.mode}
-                            disabled={busy}
-                            onChange={(e) => void onModeChange(e.target.value as LivenessMode)}
-                            className="w-full px-3 py-2 border border-strong rounded-lg bg-surface text-sm"
-                        >
-                            {(Object.keys(LIVENESS_MODE_LABELS) as LivenessMode[]).map((m) => (
-                                <option key={m} value={m}>
-                                    {LIVENESS_MODE_LABELS[m]}
-                                </option>
-                            ))}
-                        </select>
+                        <RoleFields needs="resourcegroup:update">
+                            <select
+                                aria-label="Liveness mode"
+                                value={status.expectation.mode}
+                                disabled={busy}
+                                onChange={(e) => void onModeChange(e.target.value as LivenessMode)}
+                                className="w-full px-3 py-2 border border-strong rounded-lg bg-surface text-sm"
+                            >
+                                {(Object.keys(LIVENESS_MODE_LABELS) as LivenessMode[]).map((m) => (
+                                    <option key={m} value={m}>
+                                        {LIVENESS_MODE_LABELS[m]}
+                                    </option>
+                                ))}
+                            </select>
+                        </RoleFields>
                         <p className="text-xs text-muted mt-1">
                             {LIVENESS_MODE_DESCRIPTIONS[status.expectation.mode]}
                         </p>
                         {!status.configured && (
-                            <p className="text-xs text-muted mt-1 italic" data-testid="liveness-default-note">
-                                Showing the default for this kind of system — nothing has been
-                                saved yet.
-                            </p>
+                            <div className="mt-2 flex flex-wrap items-center gap-3">
+                                <p className="text-xs text-muted italic" data-testid="liveness-default-note">
+                                    Showing the default for this kind of system — nothing has been
+                                    saved yet.
+                                </p>
+                                <RoleButton needs="resourcegroup:update"
+                                    type="button"
+                                    onClick={() => void onModeChange(status.expectation.mode)}
+                                    disabled={busy}
+                                    className="px-3 py-1.5 text-xs bg-primary-600 hover:bg-primary-700 text-white rounded-lg disabled:opacity-50"
+                                    data-testid="liveness-save-default"
+                                >
+                                    Save this expectation
+                                </RoleButton>
+                            </div>
                         )}
                     </div>
 
@@ -326,14 +341,14 @@ export function LivenessCard({ aiSystemId }: LivenessCardProps) {
                                                 value={String(proposal.expected_min_runs)}
                                             />
                                         </div>
-                                        <button
+                                        <RoleButton needs="resourcegroup:update"
                                             type="button"
                                             onClick={() => void onAccept()}
                                             disabled={busy}
                                             className="px-3 py-2 text-sm bg-primary-600 text-white rounded-lg hover:bg-primary-700 disabled:opacity-50"
                                         >
                                             Use this cadence
-                                        </button>
+                                        </RoleButton>
                                     </>
                                 ) : (
                                     /* Refusing to offer a one-click accept is the
@@ -469,7 +484,7 @@ function QuietProcessedBound({
                         </option>
                     ))}
                 </select>
-                <button
+                <RoleButton needs="resourcegroup:update"
                     type="button"
                     disabled={busy || !changed}
                     onClick={() => onSave(parsed.seconds)}
@@ -477,7 +492,7 @@ function QuietProcessedBound({
                     data-testid="liveness-quiet-bound-save"
                 >
                     {parsed.seconds === null && seconds !== null ? 'Clear' : 'Save'}
-                </button>
+                </RoleButton>
             </div>
             {parsed.error && (
                 <p className="text-xs text-red-700 mt-1" data-testid="liveness-quiet-bound-error">

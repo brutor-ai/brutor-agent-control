@@ -28,7 +28,7 @@ import OAuthLoginModal from './oauth/OAuthLoginModal.tsx';
 import ServerDeletionConflictModal from './ServerDeletionConflictModal.tsx';
 import GenericDeleteConfirmationModal from '../../../common/GenericDeleteConfirmationModal.tsx';
 import { useMCPServerHealthCheck } from '../../../../hooks/useMCPServerHealthCheck.ts';
-import { errorKind, errorMessage, errorStatus } from '../../../../lib/narrow';
+import { errorKind, errorMessage, errorStatus, getString } from '../../../../lib/narrow';
 import { inUseRefusalOf, type InUseRefusal } from '../../../../lib/inUseRefusal';
 import { asyncHandler, runBackground } from '../../../../lib/asyncSafe';
 import ReadFailureNotice from '../../../common/ReadFailureNotice';
@@ -39,6 +39,7 @@ import {
     type MetadataReview,
 } from '../../../../lib/toolMetadataReview';
 import { serverHealthReading, type ServerHealthReading } from '../../../../lib/serverHealth';
+import { RoleButton } from '../../../common/RoleButton';
 
 type HealthFilter = 'all' | ServerHealthReading['state'];
 /** The choices of the health filter: every reading of a server's health. */
@@ -300,6 +301,11 @@ const ServersTab: React.FC<ServersTabProps> = ({ onNavigateToVirtualServers }) =
                 setShowAddServer(false);
             }
             showAccepted(serverName, result);
+            // The server was made without its tools: the control plane says why, and from when on they can be read.
+            const said = getString(result, 'message');
+            if (!editingServer && said?.startsWith('Server created. Its tools were not read yet.')) {
+                toast.warning('Server Created', `${said} Then choose Refresh Capabilities in the server’s menu.`);
+            }
             return result;
         };
         try {
@@ -629,14 +635,14 @@ const ServersTab: React.FC<ServersTabProps> = ({ onNavigateToVirtualServers }) =
                         <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
                         <span>Refresh</span>
                     </button>
-                    <button
+                    <RoleButton needs="mcp:server:create"
                         onClick={() => setShowAddServer(true)}
                         className="px-4 py-2 bg-primary-500 hover:bg-primary-600 text-white rounded-md transition-colors flex items-center space-x-2"
                         disabled={loading}
                     >
                         <Plus className="w-4 h-4" />
                         <span>Add Server</span>
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 
@@ -719,20 +725,20 @@ const ServersTab: React.FC<ServersTabProps> = ({ onNavigateToVirtualServers }) =
                             {selectedServers.size} server{selectedServers.size !== 1 ? 's' : ''} selected
                         </span>
                         <div className="flex items-center space-x-2">
-                            <button
+                            <RoleButton needs="mcp:server:update"
                                 onClick={asyncHandler(() => handleBulkToggle(true), 'click')}
                                 disabled={loading}
                                 className="px-4 py-2 bg-primary-500 hover:bg-primary-600 text-white rounded-md transition-colors flex items-center space-x-2"
                             >
                                 Enable Selected
-                            </button>
-                            <button
+                            </RoleButton>
+                            <RoleButton needs="mcp:server:update"
                                 onClick={asyncHandler(() => handleBulkToggle(false), 'click')}
                                 disabled={loading}
                                 className="px-4 py-2 bg-primary-500 hover:bg-primary-600 text-white rounded-md transition-colors flex items-center space-x-2"
                             >
                                 Disable Selected
-                            </button>
+                            </RoleButton>
                         </div>
                     </div>
                 )}
@@ -752,13 +758,13 @@ const ServersTab: React.FC<ServersTabProps> = ({ onNavigateToVirtualServers }) =
                                 : 'Try adjusting your search or filter criteria.'}
                         </p>
                         {servers.length === 0 && (
-                            <button
+                            <RoleButton needs="mcp:server:create"
                                 onClick={() => setShowAddServer(true)}
                                 className="px-4 py-2 bg-primary-500 hover:bg-primary-600 text-white rounded-md transition-colors flex items-center space-x-2 mx-auto"
                             >
                                 <Plus className="w-4 h-4" />
                                 <span>Add First Server</span>
-                            </button>
+                            </RoleButton>
                         )}
                     </div>
                 ) : (

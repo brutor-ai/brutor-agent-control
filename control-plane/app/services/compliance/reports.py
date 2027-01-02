@@ -56,6 +56,7 @@ from app.services.compliance.catalogs.base import (
     Framework,
 )
 from app.services.evidence import core_client
+from app.services.tenant import standing
 
 log = logging.getLogger("brutor.compliance.reports")
 
@@ -521,7 +522,7 @@ def scheduled_targets(db: Session) -> List[Tuple[str, str, Optional[str]]]:
 
     frameworks = db.query(ComplianceFramework).all()
     targets: List[Tuple[str, str, Optional[str]]] = []
-    for tenant in db.query(Tenant).filter(Tenant.is_active.is_(True)).all():
+    for tenant in standing.working(db.query(Tenant), Tenant.id, standing.START_WORK).filter(Tenant.is_active.is_(True)).all():
         enabled = [f.id for f in frameworks if offering.catalog(f.id) and compliance_registry.is_enabled(tenant, f)]
         if not enabled:
             continue

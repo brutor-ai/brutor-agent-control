@@ -192,13 +192,16 @@ const SystemOverviewPane: React.FC<Props> = ({ onTabChange }) => {
             )}
 
             {/* ── Card grid, grouped by kind ── */}
-            <CardGroup
-                title="Infrastructure"
-                description="Postgres, Redis, Qdrant — the dependencies every gateway instance needs to serve a request."
-                cards={grouped.infra}
-                emptyHint="Probes will appear once configured."
-                onTabChange={onTabChange}
-            />
+            {/* The Control Plane sends these to who operates the installation. */}
+            {grouped.infra.length > 0 && (
+                <CardGroup
+                    title="Infrastructure"
+                    description="Postgres, Redis, Qdrant — the dependencies every gateway instance needs to serve a request."
+                    cards={grouped.infra}
+                    emptyHint=""
+                    onTabChange={onTabChange}
+                />
+            )}
             <CardGroup
                 title="LLM Upstreams"
                 description="One card per enabled LLM model. Status reflects failures recorded by the proxy in the last 5 minutes."

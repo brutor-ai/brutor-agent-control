@@ -214,3 +214,40 @@ async fn a_queued_video_waits_while_its_tenant_may_not_work(pool: PgPool) {
     tick(&state, &pool).await;
     assert!(polls().await > before);
 }
+
+/// A job that was accepted in a group the tenant's plan holds back since is
+/// not sent; it waits, and goes when the group does.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_job_waits_while_its_group_is_held_back(pool: PgPool) {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"request_id": "rq-1"})))
+        .mount(&mock)
+        .await;
+    let state = submit_job(&pool, &mock).await;
+    let group: Option<String> =
+        sqlx::query_scalar("SELECT resource_group_id FROM video_generation_jobs")
+            .fetch_one(&pool)
+            .await
+            .expect("the job");
+    assert_eq!(group.as_deref(), Some(RG), "the job names its group");
+    let pause = async |value: &str| {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE resource_groups SET paused_by_plan = {value} WHERE id = '{RG}'"
+        )))
+        .execute(&pool)
+        .await
+        .expect("the mark");
+    };
+    pause("true").await;
+    tick(&state, &pool).await;
+    assert_eq!(submits(&mock).await, 0);
+    let status: String = sqlx::query_scalar("SELECT status FROM video_generation_jobs")
+        .fetch_one(&pool)
+        .await
+        .expect("the job");
+    assert_eq!(status, "pending");
+    pause("NULL").await;
+    tick(&state, &pool).await;
+    assert_eq!(submits(&mock).await, 1);
+}

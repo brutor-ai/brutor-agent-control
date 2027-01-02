@@ -63,6 +63,7 @@ from app.core.logging_system import BrutorLogger
 from app.database.models.llm_model import LLModel
 from app.database.models.system_alert import SystemAlert
 from app.services.llm import availability
+from app.services.tenant import standing
 
 
 _SOURCE = "llm_model.retirement_warner"
@@ -226,7 +227,7 @@ def run_once(
 
     try:
         models = (
-            db.query(LLModel)
+            standing.working(db.query(LLModel), LLModel.tenant_id, standing.NOTIFY)
             .filter(LLModel.enabled.is_(True))
             .filter(LLModel.retire_date.isnot(None))
             .filter(

@@ -115,30 +115,28 @@ pub fn validate_doc(url: &str, doc: &Value) -> Result<CimdDoc, String> {
 /// fetch runs on the unauthenticated authorize endpoint for a URL anyone may
 /// name, and a client's metadata document is public by definition, so the
 /// operator's allow-list (`BRUTOR_OUTBOUND_ALLOW_HOSTS`) does not open an
-/// internal destination to it. The address classes are the outbound
-/// policy's (`services::outbound_policy`).
+/// internal destination to it, and an address that the tenant bound to a
+/// private network is refused. The address classes are the outbound policy's
+/// (`services::outbound_policy`).
 fn fetch_policy() -> crate::services::outbound_policy::OutboundPolicy {
-    crate::services::outbound_policy::OutboundPolicy::default()
+    crate::services::outbound_policy::links()
 }
 
 /// The client every CIMD fetch uses: built through the outbound policy
 /// (its resolver judges every address a name resolves to, its connector
 /// every address it connects to), no redirects, quick to give up. `Err`
 /// when it cannot be built, and every fetch fails.
-fn fetch_client() -> Result<&'static reqwest::Client, String> {
-    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
-        std::sync::OnceLock::new();
+fn fetch_client() -> Result<reqwest::Client, String> {
+    use crate::services::outbound_policy::{CrossOrigin, LinkClient};
+    static CLIENT: LinkClient = LinkClient::new(CrossOrigin::Refuse, |builder| {
+        builder
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(10))
+    });
     CLIENT
-        .get_or_init(|| {
-            crate::services::outbound_policy::client_builder_with(fetch_policy())
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(std::time::Duration::from_secs(5))
-                .timeout(std::time::Duration::from_secs(10))
-                .build()
-                .map_err(|e| format!("HTTP client build failed: {e}"))
-        })
-        .as_ref()
-        .map_err(Clone::clone)
+        .get()
+        .map_err(|e| format!("HTTP client build failed: {e}"))
 }
 
 /// Fetch a CIMD document with SSRF protections: https only, a public
@@ -154,7 +152,7 @@ pub async fn fetch_document(url: &str) -> Result<Value, String> {
     fetch_policy()
         .check_url(parsed.as_str())
         .map_err(|denied| denied.to_string())?;
-    fetch_with(fetch_client()?, parsed.as_str()).await
+    fetch_with(&fetch_client()?, parsed.as_str()).await
 }
 
 /// GET `url` with `client`, and read the answer as a CIMD document: a

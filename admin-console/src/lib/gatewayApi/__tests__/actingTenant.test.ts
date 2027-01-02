@@ -14,6 +14,7 @@
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { workFor } from '../../workingFor';
 
 import { actingTenant, setActingTenant, withTenantId } from '../base';
 import { GatewayApiClient } from '../../gatewayApiClient';
@@ -47,7 +48,7 @@ describe('the API client', () => {
             new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
         );
         await new GatewayApiClient('http://control-plane.test', () => {}).request(endpoint, options);
-        return fetched.mock.calls[0][0] as string;
+        return fetched.mock.lastCall?.[0] as string;
     };
 
     it('names no tenant on a request that is about the installation, such as the list of tenants to choose from', async () => {
@@ -59,6 +60,17 @@ describe('the API client', () => {
         setActingTenant('acme');
         expect(actingTenant()).toBe('acme');
         expect(await requested('/v1/admin/approvals?limit=100')).toBe('http://control-plane.test/v1/admin/approvals?limit=100&tenant_id=acme');
+    });
+
+    it('names the tenant worked for on every page, unless a page chose another', async () => {
+        workFor({ tenantId: 'globex', name: 'Globex' });
+        expect(await requested('/v1/admin/approvals')).toBe('http://control-plane.test/v1/admin/approvals?tenant_id=globex');
+        expect(await requested('/v1/admin/tenants', { ofNoTenant: true })).not.toContain('globex');
+        setActingTenant('acme');
+        expect(await requested('/v1/admin/approvals')).toContain('tenant_id=acme');
+        setActingTenant(null);
+        workFor(null);
+        expect(await requested('/v1/admin/approvals')).toBe('http://control-plane.test/v1/admin/approvals');
     });
 
     it('names none once the choice is cleared', async () => {

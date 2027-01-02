@@ -83,10 +83,17 @@ describe('AppSidebar — System nav', () => {
         expect(screen.queryByText('Background Tasks')).toBeNull();
     });
 
+    it('leaves out what is of the whole installation for who does not operate it', () => {
+        render(<AppSidebar {...baseProps} isTenantAdmin={true} hasPermission={buildHasPermission(['system:read'])} />);
+        expect(screen.getByText('Maintenance')).toBeDefined();
+        for (const name of ['Connections', 'Background Tasks', 'Logs']) expect(screen.queryByText(name)).toBeNull();
+    });
+
     it('shows the System nav for an operator with system:read', () => {
         render(
             <AppSidebar
                 {...baseProps}
+                operatesInstallation={true}
                 isTenantAdmin={true}
                 hasPermission={buildHasPermission(['system:read'])}
             />

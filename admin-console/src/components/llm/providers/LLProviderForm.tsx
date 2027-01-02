@@ -47,6 +47,8 @@ import type {
 import ProviderIcon from '../config/ProviderIcon';
 import { errorMessage } from '../../../lib/narrow';
 import { asyncHandler } from '../../../lib/asyncSafe';
+import { RoleButton } from '../../common/RoleButton';
+import { RoleFields } from '../../common/RoleFields';
 
 interface Props {
     /** When null, the form is in create mode. */
@@ -659,17 +661,19 @@ const LLProviderForm: React.FC<Props> = ({ provider, onClose, onSaved }) => {
                                             <>No icon uploaded — falling back to coloured initials.</>
                                         )}
                                     </div>
-                                    <input
-                                        ref={fileInputRef}
-                                        type="file"
-                                        accept="image/svg+xml,image/png,image/jpeg,image/webp"
-                                        onChange={e => {
-                                            const file = e.target.files?.[0];
-                                            if (file) void handleIconUpload(file);
-                                        }}
-                                        className="hidden"
-                                    />
-                                    <button
+                                    <RoleFields needs="ai:model:update">
+                                        <input
+                                            ref={fileInputRef}
+                                            type="file"
+                                            accept="image/svg+xml,image/png,image/jpeg,image/webp"
+                                            onChange={e => {
+                                                const file = e.target.files?.[0];
+                                                if (file) void handleIconUpload(file);
+                                            }}
+                                            className="hidden"
+                                        />
+                                    </RoleFields>
+                                    <RoleButton needs="ai:model:update"
                                         type="button"
                                         onClick={() => fileInputRef.current?.click()}
                                         disabled={iconUploading}
@@ -677,9 +681,9 @@ const LLProviderForm: React.FC<Props> = ({ provider, onClose, onSaved }) => {
                                     >
                                         <Upload className="w-4 h-4" />
                                         {current.has_icon ? 'Replace' : 'Upload'}
-                                    </button>
+                                    </RoleButton>
                                     {current.has_icon && (
-                                        <button
+                                        <RoleButton needs="ai:model:update"
                                             type="button"
                                             onClick={() => void handleIconDelete()}
                                             disabled={iconUploading}
@@ -687,7 +691,7 @@ const LLProviderForm: React.FC<Props> = ({ provider, onClose, onSaved }) => {
                                             title="Remove icon"
                                         >
                                             <Trash2 className="w-4 h-4" />
-                                        </button>
+                                        </RoleButton>
                                     )}
                                 </div>
                             </section>
@@ -734,14 +738,14 @@ const LLProviderForm: React.FC<Props> = ({ provider, onClose, onSaved }) => {
                         >
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs={isEdit ? 'ai:model:update' : 'ai:model:create'}
                             type="submit"
                             disabled={saving}
                             className="flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-primary-600 hover:bg-primary-700 rounded-lg transition-colors disabled:opacity-50"
                         >
                             <Save className="w-4 h-4" />
                             {saving ? 'Saving…' : isEdit ? 'Save changes' : 'Create provider'}
-                        </button>
+                        </RoleButton>
                     </div>
                 </form>
             </div>

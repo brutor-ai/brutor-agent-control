@@ -48,7 +48,7 @@ The simplest way is the Community package, which pulls ready-made images:
 
 ```bash
 cd deploy/compose
-./docker-start.sh            # macOS, Linux.  Windows: .\docker-start.ps1
+./docker-start.sh            # macOS, Linux.  Windows: .\docker-start.bat
 ```
 
 `docker-start.sh` writes the secrets this installation needs into `deploy/compose/.env`, starts seven
@@ -63,9 +63,12 @@ that is already in `.env`. The first start pulls the images and sets up the data
 
 Sign in to the Admin Console with the user name and password in `deploy/compose/.env`
 (`BRUTOR_DEFAULT_TENANT_ADMIN_USERNAME`, `BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD`). The password is generated
-for your installation. There is no stock password.
+for your installation. There is no stock password. The first sign-in sets up a second factor: a passkey, or an
+authenticator app.
 
 Stop with `docker compose down` in `deploy/compose/`. `docker compose down -v` also deletes all data.
+
+After a start with SPIRE, use the longer command [below](#start-with-spire-optional).
 
 To run what is in this clone instead of the published images, add the build override, which
 builds every image from its component directory:
@@ -85,12 +88,43 @@ Next steps:
 - [`docs/getting-started-guide.md`](docs/getting-started-guide.md): a first
   API key, a first call through the gateway, a first governed model call (the package carries
   the same guide in `deploy/compose/docs/`).
+- [Start with SPIRE](https://docs.brutor.ai/installation/start-with-spire/): agents that prove who
+  they are with a SPIFFE identity instead of an API key, step by step.
 - Documentation for users and operators: <https://docs.brutor.ai>.
 
 To work on a component from source, read its guide:
 [`core-gateway/docs/getting-started-guide.md`](core-gateway/docs/getting-started-guide.md),
 [`control-plane/docs/getting-started-guide.md`](control-plane/docs/getting-started-guide.md),
 [`admin-console/docs/getting-started-guide.md`](admin-console/docs/getting-started-guide.md).
+
+## Start with SPIRE (optional)
+
+With SPIRE, an agent proves who it is with a SPIFFE identity instead of an API key. It is the same
+installation with two more options, and your data stays:
+
+```bash
+cd deploy/compose
+./docker-start.sh --with-spire --with-mtls     # Windows: .\docker-start.bat -WithSpire -WithMtls
+```
+
+- `--with-spire` adds SPIRE and runs a sample agent that calls a model without an API key. The call
+  needs one model with a provider key; without one the start says what to do next.
+- `--with-mtls` also opens `https://localhost:8443`, where agents connect with their certificate
+  (mutual TLS). It works only together with `--with-spire`.
+
+Use the script, not `docker compose up`: it also registers SPIRE and the sample agent. To stop
+everything it started:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.mtls.yml --profile spire down
+```
+
+A plain `docker compose down` leaves SPIRE running. Never add `-v`, unless the data should be deleted.
+
+More: [Start with SPIRE](https://docs.brutor.ai/installation/start-with-spire/) on docs.brutor.ai,
+and in the package's README
+[Workload identity with SPIRE](deploy/compose/README.md#workload-identity-with-spire) and
+[Mutual TLS with the X.509-SVID](deploy/compose/README.md#mutual-tls-with-the-x509-svid).
 
 ## Configuration
 

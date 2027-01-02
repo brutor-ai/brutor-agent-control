@@ -271,6 +271,25 @@ describe('GatewayApiClient', () => {
             expect(fetchMock).toHaveBeenCalledTimes(1)
         })
 
+        it('asks once more where no wait is given, and not before the time that is', async () => {
+            const refused = (detail: unknown) => new Response(JSON.stringify({ detail }), {
+                status: 429, headers: { 'Content-Type': 'application/json' },
+            })
+            const fetchMock = vi.spyOn(globalThis, 'fetch')
+            signedIn()
+            for (const [detail, times] of [
+                [{ code: 'tenant_outgoing_limit', message: 'Try again in 40 seconds.', retry_after_seconds: 40 }, 1],
+                [{ code: 'rate_limited', message: 'Try again in 1 second.', retry_after_seconds: 1 }, 3],
+                ['Slow down', 3],
+            ] as const) {
+                fetchMock.mockReset()
+                fetchMock.mockImplementation(() => Promise.resolve(refused(detail)))
+                await expect(client.request('/v1/admin/test', { retries: 2, retryDelay: 1 })).rejects.toThrow(
+                    typeof detail === 'string' ? detail : detail.message)
+                expect(fetchMock).toHaveBeenCalledTimes(times)
+            }
+        })
+
         it('retries a POST when the caller opts in with idempotent', async () => {
             const fetchMock = vi.spyOn(globalThis, 'fetch')
                 .mockResolvedValueOnce(new Response(JSON.stringify({ detail: 'Error' }), {

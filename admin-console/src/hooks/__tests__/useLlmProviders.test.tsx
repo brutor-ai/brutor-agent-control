@@ -127,6 +127,18 @@ describe('useLlmProviders', () => {
         expect(listProviders).toHaveBeenCalledTimes(1);
     });
 
+    it('a refresh drops the lists that were asked for with other options too', async () => {
+        const page = renderHook(() => useLlmProviders(client, { includeModelCount: true }));
+        const form = renderHook(() => useLlmProviders(client));
+        await waitFor(() => expect(form.result.current.providers).toHaveLength(2));
+        form.unmount();
+        listProviders.mockResolvedValue({ providers: [provider('anthropic'), provider('openai'), provider('team-vllm')], total: 3 });
+        await act(async () => { await page.result.current.refresh(); });
+
+        const again = renderHook(() => useLlmProviders(client));
+        await waitFor(() => expect(again.result.current.providers.map((p) => p.key)).toContain('team-vllm'));
+    });
+
     it('re-fetches when the filter actually changes', async () => {
         const { rerender } = renderHook(
             ({ enabled }: { enabled: boolean }) => useLlmProviders(client, { enabled }),

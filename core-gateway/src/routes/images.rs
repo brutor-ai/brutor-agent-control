@@ -1753,7 +1753,7 @@ const MAX_REMOTE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 async fn fetch_image_bytes(url: &str) -> Result<(Bytes, String), String> {
     // The URL is whatever the provider answered with; a tenant-
     // configured or compromised upstream could name the metadata service.
-    if let Err(denied) = crate::services::outbound_policy::check_url(url) {
+    if let Err(denied) = crate::services::outbound_policy::check_link(url) {
         tracing::warn!(host = %denied.host, reason = denied.reason, "image URL refused by outbound policy");
         return Err(denied.to_string());
     }
@@ -2175,6 +2175,20 @@ mod tests {
             .await
             .expect_err("denied");
         assert!(err.contains("refused by policy"), "{err}");
+    }
+
+    /// The link is the answer's, not the administrator's: an address that is
+    /// allowed for a model or an MCP server (here loopback) is not read for it.
+    #[tokio::test]
+    async fn an_image_link_to_an_allowed_private_address_is_not_followed() {
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw("x", "image/png"))
+            .expect(0)
+            .mount(&mock)
+            .await;
+        let refused = fetch_image_bytes(&mock.uri()).await.expect_err("private");
+        assert!(refused.contains("refused by policy"), "{refused}");
     }
 
     #[test]

@@ -126,7 +126,7 @@ def test_empty_policy_is_no_policy():
 def test_disclosure_names_the_windows():
     t = Tenant(id="tenant-x", name="tenant-x")
     t.data_retention = {"run_days": 90, "log_days": 180, "body_days": 30}
-    text = " ".join(retention_disclosure(t))
+    text = " ".join(retention_disclosure(None, t))
     assert "90 days" in text and "180 days" in text and "30 days" in text
 
 

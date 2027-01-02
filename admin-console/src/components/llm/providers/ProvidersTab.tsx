@@ -46,6 +46,7 @@ import ProviderModelsView from './ProviderModelsView';
 import GenericDeleteConfirmationModal from '../../common/GenericDeleteConfirmationModal';
 import { TABLE_TH_TYPE, TABLE_THEAD, TABLE_TBODY } from '../../ui/tableStyles';
 import { errorMessage } from '../../../lib/narrow';
+import { RoleButton } from '../../common/RoleButton';
 
 const CATEGORY_LABEL: Record<string, string> = {
     chat: 'Chat / Reasoning',
@@ -225,13 +226,13 @@ const ProvidersTab: React.FC = () => {
                     <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
                     <span>Refresh</span>
                 </button>
-                <button
+                <RoleButton needs="ai:model:create"
                     onClick={() => setCreating(true)}
                     className="flex items-center space-x-1.5 px-3 py-2 text-sm font-medium text-white bg-primary-600 hover:bg-primary-700 rounded-lg transition-colors"
                 >
                     <Plus className="w-4 h-4" />
                     <span>New Provider</span>
-                </button>
+                </RoleButton>
             </div>
 
             {/* Body */}
@@ -354,7 +355,7 @@ const ProvidersTab: React.FC = () => {
                                                     >
                                                         <Edit className="w-4 h-4" />
                                                     </button>
-                                                    <button
+                                                    <RoleButton needs="ai:model:update"
                                                         onClick={() => managed.guard(ownership.ownerOf(p.id), 'edit', () => void handleToggleEnabled(p))}
                                                         disabled={togglingId === p.id}
                                                         className="p-1.5 text-secondary hover:text-default hover:bg-surface-raised rounded transition-colors disabled:opacity-50"
@@ -363,8 +364,8 @@ const ProvidersTab: React.FC = () => {
                                                         <Power
                                                             className={`w-4 h-4 ${p.enabled ? 'text-green-600' : 'text-gray-400'}`}
                                                         />
-                                                    </button>
-                                                    <button
+                                                    </RoleButton>
+                                                    <RoleButton needs="ai:model:delete"
                                                         onClick={() => managed.guard(ownership.ownerOf(p.id), 'delete', () => {
                                                             setDeleteError(null);
                                                             setDeleteTarget(p);
@@ -380,7 +381,7 @@ const ProvidersTab: React.FC = () => {
                                                         }
                                                     >
                                                         <Trash2 className="w-4 h-4" />
-                                                    </button>
+                                                    </RoleButton>
                                                 </div>
                                             </td>
                                         </tr>

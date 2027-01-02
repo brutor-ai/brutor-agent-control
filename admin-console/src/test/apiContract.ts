@@ -16,12 +16,13 @@
  */
 
 import { readFileSync } from 'node:fs';
+import path from 'node:path';
 
 import { CONTROL_PLANE_DOCUMENTS } from '../../scripts/control-plane-documents.mjs';
 import { readDenylist } from '../../scripts/scan-community-bundle.mjs';
 import { getArray, parseJson } from '../lib/narrow';
 
-import { enterpriseUnderTest } from './sourceRoots';
+import { ENTERPRISE_ROOT, enterpriseUnderTest } from './sourceRoots';
 
 export type ContractEdition = 'community' | 'enterprise';
 
@@ -54,6 +55,16 @@ export function vendoredRoutes(contract: ApiContract): string[] {
         throw new Error(`${contract.routes} is not a list of "METHOD /path" rows`);
     }
     return rows;
+}
+
+/**
+ * The routes this edition's Control Plane serves in one mode only and names in
+ * no document. The Enterprise package lists its own; Community has none.
+ */
+export function unlistedRoutes(contract: ApiContract): string[] {
+    if (contract.edition !== 'enterprise') return [];
+    const rows = parseJson(readFileSync(path.join(ENTERPRISE_ROOT, 'src/lib/api/cloudRoutes.json'), 'utf8'));
+    return Array.isArray(rows) ? rows.filter(isString) : [];
 }
 
 /** The paths of a vendored route list, without the methods. */

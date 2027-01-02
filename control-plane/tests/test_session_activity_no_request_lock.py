@@ -37,6 +37,8 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
 from app.database import Base
+from app.database.models.admin_passkey import AdminPasskey
+from app.database.models.platform_settings import PlatformSettings
 from app.database.models.admin import (
     SystemAdmin,
     SystemAdminSession,
@@ -59,7 +61,7 @@ from tests.source_trees import python_sources, source_label
 TABLES = [
     Tenant.__table__, TenantRole.__table__, TenantRolePermission.__table__,
     SystemAdmin.__table__, TenantAdmin.__table__,
-    SystemAdminSession.__table__, TenantAdminSession.__table__,
+    SystemAdminSession.__table__, TenantAdminSession.__table__, AdminPasskey.__table__, PlatformSettings.__table__,
     IssuerSigningKey.__table__,
 ]
 STALE = timedelta(seconds=ACTIVITY_TOUCH_INTERVAL_SECONDS * 2)

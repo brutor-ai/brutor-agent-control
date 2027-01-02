@@ -32,6 +32,7 @@ import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { errorMessage } from '../../lib/narrow';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { RoleButton } from '../common/RoleButton';
 
 /** The surface groups of the picker, in the order the Surfaces tab shows them. */
 const SURFACE_GROUPS = ['LLM Proxy', 'MCP Proxy', 'Agent Skills', 'A2A'] as const;
@@ -385,7 +386,7 @@ const GuardrailTestPanel: React.FC<GuardrailTestPanelProps> = ({ onClose, initia
                     </div>
 
                     {/* Run button */}
-                    <button
+                    <RoleButton needs="guardrail:test"
                         onClick={asyncHandler(handleTest, 'click')}
                         disabled={testing || !content.trim() || !configId}
                         className="w-full flex items-center justify-center space-x-2 px-4 py-3 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
@@ -401,7 +402,7 @@ const GuardrailTestPanel: React.FC<GuardrailTestPanelProps> = ({ onClose, initia
                                 <span>Run Guardrail Test</span>
                             </>
                         )}
-                    </button>
+                    </RoleButton>
 
                     {/* Error */}
                     {error && (

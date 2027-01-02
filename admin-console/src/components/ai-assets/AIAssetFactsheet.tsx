@@ -47,6 +47,7 @@ import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
 import { Pagination } from '../ui/Pagination';
+import { RoleButton } from '../common/RoleButton';
 
 interface AIAssetFactsheetProps {
     assetId: string;
@@ -578,7 +579,7 @@ const AIAssetFactsheet: React.FC<AIAssetFactsheetProps> = ({
                         )}
                     </div>
 
-                    <button
+                    <RoleButton needs="ai_asset:write"
                         onClick={asyncHandler(handleCapture, 'click')}
                         disabled={capturing}
                         className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
@@ -591,7 +592,7 @@ const AIAssetFactsheet: React.FC<AIAssetFactsheetProps> = ({
                         <span>
                             {capturing ? 'Capturing…' : 'Capture snapshot'}
                         </span>
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 

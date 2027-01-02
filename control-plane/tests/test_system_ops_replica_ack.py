@@ -156,12 +156,13 @@ class TestCounterReset:
             replica_ack, "collect_sync",
             fake_collector(harness, calls, lambda _c: (["a", "lost"], {"a": ack("a", shared={"outcome": "applied", "removed": 3}, local_removed=0)})),
         )
-        r = harness.client.post(
-            "/v1/admin/system/counters/reset",
-            json={"scope": "group", "id": "group-default-t1", "limit_types": ["llm_request_rate"],
-                  "reason": "load test"},
-            headers=harness.headers("t1"),
-        )
+        with community_principals():  # who operates the installation is told the names
+            r = harness.client.post(
+                "/v1/admin/system/counters/reset",
+                json={"scope": "group", "id": "group-default-t1", "limit_types": ["llm_request_rate"],
+                      "reason": "load test"},
+                headers=harness.headers("t1"),
+            )
         assert r.status_code == 200, r.text
         body = r.json()
         assert body["status"] == "partial"
@@ -261,7 +262,8 @@ class TestReleaseAndRecycle:
 
     def test_the_redis_pool_is_recyclable(self, harness, monkeypatch):
         monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:1/0")
-        r = harness.client.get("/v1/admin/system/connections", headers=harness.headers("t1"))
+        with community_principals():
+            r = harness.client.get("/v1/admin/system/connections", headers=harness.headers("t1"))
         assert r.status_code == 200, r.text
         redis = [p for p in r.json()["pools"] if p["kind"] == "redis"]
         assert redis[0]["recyclable"] is True

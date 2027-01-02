@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 
+use crate::services::installation_list::Listed;
+use crate::services::outbound_policy::LIST;
+
 /// The three states of a circuit breaker.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CircuitState {
@@ -34,6 +37,9 @@ pub struct CircuitBreaker {
     last_activity: Instant,
     failure_threshold: u32,
     recovery_timeout: Duration,
+    /// The private addresses that were allowed when it opened: with others,
+    /// what failed may succeed, and a probe is let through at once.
+    opened_under: Option<std::sync::Arc<Listed>>,
 }
 
 impl CircuitBreaker {
@@ -44,7 +50,15 @@ impl CircuitBreaker {
             last_activity: Instant::now(),
             failure_threshold,
             recovery_timeout,
+            opened_under: None,
         }
+    }
+
+    fn open(&mut self) {
+        self.opened_under = LIST.now();
+        self.state = CircuitState::Open {
+            opened_at: Instant::now(),
+        };
     }
 }
 
@@ -93,7 +107,8 @@ impl CircuitBreakerRegistry {
     /// if the circuit is open and the recovery timeout has not yet elapsed.
     ///
     /// Automatically transitions `Open` to `HalfOpen` when the recovery
-    /// timeout expires, allowing a single probe request through.
+    /// timeout expires, or when the installation's list of allowed addresses
+    /// changed, allowing a single probe request through.
     pub fn check_allowed(&self, key: &str) -> Result<(), CircuitOpenError> {
         let entry = self.breakers.entry(key.to_string()).or_insert_with(|| {
             Mutex::new(CircuitBreaker::new(
@@ -109,10 +124,11 @@ impl CircuitBreakerRegistry {
             CircuitState::Closed | CircuitState::HalfOpen => Ok(()),
             CircuitState::Open { opened_at } => {
                 let elapsed = opened_at.elapsed();
-                if elapsed >= breaker.recovery_timeout {
+                if elapsed >= breaker.recovery_timeout || breaker.opened_under != LIST.now() {
                     tracing::debug!(
                         circuit_key = key,
-                        "Circuit transitioning Open -> HalfOpen (recovery timeout elapsed)"
+                        "Circuit transitioning Open -> HalfOpen (recovery timeout elapsed, or \
+                         other private addresses are allowed)"
                     );
                     breaker.state = CircuitState::HalfOpen;
                     Ok(())
@@ -188,9 +204,7 @@ impl CircuitBreakerRegistry {
                         threshold = breaker.failure_threshold,
                         "Circuit transitioning Closed -> Open (failure threshold reached)"
                     );
-                    breaker.state = CircuitState::Open {
-                        opened_at: Instant::now(),
-                    };
+                    breaker.open();
                     true
                 } else {
                     false
@@ -201,9 +215,7 @@ impl CircuitBreakerRegistry {
                     circuit_key = key,
                     "Circuit transitioning HalfOpen -> Open (probe failed)"
                 );
-                breaker.state = CircuitState::Open {
-                    opened_at: Instant::now(),
-                };
+                breaker.open();
                 true
             }
             CircuitState::Open { .. } => {
@@ -261,6 +273,22 @@ impl std::error::Error for CircuitOpenError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A breaker that opened while a model's private address was refused does
+    /// not hold it back for its whole wait once the address is allowed.
+    #[test]
+    fn a_change_of_the_allowed_addresses_lets_a_probe_through() {
+        let registry = CircuitBreakerRegistry::new();
+        for _ in 0..5 {
+            registry.record_failure("m");
+        }
+        assert!(registry.check_allowed("m").is_err());
+        LIST.hold_for_tests(&["10.20.0.7"], &[]);
+        assert!(registry.check_allowed("m").is_ok());
+        registry.record_failure("m");
+        assert!(registry.check_allowed("m").is_err(), "the probe failed");
+        LIST.hold_for_tests(&[], &[]);
+    }
 
     #[test]
     fn test_starts_closed_and_allows_requests() {

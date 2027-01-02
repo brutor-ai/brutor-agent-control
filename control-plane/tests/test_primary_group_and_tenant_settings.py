@@ -116,6 +116,7 @@ class TestTenantAdminDenylist:
             "max_llm_models", "max_mcp_servers", "max_mcp_registries",
             "max_kb_collections", "max_agent_skills", "max_agent_cards",
             "max_agent_identities", "media_storage_quota_bytes",
+            "max_registry_connections", "max_registry_servers", "max_registry_mirrored_servers",
         }
         missing = expected_quota_fields & SETTINGS_FIELDS
         assert TenantSettingsUpdate.model_config.get("extra") == "forbid"

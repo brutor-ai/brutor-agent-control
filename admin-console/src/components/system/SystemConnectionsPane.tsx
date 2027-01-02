@@ -27,6 +27,7 @@ import {
 
 import { useAuth } from '../../hooks/useAuth';
 import { useGateway } from '../../hooks/useGateway';
+import InstallationOnlyNotice from './InstallationOnlyNotice';
 import { useInstallationOperator } from './useInstallationOperator';
 import {
     ConnectionListResponse,
@@ -68,7 +69,20 @@ interface Props {
     onTabChange?: (tab: string) => void;
 }
 
+/** The pools, for who operates the installation: they serve every tenant, and nobody else is answered. */
 const SystemConnectionsPane: React.FC<Props> = () => {
+    if (!useInstallationOperator()) {
+        return (
+            <InstallationOnlyNotice section="system-connections" title="The connections belong to the installation">
+                Its databases and stores serve every tenant, so their connections are for the system administrator. How your
+                own models and servers are doing is on the overview.
+            </InstallationOnlyNotice>
+        );
+    }
+    return <ConnectionPools />;
+};
+
+const ConnectionPools: React.FC = () => {
     const { gatewayClient } = useGateway();
     const { hasPermission } = useAuth();
 
@@ -85,7 +99,6 @@ const SystemConnectionsPane: React.FC<Props> = () => {
     >({});
 
     const canOperate = hasPermission(PERM_OPERATE);
-    const isInstallationOperator = useInstallationOperator();
 
     const fetchPools = useCallback(async () => {
         try {
@@ -184,10 +197,8 @@ const SystemConnectionsPane: React.FC<Props> = () => {
                     </h2>
                     <p className="text-xs text-secondary">
                         One card per outbound dependency. Saturation =
-                        checked-out / size.{' '}
-                        {isInstallationOperator
-                            ? 'Recycle disposes the pool; next checkout opens a fresh connection.'
-                            : 'The pools serve the whole installation, so recycling one is for the system administrator.'}
+                        checked-out / size. Recycle disposes the pool; next
+                        checkout opens a fresh connection.
                     </p>
                 </div>
                 <button
@@ -312,9 +323,7 @@ const PoolCard: React.FC<PoolCardProps> = ({
     // Postgres: the Control Plane disposes its own pool. Redis: every
     // live gateway instance reopens its connection and acknowledges.
     const isRecyclable = pool.recyclable && (pool.kind === 'postgres' || pool.kind === 'redis');
-    // The pools serve every tenant: only who operates the installation recycles one.
-    const isInstallationOperator = useInstallationOperator();
-    const showRecycle = isInstallationOperator && (pool.kind === 'postgres' || pool.kind === 'redis');
+    const showRecycle = pool.kind === 'postgres' || pool.kind === 'redis';
     const recycleEnabled = isRecyclable && canOperate && !busy;
     const recycleTooltip = !canOperate
         ? `Requires the ${PERM_OPERATE} permission`

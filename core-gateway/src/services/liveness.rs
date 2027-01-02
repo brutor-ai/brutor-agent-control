@@ -60,6 +60,7 @@ use sqlx::{FromRow, PgPool};
 use crate::services::drift::exclusion;
 
 use crate::services::system_alerts::{self, AlertCategory, Severity, SystemAlertInput};
+use crate::services::tenant_gate::{TenantGate, Work, held_by_gate_sql};
 
 // ---------------------------------------------------------------------------
 // Wire contract — mirrored in app/database/models/ai_system_liveness.py
@@ -376,6 +377,7 @@ LEFT JOIN LATERAL (
 WHERE e.enabled = true
   AND e.mode <> 'on_demand'
   AND rg.is_active = true
+  AND NOT {held}
 -- Bounded, and ordered so the bound cannot starve anyone.
 -- The two LATERAL aggregates run per candidate row, so an estate with
 -- thousands of watched systems made this the most expensive query in the
@@ -406,8 +408,20 @@ static CANDIDATES_SQL: LazyLock<String> = LazyLock::new(|| {
 pub const SWEEP_MAX_CANDIDATES: i64 = 2_000;
 
 /// Load the systems worth checking this tick.
-pub async fn load_candidates(db: &PgPool) -> Vec<LivenessCandidate> {
-    match sqlx::query_as::<_, LivenessCandidate>(CANDIDATES_SQL.as_str())
+/// None of a tenant whose
+/// work the gate holds, nor one its plan holds back: a system that is refused
+/// is silent, and not down.
+pub async fn load_candidates(db: &PgPool, gate: &dyn TenantGate) -> Vec<LivenessCandidate> {
+    let sql = CANDIDATES_SQL.replace(
+        "{held}",
+        &format!(
+            "({} OR {})",
+            held_by_gate_sql(gate, Work::Start, "e.tenant_id"),
+            crate::services::plan_pause::held_sql("e.ai_system_id", None)
+        ),
+    );
+    // The text is built from constants only; every value is bound.
+    match sqlx::query_as::<_, LivenessCandidate>(sqlx::AssertSqlSafe(sql))
         .bind(SWEEP_MAX_CANDIDATES)
         .fetch_all(db)
         .await
@@ -430,9 +444,9 @@ pub struct SweepOutcome {
 }
 
 /// Check every watched AI System and raise alerts for what is wrong.
-pub async fn sweep(db: &PgPool) -> SweepOutcome {
+pub async fn sweep(db: &PgPool, gate: &dyn TenantGate) -> SweepOutcome {
     let now = UtcDateTime::now();
-    let candidates = load_candidates(db).await;
+    let candidates = load_candidates(db, gate).await;
     let mut outcome = SweepOutcome {
         checked: candidates.len(),
         ..Default::default()
@@ -570,6 +584,7 @@ async fn stamp_checked(db: &PgPool, candidates: &[LivenessCandidate], now: UtcDa
 /// Background loop. Honours `shutdown_token` so it exits promptly.
 pub async fn run_liveness_loop(
     db: PgPool,
+    gate: std::sync::Arc<dyn TenantGate>,
     interval_secs: u64,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
@@ -599,7 +614,7 @@ pub async fn run_liveness_loop(
                     tracing::warn!(error = %e, "liveness beacon write failed");
                 }
 
-                let outcome = sweep(&db).await;
+                let outcome = sweep(&db, gate.as_ref()).await;
                 // INFO only when this sweep actually raised something. A
                 // finding that was suppressed by the per-outage cooldown is
                 // the detector confirming it *already* told someone — and a

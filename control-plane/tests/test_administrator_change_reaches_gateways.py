@@ -197,9 +197,9 @@ def test_a_refused_change_tells_no_gateway(h):
     target, _ = _signed_in_admin(h)
     other_tenant, _ = _signed_in_admin(h, "t2")
     _told(h)
-    # Another tenant's administrator.
+    # Another tenant's administrator: answered as one that does not exist.
     r = h.client.patch(f"{ADMINS}/{other_tenant}", json={"is_active": False}, headers=h.headers("t1"))
-    assert r.status_code == 403, r.text
+    assert r.status_code == 404, r.text
     # One's own account.
     me = h.client.get(ME, headers=h.headers("t1")).json()["id"]
     r = h.client.patch(f"{ADMINS}/{me}", json={"is_active": False}, headers=h.headers("t1"))

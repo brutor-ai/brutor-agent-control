@@ -223,7 +223,7 @@ pub async fn handle_request(
     // L3 governance (guardrails / arg policy / quota / audit) needs
     // the whole SharedState; the search delegation + L1/L2 need only these.
     let db = &state.db;
-    let http_client = &state.http_client;
+    let http_client = &state.http_client(crate::services::tenant_networks::Purpose::Search);
     let encryption = &state.encryption;
     // MCP Streamable HTTP spec: only POST carries JSON-RPC messages.
     if method != "POST" {
@@ -1431,7 +1431,9 @@ async fn handle_skill_load(
     let preamble = ask_preamble();
 
     // L2 audit row — the load is a governed, on-the-record event.
-    let group = crate::services::usage::resolve_target_group(db, &auth_ctx, &tenant_id).await;
+    // Checked: a failure read as "no group" would skip the contract below.
+    let group =
+        crate::services::usage::resolve_target_group_checked(db, &auth_ctx, &tenant_id).await?;
     let call = ToolCall {
         auth: &auth_ctx,
         correlation_id,
@@ -2047,7 +2049,14 @@ async fn guard_skill_output(
             pii: false,
         };
     }
-    match guardrails::check_output(&content, &configs, "skill", &state.http_client).await {
+    match guardrails::check_output(
+        &content,
+        &configs,
+        "skill",
+        &state.http_client(crate::services::tenant_networks::Purpose::Guardrails),
+    )
+    .await
+    {
         guardrails::CheckOutcome::Block(v) => OutGuard::Blocked {
             check: v.check.clone(),
             message: format!(
@@ -2271,10 +2280,11 @@ async fn handle_run_script(
         Err(e) => return Err(skill_error(e)),
     };
 
-    let group = Box::pin(crate::services::usage::resolve_target_group(
+    // Checked: a failure read as "no group" would skip the contract below.
+    let group = Box::pin(crate::services::usage::resolve_target_group_checked(
         db, &auth_ctx, &tenant_id,
     ))
-    .await;
+    .await?;
     let group_id: Option<String> = group.as_ref().map(|g| g.id.clone());
 
     // Manifest allowlist first: a script the skill does not allow is the
@@ -2460,7 +2470,7 @@ async fn handle_run_script(
                     &combined,
                     &configs,
                     "skill",
-                    &state.http_client,
+                    &state.http_client(crate::services::tenant_networks::Purpose::Guardrails),
                 ))
                 .await;
                 // A redaction is written into the script's arguments (what
@@ -2608,6 +2618,7 @@ async fn handle_run_script(
         correlation_id,
     ))
     .await
+    .inspect(|_| drop(std::mem::take(&mut orch.share)))
     {
         Ok(r) => (r.output, r.success, r.error),
         Err(failure) => {
@@ -2899,7 +2910,9 @@ async fn handle_read_resource(
         }
     };
 
-    let group = crate::services::usage::resolve_target_group(db, &auth_ctx, &tenant_id).await;
+    // Checked: a failure read as "no group" would skip the contract below.
+    let group =
+        crate::services::usage::resolve_target_group_checked(db, &auth_ctx, &tenant_id).await?;
     let group_id = group.as_ref().map(|g| g.id.as_str());
     let call = ToolCall {
         auth: &auth_ctx,
@@ -3055,7 +3068,9 @@ async fn handle_render_template(
 
     let rendered = render_template_vars(&template_content, &vars);
 
-    let group = crate::services::usage::resolve_target_group(db, &auth_ctx, &tenant_id).await;
+    // Checked: a failure read as "no group" would skip the contract below.
+    let group =
+        crate::services::usage::resolve_target_group_checked(db, &auth_ctx, &tenant_id).await?;
     let group_id = group.as_ref().map(|g| g.id.as_str());
     let call = ToolCall {
         auth: &auth_ctx,

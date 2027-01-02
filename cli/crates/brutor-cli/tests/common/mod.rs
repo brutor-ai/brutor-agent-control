@@ -92,6 +92,8 @@ pub struct TestHost {
     /// What `sleep` was asked to wait, in order (it does not wait).
     pub slept: Mutex<Vec<std::time::Duration>>,
     pub config: tempfile::TempDir,
+    /// The directory `brutor` runs in (`None`: unknown).
+    pub cwd: Option<PathBuf>,
 }
 
 impl TestHost {
@@ -108,6 +110,7 @@ impl TestHost {
             opened: Mutex::new(Vec::new()),
             slept: Mutex::new(Vec::new()),
             config,
+            cwd: None,
         }
     }
 
@@ -188,7 +191,7 @@ impl Host for TestHost {
         Some("test-host".into())
     }
     fn current_dir(&self) -> Option<PathBuf> {
-        None
+        self.cwd.clone()
     }
 }
 

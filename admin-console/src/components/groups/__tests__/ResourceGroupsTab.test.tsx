@@ -45,11 +45,10 @@ vi.mock('../GroupDetailsPanel', () => ({
 }));
 
 vi.mock('../CreateGroupModal', () => ({
-    default: ({ onClose, onSuccess }: { onClose: () => void; onSuccess: (id?: string) => void }) => (
+    default: ({ onClose, onSuccess }: { onClose: () => void; onSuccess: (id: string, type: string) => void }) => (
         <div data-testid="create-modal">
             <button onClick={onClose}>modal-close</button>
-            <button onClick={() => onSuccess('new-group')}>modal-created</button>
-            <button onClick={() => onSuccess()}>modal-created-no-id</button>
+            <button onClick={() => onSuccess('new-group', 'team')}>modal-created</button>
         </div>
     ),
 }));
@@ -61,14 +60,16 @@ const GROUP = { id: 'g-1', name: 'engineering' };
 function renderTab(props: Partial<React.ComponentProps<typeof ResourceGroupsTab>> = {}) {
     const onGroupTreeChanged = vi.fn();
     const onNavigateToGroup = vi.fn();
+    const onCreated = vi.fn();
     const view = render(
         <ResourceGroupsTab
             onGroupTreeChanged={onGroupTreeChanged}
             onNavigateToGroup={onNavigateToGroup}
+            onCreated={onCreated}
             {...props}
         />,
     );
-    return { onGroupTreeChanged, onNavigateToGroup, ...view };
+    return { onGroupTreeChanged, onNavigateToGroup, onCreated, ...view };
 }
 
 beforeEach(() => {
@@ -114,6 +115,7 @@ describe('ResourceGroupsTab — the four states', () => {
             <ResourceGroupsTab
                 onGroupTreeChanged={onGroupTreeChanged}
                 onNavigateToGroup={onNavigateToGroup}
+                onCreated={vi.fn()}
             />,
         );
         expect(screen.getByText('Select a Resource Group')).toBeInTheDocument();
@@ -130,6 +132,7 @@ describe('ResourceGroupsTab — the four states', () => {
                 selectedGroupId="g-2"
                 onGroupTreeChanged={onGroupTreeChanged}
                 onNavigateToGroup={onNavigateToGroup}
+                onCreated={vi.fn()}
             />,
         );
         await waitFor(() => expect(screen.getByTestId('details-group')).toHaveTextContent('finance'));
@@ -192,23 +195,14 @@ describe('ResourceGroupsTab — the create modal', () => {
         expect(screen.getByTestId('create-modal')).toBeInTheDocument();
     });
 
-    it('creating a group closes the modal, refreshes the tree and selects the new group', () => {
-        const { onGroupTreeChanged, onNavigateToGroup } = renderTab();
+    it('creating a group closes the modal, refreshes the tree and opens the new group', () => {
+        const { onGroupTreeChanged, onCreated } = renderTab();
         fireEvent.click(screen.getByRole('button', { name: /new group/i }));
         fireEvent.click(screen.getByText('modal-created'));
 
         expect(screen.queryByTestId('create-modal')).toBeNull();
         expect(onGroupTreeChanged).toHaveBeenCalled();
-        expect(onNavigateToGroup).toHaveBeenCalledWith('new-group');
-    });
-
-    it('a create that returns no id refreshes the tree without navigating anywhere', () => {
-        const { onGroupTreeChanged, onNavigateToGroup } = renderTab();
-        fireEvent.click(screen.getByRole('button', { name: /new group/i }));
-        fireEvent.click(screen.getByText('modal-created-no-id'));
-
-        expect(onGroupTreeChanged).toHaveBeenCalled();
-        expect(onNavigateToGroup).not.toHaveBeenCalled();
+        expect(onCreated).toHaveBeenCalledWith('new-group', 'team');
     });
 
     it('is reachable over the detail panel too', async () => {

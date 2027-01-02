@@ -424,6 +424,20 @@ describe('ServersTab', () => {
             expect(screen.queryByText('Reviewed tool metadata saved')).toBeNull();
         });
 
+        it('says why the tools of a new server were not read', async () => {
+            await renderLoaded([server('a')]);
+            fireEvent.click(screen.getByText('Add Server'));
+            gateway.createServer.mockResolvedValueOnce({ message: 'Server created. Its tools were not read yet. Try again in 12 seconds.', poisoned_tools: [] });
+            await act(async () => { await captured.form?.onSave(server('n', { name: 'New One' })); });
+            expect(toast.warning).toHaveBeenCalledWith(
+                'Server Created', expect.stringMatching(/^Server created\. Its tools were not read yet\. Try again in 12 seconds\. Then choose Refresh Capabilities/));
+            toast.warning.mockClear();
+            fireEvent.click(screen.getByText('Add Server'));
+            gateway.createServer.mockResolvedValueOnce({ message: 'Server created successfully' });
+            await act(async () => { await captured.form?.onSave(server('m', { name: 'Another' })); });
+            expect(toast.warning).not.toHaveBeenCalled();
+        });
+
         it('a refused registration is reviewed with a reason and sent again', async () => {
             await renderLoaded([server('a')]);
             fireEvent.click(screen.getByText('Add Server'));

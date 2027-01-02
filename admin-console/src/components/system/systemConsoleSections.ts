@@ -40,6 +40,8 @@ export interface SubSectionMeta {
     label: string;
     icon: React.FC<{ className?: string }>;
     description: string;
+    /** Of the whole installation: for who operates it, as its entry of the sidebar. */
+    ofInstallation?: true;
 }
 
 export const SUB_SECTIONS: SubSectionMeta[] = [
@@ -86,6 +88,7 @@ export const SUB_SECTIONS: SubSectionMeta[] = [
     {
         id: 'connections',
         routeId: 'system-connections',
+        ofInstallation: true,
         label: 'Connections',
         icon: Plug,
         description:
@@ -94,6 +97,7 @@ export const SUB_SECTIONS: SubSectionMeta[] = [
     {
         id: 'tasks',
         routeId: 'system-tasks',
+        ofInstallation: true,
         label: 'Background Tasks',
         icon: ListChecks,
         description:
@@ -110,6 +114,7 @@ export const SUB_SECTIONS: SubSectionMeta[] = [
     {
         id: 'logs',
         routeId: 'system-logs',
+        ofInstallation: true,
         label: 'Logs',
         icon: FileText,
         description:

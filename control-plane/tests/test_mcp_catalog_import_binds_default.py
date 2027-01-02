@@ -86,3 +86,37 @@ def test_the_import_grants_the_server_to_the_default_group_only(h, monkeypatch):
     finally:
         s.close()
     assert bound == {DEFAULT_GROUP}
+
+
+def test_an_icon_that_is_refused_takes_nothing_of_the_import_back(h, monkeypatch):
+    """Another session of the process that ends while the icon is asked for
+    (on one connection it ends this one's transaction too) finds the import
+    committed: nothing waits in a transaction for the icon's host."""
+    from app.database.models.mcp_server import MCPServer
+    from app.services.mcp.server.icon_manager import IconManager
+    from app.services.mcp.server.mcp_server_manager import MCPServerManager
+
+    monkeypatch.setattr(MCPServerManager, "discover_capabilities", AsyncMock(return_value=False))
+    stored_meanwhile = []
+
+    async def refused(self, url, server_url=""):
+        other = h.Factory()
+        try:
+            stored_meanwhile.extend(other.execute(select(MCPServer.id)).scalars())
+        finally:
+            other.rollback()
+            other.close()
+        raise ConnectionError("outbound destination refused")
+
+    monkeypatch.setattr(IconManager, "_download", refused)
+    h.seed(lambda s: setattr(s.get(MCPCatalogEntry, "cat-remote"), "icon_url", "https://icons.example.invalid/icon.png"))
+    r = h.client.post("/v1/admin/mcp-catalog/cat-remote/import", headers=h.headers("t1"), json={"enabled": True})
+    assert r.status_code == 200, r.text
+    assert stored_meanwhile == [r.json()["mcp_server_id"]]
+    s = h.Factory()
+    try:
+        server = s.execute(select(MCPServer)).scalars().one()
+        assert (server.id, server.icon_data) == (stored_meanwhile[0], None)
+        assert s.execute(select(ServerConfig)).scalars().one().mcp_server_id == server.id
+    finally:
+        s.close()

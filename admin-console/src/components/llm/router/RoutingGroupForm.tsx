@@ -30,6 +30,7 @@ import AuditInfoTab from '../../common/AuditInfoTab';
 import ComplexityTierEditor from './ComplexityTierEditor';
 import { asyncHandler } from '../../../lib/asyncSafe';
 import { fallbackOptions, FallbackOption } from './fallbackTargets';
+import { RoleButton } from '../../common/RoleButton';
 
 /**
  * Inbound surfaces a routing group can serve. Mirrors the
@@ -932,11 +933,11 @@ const RoutingGroupForm: React.FC<RoutingGroupFormProps> = ({
                         disabled={submitting}>
                     Cancel
                 </button>
-                <button type="submit" disabled={submitting}
+                <RoleButton needs="llm:router:update" type="submit" disabled={submitting}
                         className="flex items-center space-x-2 px-5 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 transition-colors disabled:opacity-50">
                     <Save className="w-4 h-4" />
                     <span>{submitting ? 'Saving...' : isEditing ? 'Update Routing Group' : 'Create Routing Group'}</span>
-                </button>
+                </RoleButton>
             </div>
         </form>
     );
