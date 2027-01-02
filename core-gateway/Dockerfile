@@ -27,7 +27,7 @@
 # Pinned by version AND digest, matching rust-toolchain.toml:
 # the compiler that is tested is the one that ships. Bump
 # both together.
-FROM rust:1.100.0-slim-bookworm@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37 AS chef
+FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS chef
 
 RUN apt-get update && apt-get install -y \
     pkg-config \
@@ -92,7 +92,7 @@ RUN scripts/third-party-licenses.sh --check --out /build/THIRD_PARTY_LICENSES.ge
 # =============================================================================
 # Stage 4: Runtime - Minimal image with just the binary
 # =============================================================================
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 # Metadata (https://github.com/opencontainers/image-spec/blob/main/annotations.md).
 # The image is `ghcr.io/brutor-ai/brutor-agent-control-core-gateway`; the
