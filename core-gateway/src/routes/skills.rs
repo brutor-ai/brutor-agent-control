@@ -53,6 +53,7 @@
 //     GET  /v1/proxy/skills/executions/{execution_id}  → get_execution()
 //     POST /v1/proxy/skills/executions/{execution_id}/cancel → cancel_execution()
 //     GET  /v1/proxy/skills/catalog                    → get_catalog()
+//     POST /v1/proxy/skills/check                      → check_copies()
 //
 // Authentication: Required (API Key, Gateway JWT, or OAuth Token)
 // Access Control: Group-based — skills must be assigned to the user's group
@@ -77,6 +78,7 @@ use crate::middleware::tenant::TenantContext;
 use crate::models::auth::AuthType;
 use crate::models::proxy::{SkillExecuteRequest, SkillExecuteResponse};
 use crate::routes::route_helpers;
+use crate::services::run_controls::RunRefusal;
 use crate::services::skill_orchestrator::{self, SkillError};
 use crate::services::url_params::{Path, Query};
 use crate::services::{SharedState, auth, guardrails, proxy_logger, proxy_metrics, usage};
@@ -102,6 +104,7 @@ pub fn router() -> Router<SharedState> {
         .route("/executions/{execution_id}", get(get_execution))
         .route("/executions/{execution_id}/cancel", post(cancel_execution))
         .route("/catalog", get(get_catalog))
+        .route("/check", post(check_copies))
 }
 
 // ============================================================================
@@ -269,6 +272,11 @@ fn skill_error_to_response(e: SkillError) -> Response {
     // that must be returned verbatim, not wrapped in the canonical error shape.
     if let Some(body) = e.body {
         return (status, axum::Json(body)).into_response();
+    }
+    // For the tenant's plan: the tenant layer answers, as it does for every
+    // reason of the plan, and knows of the refusal.
+    if let Some(RunRefusal::PlanCalls(block)) = e.run_refusal.as_deref() {
+        crate::services::tenant_gate::refuse((**block).clone());
     }
     // A coded run refusal (a run context, a price requirement) states its
     // code and members.
@@ -598,7 +606,7 @@ pub(crate) async fn execute_skill(
             if !configs.is_empty() {
                 let combined = guardrails::body_redact::join_for_detector(&leaves);
                 let outcome =
-                    guardrails::check_input(&combined, &configs, "skill", &state.http_client).await;
+                    guardrails::check_input(&combined, &configs, "skill", &state.http_client(crate::services::tenant_networks::Purpose::Guardrails)).await;
                 // A redaction is written into `input_params` here; one that
                 // cannot be written back is refused as a block (the skill is
                 // never dispatched the original in its place).
@@ -930,7 +938,7 @@ pub(crate) async fn execute_skill(
         };
         if !configs.is_empty() {
             let outcome =
-                guardrails::check_output(&combined_output, &configs, "skill", &state.http_client)
+                guardrails::check_output(&combined_output, &configs, "skill", &state.http_client(crate::services::tenant_networks::Purpose::Guardrails))
                     .await;
             // A redaction is written into the prompt and description here;
             // one that cannot be written back is refused as a block (the
@@ -1671,6 +1679,217 @@ pub(crate) async fn get_catalog(
     };
 
     (StatusCode::OK, Json(body)).into_response()
+}
+
+/// A skill's name as the Agent Skills specification writes it.
+fn is_skill_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && !name.contains("--")
+}
+
+/// `sha256:` and 64 lower-case hex digits.
+fn is_sha256(digest: &str) -> bool {
+    digest
+        .strip_prefix("sha256:")
+        .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// A copy of a skill on the caller's computer: a name and digests, never
+/// content or a path.
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SkillCopy {
+    /// The skill's name. Left out where the copy states no valid one.
+    pub name: Option<String>,
+    /// The portable bundle digest of its files: `sha256:<hex>`.
+    #[schema(pattern = "^sha256:[0-9a-f]{64}$")]
+    pub digest: String,
+    /// The SHA-256 of its `brutor.skill.yaml`, which the bundle digest does
+    /// not cover, when it has one: `sha256:<hex>`.
+    #[schema(pattern = "^sha256:[0-9a-f]{64}$")]
+    pub settings_digest: Option<String>,
+}
+
+/// The copies to check.
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SkillCheckRequest {
+    /// At most 100.
+    #[schema(max_items = 100)]
+    pub skills: Vec<SkillCopy>,
+}
+
+/// What a copy is to this caller.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct SkillCopyState {
+    /// `approved`, `older`, `changed`, `blocked`, `revoked`, `not_cleared` or
+    /// `unknown` (not approved for this caller).
+    pub state: String,
+    /// The version whose files these are.
+    pub version: Option<String>,
+    /// The version the name reaches for this caller's group.
+    pub current_version: Option<String>,
+    /// Why it is blocked or revoked. Null where this caller's group does not
+    /// have the skill.
+    pub reason: Option<String>,
+    /// `changed`: the current version's files, where this caller may be
+    /// handed them.
+    pub files: Option<Vec<SkillFileDigest>>,
+    /// The version that was imported from exactly these files. The import
+    /// writes the frontmatter of SKILL.md anew, so they are not the version's
+    /// own: what is approved is the version.
+    pub original_of: Option<String>,
+    /// `changed`: the files are a version's own, and `brutor.skill.yaml` is not.
+    pub settings_changed: bool,
+}
+
+/// A file of a skill version.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct SkillFileDigest {
+    /// Its path in the skill's directory.
+    pub path: String,
+    /// `sha256:<hex>` of its bytes.
+    pub digest: String,
+    /// Its size in bytes.
+    #[schema(minimum = 0)]
+    pub size: i64,
+}
+
+/// The answers.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct SkillCheckResponse {
+    /// One per copy, in the order they were sent.
+    pub skills: Vec<SkillCopyState>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/proxy/skills/check",
+    tag = "Skills",
+    summary = "Check copies of skills on the caller's computer",
+    description = "Says for each copy whether it is a version approved for this caller, by the digest \
+                   of its files. Send names and digests only, never content or paths. A skill this \
+                   caller's group does not have is `unknown`, whether it exists or not; a blocked \
+                   one is `blocked` for everybody, and its reason is told only to a caller whose \
+                   group has it. Nothing is changed or recorded.",
+    request_body = SkillCheckRequest,
+    responses(
+        (status = 200, description = "One answer per copy, in order", body = SkillCheckResponse),
+        (status = 400, description = "More than 100 copies, or a name or digest that is not one"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Agent Skills or skill discovery is off for this caller"),
+        (status = 503, description = "The approved skills could not be read"),
+    ),
+    extensions(("x-brutor-idempotent" = json!(true))),
+    security(("api_key" = []), ("bearer" = []))
+)]
+pub(crate) async fn check_copies(
+    State(state): State<SharedState>,
+    client_addr: crate::routes::request::Caller,
+    headers: HeaderMap,
+    tenant: Option<axum::Extension<TenantContext>>,
+    JsonBody(request): JsonBody<SkillCheckRequest>,
+) -> Response {
+    use crate::services::{skill_check, tenant_features};
+
+    let tenant_id = match route_helpers::extract_tenant_id(tenant) {
+        Ok(t) => t,
+        Err(r) => return r.into(),
+    };
+    let mut auth_ctx = match auth::authenticate_request(
+        &headers,
+        &tenant_id,
+        &state.db,
+        &state.credential_verifiers,
+        &client_addr,
+        true,
+    )
+    .await
+    {
+        Ok(ctx) => ctx,
+        Err(e) => return error_response(e.status_code(), &e.to_string()),
+    };
+    if let Err(e) = crate::services::identity_policy::judge_call(&state, &mut auth_ctx).await {
+        return crate::services::identity_policy::refusal_response(
+            &e,
+            error_response(e.status_code(), &e.to_string()),
+        )
+        .await;
+    }
+    if request.skills.len() > skill_check::MAX_COPIES {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            &format!("At most {} copies in one request", skill_check::MAX_COPIES),
+        );
+    }
+    // Which one, never what it said: the caller's text is not repeated.
+    if let Some(i) = request.skills.iter().position(|c| {
+        !is_sha256(&c.digest)
+            || c.settings_digest.as_deref().is_some_and(|d| !is_sha256(d))
+            || c.name.as_deref().is_some_and(|n| !is_skill_name(n))
+    }) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            &format!("skills[{i}] has a name or a digest that is not one"),
+        );
+    }
+    match tenant_features::require(&state, &tenant_id, tenant_features::Feature::AgentSkills).await
+    {
+        Ok(()) => {}
+        Err(Some(message)) => return error_response(StatusCode::FORBIDDEN, message),
+        Err(None) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The tenant's features cannot be read right now",
+            );
+        }
+    }
+    let copies: Vec<skill_check::Copy> = request
+        .skills
+        .into_iter()
+        .map(|c| skill_check::Copy {
+            name: c.name,
+            digest: c.digest,
+            settings_digest: c.settings_digest,
+        })
+        .collect();
+    let answers = async {
+        let group = skill_orchestrator::discovery_group(&state.db, &auth_ctx, &tenant_id).await?;
+        skill_check::check(&state, &auth_ctx, group.as_deref(), &copies).await
+    }
+    .await;
+    match answers {
+        Ok(answers) => Json(SkillCheckResponse {
+            skills: answers
+                .into_iter()
+                .map(|a| SkillCopyState {
+                    state: a.state.to_owned(),
+                    version: a.version,
+                    current_version: a.current_version,
+                    reason: a.reason,
+                    files: a.files.map(|files| {
+                        files
+                            .into_iter()
+                            .map(|f| SkillFileDigest {
+                                path: f.path,
+                                digest: f.digest,
+                                size: i64::try_from(f.size).unwrap_or(i64::MAX),
+                            })
+                            .collect()
+                    }),
+                    original_of: a.original_of,
+                    settings_changed: a.settings_changed,
+                })
+                .collect(),
+        })
+        .into_response(),
+        Err(e) => skill_error_to_response(e),
+    }
 }
 
 /// Classify a refused skill execution for compliance tagging.

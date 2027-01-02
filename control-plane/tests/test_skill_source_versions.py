@@ -6,7 +6,8 @@ A skill-source sync and the seeded skills respect the version lock.
 
 * A re-sync changes drafts and validated versions (a validated one returns
   to draft). A published, deprecated or archived version keeps its content
-  and files; the sync records the commit it saw.
+  and files, and its commit moves on only while the repository holds them
+  (`tests/test_skill_upstream.py`).
 * A draft's files follow the repository's.
 * A source with `auto_publish` publishes through admission, after the files
   are in (so the content hash covers them): under the default policy never.
@@ -119,7 +120,8 @@ def test_a_resync_leaves_a_fixed_version_as_it_was(factory, status):
         s.commit()
         assert summary.unchanged == 1 and not summary.errors, summary
         row = _row(s, name)
-        assert (row.skill_md_content, row.content_hash, row.source_commit_sha) == ("# one", fixed_hash, "0202020202020202020202020202020202020202")
+        # Its commit stays: at the new one the repository holds other files.
+        assert (row.skill_md_content, row.content_hash, row.source_commit_sha) == ("# one", fixed_hash, "0101010101010101010101010101010101010101")
         assert [x.script_content for x in row.scripts] == ["print(1)"]
 
 

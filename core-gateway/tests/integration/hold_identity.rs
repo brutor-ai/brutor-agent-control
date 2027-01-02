@@ -242,6 +242,53 @@ async fn two_tenants_llm_calls_under_one_correlation_id_each_settle_their_own(po
     );
 }
 
+async fn in_the_ledger(pool: &PgPool, tenant: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM usage_logs WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The ledger of usage (`usage_logs`) takes a record's id once in the whole
+/// installation. A correlation id is the caller's to choose, so it is not
+/// that id: a tenant that sends the one another tenant sends would keep the
+/// other's calls out of its costs, and a caller that repeats its own would
+/// keep all but the first out of its budget.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn every_call_under_one_correlation_id_is_in_the_ledger(pool: PgPool) {
+    let mock = slow_llm_upstream().await;
+    let (ta, tb) = ("t-ledger-a", "t-ledger-b");
+    let (_, key_a, model_a) = llm_topology(&pool, ta, 8814, &mock).await;
+    let (_, key_b, model_b) = llm_topology(&pool, tb, 8815, &mock).await;
+    let cid = "corr-t-ledger-a";
+
+    let state = replica(&pool).await;
+    for (key, tenant, model) in [
+        (&key_a, ta, &model_a),
+        (&key_a, ta, &model_a),
+        (&key_b, tb, &model_b),
+    ] {
+        let answer = common::build_llm_app(state.clone())
+            .oneshot(chat_request(key, tenant, model, cid))
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+    }
+    let mut found = (0, 0);
+    for _ in 0..100 {
+        found = (
+            in_the_ledger(&pool, ta).await,
+            in_the_ledger(&pool, tb).await,
+        );
+        if found == (2, 1) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(found, (2, 1), "each call has its record, at its own tenant");
+}
+
 // ---------------------------------------------------------------------------
 // MCP
 // ---------------------------------------------------------------------------

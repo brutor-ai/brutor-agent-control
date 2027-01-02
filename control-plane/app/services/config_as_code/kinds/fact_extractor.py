@@ -162,6 +162,8 @@ class FactExtractorKind(KindHandler):
         if system is not None:
             others = [{"action": r.action, "phase": r.phase}
                       for r in extractors.list_extractors(ctx.db, ctx.tenant_id, system.id) if r.name != own]
+        extractors.require_in_plan(ctx.db, ctx.tenant_id, _stored(spec, own), reads=True, request=ctx.request,
+                                   admin=ctx.admin, admin_type=ctx.admin_type)
         try:
             stored = extractors.validate_extractor(_stored(spec, own), others, extractors.registered_fact_sources())
         except RunPolicyRefusal as refusal:

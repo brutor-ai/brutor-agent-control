@@ -51,7 +51,7 @@ describe('RailDiagram', () => {
         );
         const track = container.querySelector<HTMLElement>('.rail-track');
         expect(track?.style.getPropertyValue('--rail-columns')).toBe(
-            'minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, 1fr) minmax(3.5rem, 0.45fr) minmax(0, 1fr)',
+            'minmax(5.5rem, 1fr) minmax(min-content, 1.15fr) minmax(5.5rem, 1fr) minmax(3.5rem, 0.45fr) minmax(5.5rem, 1fr)',
         );
         expect(track).toHaveAttribute('data-labelled', 'true');
     });
@@ -59,7 +59,7 @@ describe('RailDiagram', () => {
     it('gives a bare arrow a narrow column and says the rail carries no labels', () => {
         const { container } = render(<RailDiagram title="t" steps={steps.slice(0, 2)} links={[{ key: 'ab' }]} />);
         const track = container.querySelector<HTMLElement>('.rail-track');
-        expect(track?.style.getPropertyValue('--rail-columns')).toBe('minmax(0, 1fr) 1.75rem minmax(0, 1fr)');
+        expect(track?.style.getPropertyValue('--rail-columns')).toBe('minmax(5.5rem, 1fr) 1.75rem minmax(5.5rem, 1fr)');
         expect(track).toHaveAttribute('data-labelled', 'false');
     });
 

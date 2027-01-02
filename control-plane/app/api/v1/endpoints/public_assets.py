@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session
 from app.core.operation_permissions import credential
 from app.core.photo_token import photo_token_ok
 from app.database import get_db
+from app.services.tenant import address
 
 
 def create_public_assets_router() -> APIRouter:
@@ -53,7 +54,7 @@ def create_public_assets_router() -> APIRouter:
         # so this public route can't be used to enumerate photos by integer
         # id or scrape other tenants'. 404 (not 403) so we don't reveal which
         # ids exist.
-        if not user or not user.photo_data or not photo_token_ok(user.photo_hash, h):
+        if not user or not user.photo_data or not photo_token_ok(user.photo_hash, h) or not address.shows(user.tenant_id):
             raise HTTPException(404, "Photo not found")
 
         etag = user.photo_hash or ""
@@ -86,18 +87,18 @@ def create_public_assets_router() -> APIRouter:
     ) -> Response:
         from app.database.models.admin import TenantAdmin
 
-        admin = db.query(TenantAdmin).filter(TenantAdmin.id == admin_id).first()
-        if not admin or not admin.photo_data or not photo_token_ok(admin.photo_hash, h):
+        target = db.query(TenantAdmin).filter(TenantAdmin.id == admin_id).first()
+        if not target or not target.photo_data or not photo_token_ok(target.photo_hash, h) or not address.shows(target.tenant_id):
             raise HTTPException(404, "Photo not found")
 
-        etag = admin.photo_hash or ""
+        etag = target.photo_hash or ""
         if_none_match = request.headers.get("if-none-match", "")
         if etag and if_none_match.strip('"') == etag:
             return Response(status_code=304)
 
         return Response(
-            content=admin.photo_data,
-            media_type=admin.photo_mime_type or "image/jpeg",
+            content=target.photo_data,
+            media_type=target.photo_mime_type or "image/jpeg",
             headers={
                 "Cache-Control": "public, max-age=86400",
                 "ETag": etag,

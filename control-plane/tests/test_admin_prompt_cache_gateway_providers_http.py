@@ -77,6 +77,22 @@ class TestGatewayConfig:
         assert r.status_code == 200, r.text
         assert "mcp_settings" in r.text
 
+    def test_the_defaults_are_what_a_new_tenant_gets_and_writes_nothing(self, h):
+        from app.database.models.gateway_config import HealthCheckConfig
+
+        def rows():
+            with h.Factory() as s:
+                return s.query(HealthCheckConfig).count()
+
+        before = rows()
+        r = h.client.get(f"{GW}/health-config/defaults", headers=h.headers("t1"))
+        assert r.status_code == 200, r.text
+        assert rows() == before
+        new = h.client.post(f"{GW}/health-config/reset", headers=h.headers("t1")).json()
+        settings = ("dashboard_settings", "mcp_settings", "ai_settings")
+        assert {name: r.json()[name] for name in settings} == {name: new[name] for name in settings}
+        assert r.json()["tenant_id"] == "t1" and r.json()["created_at"] is None
+
     def test_update_is_partial_and_tenant_scoped(self, h):
         h.client.post(f"{GW}/health-config/reset", headers=h.headers("t2"))
         r = h.client.patch(

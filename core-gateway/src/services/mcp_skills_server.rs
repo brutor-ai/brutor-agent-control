@@ -431,9 +431,13 @@ impl Caller {
             .into_iter()
             .next();
         let tenant_id = auth.tenant_id.clone();
-        let exec_group = crate::services::usage::resolve_target_group(&state.db, &auth, &tenant_id)
-            .await
-            .map(|g| g.id);
+        // The checked lookup: a failure read as "no group" would skip the AI
+        // System's contract.
+        let exec_group =
+            crate::services::usage::resolve_target_group_checked(&state.db, &auth, &tenant_id)
+                .await
+                .map_err(db_error)?
+                .map(|g| g.id);
         Ok(Caller {
             auth,
             group,

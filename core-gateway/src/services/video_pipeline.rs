@@ -77,8 +77,11 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use crate::routes::images::parse_provider_error_message;
+use crate::services::lanes::Lanes;
 use crate::services::media_storage::{MediaKind, ObjectKey, Storage};
-use crate::services::tenant_gate::{TenantGate, held_sql};
+use crate::services::plan_pause;
+use crate::services::tenant_gate::{TenantGate, Work, held_by_gate_sql, held_sql};
+use crate::services::tenant_limits::{Share, Shares, Taken};
 
 /// Default cadence — 10 s gives a snappy "in-progress" feel
 /// without burning provider quota on a low-traffic dev cluster.
@@ -103,23 +106,37 @@ fn call_timeout_secs(timeout: Option<f64>) -> u64 {
 }
 
 /// Which `pending` rows a tick may take: not those of a tenant whose work
-/// waits (`tenant_gate::held_sql`), unless the job's submission is recorded:
+/// waits (`tenant_gate::held_sql`), nor one accepted in a group that is held
+/// back (`plan_pause::held_sql`), unless the job's submission is recorded:
 /// it may be at the provider and is only looked up there, never sent.
 fn may_go(gate: &dyn TenantGate) -> String {
     format!(
-        "(submit_started_at IS NOT NULL OR NOT {})",
-        held_sql(gate, "video_generation_jobs.tenant_id")
+        "(submit_started_at IS NOT NULL OR NOT ({} OR {}))",
+        held_sql(gate, "video_generation_jobs.tenant_id"),
+        plan_pause::held_sql("video_generation_jobs.resource_group_id", None)
     )
 }
 
-/// Every row: a job the provider has is read back and cancelled whatever
-/// became of its tenant.
+/// Which `submitted` rows a tick may read back: a job the provider has is
+/// read whatever became of its tenant, unless the gate says that nothing is
+/// finished either.
+fn may_be_read(gate: &dyn TenantGate) -> String {
+    format!(
+        "NOT {}",
+        held_by_gate_sql(gate, Work::Finish, "video_generation_jobs.tenant_id")
+    )
+}
+
+/// Every row: a job somebody asked to stop is cancelled at the provider
+/// whatever became of its tenant.
 const ANY: &str = "true";
 
 /// The ids of up to [`MAX_BATCH`] rows in `status` that meet `condition` and
 /// no tick holds, oldest first by `order` (a column name of the table).
+/// Of `tenant` alone, unless it is `None`.
 async fn unclaimed(
     db: &PgPool,
+    tenant: Option<&str>,
     status: &str,
     condition: &str,
     order: &str,
@@ -127,6 +144,7 @@ async fn unclaimed(
     let sql = format!(
         "SELECT id FROM video_generation_jobs \
          WHERE status = $1 AND (claim_expires_at IS NULL OR claim_expires_at <= NOW()) \
+           AND ($3::text IS NULL OR tenant_id = $3) \
            AND {condition} \
          ORDER BY {order} ASC LIMIT $2"
     );
@@ -134,6 +152,7 @@ async fn unclaimed(
     sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql))
         .bind(status)
         .bind(MAX_BATCH)
+        .bind(tenant)
         .fetch_all(db)
         .await
 }
@@ -351,6 +370,18 @@ impl ProviderCtx<'_> {
         }
     }
 
+    /// Asks again about a request where the provider said to ask. A model in a
+    /// private network of the tenant's may name its own host and port there, and
+    /// no other address in one.
+    async fn where_it_said<F: Future>(&self, request_id: &str, ask: F) -> F::Output {
+        let base = self.base().unwrap_or_default();
+        let policy = match request_id.starts_with("http") {
+            true => crate::services::outbound_policy::beside(&base, request_id),
+            false => crate::services::outbound_policy::of_this_work(),
+        };
+        crate::services::outbound_policy::under(policy, ask).await
+    }
+
     /// Where this model's video API is: the row's `api_url`, or the known
     /// base of the row's own provider (`providers::upstream_base_for`).
     fn base(&self) -> Result<String, String> {
@@ -367,8 +398,133 @@ impl ProviderCtx<'_> {
 // Pipeline tick
 // ---------------------------------------------------------------------------
 
-/// Run one full tick. Pulled out so unit/integration tests can
-/// drive the loop synchronously.
+/// Whose jobs a phase drives.
+#[derive(Clone, Copy, Default)]
+struct Turn<'a> {
+    /// `None`: everybody's, one after the other.
+    of: Option<(&'a Shares, &'a str)>,
+}
+
+impl Turn<'_> {
+    fn tenant(&self) -> Option<&str> {
+        self.of.map(|(_, tenant_id)| tenant_id)
+    }
+
+    /// A part of the tenant's share of video jobs; `None`: none is free, and
+    /// the jobs wait for the next tick.
+    async fn share(&self, db: &PgPool) -> Option<Taken> {
+        match self.of {
+            None => Some(Taken::default()),
+            Some((shares, tenant_id)) => shares.take(db, tenant_id, Share::VIDEO_JOBS).await,
+        }
+    }
+}
+
+/// The three things a tick does for a tenant, each in a lane of its own
+/// (`services::lanes`): a provider that takes minutes to accept a job does
+/// not keep the tenant's finished ones from being fetched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Submit,
+    Fetch,
+    Cancel,
+}
+
+impl Phase {
+    const ALL: [Phase; 3] = [Phase::Submit, Phase::Fetch, Phase::Cancel];
+
+    fn rows(self, gate: &dyn TenantGate) -> (&'static str, String) {
+        match self {
+            Phase::Submit => ("pending", may_go(gate)),
+            Phase::Fetch => ("submitted", may_be_read(gate)),
+            Phase::Cancel => ("cancelling", ANY.to_string()),
+        }
+    }
+}
+
+/// What the pipeline works with.
+#[derive(Clone)]
+struct Pipeline {
+    db: PgPool,
+    gate: Arc<dyn TenantGate>,
+    shares: Shares,
+    storage: Arc<dyn Storage>,
+    http: ProviderClient,
+    encryption: crate::services::encryption::EncryptionService,
+}
+
+/// How many lanes a phase has in this process, of all tenants together.
+const LANES: usize = 32;
+
+impl Pipeline {
+    /// The tenants with rows `phase` may take now.
+    async fn tenants(&self, phase: Phase) -> Result<Vec<String>, sqlx::Error> {
+        let (status, condition) = phase.rows(self.gate.as_ref());
+        // The text is built from constants only; every value is bound.
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT DISTINCT tenant_id FROM video_generation_jobs \
+             WHERE status = $1 AND (claim_expires_at IS NULL OR claim_expires_at <= NOW()) \
+               AND {condition}"
+        )))
+        .bind(status)
+        .fetch_all(&self.db)
+        .await
+    }
+
+    /// One look at the tenant's rows of `phase`.
+    async fn drive(&self, phase: Phase, tenant_id: &str) {
+        let turn = Turn {
+            of: Some((&self.shares, tenant_id)),
+        };
+        let (db, gate, http, encryption) =
+            (&self.db, self.gate.as_ref(), &self.http, &self.encryption);
+        let work = async {
+            match phase {
+                Phase::Submit => drive_pending(db, gate, http, encryption, turn).await,
+                Phase::Fetch => {
+                    drive_submitted(db, gate, self.storage.clone(), http, encryption, turn).await
+                }
+                Phase::Cancel => {
+                    drive_cancelling(db, self.storage.clone(), http, encryption, turn).await
+                }
+            }
+        };
+        if let Err(err) = self.shares.run(db, tenant_id, work).await {
+            tracing::warn!(?phase, "video pipeline failed: {err}");
+        }
+    }
+
+    /// See that every tenant with work has its lane.
+    async fn tick(&self, lanes: &[(Phase, Lanes)]) {
+        for (phase, lanes) in lanes {
+            let tenants = match self.tenants(*phase).await {
+                Ok(tenants) => tenants,
+                Err(err) => {
+                    tracing::warn!(
+                        ?phase,
+                        "video pipeline: whose jobs wait cannot be read: {err}"
+                    );
+                    continue;
+                }
+            };
+            for tenant_id in tenants {
+                let (pipeline, phase, of) = (self.clone(), *phase, tenant_id.clone());
+                lanes.drive(&tenant_id, 1, move || {
+                    let (pipeline, of) = (pipeline.clone(), of.clone());
+                    async move {
+                        pipeline.drive(phase, &of).await;
+                        // The rest of its rows, and the rows that are not
+                        // done yet, are the next tick's.
+                        false
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Run one full tick for everybody, one job after the other. Pulled out so
+/// unit/integration tests can drive the loop synchronously.
 pub async fn run_once(
     db: &PgPool,
     gate: &dyn TenantGate,
@@ -376,13 +532,15 @@ pub async fn run_once(
     http: &ProviderClient,
     encryption: &crate::services::encryption::EncryptionService,
 ) {
-    if let Err(err) = drive_pending(db, gate, http, encryption).await {
+    if let Err(err) = drive_pending(db, gate, http, encryption, Turn::default()).await {
         tracing::warn!("video pipeline: drive_pending failed: {err}");
     }
-    if let Err(err) = drive_submitted(db, storage.clone(), http, encryption).await {
+    if let Err(err) =
+        drive_submitted(db, gate, storage.clone(), http, encryption, Turn::default()).await
+    {
         tracing::warn!("video pipeline: drive_submitted failed: {err}");
     }
-    if let Err(err) = drive_cancelling(db, storage, http, encryption).await {
+    if let Err(err) = drive_cancelling(db, storage, http, encryption, Turn::default()).await {
         tracing::warn!("video pipeline: drive_cancelling failed: {err}");
     }
 }
@@ -392,6 +550,7 @@ pub async fn run_once(
 pub fn spawn_loop(
     db: PgPool,
     gate: Arc<dyn TenantGate>,
+    shares: Shares,
     storage: Arc<dyn Storage>,
     http: ProviderClient,
     encryption: crate::services::encryption::EncryptionService,
@@ -399,13 +558,22 @@ pub fn spawn_loop(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let secs = tick_secs.max(1);
+        let pipeline = Pipeline {
+            db,
+            gate,
+            shares,
+            storage,
+            http,
+            encryption,
+        };
+        let lanes = Phase::ALL.map(|phase| (phase, Lanes::new("video", LANES)));
         let mut ticker = tokio::time::interval(Duration::from_secs(secs));
         // Skip the immediate first tick — boot races with other
         // services and we don't want to enqueue load there.
         ticker.tick().await;
         loop {
             ticker.tick().await;
-            run_once(&db, gate.as_ref(), storage.clone(), &http, &encryption).await;
+            pipeline.tick(&lanes).await;
         }
     })
 }
@@ -431,11 +599,17 @@ async fn drive_pending(
     gate: &dyn TenantGate,
     http: &ProviderClient,
     encryption: &crate::services::encryption::EncryptionService,
+    turn: Turn<'_>,
 ) -> Result<(), sqlx::Error> {
     let token = claim_token();
     let mut held: Option<String> = None;
     let may_go = may_go(gate);
-    for candidate in unclaimed(db, "pending", &may_go, "created_at").await? {
+    // For as long as this lane works. What the provider has already is
+    // fetched and cancelled whatever the share is now.
+    let Some(share) = turn.share(db).await else {
+        return Ok(());
+    };
+    for candidate in unclaimed(db, turn.tenant(), "pending", &may_go, "created_at").await? {
         release(db, &mut held, &token).await;
         let Some(row) =
             claim::<PendingRow>(db, &candidate, "pending", &may_go, &token, PENDING_COLUMNS)
@@ -612,6 +786,7 @@ async fn drive_pending(
         }
     }
     release(db, &mut held, &token).await;
+    share.give_back().await;
     Ok(())
 }
 
@@ -742,18 +917,27 @@ struct SubmittedRow {
 
 async fn drive_submitted(
     db: &PgPool,
+    gate: &dyn TenantGate,
     storage: Arc<dyn Storage>,
     http: &ProviderClient,
     encryption: &crate::services::encryption::EncryptionService,
+    turn: Turn<'_>,
 ) -> Result<(), sqlx::Error> {
+    let may_be_read = may_be_read(gate);
     let token = claim_token();
     let mut held: Option<String> = None;
     let now = UtcDateTime::now();
-    for candidate in unclaimed(db, "submitted", ANY, "updated_at").await? {
+    for candidate in unclaimed(db, turn.tenant(), "submitted", &may_be_read, "updated_at").await? {
         release(db, &mut held, &token).await;
-        let Some(row) =
-            claim::<SubmittedRow>(db, &candidate, "submitted", ANY, &token, SUBMITTED_COLUMNS)
-                .await?
+        let Some(row) = claim::<SubmittedRow>(
+            db,
+            &candidate,
+            "submitted",
+            &may_be_read,
+            &token,
+            SUBMITTED_COLUMNS,
+        )
+        .await?
         else {
             continue;
         };
@@ -824,7 +1008,13 @@ async fn drive_submitted(
             timeout_secs: call_timeout_secs(model.timeout),
         };
 
-        match provider.poll(&ctx, &provider_request_id).await {
+        match ctx
+            .where_it_said(
+                &provider_request_id,
+                provider.poll(&ctx, &provider_request_id),
+            )
+            .await
+        {
             Ok(StatusOutcome::InProgress) => {
                 // Clear any prior `error` from a transient poll
                 // failure — the upstream is responsive now, so a
@@ -907,11 +1097,12 @@ async fn drive_cancelling(
     storage: Arc<dyn Storage>,
     http: &ProviderClient,
     encryption: &crate::services::encryption::EncryptionService,
+    turn: Turn<'_>,
 ) -> Result<(), sqlx::Error> {
     let token = claim_token();
     let mut held: Option<String> = None;
     let now = UtcDateTime::now();
-    for candidate in unclaimed(db, "cancelling", ANY, "updated_at").await? {
+    for candidate in unclaimed(db, turn.tenant(), "cancelling", ANY, "updated_at").await? {
         release(db, &mut held, &token).await;
         let Some(row) =
             claim::<SubmittedRow>(db, &candidate, "cancelling", ANY, &token, SUBMITTED_COLUMNS)
@@ -1011,7 +1202,13 @@ async fn drive_cancelling(
                 }
             }
         };
-        match provider.cancel(&ctx, &provider_request_id).await {
+        match ctx
+            .where_it_said(
+                &provider_request_id,
+                provider.cancel(&ctx, &provider_request_id),
+            )
+            .await
+        {
             Ok(CancelOutcome::Cancelled) => {
                 tracing::info!(job_id = %row.id, "video job cancelled at the provider");
                 mark_cancelled(db, &row.id, None).await;
@@ -1020,7 +1217,13 @@ async fn drive_cancelling(
             // Stopping, or already finished: the provider's status says
             // which way it went.
             Ok(CancelOutcome::Requested | CancelOutcome::Finished) => {
-                match provider.poll(&ctx, &provider_request_id).await {
+                match ctx
+                    .where_it_said(
+                        &provider_request_id,
+                        provider.poll(&ctx, &provider_request_id),
+                    )
+                    .await
+                {
                     Ok(StatusOutcome::InProgress) => {
                         let _ = sqlx::query(
                             "UPDATE video_generation_jobs SET updated_at = NOW() \
@@ -1295,7 +1498,8 @@ impl ModelLite {
 
 /// `Some(reason)` when `url` is not a permitted outbound destination.
 /// Applied to the model's endpoint and to every URL a provider hands back
-/// (fal's `response_url`, the rendered clip's URL): a tenant-configured or
+/// to ask again (fal's `status_url`, `response_url`; the clip itself is a link,
+/// `outbound_policy::check_link`): a tenant-configured or
 /// compromised upstream could answer with `http://169.254.169.254/…`, which
 /// the DNS resolver never sees.
 fn outbound_denied(url: &str) -> Option<String> {
@@ -1812,8 +2016,9 @@ mod fal {
                         .or_else(|| result.get("url").and_then(|v| v.as_str()))
                         .ok_or_else(|| "result has no video URL".to_string())?
                         .to_string();
-                    if let Some(denied) = outbound_denied(&video_url) {
-                        return Err(denied);
+                    if let Err(denied) = crate::services::outbound_policy::check_link(&video_url) {
+                        tracing::warn!(host = %denied.host, reason = denied.reason, "video link refused by outbound policy");
+                        return Err(denied.to_string());
                     }
                     let duration = result
                         .get("video")

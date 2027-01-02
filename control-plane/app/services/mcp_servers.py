@@ -42,7 +42,7 @@ from app.middleware.trusted_proxies import client_ip
 from app.services import admin_audit, currency_rates, fact_source_trust, named_rules
 from app.services.cache_invalidation import invalidate_proxy_cache
 from app.services.mcp.server import server_token, service_client
-from app.services.outbound_policy import assert_allowed_url
+from app.services.outbound_policy import as_tenant, assert_allowed_url
 from app.services.tenant.tenant_service import TenantService
 
 TOKEN_IS_A_BEARER_SERVERS = (
@@ -122,7 +122,8 @@ def create(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: st
     admin_type_value = admin_type.value if hasattr(admin_type, 'value') else str(admin_type)
     TenantService.check_feature_access(db, tenant_id, 'mcp_servers')
     TenantService.check_quota(db, tenant_id, TenantResourceTypes.MCP_SERVERS)
-    assert_allowed_url(server_request.base_url, "MCP server base URL")
+    with as_tenant(tenant_id):
+        assert_allowed_url(server_request.base_url, "MCP server base URL")
     _require_tenant_idp(db, tenant_id, server_request.idp_id)
     # A service-token server's client must be usable for the grant;
     # the server's identity provider is the client's.

@@ -1093,7 +1093,7 @@ async fn a_stored_condition_nested_past_the_limit_fails_closed_for_its_policy(po
         ("action.args.amount > 1000000", false),
     ] {
         let tenant = format!("t-{}", uuid::Uuid::new_v4().simple());
-        let sys = "sys-loans";
+        let sys = &format!("sys-{tenant}");
         seed_system(&pool, &tenant, sys).await;
         insert_extractor(&pool, &tenant, sys).await;
         let mut rule = kyc_rule();

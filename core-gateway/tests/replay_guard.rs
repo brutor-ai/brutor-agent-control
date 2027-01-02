@@ -125,6 +125,9 @@ const POOL_FNS: &[(&str, &[&str])] = &[
             "execute_into",
             "finish_failed",
             "run_replay_loop",
+            // Whose runs wait, and one tenant's sweep: they pick, and judge nothing.
+            "tenants_with_pending",
+            "sweep_of",
         ],
     ),
     ("diff.rs", &[]),

@@ -141,6 +141,19 @@ struct Allowed {
 }
 
 const ALLOWED: &[Allowed] = &[
+    // --- Refused before there is a caller or a tenant to record it for. ---
+    Allowed {
+        file: "enterprise/src/cloud/addresses/gate.rs",
+        func: "mismatch",
+        marker: None,
+        requires: None,
+        line_is: None,
+        why: "The address gate of an installation with an address for each tenant: the request names another tenant \
+              than its address's. It is refused before any credential is \
+              read, so there is no caller, model or tenant to write a proxy \
+              log for, and a row for the tenant it names would let a \
+              stranger fill that tenant's audit",
+    },
     // --- Response builders: they shape a body; their callers refuse. ------
     Allowed {
         file: "src/services/llm_preflight.rs",

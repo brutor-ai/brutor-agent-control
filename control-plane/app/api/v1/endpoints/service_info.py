@@ -35,6 +35,7 @@ from app.core.admin_user.permissions import Permission
 from app.composition import capabilities
 from app.core.logging_system import BrutorLogger
 from app.services.config_manager import ConfigManager
+from app.services.tenant import address
 
 
 # What the signed-in `/` and `/version` answer as `service` (the product is
@@ -303,7 +304,7 @@ def create_service_info_router(
                 "last_login": admin.last_login.isoformat() + "Z" if admin.last_login else None
             },
             "data_scope": scope,
-            "gateway_base_url": config_manager.get_gateway_base_url(),
+            "gateway_base_url": address.public_url(admin_tenant_id, address.GATEWAY, db) or config_manager.get_gateway_base_url(),
             "configuration": {
                 "registered_servers": total_servers,
                 "enabled_servers": enabled_servers,
@@ -324,7 +325,7 @@ def create_service_info_router(
             SignInMethod(method=method, admin_type=admin_type, endpoint=endpoint,
                          client_kinds=_client_kinds(method, admin_type))
             for method, admin_type, endpoint in SIGN_IN_ROUTES
-            if endpoint in mounted
+            if endpoint in mounted and address.signs_in(admin_type)
         ]
         return AuthInfoResponse(edition=_edition_of(request), sign_in=sign_in)
 

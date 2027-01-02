@@ -122,6 +122,11 @@ def is_self_approval(contract: AISystemContract, actor: Actor) -> bool:
     return _minted_by_a_person(contract) and _is_the_minter(contract, actor)
 
 
+def needs_a_second_person(contract: AISystemContract) -> bool:
+    """Whether the draft's minter is a person who may not approve it."""
+    return bool(contract.created_by) and _minted_by_a_person(contract) and not self_approval_allowed()
+
+
 def refuse_the_minter(contract: AISystemContract, actor: Actor, verb: str) -> bool:
     """Separation of duty: a draft a person minted is approved and promoted
     by another person. A draft automation minted (a CI service account) may

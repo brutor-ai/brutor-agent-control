@@ -22,13 +22,15 @@ embedding model. An explicit value overrides all of this.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.composition.features import PORTAL
 from app.database.models.llm_model import LLModel
 from app.database.models.resource_group import ResourceGroup, resource_group_llm_models
+from app.services.tenant import plan as tenant_plan
 
 
 def portal_visible_for(
@@ -56,4 +58,33 @@ def portal_visible_for(
     return not routing_group_on_rg
 
 
-__all__ = ["portal_visible_for"]
+def require_portal_choice(
+    db: Session, tenant_id: str, group: Optional[ResourceGroup], model: Any, stated: Optional[bool], *,
+    what: str = "portal_visible", request: Any = None, admin: Any = None, admin_type: Any = None,
+) -> None:
+    """Refuse (403 `not_in_plan`) a visibility somebody chose, unless the
+    tenant's plan has the Portal on. No choice is made by leaving it out
+    (None), or by stating what the binding has, or would have without it.
+    `group` None: not created yet; `model` None, or anything else with a
+    `mode` than a row: not created yet either."""
+    if stated is None:
+        return
+    bound = None
+    if group is not None and isinstance(model, LLModel):
+        bound = db.execute(
+            select(resource_group_llm_models.c.portal_visible).where(
+                resource_group_llm_models.c.resource_group_id == group.id,
+                resource_group_llm_models.c.llm_model_id == model.id,
+            )
+        ).first()
+    if bound is not None:
+        unchosen = bool(bound.portal_visible)
+    elif group is not None and isinstance(model, LLModel):
+        unchosen = portal_visible_for(db, group, model)
+    else:
+        unchosen = getattr(model, "mode", None) != "embedding"
+    if bool(stated) != unchosen:
+        tenant_plan.require(db, tenant_id, PORTAL, what=what, request=request, admin=admin, admin_type=admin_type)
+
+
+__all__ = ["portal_visible_for", "require_portal_choice"]

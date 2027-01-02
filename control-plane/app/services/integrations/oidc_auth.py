@@ -29,7 +29,8 @@ The rules, the same the core applies to workload tokens:
    lifetime `exp - iat` of at most 3,600 s (or the identity provider's own
    lower ceiling) and more than none.
 4. `aud` (a string or a list) contains the credential's audience, and `sub`
-   equals its subject exactly.
+   equals its subject exactly. Where tenants have an address each, `aud` is
+   made for this tenant and nobody beside it (`app/services/workload_audience.py`).
 5. `jti` present, and used once: it is recorded in `integration_token_uses`
    until the token expires, and a second use is refused.
 
@@ -53,8 +54,10 @@ from sqlalchemy.orm import Session
 from app.constants.integrations import AUTH_METHOD_OIDC
 from app.database.models.idp_server import IdPServer
 from app.database.models.integration_credential import IntegrationCredential
-from app.services import workload_presets
+from app.services import workload_audience, workload_presets
 from app.services.integrations import clock
+from app.services.outbound_policy import as_tenant_of
+from app.services.tenant.outgoing import place
 
 log = logging.getLogger("brutor-integration-oidc")
 
@@ -155,7 +158,7 @@ def _fetch_jwks(uri: str) -> Dict[str, Any]:
     from app.services.outbound_http import outbound_client
 
     try:
-        with outbound_client(timeout=JWKS_FETCH_TIMEOUT_S, follow_redirects=False) as client:
+        with outbound_client(timeout=JWKS_FETCH_TIMEOUT_S, follow_redirects=False, purpose="identity") as client:
             response = client.get(uri, headers={"Accept": "application/json"})
     except Exception as exc:  # noqa: BLE001 - every failure is one answer
         raise IssuerUnavailable(f"the issuer's JWKS could not be fetched ({type(exc).__name__})") from None
@@ -199,7 +202,12 @@ class _JwksCache:
                 if last is not None and now - last < JWKS_FORCED_REFETCH_S:
                     return cached[1]
                 self._forced[key] = now
-        document = self.fetch(idp.jwks_uri)
+        with place(of=idp.tenant_id) as refused:
+            if refused is not None:
+                raise IssuerUnavailable(refused)
+            # A stranger's request: it is the provider's tenant whose rules hold.
+            with as_tenant_of(idp):
+                document = self.fetch(idp.jwks_uri)
         keys = [k for k in document["keys"] if isinstance(k, dict)]
         with self._lock:
             self._sets[key] = (now, keys)
@@ -262,6 +270,12 @@ def _audiences(claims: Dict[str, Any]) -> List[str]:
     if isinstance(aud, list):
         return [a for a in aud if isinstance(a, str)]
     return []
+
+
+def _every_audience(claims: Dict[str, Any]) -> List[Any]:
+    """What the token names, and whatever else is in its place."""
+    aud = claims.get("aud")
+    return aud if isinstance(aud, list) else [aud]
 
 
 def _times_hold(claims: Dict[str, Any], idp: IdPServer, now: datetime) -> bool:
@@ -345,6 +359,9 @@ def verify(db: Session, tenant_id: str, token: str) -> Optional[IntegrationCrede
     if not _times_hold(read.claims, idp, now):
         return None
     audiences = _audiences(read.claims)
+    own = workload_audience.own(db, tenant_id)
+    if own is not None and own.partner_problem(idp.workload_kind, _every_audience(read.claims)) is not None:
+        return None
     subject = read.claims.get("sub")
     match = [
         c for c, i in candidates

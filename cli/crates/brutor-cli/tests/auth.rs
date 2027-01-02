@@ -127,6 +127,13 @@ fn mock_recorded(name: &str) -> wiremock::MockBuilder {
 /// gateway URL on `/`, and logout.
 #[cfg(test)] // helpers of the tests: a panic is how a test fails
 fn control_plane(edition: &str) -> Server {
+    let root = ok(json!({"gateway_base_url": "http://127.0.0.1:9/"}));
+    control_plane_with(edition, root)
+}
+
+/// [`control_plane`] whose `/` answers `root`.
+#[cfg(test)] // helpers of the tests: a panic is how a test fails
+fn control_plane_with(edition: &str, root: ResponseTemplate) -> Server {
     let s = Server::start();
     s.mount(
         Mock::given(method("GET"))
@@ -148,11 +155,7 @@ fn control_plane(edition: &str) -> Server {
         "id": "adm-1", "installation_has_system_admin": false, "is_active": true,
         "is_installation_operator": true, "permissions": ["audit:read"], "username": "ada"
     }))));
-    s.mount(
-        Mock::given(method("GET"))
-            .and(path("/"))
-            .respond_with(ok(json!({"gateway_base_url": "http://127.0.0.1:9/"}))),
-    );
+    s.mount(Mock::given(method("GET")).and(path("/")).respond_with(root));
     s.mount(
         Mock::given(method("POST"))
             .and(path("/v1/admin/users/logout"))
@@ -236,6 +239,40 @@ fn a_token_from_stdin_is_stored_and_never_printed_even_with_verbose() {
     let req = &s.requests_to("/v1/admin/session")[0];
     assert_eq!(bearer(req), Some(format!("Bearer {TOKEN}")));
     assert!(!req.url.as_str().contains(TOKEN));
+}
+
+/// Where every tenant has an address of its own, the console is at `/`, and
+/// the address says where the gateway is.
+#[test]
+fn the_gateway_of_a_tenants_own_address_comes_from_the_address() {
+    let page = || ResponseTemplate::new(200).set_body_raw("<!doctype html>", "text/html");
+    let sign_in = |s: &Server| {
+        let host = TestHost::new().with_stdin(&[TOKEN]);
+        let args = ["--json", "login", &s.uri(), "--with-token"];
+        let r = run(&host, &args);
+        assert_eq!(r.code, 0, "{}", r.err);
+        r.json()["gateway"].clone()
+    };
+    let s = control_plane_with("enterprise", page());
+    let own = "https://acme.gw.cloud.example";
+    s.mount(
+        Mock::given(method("GET"))
+            .and(path("/.well-known/brutor-address"))
+            .respond_with(ok(json!({"status": "ready", "gateway": own}))),
+    );
+    assert_eq!(sign_in(&s), own);
+    // Asked as anybody would: the address is no secret, the session is.
+    let asked = s.requests_to("/.well-known/brutor-address");
+    assert_eq!((asked.len(), bearer(&asked[0])), (1, None));
+    // A server that says neither leaves the profile without one.
+    assert_eq!(
+        sign_in(&control_plane_with("enterprise", page())),
+        Value::Null
+    );
+    // One that says it at `/` is not asked for more.
+    let s = control_plane("community");
+    assert_eq!(sign_in(&s), "http://127.0.0.1:9");
+    assert!(s.requests_to("/.well-known/brutor-address").is_empty());
 }
 
 #[test]

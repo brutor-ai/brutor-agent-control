@@ -52,6 +52,19 @@
     overflow-y: auto;
 }
 
+/*
+ * A layer over the whole window starts at its edges, whatever box it is
+ * written in. `space-y-*` and `divide-*` give every child but the first a
+ * margin or a line, a dialog among them too, and a strip of the page stayed
+ * uncovered. `:not([hidden])` and `[class]` only make the rule as specific
+ * as those are; it comes after them.
+ */
+.fixed.inset-0:not([hidden]),
+[class].modal-overlay:not([hidden]) {
+    margin: 0;
+    border-width: 0;
+}
+
 [data-theme='dark'] :where(.modal-overlay),
 [data-theme='high-contrast'] :where(.modal-overlay) {
     background-color: rgba(0, 0, 0, 0.65);

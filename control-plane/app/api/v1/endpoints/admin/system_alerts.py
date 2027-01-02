@@ -40,7 +40,7 @@ from app.database.models.system_alert import SystemAlert, SEVERITIES, CATEGORIES
 from app.database.models.admin import TenantAdmin
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.core.admin_user.permissions import Permission
-from app.core.admin_user.dependencies import get_current_admin, is_installation_operator, require_permission
+from app.core.admin_user.dependencies import get_current_admin, is_installation_operator, made_for_tenant, require_permission
 from app.composition.principals import PRINCIPALS
 from app.core.logging_system import BrutorLogger
 from app.services import admin_audit
@@ -213,10 +213,12 @@ def create_system_alerts_router(logger: BrutorLogger) -> APIRouter:
             # have the list of other tenants, so returning their own
             # data is the most useful thing.
             effective_scope = "self"
+        if made_for_tenant(request) is not None:
+            effective_scope = "self"
 
         query = db.query(SystemAlert)
         if effective_scope == "self":
-            query = query.filter(_own_alerts(admin_user, admin_type_val))
+            query = query.filter(_own_alerts(request, admin_user, admin_type_val))
 
         if alert_status:
             query = query.filter(SystemAlert.status == alert_status)
@@ -295,7 +297,7 @@ def create_system_alerts_router(logger: BrutorLogger) -> APIRouter:
     ) -> AcknowledgeResponse:
         admin_user, _admin_type_val = admin_and_type
 
-        alert = _find_alert_with_scope(db, alert_id, admin_user)
+        alert = _find_alert_with_scope(request, db, alert_id, admin_user)
         if alert is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -373,7 +375,7 @@ def create_system_alerts_router(logger: BrutorLogger) -> APIRouter:
     ) -> ResolveResponse:
         admin_user, _admin_type_val = admin_and_type
 
-        alert = _find_alert_with_scope(db, alert_id, admin_user)
+        alert = _find_alert_with_scope(request, db, alert_id, admin_user)
         if alert is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -430,29 +432,35 @@ def create_system_alerts_router(logger: BrutorLogger) -> APIRouter:
 # ---------------------------------------------------------------------------
 
 
-def _own_alerts(admin_user: AdminPrincipal, admin_type):
+def _own_alerts(request: Request, admin_user: AdminPrincipal, admin_type):
     """The rows `tenant_scope=self` means: the caller's tenant's, and for who
     operates the installation also those of no tenant (a cache invalidation
     that fails, say). Those concern every tenant, so no single one of several
-    reads, acknowledges or resolves them."""
+    reads, acknowledges or resolves them. A request made in a tenant's name
+    (`made_for_tenant`) is about that tenant's and nothing else."""
+    named = made_for_tenant(request)
+    if named is not None:
+        return SystemAlert.tenant_id == named
     tenant_id = getattr(admin_user, "tenant_id", None)
     own = SystemAlert.tenant_id == tenant_id if tenant_id else false()
     return or_(own, SystemAlert.tenant_id.is_(None)) if is_installation_operator(admin_type) else own
 
 
 def _find_alert_with_scope(
+    request: Request,
     db: Session,
     alert_id: str,
     admin_user: AdminPrincipal,
 ) -> Optional[SystemAlert]:
     """Fetch an alert, enforcing tenant isolation.
 
-    A tenant administrator touches the alerts it lists (`_own_alerts`); the
+    A tenant administrator touches the alerts it lists (`_own_alerts`), and so
+    does a system administrator who acts in a tenant's name; otherwise the
     system administrator every one; an administrator object no registered
     principal owns, none.
     """
     query = db.query(SystemAlert).filter(SystemAlert.id == alert_id)
     owner = PRINCIPALS.owner_of(admin_user)
-    if owner is None or not owner.platform_wide:
-        query = query.filter(_own_alerts(admin_user, owner.name if owner is not None else None))
+    if owner is None or not owner.platform_wide or made_for_tenant(request) is not None:
+        query = query.filter(_own_alerts(request, admin_user, owner.name if owner is not None else None))
     return query.first()

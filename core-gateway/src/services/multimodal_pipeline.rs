@@ -1056,7 +1056,7 @@ pub fn record_multimodal_outcome(
         currency: Some("USD".to_string()),
         prompt_cost: None,
         completion_cost: None,
-        request_id: pre.correlation_id.clone(),
+        request_id: crate::services::usage::ledger_id(&pre.correlation_id),
         status_code: Some(outcome.status_code as i32),
         response_time_ms: Some(outcome.duration_ms as i32),
         http_method: Some("POST".to_string()),

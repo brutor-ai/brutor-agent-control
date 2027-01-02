@@ -95,7 +95,7 @@ def new_version(db: Session, source, version: str, actor: str, admin_id: Optiona
     The egress allow-list is validated as any write of it is: a stored list
     with a rule no allow-list may hold any more (a private network) is
     not carried into a new draft (`agent_skill_egress.EgressRefused`)."""
-    from app.database.models.agent_skill import AgentSkill, resource_group_agent_skills
+    from app.database.models.agent_skill import AgentSkill
     from app.database.models.agent_skill_asset import AgentSkillAsset
     from app.database.models.agent_skill_resource import AgentSkillResource
     from app.database.models.agent_skill_script import AgentSkillScript
@@ -125,6 +125,9 @@ def new_version(db: Session, source, version: str, actor: str, admin_id: Optiona
         # Its provenance is its parent's lineage, and its parent
         # (`agent_skill_provenance`): never "a manual skill".
         **agent_skill_provenance.new_version(source).columns(),
+        # The same files, so the same original, until one of them changes.
+        original_digest=source.original_digest,
+        original_bundle_digest=source.original_bundle_digest,
         # A copy (`new_version`): admission judges it by its lineage's
         # origin (agent_skill_provenance.lineage_origin, from the source
         # digest above), and its authors are still the source's, plus who
@@ -163,6 +166,16 @@ def new_version(db: Session, source, version: str, actor: str, admin_id: Optiona
             size_bytes=asset.size_bytes, encoding=asset.encoding, vars_schema=asset.vars_schema,
         ))
 
+    copy_assignments(db, source, skill, admin_id)
+    db.flush()
+    return skill
+
+
+def copy_assignments(db: Session, source, skill, admin_id: Optional[str]) -> None:
+    """Assign `skill` to the groups of `source`, with their per-skill settings."""
+    from app.database.models.agent_skill import resource_group_agent_skills
+
+    now = datetime.now(timezone.utc)
     assignments = db.execute(
         resource_group_agent_skills.select().where(resource_group_agent_skills.c.agent_skill_id == source.id)
     ).all()
@@ -171,5 +184,3 @@ def new_version(db: Session, source, version: str, actor: str, admin_id: Optiona
             id=str(uuid.uuid4()), resource_group_id=row.resource_group_id, agent_skill_id=skill.id,
             created_at=now, created_by=admin_id, limits=row.limits, governance=row.governance,
         ))
-    db.flush()
-    return skill

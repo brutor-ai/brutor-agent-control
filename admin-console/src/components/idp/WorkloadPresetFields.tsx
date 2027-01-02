@@ -34,6 +34,8 @@ interface WorkloadPresetFieldsProps {
     disabledKinds: readonly WorkloadKind[];
     /** The kind cannot be changed at all. */
     locked: boolean;
+    /** The tenant has an address of its own, and the server id is its host. */
+    atOwnAddress?: boolean;
 }
 
 const WorkloadPresetFields: React.FC<WorkloadPresetFieldsProps> = ({
@@ -49,6 +51,7 @@ const WorkloadPresetFields: React.FC<WorkloadPresetFieldsProps> = ({
     serverIdNote,
     disabledKinds,
     locked,
+    atOwnAddress = false,
 }) => {
     const chosen = workloadKindOf({ workload_kind: kind });
     const preset = chosen ? WORKLOAD_PRESETS[chosen] : null;
@@ -104,6 +107,7 @@ const WorkloadPresetFields: React.FC<WorkloadPresetFieldsProps> = ({
                             onChange={onChange}
                             className={`w-full px-3 py-2 border rounded-md font-mono text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 ${errors.aws_server_id ? 'border-red-500' : 'border-strong'}`}
                         />
+                        {!atOwnAddress && (
                         <button
                             type="button"
                             onClick={onGenerateServerId}
@@ -113,11 +117,13 @@ const WorkloadPresetFields: React.FC<WorkloadPresetFieldsProps> = ({
                         >
                             <RefreshCw className="w-3.5 h-3.5" /> Generate
                         </button>
+                        )}
                     </div>
                     <p className="text-xs text-muted mt-1">
                         Agents sign it into their request as the X-Brutor-Server-Id header, so a request signed for another server is refused.
+                        {atOwnAddress && ' It is the host of your own gateway. Leave it empty and it is filled in; no other value is accepted.'}
                     </p>
-                    {serverIdNote && <p className="text-xs text-amber-700 mt-1" data-testid="idp-server-id-note">{serverIdNote}</p>}
+                    {serverIdNote && !atOwnAddress && <p className="text-xs text-amber-700 mt-1" data-testid="idp-server-id-note">{serverIdNote}</p>}
                     {errors.aws_server_id && (
                         <div className="flex items-center gap-1 mt-1 text-red-500 text-sm">
                             <AlertCircle size={14} />

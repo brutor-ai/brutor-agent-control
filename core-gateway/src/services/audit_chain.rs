@@ -492,6 +492,10 @@ pub const CHAIN_EXCLUDED_COLUMNS: &[(&str, Excluded)] = &[
     ("rag_context_tokens", Excluded::Metering),
     ("rag_top_similarity_score", Excluded::Metering),
     ("rag_retrieval_duration_ms", Excluded::Metering),
+    // What the tenant's plan counted the call as, and when: outside the
+    // sealed content, NULL where nobody counts.
+    ("plan_count", Excluded::Metering),
+    ("plan_counted_at", Excluded::Metering),
     ("llm_streaming", Excluded::RequestShape),
     ("llm_temperature", Excluded::RequestShape),
     ("llm_max_tokens", Excluded::RequestShape),

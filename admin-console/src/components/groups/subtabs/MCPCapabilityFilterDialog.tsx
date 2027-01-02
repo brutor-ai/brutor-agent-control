@@ -31,6 +31,7 @@ import { useToast } from '../../common/Toast';
 import { errorKind, errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import { APPROVAL_TIMEOUT_MAX_SECONDS, APPROVAL_TIMEOUT_MIN_SECONDS, approvalTimeoutProblem } from '../../../lib/approvalTimeout';
+import { RoleButton } from '../../common/RoleButton';
 
 type CapabilityType = 'tool' | 'resource' | 'prompt' | 'resource_template';
 
@@ -657,7 +658,7 @@ const MCPCapabilityFilterDialog: React.FC<Props> = ({
                         >
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             onClick={asyncHandler(handleSave, 'click')}
                             disabled={saving || loading || timeoutOutOfRange}
                             className="px-4 py-2 text-sm font-medium text-white bg-primary-600 rounded-lg hover:bg-primary-700 transition-colors disabled:opacity-50"
@@ -670,7 +671,7 @@ const MCPCapabilityFilterDialog: React.FC<Props> = ({
                             ) : (
                                 'Save Filters'
                             )}
-                        </button>
+                        </RoleButton>
                     </div>
                 </div>
             </div>

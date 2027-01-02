@@ -18,6 +18,7 @@ from app.core.sync_bridge import block_on
 from app.constants.server import ServerStatusType
 from app.constants.tenant import TenantResourceTypes
 from app.constants.llm import default_health_check_timeout_secs
+from app.services.tenant import outgoing
 from app.services.tenant.tenant_service import TenantService
 from app.database import get_db
 from app.database.models.llm_model import LLModel
@@ -35,7 +36,6 @@ from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.api.v1.models.admin.llm_model import (
     LLModelCreate,
     LLModelUpdate,
-    HealthCheckRequest,
     HealthCheckResponse,
     LLModelListResponse,
     LLModelDetailResponse,
@@ -88,98 +88,6 @@ def create_llm_models_router(
     """
 
     router = APIRouter(prefix="/admin/llms", tags=["LLM Admin"])
-
-    # =========================================================================
-    # Test Connection Endpoint
-    # =========================================================================
-
-    @router.post(
-        "/test-connection",
-        response_model=HealthCheckResponse,
-        summary="Test connection to LLM",
-        description="""
-        Test connection to an LLM.
-        """
-    )
-    def test_llm_connection(
-            test_request: HealthCheckRequest,
-            request: Request,
-            db: Session = Depends(get_db),
-            admin_and_tenant: tuple = Depends(require_tenant_resource_access(TenantResourceTypes.LLM_MODELS)),
-            admin: AdminPrincipal = Depends(require_permission(Permission.AI_MODEL_TEST))
-    ):
-        """Test connection to an LLM server"""
-        admin, tenant_id, admin_type = admin_and_tenant
-
-        # Eager load admin attributes for exception handlers
-        admin_id = admin.id
-        admin_type_value = admin_type.value if hasattr(admin_type, 'value') else str(admin_type)
-
-        # Check for api_url
-        if not test_request.api_url:
-            raise HTTPException(status_code=400, detail="API URL is required")
-
-        logger.debug("Testing LLM connection", context={
-            "admin_id": admin_id,
-            "admin_type": admin_type_value,
-            "tenant_id": tenant_id,
-            "api_url": test_request.api_url,
-            "provider": test_request.provider
-        })
-
-        try:
-            # Create the temporary model object. The provider FK is
-            # resolved against `llm_providers` for the tenant — for
-            # ad-hoc test connections where the provider hasn't been
-            # provisioned yet, we lazy-create a non-system provider
-            # row via `upsert_provider_for_key` so the test still
-            # runs end-to-end. The temp model is never flushed to
-            # the DB — `db.add` is not called below.
-            provider_id = llm_models.resolve_provider_id(
-                db,
-                tenant_id,
-                provider_id=getattr(test_request, "provider_id", None),
-                provider=getattr(test_request, "provider", None),
-            )
-            temp_model = LLModel(
-                id="test-connection",
-                tenant_id=tenant_id,
-                name="Test Connection",
-                provider_id=provider_id,
-                model_name=test_request.model_name or "test",
-                api_url=test_request.api_url,
-                auth_type=test_request.auth_type,
-                api_key=test_request.api_key,
-                timeout=test_request.timeout,
-                enabled=True
-            )
-
-            # Test connection
-            result = block_on(model_manager.test_connection(
-                model=temp_model,
-                timeout=test_request.timeout,
-                db=db
-            ))
-
-            logger.debug("LLM connection test completed", context={
-                "admin_id": admin_id,
-                "tenant_id": tenant_id,
-                "status": result["status"]
-            })
-
-            return result
-
-        except Exception as e:
-            logger.warning("LLM connection test failed", context={
-                "admin_id": admin_id,
-                "tenant_id": tenant_id,
-                "error": str(e)
-            })
-
-            raise HTTPException(
-                status_code=500,
-                detail=f"Connection test failed: {str(e)}"
-            )
 
     # =========================================================================
     # List Models Endpoint
@@ -884,7 +792,7 @@ def create_llm_models_router(
         Perform concurrent health checks on multiple LLM models.
 
         This endpoint uses model_manager.test_connection() - the SAME method
-        used by the single model test-connection endpoint.
+        used by the health check of a single model.
         """
         admin, tenant_id, admin_type = admin_and_tenant
 
@@ -956,6 +864,7 @@ def create_llm_models_router(
                         },
                     )
 
+            outgoing.more(len(models))
             # Bounded concurrency via the shared
             # ``BulkRunner``. The cap is derived from
             # ``BRUTOR_GATEWAY_DB_POOL_SIZE`` so an operator who scales the

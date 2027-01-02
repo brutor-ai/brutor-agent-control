@@ -45,6 +45,7 @@ from app.database import get_db
 from app.database.models.assurance_check import CHECK_TIER_SEMANTIC, AssuranceCheck
 from app.database.models.assurance_check_calibration import REVIEW_STATUSES, AssuranceCheckReview
 from app.database.models.resource_mixins import actor_name
+from app.database.tenant_rows import of_tenant
 from app.services import admin_audit
 from app.services.compliance import judged, judged_seal
 
@@ -138,8 +139,8 @@ def create_assurance_check_reviews_router(logger: BrutorLogger) -> APIRouter:
     router = APIRouter(prefix="/admin/assurance-checks", tags=["Assurance Checks"])
 
     def _check(db: Session, tenant: str, check_id: str) -> AssuranceCheck:
-        row = db.get(AssuranceCheck, check_id)
-        if row is None or row.tenant_id != tenant:
+        row = of_tenant(db, AssuranceCheck, tenant, check_id)
+        if row is None:
             raise HTTPException(status_code=404, detail="Check not found")
         return row
 
@@ -237,8 +238,8 @@ def create_assurance_check_reviews_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         tenant = resolve_tenant_id(admin, admin_type, tenant_id)
         check = _check(db, tenant, check_id)
-        review = db.get(AssuranceCheckReview, review_id)
-        if review is None or review.tenant_id != tenant or review.check_id != check.id:
+        review = of_tenant(db, AssuranceCheckReview, tenant, review_id)
+        if review is None or review.check_id != check.id:
             raise HTTPException(status_code=404, detail="Review not found")
         try:
             grade = judged.grade_review(

@@ -27,6 +27,14 @@
 //! swaps the configuration for new connections, one that fails keeps the
 //! current one and logs once per change. Neither the key nor any
 //! certificate is ever logged.
+//!
+//! Where every tenant has an address of its own ([`super::by_tenant`]) there
+//! is one configuration for each tenant, over that tenant's anchors
+//! ([`ListenerTls::of_tenant`]): made when a connection first asks for it and
+//! again when the tenant's anchors or the server's certificate changed, so
+//! that a change of one tenant's costs the others nothing. The configuration
+//! of all then trusts nobody. No two tenants share anything a session could be
+//! resumed from: there is no resumption.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -44,7 +52,7 @@ use super::bundles::Generation;
 use super::client_verifier::UnionClientVerifier;
 use super::proxy_verifier::{PinsFileError, ProxyClientVerifier, load_pins};
 use super::svid::crypto_provider;
-use super::{CertificateTrust, HandshakeLimits, Listener};
+use super::{CertificateTrust, HandshakeLimits, Listener, UnionAnchors};
 
 /// How often the certificate files are looked at.
 pub const RELOAD_POLL: Duration = Duration::from_secs(60);
@@ -151,6 +159,12 @@ fn reload_failed(file: &'static str) {
 enum Clients {
     /// The mTLS listener: the union anchors of the trust.
     Union(Arc<dyn CertificateTrust>),
+    /// The mTLS listener where every tenant has an address: the anchors of
+    /// the tenant whose address it is.
+    ByTenant {
+        trust: Arc<dyn CertificateTrust>,
+        kept: moka::sync::Cache<String, Arc<OfTenant>>,
+    },
     /// The proxy listener: the proxy CAs (`ca_file`) and the pins
     /// (`pins_file`).
     Proxy {
@@ -164,6 +178,16 @@ struct Built {
     config: Arc<ServerConfig>,
     generation: Generation,
 }
+
+/// One tenant's configuration, and what it was made of.
+struct OfTenant {
+    config: Arc<ServerConfig>,
+    generations: Vec<Generation>,
+    identity: Arc<ServerIdentity>,
+}
+
+/// How long a tenant's configuration is kept that nobody asks for.
+const KEPT_UNUSED: Duration = Duration::from_secs(600);
 
 /// One TLS listener's configuration: built at start, swapped on a changed
 /// certificate or key file (and, for the proxy listener, CA file) and, for
@@ -234,6 +258,26 @@ impl ListenerTls {
         )
     }
 
+    /// The mTLS listener's configuration where every tenant has an address of
+    /// its own: [`Self::of_tenant`] is the one a handshake gets.
+    pub fn mtls_by_tenant(
+        cert_file: PathBuf,
+        key_file: PathBuf,
+        trust: Arc<dyn CertificateTrust>,
+        limits: HandshakeLimits,
+    ) -> Result<Self, SetupError> {
+        let kept = moka::sync::Cache::builder()
+            .time_to_idle(KEPT_UNUSED)
+            .build();
+        Self::new(
+            Listener::Mtls,
+            cert_file,
+            key_file,
+            limits,
+            Clients::ByTenant { trust, kept },
+        )
+    }
+
     /// The proxy listener's configuration: the CAs of `ca_file` and the
     /// pins of `pins_file`.
     pub fn proxy(
@@ -274,7 +318,7 @@ impl ListenerTls {
         let read = stamp(&[&cert_file, &key_file]);
         let proxy_ca_seen = match &clients {
             Clients::Proxy { ca_file, .. } => Some(stamp(&[ca_file])),
-            Clients::Union(_) => None,
+            Clients::Union(_) | Clients::ByTenant { .. } => None,
         };
         let identity = ServerIdentity::load(&cert_file, &key_file).map_err(SetupError::Identity)?;
         let (verifier, generation) = Self::verifier(&clients, limits);
@@ -305,6 +349,11 @@ impl ListenerTls {
                 let verifier = UnionClientVerifier::new(&union, trust.clone(), limits);
                 (Arc::new(verifier), union.generation)
             }
+            Clients::ByTenant { trust, .. } => {
+                let nobody =
+                    UnionClientVerifier::new(&UnionAnchors::empty(), trust.clone(), limits);
+                (Arc::new(nobody), Generation(0))
+            }
             Clients::Proxy { verifier, .. } => (verifier.clone(), Generation(0)),
         }
     }
@@ -319,20 +368,65 @@ impl ListenerTls {
     pub fn proxy_verifier(&self) -> Option<&Arc<ProxyClientVerifier>> {
         match &self.clients {
             Clients::Proxy { verifier, .. } => Some(verifier),
-            Clients::Union(_) => None,
+            Clients::Union(_) | Clients::ByTenant { .. } => None,
         }
     }
 
     /// The union anchors' generation and counts (the mTLS listener's start
-    /// log); `None` on the proxy listener.
+    /// log); `None` where there is no union.
     pub fn union_counts(&self) -> Option<(usize, usize)> {
         match &self.clients {
             Clients::Union(trust) => {
                 let union = trust.union();
                 Some((union.trust_domains, union.authorities.len()))
             }
-            Clients::Proxy { .. } => None,
+            Clients::Proxy { .. } | Clients::ByTenant { .. } => None,
         }
+    }
+
+    /// The configuration for a connection at the address of `tenant_id`, made
+    /// if this process has none that is of the tenant's anchors and the
+    /// server's certificate as they are now. `None`: this listener does not
+    /// tell tenants apart, or rustls refused the configuration (logged), and
+    /// the connection is closed.
+    pub fn of_tenant(&self, tenant_id: &str) -> Option<Arc<ServerConfig>> {
+        let Clients::ByTenant { trust, kept } = &self.clients else {
+            return None;
+        };
+        let anchors = trust.anchors_of(tenant_id, brutor_time::UtcDateTime::now());
+        let identity = self.identity.load_full();
+        if let Some(own) = kept.get(tenant_id)
+            && own.generations == anchors.generations
+            && Arc::ptr_eq(&own.identity, &identity)
+        {
+            return Some(own.config.clone());
+        }
+        let verifier =
+            UnionClientVerifier::of_tenant(tenant_id, &anchors, trust.clone(), self.limits);
+        match server_config(Arc::new(verifier), &identity) {
+            Ok(config) => {
+                let own = OfTenant {
+                    config: config.clone(),
+                    generations: anchors.generations,
+                    identity,
+                };
+                kept.insert(tenant_id.to_string(), Arc::new(own));
+                Some(config)
+            }
+            Err(_) => {
+                tracing::error!(%tenant_id, "a tenant's TLS configuration could not be built");
+                None
+            }
+        }
+    }
+
+    /// Whether the server's certificate is good for `host`.
+    pub fn is_certificate_for(&self, host: &str) -> bool {
+        let identity = self.identity.load();
+        let name = rustls::pki_types::ServerName::try_from(host);
+        let leaf = webpki::EndEntityCert::try_from(&identity.chain[0]);
+        matches!((leaf, name), (Ok(leaf), Ok(name))
+            if leaf.verify_is_valid_for_subject_name(&name).is_ok())
     }
 
     /// The configuration for a new connection. On the mTLS listener, a

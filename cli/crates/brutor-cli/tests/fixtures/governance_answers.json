@@ -58,7 +58,7 @@
             "composition_finding_count": 0,
             "liveness": {
               "state": "unstarted",
-              "reason": "Has never run."
+              "reason": "No run has finished yet."
             },
             "governance_gaps": [],
             "health_state": null,
@@ -114,7 +114,7 @@
             "composition_finding_count": 0,
             "liveness": {
               "state": "unstarted",
-              "reason": "Has never run."
+              "reason": "No run has finished yet."
             },
             "governance_gaps": [
               "owner",

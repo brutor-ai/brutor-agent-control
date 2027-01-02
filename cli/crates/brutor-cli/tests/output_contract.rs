@@ -239,7 +239,7 @@ fn the_command_tree_is_a_valid_document() {
         .iter()
         .map(|e| e["code"].as_u64().unwrap())
         .collect();
-    assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 130]);
+    assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 130]);
     let kinds: Vec<&str> = doc["kinds"]
         .as_array()
         .unwrap()
@@ -729,6 +729,7 @@ fn the_exit_codes_are_stable() {
             (10, "pending"),
             (11, "unavailable"),
             (12, "not_available"),
+            (13, "incomplete"),
             (130, "interrupted"),
         ]
     );

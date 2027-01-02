@@ -85,6 +85,10 @@ export const LICENCE_LIMIT_NOUNS: Readonly<Record<string, string>> = {
     max_agent_skills: 'skills',
     max_agent_cards: 'agent cards',
     max_agent_identities: 'agent identities',
+    max_ai_systems_in_production: 'AI Systems in production',
+    max_workload_issuers: 'workload identity providers',
+    max_registry_connections: 'MCP Registry connections',
+    max_registry_servers: 'published registry servers',
 };
 
 /** A name for a flag or limit the console has no name for: the key, with spaces. */
@@ -143,19 +147,34 @@ export function licenceRefusalText(refusal: LicenceRefusal, featureName?: string
 
 /** The code of the answer to a tenant at its own quota. */
 export const TENANT_QUOTA_REACHED = 'tenant_quota_reached';
+/** And at a limit of its plan, where tenants have one. */
+export const PLAN_LIMIT_REACHED = 'plan_limit_reached';
 
 /**
  * The sentence for a tenant quota that is full (the code
- * `tenant_quota_reached`); null for any other answer. The facts are read
+ * `tenant_quota_reached`) or a limit of the tenant's plan that is reached
+ * (`plan_limit_reached`); null for any other answer. The facts are read
  * from the fields; the server's sentence is not taken apart.
  */
 export function quotaRefusalText(body: unknown): string | null {
     const coded = serverRefusal(body);
-    if (coded?.code !== TENANT_QUOTA_REACHED) return null;
+    if (coded?.code !== TENANT_QUOTA_REACHED && coded?.code !== PLAN_LIMIT_REACHED) return null;
     const detail = coded.context;
     const limit = getString(detail, 'limit');
     const maximum = getNumber(detail, 'maximum');
     const current = getNumber(detail, 'current');
+    // Days are chosen, and nothing can be removed to make room for them.
+    if (coded.code === PLAN_LIMIT_REACHED && limit === 'max_log_days' && maximum !== undefined) {
+        return `Your plan keeps logs for ${maximum} days at most. Nothing was changed. Choose ${maximum} days or fewer, or a larger plan.`;
+    }
+    if (coded.code === PLAN_LIMIT_REACHED) {
+        const have = current === undefined ? '' : `, and there are ${current}`;
+        return `${
+            limit === undefined || maximum === undefined
+                ? 'A limit of your plan is reached'
+                : `Your plan's limit is ${maximum} ${licenceLimitNoun(limit)}${have}`
+        }. Nothing was changed. Remove or disable one, or choose a larger plan.`;
+    }
     const what =
         limit === undefined || maximum === undefined
             ? "This tenant's quota is reached"

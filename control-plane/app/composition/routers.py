@@ -33,6 +33,7 @@ from fastapi import APIRouter, FastAPI
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.agent_skills import create_agent_skills_admin_router
 from app.api.v1.endpoints.admin.agent_skills_admission import create_agent_skills_admission_router
+from app.api.v1.endpoints.admin.agent_skills_block_list import create_agent_skills_block_list_router
 from app.api.v1.endpoints.admin.agent_skills_distribution import create_agent_skills_distribution_router
 from app.api.v1.endpoints.admin.agent_skills_export import create_agent_skills_export_router
 from app.api.v1.endpoints.admin.agent_skills_lifecycle import create_agent_skills_lifecycle_router
@@ -146,6 +147,14 @@ def _issuers(s: Services) -> APIRouter:
     from app.api.v1.endpoints.issuers import create_issuers_router
 
     return create_issuers_router()
+
+
+def _allowed_addresses(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.admin.allowed_addresses import create_allowed_addresses_router
+    from app.services.outbound_policy import tenants_have_their_own
+
+    # Where every tenant has a list of its own, there is none of the installation.
+    return APIRouter() if tenants_have_their_own() else create_allowed_addresses_router()
 
 
 def _keyring(s: Services) -> APIRouter:
@@ -469,6 +478,24 @@ def _mfa(s: Services) -> APIRouter:
     return create_mfa_router()
 
 
+def _passkeys(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.admin.passkeys import create_passkey_router
+
+    return create_passkey_router()
+
+
+def _passkey_sign_in(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.admin.passkeys import create_passkey_sign_in_router
+
+    return create_passkey_sign_in_router()
+
+
+def _passkeys_only(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.admin.passkeys_only import create_passkeys_only_router
+
+    return create_passkeys_only_router()
+
+
 def _two_factor_login(s: Services) -> APIRouter:
     from app.api.v1.endpoints.admin.mfa import create_2fa_login_router
 
@@ -721,6 +748,9 @@ ROUTERS: Tuple[RouterSpec, ...] = (
     # 2FA / MFA + admin self-service routes.
     RouterSpec("mfa", _mfa),
     RouterSpec("two_factor_login", _two_factor_login),
+    RouterSpec("passkeys", _passkeys),
+    RouterSpec("passkey_sign_in", _passkey_sign_in),
+    RouterSpec("passkeys_only", _passkeys_only),
     RouterSpec("admin_session", _admin_session),
     RouterSpec("device_authorization", _device_authorization),
     RouterSpec("me", _me),
@@ -744,6 +774,9 @@ ROUTERS: Tuple[RouterSpec, ...] = (
     # The installation keyring: its status and its rotation (stage,
     # activate, retire, re-encrypt), for the installation's operator.
     RouterSpec("keyring", _keyring),
+    # The private addresses allowed while the installation runs, for the
+    # installation's operator.
+    RouterSpec("allowed_addresses", _allowed_addresses),
     # The token issuers' signing keys: status and audited rotation, for
     # the installation's operator; and each issuer's public JWK Set, for
     # anyone who verifies its tokens (no sign-in, no tenant).
@@ -841,6 +874,8 @@ ROUTERS: Tuple[RouterSpec, ...] = (
     RouterSpec("agent_skills", lambda s: create_agent_skills_admin_router(logger=s.logger)),
     # Admission: scans, evidence, the decision, the policy and its exceptions.
     RouterSpec("agent_skills_admission", lambda s: create_agent_skills_admission_router(logger=s.logger)),
+    # The block list, and who used a version.
+    RouterSpec("agent_skills_block_list", lambda s: create_agent_skills_block_list_router(logger=s.logger)),
     # Lifecycle: revocation, version pins and the active version.
     RouterSpec("agent_skills_lifecycle", lambda s: create_agent_skills_lifecycle_router(logger=s.logger)),
     # Standard distribution: the switch and admission's clearance.

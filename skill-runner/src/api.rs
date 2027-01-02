@@ -38,6 +38,7 @@ use crate::metrics::Metrics;
 use crate::quota::{Exceeded, Quotas};
 use crate::sandbox::{Sandbox, SandboxStatus, all_checks};
 use crate::scan::{self, SCAN_AUDIENCE, ScanRequest, Scanners};
+use crate::scanner_check::{self, ScannerChecks};
 use crate::types::{ErrorEnvelope, ExecuteRequest, ExecuteResponse, RunScriptRequest};
 use crate::verify::{self, Refusal};
 
@@ -60,6 +61,8 @@ pub struct AppState {
     pub quotas: Arc<Quotas>,
     /// The scanners installed in the image (`scan.rs`), read at start.
     pub scanners: Arc<Scanners>,
+    /// Whether each scanner works here (`scanner_check.rs`).
+    pub scanner_checks: Arc<ScannerChecks>,
     /// Scans that run at once ([`scan::SCANS_AT_ONCE`]).
     pub scan_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -92,11 +95,12 @@ impl AppState {
             config.workspace_limits,
         ));
         let scanners = Scanners::load(std::path::Path::new(scan::SCANNERS_DIR));
-        for why in &scanners.refused {
-            tracing::error!(refused = %why, "a scanner installed in the image was refused: scans with it answer scanner_unavailable");
+        for (scanner, why) in &scanners.refused {
+            tracing::error!(scanner, refused = %why, "a scanner installed in the image was refused: scans with it answer scanner_unavailable");
         }
         let state = Self {
             quotas,
+            scanner_checks: Arc::new(ScannerChecks::of(&scanners)),
             scanners: Arc::new(scanners),
             scan_slots: Arc::new(tokio::sync::Semaphore::new(scan::SCANS_AT_ONCE)),
             config: Arc::new(config),
@@ -109,6 +113,7 @@ impl AppState {
             queue_wait: QUEUE_WAIT,
         };
         state.publish_status(&state.sandbox.status());
+        state.publish_scanners();
         state
     }
 
@@ -126,6 +131,85 @@ impl AppState {
     pub fn set_sandbox_status(&self, status: SandboxStatus) {
         self.sandbox.set_status(status.clone());
         self.publish_status(&status);
+    }
+
+    /// Try each installed scanner that is due ([`ScannerChecks::due`]), one
+    /// after the other. Nothing is tried without a working sandbox, or while
+    /// the slots are taken: the next look does.
+    pub async fn check_scanners(&self) {
+        for id in self.scanner_checks.due(Instant::now()) {
+            let Some(installed) = self.scanners.get(id).cloned() else {
+                continue;
+            };
+            if !self.sandbox.status().ready() {
+                return;
+            }
+            // A scan or a run that waits comes first: the check stops, and
+            // its sandbox with it.
+            let wanted = self.admission.wanted();
+            tokio::pin!(wanted);
+            let response = tokio::select! {
+                biased;
+                () = &mut wanted => None,
+                r = self.scan_sample(&installed) => r,
+            };
+            let Some(response) = response else {
+                tracing::info!(
+                    scanner = id,
+                    "the check of a scanner waits: the runner is busy"
+                );
+                return;
+            };
+            let verdict = scanner_check::verdict(&response);
+            match verdict {
+                Ok(()) => tracing::info!(
+                    scanner = id,
+                    duration_ms = response.duration_ms,
+                    "the scanner works here"
+                ),
+                Err(reason) => tracing::error!(
+                    scanner = id,
+                    reason,
+                    duration_ms = response.duration_ms,
+                    "the scanner does not work here: scans with it fail (scanner_broken), and no \
+                     version that needs one can be published; scripts run as usual"
+                ),
+            }
+            self.scanner_checks.record(id, verdict, Instant::now());
+            self.publish_scanners();
+        }
+    }
+
+    /// Scan the runner's own sample. `None`: no slot is free now.
+    async fn scan_sample(&self, installed: &scan::Installed) -> Option<scan::ScanResponse> {
+        let _scan = self.scan_slots.clone().try_acquire_owned().ok()?;
+        let _slot = self.admission.idle_slot()?;
+        let files = scanner_check::SAMPLE
+            .iter()
+            .map(|(path, text)| ((*path).to_string(), text.as_bytes().to_vec()))
+            .collect();
+        let who = scan::Asker {
+            scan_id: "scanner-check",
+            // Not a tenant's: only what the scan writes is counted under it.
+            tenant_id: "brutor:scanner-check",
+            content_hash: "",
+        };
+        let root = &self.config.workspace_root;
+        Some(scan::scan_files(who, installed, files, &self.sandbox, root, &self.quotas).await)
+    }
+
+    fn publish_scanners(&self) {
+        for s in self.scanner_checks.all() {
+            let works = match s.state {
+                scanner_check::State::Works => 1,
+                scanner_check::State::Broken => 0,
+                scanner_check::State::NotChecked | scanner_check::State::NotInstalled => continue,
+            };
+            self.metrics
+                .scanner_works
+                .with_label_values(&[s.id])
+                .set(works);
+        }
     }
 
     fn publish_status(&self, status: &SandboxStatus) {
@@ -189,7 +273,9 @@ pub fn build_router(state: AppState) -> Router {
 /// `200 {"status": "ok", "instance": ..., "sandbox": ...}` while every sandbox check passes;
 /// `503 {"status": "unavailable", "sandbox": ...}` otherwise. Public (a
 /// probe): the sandbox's checks say why it is not ready; no service name and
-/// no version, which fingerprint the build.
+/// no version of its own, which fingerprint the build. `scanners` says of
+/// each skill scanner whether it works here, and never changes the status:
+/// scripts run without one.
 async fn health_handler(State(state): State<AppState>) -> Response {
     let status = state.sandbox.status();
     let ready = status.ready();
@@ -198,6 +284,7 @@ async fn health_handler(State(state): State<AppState>) -> Response {
         // The instance execution tokens must name (`aud`): new at every start.
         "instance": state.instance.id(),
         "sandbox": status,
+        "scanners": state.scanner_checks.all(),
     });
     let code = if ready {
         StatusCode::OK
@@ -521,6 +608,10 @@ async fn scan_handler(
             sandbox_unavailable_message(&state.sandbox.status()),
         );
     }
+    if state.scan_slots.available_permits() == 0 {
+        // A check of a scanner that holds it stops.
+        state.admission.want();
+    }
     let scan_slot = match tokio::time::timeout(
         state.queue_wait,
         state.scan_slots.clone().acquire_owned(),
@@ -533,7 +624,7 @@ async fn scan_handler(
     let Some(_slot) = state.admission.slot(&req.tenant_id, state.queue_wait).await else {
         return runner_busy(&state, &req.tenant_id);
     };
-    let response = scan::scan(
+    let mut response = scan::scan(
         &req,
         &installed,
         &verified,
@@ -543,6 +634,9 @@ async fn scan_handler(
     )
     .await;
     drop(scan_slot);
+    if state.scanner_checks.heard(&mut response, Instant::now()) {
+        state.publish_scanners();
+    }
     let outcome = serde_json::to_value(response.status)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))

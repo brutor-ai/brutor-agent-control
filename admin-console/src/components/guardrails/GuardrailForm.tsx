@@ -65,6 +65,8 @@ import {
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import FormSectionButton from '../common/FormSectionButton';
+import { RoleButton } from '../common/RoleButton';
 
 
 // ============================================================================
@@ -971,7 +973,7 @@ const ApplyRecommendedDefaultsButton: React.FC<{
 
     return (
         <>
-            <button
+            <RoleButton needs="guardrail:update"
                 type="button"
                 onClick={asyncHandler(openPreview, 'click')}
                 disabled={previewing}
@@ -979,7 +981,7 @@ const ApplyRecommendedDefaultsButton: React.FC<{
                 title="Narrow jailbreak / prompt-injection / toxic-content checks to chat-style surfaces (drops embeddings, batch, moderation_input). Keeps PII + secrets wide. Use this on existing configs to adopt the recommended defaults."
             >
                 {previewing ? 'Computing diff…' : 'Apply recommended per-mode defaults'}
-            </button>
+            </RoleButton>
             {preview && (
                 <div
                     className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
@@ -1461,7 +1463,7 @@ const ProviderFormRow: React.FC<ProviderFormRowProps> = ({ provider, info, onCha
                         runtime. */}
                     <div className="pt-1">
                         <div className="flex items-center gap-2">
-                            <button
+                            <RoleButton needs="guardrail:test"
                                 type="button"
                                 onClick={asyncHandler(runTest, 'click')}
                                 disabled={test.status === 'testing'}
@@ -1471,7 +1473,7 @@ const ProviderFormRow: React.FC<ProviderFormRowProps> = ({ provider, info, onCha
                                     ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
                                     : <PlugZap className="w-3.5 h-3.5" />}
                                 Test connection
-                            </button>
+                            </RoleButton>
                             {test.status === 'healthy' && (
                                 <span className="inline-flex items-center gap-1 text-xs text-green-700">
                                     <CheckCircle2 className="w-3.5 h-3.5" /> {test.message}
@@ -2090,25 +2092,6 @@ const GuardrailForm: React.FC<GuardrailFormProps> = ({ config, providers, checkS
     };
 
     // ========================================================================
-    // Left Sidebar NavItem (matches LLModelForm pattern)
-    // ========================================================================
-
-    const NavItem: React.FC<{ id: TabId; label: string; icon: React.ReactNode }> = ({ id, label, icon }) => (
-        <button
-            type="button"
-            onClick={() => setActiveTab(id)}
-            className={`flex items-center space-x-2.5 w-full px-3 py-2.5 text-sm font-medium rounded-lg transition-colors text-left ${
-                activeTab === id
-                    ? 'bg-primary-50 text-primary-700 border-l-3 border-primary-500'
-                    : 'text-secondary hover:text-default hover:bg-surface-alt'
-            }`}
-        >
-            {icon}
-            <span>{label}</span>
-        </button>
-    );
-
-    // ========================================================================
     // Render
     // ========================================================================
 
@@ -2164,12 +2147,12 @@ const GuardrailForm: React.FC<GuardrailFormProps> = ({ config, providers, checkS
                 <div className="flex-1 flex overflow-hidden min-h-0 min-w-0">
                     {/* Left Sidebar Navigation */}
                     <nav className="w-48 flex-shrink-0 border-r border-default bg-surface-alt py-3 px-2 space-y-0.5 overflow-y-auto">
-                        <NavItem id="general"   label="General"        icon={<FileText className="w-4 h-4" />} />
-                        <NavItem id="access"    label="Access Control" icon={<Users className="w-4 h-4" />} />
-                        <NavItem id="surfaces"  label="Surfaces"       icon={<Layers className="w-4 h-4" />} />
-                        <NavItem id="builtin"   label="Checks"         icon={<ShieldCheck className="w-4 h-4" />} />
-                        <NavItem id="providers" label="Providers"      icon={<Zap className="w-4 h-4" />} />
-                        <NavItem id="settings"  label="Settings"       icon={<Settings className="w-4 h-4" />} />
+                        <FormSectionButton id="general"   label="General"        icon={<FileText className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                        <FormSectionButton id="access"    label="Access Control" icon={<Users className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                        <FormSectionButton id="surfaces"  label="Surfaces"       icon={<Layers className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                        <FormSectionButton id="builtin"   label="Checks"         icon={<ShieldCheck className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                        <FormSectionButton id="providers" label="Providers"      icon={<Zap className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                        <FormSectionButton id="settings"  label="Settings"       icon={<Settings className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
                     </nav>
 
                     {/* Right Content Area */}
@@ -3525,7 +3508,7 @@ const GuardrailForm: React.FC<GuardrailFormProps> = ({ config, providers, checkS
                         >
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs="guardrail:update"
                             onClick={asyncHandler(handleSubmit, 'click')}
                             disabled={saving}
                             className="px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 disabled:opacity-50 flex items-center space-x-2"
@@ -3541,7 +3524,7 @@ const GuardrailForm: React.FC<GuardrailFormProps> = ({ config, providers, checkS
                                     <span>{isCreate ? 'Create Configuration' : 'Save Configuration'}</span>
                                 </>
                             )}
-                        </button>
+                        </RoleButton>
                     </div>
                 </div>
             </div>

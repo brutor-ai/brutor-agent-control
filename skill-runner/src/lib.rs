@@ -45,6 +45,7 @@ pub mod rootfs;
 pub mod sandbox;
 pub mod scan;
 pub mod scan_skillspector;
+pub mod scanner_check;
 pub mod types;
 pub mod verify;
 pub mod workspace;

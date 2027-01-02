@@ -291,14 +291,23 @@ fn network(entry: &str) -> Option<(IpAddr, u8)> {
         Some((address, prefix)) => (address, Some(prefix)),
         None => (entry, None),
     };
-    let ip = canonical(address.parse::<IpAddr>().ok()?);
-    let max = if ip.is_ipv4() { 32 } else { 128 };
-    let prefix = match prefix {
+    let written = address.parse::<IpAddr>().ok()?;
+    let max = if written.is_ipv4() { 32 } else { 128 };
+    let prefix: u8 = match prefix {
         Some(p) if p.bytes().all(|b| b.is_ascii_digit()) && !p.is_empty() => p.parse().ok()?,
         Some(_) => return None,
         None => max,
     };
-    (prefix <= max).then(|| (mask(ip, prefix), prefix))
+    if prefix > max {
+        return None;
+    }
+    // An IPv4 range written as IPv6 has its prefix in IPv6 bits. One that
+    // begins before the IPv4 address does is refused.
+    let (ip, prefix) = match canonical(written) {
+        ip if ip.is_ipv4() && written.is_ipv6() => (ip, prefix.checked_sub(96)?),
+        ip => (ip, prefix),
+    };
+    Some((mask(ip, prefix), prefix))
 }
 
 /// IPv4 carried in IPv6 (mapped) as the IPv4 address.
@@ -316,7 +325,7 @@ fn mask(ip: IpAddr, prefix: u8) -> IpAddr {
             let kept = if prefix == 0 {
                 0
             } else {
-                bits & (u32::MAX << (32 - u32::from(prefix)))
+                bits & (u32::MAX << 32_u32.saturating_sub(prefix.into()))
             };
             IpAddr::V4(kept.into())
         }
@@ -325,7 +334,7 @@ fn mask(ip: IpAddr, prefix: u8) -> IpAddr {
             let kept = if prefix == 0 {
                 0
             } else {
-                bits & (u128::MAX << (128 - u32::from(prefix)))
+                bits & (u128::MAX << 128_u32.saturating_sub(prefix.into()))
             };
             IpAddr::V6(kept.into())
         }
@@ -781,6 +790,30 @@ async fn open(route: &Route) -> std::io::Result<Box<dyn Io>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mapped entry is what it maps, with its prefix counted in IPv6 bits:
+    /// `::ffff:10.50.0.0/24` was read as `10.50.0.0/24`.
+    #[test]
+    fn a_bypass_entry_written_as_ipv6_is_the_ipv4_one_it_maps() {
+        let list = |entry: &str| NoProxy::parse(&[entry]);
+        for (entry, inside, outside) in [
+            ("::ffff:10.50.0.5", "10.50.0.5", "10.50.0.6"),
+            ("::ffff:10.50.0.5/128", "10.50.0.5", "10.50.0.6"),
+            ("::ffff:10.50.0.0/112", "10.50.7.7", "10.51.0.1"),
+        ] {
+            let list = list(entry).unwrap();
+            assert!(list.matches(inside), "{entry} {inside}");
+            assert!(list.matches(&format!("[::ffff:{inside}]")), "{entry}");
+            assert!(!list.matches(outside), "{entry} {outside}");
+            assert!(!list.matches("192.168.1.1"), "{entry}");
+        }
+        for entry in ["::ffff:10.50.0.0/24", "::ffff:10.50.0.0/95"] {
+            assert!(list(entry).is_err(), "{entry}");
+        }
+        // Another form names addresses of that form alone.
+        let nat64 = list("64:ff9b::/96").unwrap();
+        assert!(!nat64.matches("10.50.0.5") && nat64.matches("64:ff9b::10.50.0.5"));
+    }
 
     #[test]
     fn a_proxy_url_is_a_scheme_a_host_and_a_port_and_nothing_else() {

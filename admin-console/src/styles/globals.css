@@ -276,7 +276,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 0.3125rem 0.5rem;
+    padding: 0.3125rem 0.25rem;
     border: 1px solid var(--color-border-strong);
     border-radius: 0.5rem;
     background-color: var(--color-surface);
@@ -285,7 +285,6 @@
     font-weight: 600;
     line-height: 1.25;
     text-align: center;
-    overflow-wrap: anywhere;
 }
 .rail-node[data-strong="true"] { border-width: 2px; }
 .rail-node[data-tone="ok"] {
@@ -354,6 +353,8 @@
     overflow-wrap: anywhere;
 }
 .rail-requirements .rail-item {
+    /* Whole words: the column is as wide as the longest (`RailDiagram.tsx`). */
+    overflow-wrap: break-word;
     font-family: ui-monospace, 'JetBrains Mono', monospace;
     font-size: 0.6875rem;
 }
@@ -423,8 +424,9 @@
 
 /* Wide: one row. The grid's three rows (the word on the arrow, the boxes and
    arrows, the words under them) line every box and arrow up whatever wraps;
-   each cell's three parts flow into the next column (sparse placement). */
-@container (min-width: 44rem) {
+   each cell's three parts flow into the next column (sparse placement).
+   From where the longest words of four gates fit between five states. */
+@container (min-width: 50rem) {
     .rail-track {
         display: grid;
         grid-auto-flow: column;

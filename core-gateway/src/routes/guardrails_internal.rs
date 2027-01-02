@@ -136,7 +136,7 @@ async fn test(
         &config,
         &request.surface,
         &request.content,
-        state.http_client.clone(),
+        state.http_client(crate::services::tenant_networks::Purpose::Guardrails),
         break_glass,
     )
     .await;

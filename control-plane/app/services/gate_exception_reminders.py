@@ -31,6 +31,8 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from app.services.tenant import plan_pause, standing
+
 log = logging.getLogger("brutor-gate-exception-reminders")
 
 #: The Assurance Inbox category of identity findings.
@@ -155,7 +157,9 @@ def sweep(db: Session, *, now: Optional[datetime] = None) -> int:
 
     now = now or datetime.now(timezone.utc)
     candidates = (
-        db.query(AISystemGateException)
+        plan_pause.running(
+            standing.working(db.query(AISystemGateException), AISystemGateException.tenant_id, standing.START_WORK),
+            AISystemGateException.ai_system_id)
         .filter(
             AISystemGateException.revoked_at.is_(None),
             AISystemGateException.expires_at <= now + REMIND_BEFORE,

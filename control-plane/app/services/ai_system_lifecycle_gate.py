@@ -629,7 +629,10 @@ def _check_approver(db: Session, system: ResourceGroup):
     if latest is None:
         return False, "No contract to approve"
     if not latest.is_approved:
-        return False, f"Contract v{latest.version} has not been approved"
+        detail = f"Contract v{latest.version} has not been approved"
+        if contracts.needs_a_second_person(latest):
+            detail += f". {latest.created_by} made it, so somebody else has to approve it"
+        return False, detail
     return True, None
 
 
@@ -867,6 +870,12 @@ def _check_replay(db: Session, system: ResourceGroup):
       contract and the suite still holds its cases ([`replay_standing`]).
     """
     refusal = replay_refusal(db, system)
+    if refusal is None and not bound_replay_suite(db, system)[0]:
+        return Requirement(
+            key=REQ_REPLAY_PASSED,
+            label="No replay suite is bound, so there is nothing to replay",
+            satisfied=True,
+        )
     return refusal is None, refusal
 
 
@@ -949,6 +958,20 @@ SELECT pl.credential_ref, pl.credential_kind, pl.credential_assurance,
  ORDER BY last_seen DESC, pl.credential_ref
  LIMIT :limit
 """
+
+
+def _counted(number: int, thing: str) -> str:
+    return f"{number} {thing}" if number == 1 else f"{number} {thing}s"
+
+
+def _day(iso: Optional[str]) -> str:
+    """The day of an ISO time, as a person writes it: 28 Dec 2026."""
+    from datetime import datetime
+
+    if not iso:
+        return "unknown"
+    at = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    return f"{at.day} {at:%b %Y}"
 
 
 def _iso(value: Any) -> Optional[str]:
@@ -1054,7 +1077,23 @@ def _credentials_below(db: Session, system: ResourceGroup, policy: Dict[str, Any
         }
         for r in rows
     ]
+    names = _api_key_names(db, system.tenant_id, [c["credential_ref"] for c in offending])
+    for credential in offending:
+        credential["api_key_name"] = names.get(credential["credential_ref"])
     return offending, int(rows[0][5])
+
+
+def _api_key_names(db: Session, tenant_id: str, refs: List[Optional[str]]) -> Dict[str, str]:
+    """The name of each API key among `refs` (`api_key:<id>`): an operator
+    knows a key by its name."""
+    from app.database.models.api_key import APIKey
+
+    prefix = "api_key:"
+    ids = [ref[len(prefix):] for ref in refs if ref and ref.startswith(prefix)]
+    if not ids:
+        return {}
+    rows = db.query(APIKey.id, APIKey.name).filter(APIKey.tenant_id == tenant_id, APIKey.id.in_(ids))
+    return {f"{prefix}{key_id}": name for key_id, name in rows if name}
 
 
 def _check_workload_identity(db: Session, system: ResourceGroup, to_stage: str) -> IdentityVerdict:
@@ -1098,10 +1137,11 @@ def _check_workload_identity(db: Session, system: ResourceGroup, to_stage: str) 
     if offending:
         reasons.append(UNMET_CREDENTIALS_BELOW_LEVEL)
         named = "; ".join(
-            f"{c['credential_ref']} ({c['calls']} calls, last {c['last_seen']})" for c in offending[:3]
+            f"{c['api_key_name'] or c['credential_ref']} ({_counted(c['calls'], 'call')}, last {_day(c['last_seen'])})"
+            for c in offending[:3]
         )
         details.append(
-            f"{total} credential(s) reached this system below {required} in the last "
+            f"{_counted(total, 'credential')} reached this system below {required} in the last "
             f"{IDENTITY_LOOKBACK_DAYS} days: {named}"
         )
 

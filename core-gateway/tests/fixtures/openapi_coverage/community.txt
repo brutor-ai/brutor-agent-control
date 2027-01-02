@@ -108,6 +108,7 @@ documented    POST /v1/proxy/oauth/{mcp_server_id}/{idp_server_id}/revoke
 documented    POST /v1/proxy/oauth/{mcp_server_id}/{idp_server_id}/token
 documented    GET /v1/proxy/oauth/{mcp_server_id}/{idp_server_id}/tokens
 documented    GET /v1/proxy/skills/catalog
+documented    POST /v1/proxy/skills/check
 documented    POST /v1/proxy/skills/execute
 documented    GET /v1/proxy/skills/executions/{execution_id}
 documented    POST /v1/proxy/skills/executions/{execution_id}/cancel

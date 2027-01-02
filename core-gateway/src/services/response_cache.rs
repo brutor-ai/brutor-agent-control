@@ -240,9 +240,11 @@ pub fn current_dispatch_cache() -> Option<Arc<dyn DispatchCache>> {
 #[async_trait]
 pub trait ResponseCache: Send + Sync {
     /// The dispatch layer for one request of `caller`, or `None` when there
-    /// is none for it (not installed, or the caller opted out by header).
+    /// is none for it (not installed, the caller opted out by header, or the
+    /// caller's tenant may not have it).
     fn dispatch_cache(
         &self,
+        state: &AppState,
         headers: &HeaderMap,
         caller: &AuthContext,
     ) -> Option<Arc<dyn DispatchCache>>;
@@ -295,6 +297,7 @@ pub fn no_session() -> Arc<dyn ResponseCacheSession> {
 impl ResponseCache for NoResponseCache {
     fn dispatch_cache(
         &self,
+        _state: &AppState,
         _headers: &HeaderMap,
         _caller: &AuthContext,
     ) -> Option<Arc<dyn DispatchCache>> {

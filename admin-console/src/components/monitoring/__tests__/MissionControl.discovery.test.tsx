@@ -22,6 +22,7 @@ const onboardDiscoveredAsset = vi.fn();
 const dismissDiscoveredAsset = vi.fn();
 
 const page = vi.hoisted(() => () => import('../../../test/monitoring/missionControlPage'));
+vi.mock('../../../hooks/useAuth', async () => (await import('../../../test/auth/everyPermission')).everyPermissionModule());
 vi.mock('../../../hooks/useGateway', async () =>
     (await page()).useGatewayModule(() => ({ fetchGovernancePosture, getComplianceDashboard, onboardDiscoveredAsset, dismissDiscoveredAsset })),
 );

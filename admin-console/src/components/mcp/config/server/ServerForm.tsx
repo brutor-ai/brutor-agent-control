@@ -34,6 +34,7 @@ import OAuthDiscoveryDisplay from './oauth/OAuthDiscoveryDisplay.tsx';
 import MCPLimitsForm from '../../../groups/subtabs/MCPLimitsForm.tsx';
 import MCPGovernanceForm from '../../../groups/subtabs/MCPGovernanceForm.tsx';
 import AuditInfoTab from '../../../common/AuditInfoTab';
+import AddressReach from '../../../common/AddressReach';
 import FactSourceTrustToggle from '../../../common/FactSourceTrustToggle';
 import ToolFactTrustTable from './ToolFactTrustTable';
 import { asyncHandler } from '../../../../lib/asyncSafe';
@@ -41,6 +42,7 @@ import { useSlot, type ImportedServer } from '../../../../app/slots';
 import StoredTokenField from '../../../common/StoredTokenField';
 import { serverTokenForCreate, serverTokenForUpdate } from '../../../../lib/mcpServerToken';
 import { errorKind, errorMessage, getString } from '../../../../lib/narrow';
+import { serverRefusal } from '../../../../lib/serverRefusal';
 import { SERVICE_TOKEN_AUTH_TYPE, serviceClientOptions, type ServiceClientOption } from '../../../../lib/serviceClient';
 import { TOOL_PRICING_INVALID, pricingRefusalOf, type PricingRefusal } from '../../../../lib/declaredPrices';
 import ToolPricingEditor, { type ToolPricingChange } from './ToolPricingEditor';
@@ -53,6 +55,8 @@ import {
     maxConcurrentRequestsFromText,
     maxConcurrentRequestsText,
 } from '../../../../lib/mcpServerConcurrency';
+import FormSectionButton from '../../../common/FormSectionButton';
+import { RoleButton } from '../../../common/RoleButton';
 
 interface ServerFormProps {
     server: MCPServerConfig | null;
@@ -135,28 +139,6 @@ interface ConnectionTestResult {
 }
 
 type FormTab = 'general' | 'audit' | 'advanced' | 'limits' | 'policies' | 'pricing';
-
-/** One tab of the form's left nav. */
-const NavItem: React.FC<{
-    id: FormTab;
-    label: string;
-    icon: React.ReactNode;
-    activeTab: FormTab;
-    onSelect: (id: FormTab) => void;
-}> = ({ id, label, icon, activeTab, onSelect }) => (
-    <button
-        type="button"
-        onClick={() => onSelect(id)}
-        className={`flex items-center space-x-2.5 w-full px-3 py-2.5 text-sm font-medium rounded-lg transition-colors text-left ${
-            activeTab === id
-                ? 'bg-primary-50 text-primary-700 border-l-3 border-primary-500'
-                : 'text-secondary hover:text-default hover:bg-surface-alt'
-        }`}
-    >
-        {icon}
-        <span>{label}</span>
-    </button>
-);
 
 const ServerForm: React.FC<ServerFormProps> = ({
                                                    server,
@@ -547,11 +529,13 @@ const ServerForm: React.FC<ServerFormProps> = ({
             }
 
         } catch (error) {
-            const errorMessage = `Network error: ${error instanceof Error ? error.message : 'Unknown error'}`;
-            toast.error('Connection Test Failed', errorMessage);
+            // What the Control Plane refused is no fault of the network.
+            const refused = serverRefusal(error)?.message;
+            const said = refused ?? `Network error: ${error instanceof Error ? error.message : 'Unknown error'}`;
+            toast.error('Connection Test Failed', said);
             setTestResult({
                 status: 'error',
-                message: `${errorMessage}\n\nCheck your internet connection and server URL.`,
+                message: refused ?? `${said}\n\nCheck your internet connection and server URL.`,
                 duration_ms: 0
             });
             setConnectionTestPassed(false);
@@ -801,12 +785,12 @@ const ServerForm: React.FC<ServerFormProps> = ({
                     {/* Sidebar + content (matches the LLM model form layout) */}
                     <div className="flex-1 flex overflow-hidden min-h-0 min-w-0">
                         <nav className="w-48 flex-shrink-0 border-r border-default bg-surface-alt py-3 px-2 space-y-0.5 overflow-y-auto">
-                            <NavItem id="general" label="General" icon={<Settings className="w-4 h-4" />} activeTab={activeTab} onSelect={setActiveTab} />
-                            <NavItem id="audit" label="Audit Info" icon={<FileClock className="w-4 h-4" />} activeTab={activeTab} onSelect={setActiveTab} />
-                            <NavItem id="advanced" label="Advanced" icon={<Sliders className="w-4 h-4" />} activeTab={activeTab} onSelect={setActiveTab} />
-                            <NavItem id="limits" label="Limits" icon={<Gauge className="w-4 h-4" />} activeTab={activeTab} onSelect={setActiveTab} />
-                            <NavItem id="policies" label="Policies" icon={<Shield className="w-4 h-4" />} activeTab={activeTab} onSelect={setActiveTab} />
-                            <NavItem id="pricing" label="Pricing" icon={<Coins className="w-4 h-4" />} activeTab={activeTab} onSelect={setActiveTab} />
+                            <FormSectionButton id="general" label="General" icon={<Settings className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                            <FormSectionButton id="audit" label="Audit Info" icon={<FileClock className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                            <FormSectionButton id="advanced" label="Advanced" icon={<Sliders className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                            <FormSectionButton id="limits" label="Limits" icon={<Gauge className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                            <FormSectionButton id="policies" label="Policies" icon={<Shield className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                            <FormSectionButton id="pricing" label="Pricing" icon={<Coins className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
                         </nav>
 
                         <div className="scroll-region px-6 py-4 space-y-6">
@@ -895,6 +879,7 @@ const ServerForm: React.FC<ServerFormProps> = ({
                                 <div className="text-xs text-muted mt-1">
                                     Base URL of your server (without path)
                                 </div>
+                                <AddressReach className="mt-3" urls={[formData.base_url]} />
                             </div>
 
                             <div>
@@ -971,7 +956,7 @@ const ServerForm: React.FC<ServerFormProps> = ({
                             {/* Connection Test Button */}
                             {!server && (
                                 <div className="flex gap-2">
-                                    <button
+                                    <RoleButton needs="mcp:server:test"
                                         type="button"
                                         onClick={asyncHandler(testConnection, 'click')}
                                         disabled={isTestingConnection || !formData.base_url?.trim()}
@@ -1001,7 +986,7 @@ const ServerForm: React.FC<ServerFormProps> = ({
                                                 <span>Test Connection and do OIDC discovery</span>
                                             </div>
                                         )}
-                                    </button>
+                                    </RoleButton>
                                 </div>
                             )}
 
@@ -1859,7 +1844,7 @@ const ServerForm: React.FC<ServerFormProps> = ({
                             >
                                 Cancel
                             </button>
-                            <button
+                            <RoleButton needs={server ? 'mcp:server:update' : 'mcp:server:create'}
                                 type="submit"
                                 className={`px-4 py-2 rounded-md transition-colors flex items-center space-x-2 ${
                                     canSubmit
@@ -1890,7 +1875,7 @@ const ServerForm: React.FC<ServerFormProps> = ({
                                         <span>{server ? 'Update' : 'Create'} Server</span>
                                     </>
                                 )}
-                            </button>
+                            </RoleButton>
                         </div>
                     </div>
                 </form>

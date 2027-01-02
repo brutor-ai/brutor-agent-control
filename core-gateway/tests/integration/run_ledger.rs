@@ -1524,6 +1524,50 @@ async fn an_unattributed_run_records_the_group_it_started_in(pool: PgPool) {
     assert_eq!(stored.0.as_deref(), Some("rg-start"));
 }
 
+/// A step records the group and the agent its call named, also those of
+/// another tenant. The run names neither: the database refuses a link across
+/// two tenants, and a run that cannot be written would be tried again on every
+/// sweep.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_run_names_no_group_and_no_agent_of_another_tenant(pool: PgPool) {
+    let (t, other) = ("t-rl-own", "t-rl-other");
+    for tenant in [t, other] {
+        common::seed_tenant(&pool, tenant).await;
+    }
+    common::seed_resource_group(&pool, "rg-of-other", other).await;
+    sqlx::query(
+        "INSERT INTO agent_identities (id, tenant_id, name, source, enabled, status, default_deny) \
+         VALUES ('agent-of-other', $1, 'agent', 'manual', true, 'active', true)",
+    )
+    .bind(other)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut step = Hop::new("r", "llm", 30);
+    step.group_id = Some("rg-of-other");
+    insert_hop(&pool, t, "s1", step).await;
+    sqlx::query("UPDATE proxy_logs SET actor_agent_id = 'agent-of-other' WHERE id = 's1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    finalize_run(&pool, t, "r", finalized_by::EXPLICIT, None, None)
+        .await
+        .expect("the run is written")
+        .expect("finalized");
+    let stored: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT resource_group_id, agent_id, actor_id FROM ai_system_runs \
+          WHERE tenant_id = $1 AND root_task_id = $2",
+    )
+    .bind(t)
+    .bind("r")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, (None, None, Some("agent-of-other".to_string())));
+}
+
 // ---------------------------------------------------------------------------
 // A run starts when its first call STARTED
 //

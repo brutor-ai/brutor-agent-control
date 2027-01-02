@@ -49,6 +49,8 @@ import {
     Fingerprint,
     Share2,
     History,
+    Ban,
+    Users,
 } from 'lucide-react';
 import {
     AgentSkillConfig,
@@ -89,6 +91,7 @@ import { useGateway } from '../../hooks/useGateway';
 import SkillPriceEditor, { type SkillPriceChange } from './SkillPriceEditor';
 import { PRICE_UNIT, SKILL_PRICING_INVALID, pricingRefusalOf, priceBadgeText, resolveSkillPrice, type PricingRefusal } from '../../lib/declaredPrices';
 import FactSourceTrustToggle from '../common/FactSourceTrustToggle';
+import { HelpTip } from '../ui/HelpTip';
 import { downloadBlobAsFile } from '../../lib/agentSkillTypes';
 import GroupTreeDisplay from '../common/GroupTreeDisplay';
 import HierarchicalGroupSelector from '../common/HierarchicalGroupSelector';
@@ -102,6 +105,12 @@ import SkillProvenancePanel from './SkillProvenancePanel';
 import SkillDistributionPanel from './SkillDistributionPanel';
 import SkillRevokeDialog from './SkillRevokeDialog';
 import SkillRevocationNotice from './SkillRevocationNotice';
+import SkillRepositoryNotice from './SkillRepositoryNotice';
+import SkillRescanNotice from './SkillRescanNotice';
+import SkillBlockDialog from './SkillBlockDialog';
+import SkillBlockNotice from './SkillBlockNotice';
+import SkillUsePanel from './SkillUsePanel';
+import { BLOCK_ADD_PERMISSIONS } from '../../lib/skillBlockList';
 import type { RevokeResult } from '../../lib/skillLifecycle';
 import SkillLimitsForm from '../groups/subtabs/SkillLimitsForm';
 import NotInThisRelease from '../common/NotInThisRelease';
@@ -111,8 +120,11 @@ import { failureSentence, errorKind, errorMessage } from '../../lib/narrow';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { RoleButton } from '../common/RoleButton';
 
-type DetailTab = 'overview' | 'basic-info' | 'audit' | 'metadata' | 'groups' | 'content' | 'resources' | 'scripts' | 'assets' | 'network' | 'risk' | 'limits' | 'price' | 'executions' | 'conformance' | 'admission' | 'versions' | 'provenance' | 'distribution';
+const EXPORT_HELP = 'The zip is a full copy of the skill. The download is recorded in the audit trail.';
+
+type DetailTab = 'overview' | 'basic-info' | 'audit' | 'metadata' | 'groups' | 'content' | 'resources' | 'scripts' | 'assets' | 'network' | 'risk' | 'limits' | 'price' | 'executions' | 'conformance' | 'admission' | 'versions' | 'provenance' | 'distribution' | 'use';
 
 interface AgentSkillDetailPanelProps {
     skill: AgentSkillConfig;
@@ -129,6 +141,8 @@ interface AgentSkillDetailPanelProps {
     canManageAdmission?: boolean;
     /** The caller holds agent_skill:update: without it, no Revoke button. */
     canRevoke?: boolean;
+    /** The block list has a new entry for this version: the parent reads it again. */
+    onBlocked?: () => void;
     /** The version was revoked (final): the parent shows the revoked version. */
     onRevoked?: (result: RevokeResult<AgentSkillConfig>) => void;
     onValidate: () => void;
@@ -137,6 +151,8 @@ interface AgentSkillDetailPanelProps {
     /** Create a new draft version copied from this one (`version` omitted:
      *  the next patch). The parent opens the new draft. */
     onNewVersion?: (version?: string) => Promise<void>;
+    /** Make a new draft from what the version's repository holds now. */
+    onImportFromRepository?: () => Promise<void>;
     /** Callback to load executions (pagination) */
     loadExecutions?: (skillId: string, offset: number, limit: number) => Promise<{ executions: ExecutionSummary[]; total: number }>;
     /** Available standalone skills for workflow skill-node selector */
@@ -289,10 +305,12 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                                                          canManageAdmission = false,
                                                                          canRevoke = false,
                                                                          onRevoked,
+                                                                         onBlocked,
                                                                          onValidate,
                                                                          onDeprecate,
                                                                          onArchive,
                                                                          onNewVersion,
+                                                                         onImportFromRepository,
                                                                          loadExecutions,
                                                                          loadResources,
                                                                          loadScripts,
@@ -483,6 +501,8 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
     const isArchived = skill.status === 'archived' && !isCreating;
     const isRevoked = skill.status === 'revoked' && !isCreating;
     const [showRevoke, setShowRevoke] = useState(false);
+    const [showBlock, setShowBlock] = useState(false);
+    const blockable = !isCreating && !skill.blocked && Boolean(skill.content_hash || skill.source_repository);
     const isLocked = !isCreating && isFixedSkillStatus(skill.status);
     const canEdit = isDraft || isValidated || isCreating;
 
@@ -901,6 +921,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
             { id: 'versions' as DetailTab, label: 'Versions', icon: History },
             { id: 'provenance' as DetailTab, label: 'Provenance', icon: Fingerprint },
             { id: 'distribution' as DetailTab, label: 'Distribution', icon: Share2 },
+            { id: 'use' as DetailTab, label: 'Used by', icon: Users },
         ]),
         ...(isCreating ? [] : [{ id: 'executions' as DetailTab, label: 'Executions', icon: Activity }]),
     ];
@@ -1209,7 +1230,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
             <div className="relative bg-surface rounded-xl shadow-2xl flex flex-col w-[94vw] h-[92vh] max-w-[1600px] overflow-hidden">
 
                 {/* ── Header ── */}
-                <div className="px-6 py-3.5 border-b border-default flex items-center justify-between flex-shrink-0">
+                <div className="px-6 py-3.5 border-b border-default flex flex-wrap gap-y-2 items-center justify-between flex-shrink-0">
                     <div className="flex items-center space-x-3 min-w-0 flex-1 min-h-0">
                         <div className={`p-1.5 rounded-lg flex-shrink-0 ${isCreating ? 'bg-primary-50' : (SKILL_STATUS_CONFIG[skill.status]?.bgColor || 'bg-surface-raised')}`}>
                             <Sparkles className={`w-5 h-5 ${isCreating ? 'text-primary-600' : (SKILL_STATUS_CONFIG[skill.status]?.color || 'text-secondary')}`} />
@@ -1238,23 +1259,23 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                     </div>
 
                     {/* Action buttons */}
-                    <div className="flex items-center space-x-1.5 flex-shrink-0 ml-4">
+                    <div className="flex flex-wrap items-center gap-1.5 sm:ml-4">
                         {isCreating ? (
-                            <button
+                            <RoleButton needs="agent_skill:create"
                                 onClick={asyncHandler(handleCreate, 'click')}
                                 disabled={savingEdits}
                                 className="px-3 py-1.5 text-xs font-medium text-white bg-primary-600 hover:bg-primary-700 rounded-lg transition-colors flex items-center space-x-1 disabled:opacity-50"
                             >
                                 {savingEdits ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
                                 <span>Create Skill</span>
-                            </button>
+                            </RoleButton>
                         ) : (
                             <>
                                 {isDraft && (
-                                    <button onClick={onValidate}
+                                    <RoleButton needs="agent_skill:update" onClick={onValidate}
                                             className="px-2.5 py-1.5 text-xs font-medium text-primary-700 bg-primary-50 hover:bg-primary-100 rounded-lg transition-colors flex items-center space-x-1">
                                         <CheckCircle className="w-3.5 h-3.5" /><span>Validate</span>
-                                    </button>
+                                    </RoleButton>
                                 )}
                                 {(isDraft || isValidated) && canPublish && (
                                     <button onClick={onPublish}
@@ -1263,22 +1284,22 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                     </button>
                                 )}
                                 {isLocked && onNewVersion && (
-                                    <button onClick={() => setShowNewVersionForm(!showNewVersionForm)}
+                                    <RoleButton needs="agent_skill:create" onClick={() => setShowNewVersionForm(!showNewVersionForm)}
                                             className="px-2.5 py-1.5 text-xs font-medium text-primary-700 bg-primary-50 hover:bg-primary-100 rounded-lg transition-colors flex items-center space-x-1">
                                         <GitBranch className="w-3.5 h-3.5" /><span>New version</span>
-                                    </button>
+                                    </RoleButton>
                                 )}
                                 {isPublished && (
-                                    <button onClick={() => setShowDeprecateForm(!showDeprecateForm)}
+                                    <RoleButton needs="agent_skill:update" onClick={() => setShowDeprecateForm(!showDeprecateForm)}
                                             className="px-2.5 py-1.5 text-xs font-medium text-amber-700 bg-amber-50 hover:bg-amber-100 rounded-lg transition-colors flex items-center space-x-1">
                                         <AlertTriangle className="w-3.5 h-3.5" /><span>Deprecate</span>
-                                    </button>
+                                    </RoleButton>
                                 )}
                                 {!isArchived && !isRevoked && (
-                                    <button onClick={onArchive}
+                                    <RoleButton needs="agent_skill:update" onClick={onArchive}
                                             className="px-2.5 py-1.5 text-xs font-medium text-secondary bg-surface-alt hover:bg-surface-raised rounded-lg transition-colors flex items-center space-x-1">
                                         <Archive className="w-3.5 h-3.5" /><span>Archive</span>
-                                    </button>
+                                    </RoleButton>
                                 )}
                                 <button
                                     onClick={asyncHandler(async () => {
@@ -1300,10 +1321,11 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                     className="px-2.5 py-1.5 text-xs font-medium text-secondary bg-surface-alt hover:bg-surface-raised rounded-lg transition-colors flex items-center space-x-1">
                                     <Download className="w-3.5 h-3.5" /><span>Export</span>
                                 </button>
-                                <button onClick={onCopy}
+                                <HelpTip text={EXPORT_HELP} ariaLabel="Help: Export" testId="skill-export-help" />
+                                <RoleButton needs="agent_skill:create" onClick={onCopy}
                                         className="px-2.5 py-1.5 text-xs font-medium text-secondary bg-surface-alt hover:bg-surface-raised rounded-lg transition-colors flex items-center space-x-1">
                                     <Copy className="w-3.5 h-3.5" /><span>Duplicate</span>
-                                </button>
+                                </RoleButton>
                                 {(isPublished || isDeprecated || isArchived) && canRevoke && (
                                     <button onClick={() => setShowRevoke(true)}
                                             title="Withdraw this version for good: final, cannot be undone"
@@ -1312,12 +1334,20 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                         <ShieldX className="w-3.5 h-3.5" /><span>Revoke</span>
                                     </button>
                                 )}
+                                {blockable && (
+                                    <RoleButton needs={BLOCK_ADD_PERMISSIONS} onClick={() => setShowBlock(true)}
+                                            title="Put this version, or the repository it came from, on the block list"
+                                            data-testid="skill-block-open"
+                                            className="px-2.5 py-1.5 text-xs font-medium text-red-800 bg-red-100 hover:bg-red-200 rounded-lg transition-colors flex items-center space-x-1">
+                                        <Ban className="w-3.5 h-3.5" /><span>Block</span>
+                                    </RoleButton>
+                                )}
                                 {/* A revoked version is kept: its record and reason are audit history. */}
                                 {!isRevoked && (
-                                    <button onClick={onDelete}
+                                    <RoleButton needs="agent_skill:delete" onClick={onDelete}
                                             className="px-2.5 py-1.5 text-xs font-medium text-red-600 bg-red-50 hover:bg-red-100 rounded-lg transition-colors flex items-center space-x-1">
                                         <Trash2 className="w-3.5 h-3.5" /><span>Delete</span>
-                                    </button>
+                                    </RoleButton>
                                 )}
                             </>
                         )}
@@ -1343,6 +1373,10 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                     />
                 )}
 
+                {showBlock && (
+                    <SkillBlockDialog version={skill} onClose={() => setShowBlock(false)} onBlocked={() => onBlocked?.()} />
+                )}
+
                 {/* Deprecate form (inline below header) */}
                 {showDeprecateForm && (
                     <div className="px-6 py-3 bg-amber-50 border-b border-amber-200">
@@ -1355,7 +1389,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                 placeholder="e.g. Superseded by v2.0.0"
                                 className="flex-1 px-3 py-1.5 text-sm border border-amber-300 rounded-md focus:ring-2 focus:ring-amber-500 min-h-0 min-w-0"
                             />
-                            <button
+                            <RoleButton needs="agent_skill:update"
                                 onClick={() => {
                                     if (deprecateReason.trim()) {
                                         onDeprecate(deprecateReason.trim());
@@ -1367,7 +1401,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                 className="px-3 py-1.5 text-xs font-medium text-white bg-amber-600 hover:bg-amber-700 rounded-md disabled:opacity-50"
                             >
                                 Confirm
-                            </button>
+                            </RoleButton>
                         </div>
                     </div>
                 )}
@@ -1387,13 +1421,13 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                 placeholder="Leave empty for the next patch, or e.g. 1.1.0"
                                 className="flex-1 px-3 py-1.5 text-sm border border-primary-300 rounded-md focus:ring-2 focus:ring-primary-500 min-h-0 min-w-0"
                             />
-                            <button
+                            <RoleButton needs="agent_skill:create"
                                 onClick={asyncHandler(handleNewVersion, 'click')}
                                 disabled={versionBusy || (newVersion.trim() !== '' && !/^\d+\.\d+\.\d+$/.test(newVersion.trim()))}
                                 className="px-3 py-1.5 text-xs font-medium text-white bg-primary-600 hover:bg-primary-700 rounded-md disabled:opacity-50"
                             >
                                 {versionBusy ? 'Creating…' : 'Create draft'}
-                            </button>
+                            </RoleButton>
                         </div>
                     </div>
                 )}
@@ -1421,6 +1455,17 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
 
                     {/* Right content area */}
                     <div className="scroll-region">
+                        {!isCreating && skill.blocked && (
+                            <div className="mx-6 mt-4"><SkillBlockNotice block={skill.blocked} status={skill.status} /></div>
+                        )}
+                        {!isCreating && skill.rescan_finding && (
+                            <div className="mx-6 mt-4"><SkillRescanNotice finding={skill.rescan_finding} /></div>
+                        )}
+                        {!isCreating && skill.repository?.state === 'changed' && (
+                            <div className="mx-6 mt-4">
+                                <SkillRepositoryNotice repository={skill.repository} onImport={onImportFromRepository} />
+                            </div>
+                        )}
                         {isRevoked && (
                             <div className="mx-6 mt-4" data-testid="skill-revoked-banner">
                                 <SkillRevocationNotice info={skill} />
@@ -1604,13 +1649,13 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                 </div>
                                 {!isLocked && !isCreating && onSave && (
                                     <div className="pt-3 border-t border-default flex justify-end">
-                                        <button
+                                        <RoleButton needs="agent_skill:update"
                                             onClick={asyncHandler(handleSaveBasicInfo, 'click')}
                                             disabled={savingEdits}
                                             className="px-4 py-2 text-sm font-medium bg-primary text-white rounded-md hover:bg-primary-600 disabled:opacity-50"
                                         >
                                             {savingEdits ? 'Saving…' : 'Save Basic Info'}
-                                        </button>
+                                        </RoleButton>
                                     </div>
                                 )}
                             </div>
@@ -1715,13 +1760,13 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                 )}
                                 {!isLocked && !isCreating && onSave && (
                                     <div className="pt-3 border-t border-default flex justify-end">
-                                        <button
+                                        <RoleButton needs="agent_skill:update"
                                             onClick={asyncHandler(handleSaveMetadata, 'click')}
                                             disabled={savingEdits}
                                             className="px-4 py-2 text-sm font-medium bg-primary text-white rounded-md hover:bg-primary-600 disabled:opacity-50"
                                         >
                                             {savingEdits ? 'Saving…' : 'Save Metadata'}
-                                        </button>
+                                        </RoleButton>
                                     </div>
                                 )}
                             </div>
@@ -1917,7 +1962,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                         />
                                         {!isCreating && onSave && (
                                             <div className="flex justify-end px-4 py-2 border-t border-default">
-                                                <button
+                                                <RoleButton needs="agent_skill:update"
                                                     onClick={asyncHandler(async () => {
                                                         if (!skillMdContent.trim()) {
                                                             toast.error('SKILL.md cannot be empty');
@@ -1939,7 +1984,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                                 >
                                                     {savingEdits ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
                                                     <span>Save SKILL.md</span>
-                                                </button>
+                                                </RoleButton>
                                             </div>
                                         )}
                                     </div>
@@ -1974,10 +2019,10 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                         <p className="text-xs text-muted mt-0.5">Reference documents and files in the skill's <code className="px-1 py-0.5 bg-surface-raised rounded text-xs">references/</code> directory.</p>
                                     </div>
                                     {canEdit && createResource && (
-                                        <button onClick={() => { resetResourceForm(); setShowResourceForm(true); }}
+                                        <RoleButton needs="agent_skill:update" onClick={() => { resetResourceForm(); setShowResourceForm(true); }}
                                                 className="flex items-center space-x-1.5 px-3 py-1.5 text-sm bg-primary-600 text-white rounded-lg hover:bg-primary-700 transition-colors">
                                             <Plus className="w-3.5 h-3.5" /><span>Add Resource</span>
-                                        </button>
+                                        </RoleButton>
                                     )}
                                 </div>
 
@@ -2014,9 +2059,9 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                                       className="w-full px-3 py-2 text-sm font-mono border border-strong rounded-lg focus:ring-2 focus:ring-primary-500" />
                                         </div>
                                         <div className="flex items-center space-x-2">
-                                            <button onClick={asyncHandler(handleResourceSave, 'click')} className="flex items-center space-x-1.5 px-4 py-1.5 text-sm bg-primary-600 text-white rounded-lg hover:bg-primary-700">
+                                            <RoleButton needs="agent_skill:update" onClick={asyncHandler(handleResourceSave, 'click')} className="flex items-center space-x-1.5 px-4 py-1.5 text-sm bg-primary-600 text-white rounded-lg hover:bg-primary-700">
                                                 <CheckCircle className="w-3.5 h-3.5" /><span>{editingResource ? 'Update' : 'Create'}</span>
-                                            </button>
+                                            </RoleButton>
                                             <button onClick={resetResourceForm} className="px-4 py-1.5 text-sm text-secondary hover:bg-surface-raised rounded-lg">Cancel</button>
                                         </div>
                                     </div>
@@ -2047,7 +2092,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                                         {canEdit && (
                                                             <div className="flex items-center space-x-0.5 pr-3 flex-shrink-0">
                                                                 <button onClick={asyncHandler(() => handleResourceEdit(res), 'click')} className="p-1.5 text-muted hover:text-primary-600 hover:bg-surface-raised rounded" title="Edit"><Edit className="w-3.5 h-3.5" /></button>
-                                                                <button onClick={asyncHandler(() => handleResourceDelete(res), 'click')} className="p-1.5 text-muted hover:text-red-600 hover:bg-red-50 rounded" title="Delete"><Trash2 className="w-3.5 h-3.5" /></button>
+                                                                <RoleButton needs="agent_skill:update" onClick={asyncHandler(() => handleResourceDelete(res), 'click')} className="p-1.5 text-muted hover:text-red-600 hover:bg-red-50 rounded" title="Delete"><Trash2 className="w-3.5 h-3.5" /></RoleButton>
                                                             </div>
                                                         )}
                                                     </div>
@@ -2097,10 +2142,10 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                         <p className="text-xs text-muted mt-0.5">Executable scripts bundled with this skill.</p>
                                     </div>
                                     {canEdit && createScript && (
-                                        <button onClick={() => { resetScriptForm(); setShowScriptForm(true); }}
+                                        <RoleButton needs="agent_skill:update" onClick={() => { resetScriptForm(); setShowScriptForm(true); }}
                                                 className="flex items-center space-x-1.5 px-3 py-1.5 text-sm bg-primary-600 text-white rounded-lg hover:bg-primary-700 transition-colors">
                                             <Plus className="w-3.5 h-3.5" /><span>Add Script</span>
-                                        </button>
+                                        </RoleButton>
                                     )}
                                 </div>
 
@@ -2146,9 +2191,9 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                                       className="w-full px-3 py-2 text-sm font-mono border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 bg-gray-900 text-gray-100" />
                                         </div>
                                         <div className="flex items-center space-x-2">
-                                            <button onClick={asyncHandler(handleScriptSave, 'click')} className="flex items-center space-x-1.5 px-4 py-1.5 text-sm bg-primary-600 text-white rounded-lg hover:bg-primary-700">
+                                            <RoleButton needs="agent_skill:update" onClick={asyncHandler(handleScriptSave, 'click')} className="flex items-center space-x-1.5 px-4 py-1.5 text-sm bg-primary-600 text-white rounded-lg hover:bg-primary-700">
                                                 <CheckCircle className="w-3.5 h-3.5" /><span>{editingScript ? 'Update' : 'Create'}</span>
-                                            </button>
+                                            </RoleButton>
                                             <button onClick={resetScriptForm} className="px-4 py-1.5 text-sm text-secondary hover:bg-surface-raised rounded-lg">Cancel</button>
                                         </div>
                                     </div>
@@ -2179,7 +2224,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                                         {canEdit && (
                                                             <div className="flex items-center space-x-0.5 pr-3 flex-shrink-0">
                                                                 <button onClick={asyncHandler(() => handleScriptEdit(scr), 'click')} className="p-1.5 text-muted hover:text-primary-600 hover:bg-surface-raised rounded" title="Edit"><Edit className="w-3.5 h-3.5" /></button>
-                                                                <button onClick={asyncHandler(() => handleScriptDelete(scr), 'click')} className="p-1.5 text-muted hover:text-red-600 hover:bg-red-50 rounded" title="Delete"><Trash2 className="w-3.5 h-3.5" /></button>
+                                                                <RoleButton needs="agent_skill:update" onClick={asyncHandler(() => handleScriptDelete(scr), 'click')} className="p-1.5 text-muted hover:text-red-600 hover:bg-red-50 rounded" title="Delete"><Trash2 className="w-3.5 h-3.5" /></RoleButton>
                                                             </div>
                                                         )}
                                                     </div>
@@ -2240,10 +2285,10 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                         <p className="text-xs text-muted mt-0.5">Data files, templates, and other assets bundled with this skill.</p>
                                     </div>
                                     {canEdit && createAsset && (
-                                        <button onClick={() => { resetAssetForm(); setShowAssetForm(true); }}
+                                        <RoleButton needs="agent_skill:update" onClick={() => { resetAssetForm(); setShowAssetForm(true); }}
                                                 className="flex items-center space-x-1.5 px-3 py-1.5 text-sm bg-primary-600 text-white rounded-lg hover:bg-primary-700 transition-colors">
                                             <Plus className="w-3.5 h-3.5" /><span>Add Asset</span>
-                                        </button>
+                                        </RoleButton>
                                     )}
                                 </div>
 
@@ -2295,9 +2340,9 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                                       className="w-full px-3 py-2 text-sm font-mono border border-strong rounded-lg focus:ring-2 focus:ring-primary-500" />
                                         </div>
                                         <div className="flex items-center space-x-2">
-                                            <button onClick={asyncHandler(handleAssetSave, 'click')} className="flex items-center space-x-1.5 px-4 py-1.5 text-sm bg-primary-600 text-white rounded-lg hover:bg-primary-700">
+                                            <RoleButton needs="agent_skill:update" onClick={asyncHandler(handleAssetSave, 'click')} className="flex items-center space-x-1.5 px-4 py-1.5 text-sm bg-primary-600 text-white rounded-lg hover:bg-primary-700">
                                                 <CheckCircle className="w-3.5 h-3.5" /><span>{editingAsset ? 'Update' : 'Create'}</span>
-                                            </button>
+                                            </RoleButton>
                                             <button onClick={resetAssetForm} className="px-4 py-1.5 text-sm text-secondary hover:bg-surface-raised rounded-lg">Cancel</button>
                                         </div>
                                     </div>
@@ -2328,7 +2373,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                                         {canEdit && (
                                                             <div className="flex items-center space-x-0.5 pr-3 flex-shrink-0">
                                                                 <button onClick={asyncHandler(() => handleAssetEdit(asset), 'click')} className="p-1.5 text-muted hover:text-primary-600 hover:bg-surface-raised rounded" title="Edit"><Edit className="w-3.5 h-3.5" /></button>
-                                                                <button onClick={asyncHandler(() => handleAssetDelete(asset), 'click')} className="p-1.5 text-muted hover:text-red-600 hover:bg-red-50 rounded" title="Delete"><Trash2 className="w-3.5 h-3.5" /></button>
+                                                                <RoleButton needs="agent_skill:update" onClick={asyncHandler(() => handleAssetDelete(asset), 'click')} className="p-1.5 text-muted hover:text-red-600 hover:bg-red-50 rounded" title="Delete"><Trash2 className="w-3.5 h-3.5" /></RoleButton>
                                                             </div>
                                                         )}
                                                     </div>
@@ -2389,7 +2434,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                                     Select which groups can access this skill. Changes require saving.
                                                 </p>
                                             </div>
-                                            <button
+                                            <RoleButton needs="agent_skill:update"
                                                 onClick={asyncHandler(handleSaveGroups, 'click')}
                                                 disabled={!groupsDirty || savingGroups}
                                                 className={`px-4 py-2 text-sm font-medium rounded-lg flex items-center space-x-2 transition-colors ${
@@ -2404,7 +2449,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                                     <Save className="w-4 h-4" />
                                                 )}
                                                 <span>Save Changes</span>
-                                            </button>
+                                            </RoleButton>
                                         </div>
 
                                         {groupsDirty && (
@@ -2476,7 +2521,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                     />
                                 ))}
                                 <div className="flex justify-end">
-                                    <button
+                                    <RoleButton needs="agent_skill:update"
                                         type="button"
                                         onClick={asyncHandler(handleSaveLimits, 'click')}
                                         disabled={savingEdits}
@@ -2484,7 +2529,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                     >
                                         {savingEdits ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
                                         Save Limits
-                                    </button>
+                                    </RoleButton>
                                 </div>
                             </div>
                         )}
@@ -2503,7 +2548,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                 />
                                 {!isCreating && (
                                     <div className="flex justify-end">
-                                        <button
+                                        <RoleButton needs="agent_skill:update"
                                             type="button"
                                             onClick={asyncHandler(handleSavePrice, 'click')}
                                             disabled={savingPrice || priceChange === null || !priceChange.valid}
@@ -2511,7 +2556,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                         >
                                             {savingPrice ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
                                             Save Price
-                                        </button>
+                                        </RoleButton>
                                     </div>
                                 )}
                                 {isCreating && (
@@ -2549,6 +2594,8 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                         {activeTab === 'provenance' && !isCreating && (
                             <SkillProvenancePanel skillId={skill.id} fields={skill} />
                         )}
+
+                        {activeTab === 'use' && !isCreating && <SkillUsePanel key={skill.id} skillId={skill.id} />}
 
                         {activeTab === 'distribution' && !isCreating && (
                             <SkillDistributionPanel skillId={skill.id} canPublish={canPublish} />

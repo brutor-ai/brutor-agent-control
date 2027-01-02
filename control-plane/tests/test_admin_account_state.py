@@ -100,7 +100,7 @@ def test_clearing_needs_the_permission_and_the_tenant(h):
     target = _id(h, "admin_t1")
     reader = h.limited_headers("t1", [Permission.ADMIN_USER_READ], username="reader_t1")
     assert h.client.delete(f"/v1/admin/users/tenant/{target}/failed-sign-ins", headers=reader).status_code == 403
-    assert h.client.delete(f"/v1/admin/users/tenant/{target}/failed-sign-ins", headers=h.headers("t2")).status_code == 403
+    assert h.client.delete(f"/v1/admin/users/tenant/{target}/failed-sign-ins", headers=h.headers("t2")).status_code == 404
 
 
 def test_the_list_says_who_has_a_second_factor(h):

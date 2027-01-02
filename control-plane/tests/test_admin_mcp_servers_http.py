@@ -258,3 +258,68 @@ def test_a_server_a_virtual_server_references_is_not_deleted_and_the_answer_list
     assert h.client.get(f"/v1/admin/mcp-servers/{sid}", headers=h.headers()).status_code == 200
     declared = h.client.app.openapi()["paths"]["/v1/admin/mcp-servers/{server_id}"]["delete"]["responses"]["409"]
     assert declared["content"]["application/json"]["schema"] == {"$ref": "#/components/schemas/InUseRefusal"}
+
+
+def test_a_server_shows_no_name_of_another_tenants_identity_provider(h):
+    """`idp_id` has no foreign key. A save refuses another tenant's; a row that
+    holds one all the same gives no name away."""
+    from app.database.models.idp_server import IdPServer
+    from app.database.models.mcp_server import MCPServer
+
+    server = _create(h)["id"]
+    with h.Factory() as s:
+        s.add(IdPServer(id="idp-of-t2", tenant_id="t2", name="Secret Issuer", type="generic", issuer="https://id.t2.example"))
+        s.query(MCPServer).filter(MCPServer.id == server).update({"idp_id": "idp-of-t2"})
+        s.commit()
+    for path in ("/v1/admin/mcp-servers", f"/v1/admin/mcp-servers/{server}"):
+        answer = h.client.get(path, headers=h.headers("t1"))
+        assert answer.status_code == 200 and "Secret Issuer" not in answer.text, answer.text
+
+
+# ---------------------------------------------------------------------------
+# The health check of many servers
+# ---------------------------------------------------------------------------
+
+
+def test_one_check_that_breaks_is_an_error_beside_the_others_answers(h, monkeypatch):
+    """Whatever goes wrong with one server is its own entry of the answer: the
+    entry says what the entries of the others say, and nobody gets a 500."""
+    good, broken = (_create(h, name=n, base_url=f"http://{n}.internal:3000") for n in ("good", "broken"))
+
+    async def health(self, server, **_):
+        if server.id == broken["id"]:
+            raise RuntimeError("something nobody expected")
+        return {"server_id": server.id, "server_name": server.name, "server_url": server.mcp_url, "status": "healthy",
+                "connected": True, "timestamp": "2026-12-01T00:00:00Z", "health_status": "healthy", "check_duration_ms": 1.0}
+
+    monkeypatch.setattr(MCPServerManager, "check_health", health)
+    r = h.client.post("/v1/admin/mcp-servers/health/bulk", headers=h.headers("t1"))
+    assert r.status_code == 200, r.text
+    said = r.json()
+    assert {k: said[k] for k in ("total", "checked", "healthy", "unhealthy", "failed")} == {
+        "total": 2, "checked": 2, "healthy": 1, "unhealthy": 0, "failed": 1}
+    entries = {e["server_id"]: e for e in said["results"]}
+    assert entries[good["id"]]["status"] == "healthy"
+    failed = entries[broken["id"]]
+    assert (failed["status"], failed["connected"], failed["server_name"]) == ("error", False, "broken")
+    assert failed["server_url"] == "http://broken.internal:3000/mcp"
+    assert failed["error"] == "something nobody expected"
+    assert failed["check_duration_ms"] >= 0 and failed["timestamp"] and failed["health_status"]
+
+
+class TestConnectionTest:
+    @pytest.mark.parametrize("url", ["http://10.0.0.7:3000/mcp", "http://192.168.1.20/mcp", "http://169.254.169.254/latest", "ftp://mcp.example/mcp"])
+    def test_an_address_that_is_refused_is_the_callers_fault(self, h, monkeypatch, url):
+        # The suite's own addresses are let through; an installation as it comes has none.
+        monkeypatch.delenv("BRUTOR_OUTBOUND_ALLOW_HOSTS", raising=False)
+        r = h.client.post("/v1/admin/mcp-servers/test-connection", json={"url": url}, headers=h.headers())
+        assert r.status_code == 400, r.text
+        assert r.json()["detail"].startswith("MCP server URL ") and "is refused by the outbound destination policy" in r.json()["detail"]
+
+    def test_a_test_that_breaks_is_ours(self, h, monkeypatch):
+        async def breaks(self, server, *_, **__):
+            raise RuntimeError("it broke")
+
+        monkeypatch.setattr(MCPServerManager, "test_connection", breaks)
+        r = h.client.post("/v1/admin/mcp-servers/test-connection", json={"url": "https://mcp.example.com/mcp"}, headers=h.headers())
+        assert (r.status_code, r.json()["detail"]) == (500, "Connection test failed: it broke")

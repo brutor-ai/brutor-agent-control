@@ -49,9 +49,10 @@ import {
     SuccessorCandidate,
 } from '../../lib/aiSystemTypes';
 import { errorKind } from '../../lib/narrow';
-import { refusedRequirementsOf } from '../../lib/lifecycleGates';
+import { mintedBy, refusedRequirementsOf } from '../../lib/lifecycleGates';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { RoleButton } from '../common/RoleButton';
 
 /** Where the Lifecycle tab sends an operator for a fix it does not own. */
 export type LifecycleHandoff =
@@ -228,6 +229,9 @@ export function LifecyclePanel({ aiSystemId, onOpen, setActiveTab }: LifecyclePa
             case 'replay_passed':
                 reveal('[data-testid="replay-panel"]');
                 return;
+            case 'workload_identity_enforced':
+                setActiveTab?.(`groups:${aiSystemId}:${REQUIREMENT_FIX_LOCATION[key].section}`);
+                return;
             case 'successor_named':
             case 'human_approval':
                 setFocusStage(toStage);
@@ -236,6 +240,27 @@ export function LifecyclePanel({ aiSystemId, onOpen, setActiveTab }: LifecyclePa
                 return;
         }
     };
+
+    const awaiting = contractAwaitingApproval(contracts);
+    const approvalByAnother =
+        awaiting && mintedBy(awaiting, currentAdmin) && !contracts?.self_approval_allowed ? (
+            <span className="text-secondary" data-testid="gate-approval-by-another">
+                You made contract v{awaiting.version}, so another administrator has to approve it.
+                {setActiveTab && (
+                    <>
+                        {' '}
+                        <button
+                            type="button"
+                            onClick={() => setActiveTab('users:admin_users')}
+                            className="text-primary-600 hover:underline font-medium"
+                            data-testid="gate-open-users"
+                        >
+                            See your administrators &rarr;
+                        </button>
+                    </>
+                )}
+            </span>
+        ) : null;
 
     const saveDeclaration = () =>
         run(
@@ -287,13 +312,15 @@ export function LifecyclePanel({ aiSystemId, onOpen, setActiveTab }: LifecyclePa
             )}
             <ReadFailureNotice failure={readFailure('contracts')} onRetry={() => void load()} />
 
-            {notice && !error && (
+            {notice && (
                 <p className="text-sm text-muted" data-testid="lifecycle-notice">
                     {notice}
                 </p>
             )}
 
-            {lifecycle && !error && (
+            {/* A refused action leaves the gate on the screen: what is still
+                missing is what the reader needs next. */}
+            {lifecycle && (
                 <>
                     <div className="border border-default rounded-lg bg-surface-alt px-3 pt-2 pb-3">
                         <StageDiagram
@@ -303,6 +330,7 @@ export function LifecyclePanel({ aiSystemId, onOpen, setActiveTab }: LifecyclePa
                             frameworks={lifecycle.compliance_frameworks}
                             onAction={onAction}
                             busy={busy}
+                            instead={approvalByAnother ? { approver_recorded: approvalByAnother } : undefined}
                         />
                     </div>
 
@@ -338,7 +366,7 @@ export function LifecyclePanel({ aiSystemId, onOpen, setActiveTab }: LifecyclePa
                                 />
                             )}
                             <div className="flex items-center gap-2">
-                                <button
+                                <RoleButton needs="resourcegroup:update"
                                     type="button"
                                     disabled={!draft.trim() || busy === `action:${editing}`}
                                     onClick={() => void saveDeclaration()}
@@ -346,7 +374,7 @@ export function LifecyclePanel({ aiSystemId, onOpen, setActiveTab }: LifecyclePa
                                     data-testid="declare-save"
                                 >
                                     Save
-                                </button>
+                                </RoleButton>
                                 <button
                                     type="button"
                                     onClick={() => setEditing(null)}
@@ -690,7 +718,7 @@ function TransitionRow({
                             data-testid={`approver-${option.to_stage}`}
                         />
                     )}
-                    <button
+                    <RoleButton needs="resourcegroup:update"
                         type="button"
                         disabled={
                             busy
@@ -713,7 +741,7 @@ function TransitionRow({
                         data-testid={`go-${option.to_stage}`}
                     >
                         Move to {option.to_stage}
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 

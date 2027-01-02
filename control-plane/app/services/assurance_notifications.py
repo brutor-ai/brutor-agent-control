@@ -30,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.services.outbound_http import outbound_client
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from ulid import ULID
 
@@ -53,6 +54,7 @@ from app.database.models.notification_channel import (
     NotificationSubscription,
 )
 from app.services.assurance_inbox import AssuranceInboxService
+from app.services.tenant import standing
 
 _SEVERITY_RANK = {"info": 0, "warning": 1, "critical": 2}
 
@@ -262,7 +264,7 @@ class NotificationDeliverer:
     ) -> Tuple[bool, str]:
         try:
             # A channel's URL is an administrator's destination.
-            with outbound_client(timeout=HTTP_TIMEOUT_SECONDS) as client:
+            with outbound_client(timeout=HTTP_TIMEOUT_SECONDS, purpose="webhooks") as client:
                 resp = client.post(url, content=body, headers=headers)
             if 200 <= resp.status_code < 300:
                 return True, ""
@@ -343,19 +345,42 @@ class NotificationDispatcher:
 
     # -- the tick ------------------------------------------------------
 
-    def run_once(self, db: Session, *, now: Optional[datetime] = None) -> int:
+    def run_once(self, db: Session, *, now: Optional[datetime] = None, tenant_id: Optional[str] = None) -> int:
         """One dispatch tick: tail fresh inbox events, decide per
         subscription, send, then retry previously failed deliveries.
-        Returns the number of messages actually sent."""
+        Returns the number of messages actually sent. Of `tenant_id` alone,
+        when it is given."""
         now = now or _now()
-        sent = self._dispatch_new_events(db, now)
-        sent += self._retry_failed(db, now)
+        sent = self._dispatch_new_events(db, now, tenant_id)
+        sent += self._retry_failed(db, now, tenant_id)
         return sent
 
-    def _dispatch_new_events(self, db: Session, now: datetime) -> int:
+    @staticmethod
+    def tenants_with_work(db: Session, *, now: Optional[datetime] = None) -> List[str]:
+        """Whose fresh events or failed deliveries a tick may have to send."""
+        now = now or _now()
+        fresh = standing.working(
+            db.query(AssuranceInboxEvent.tenant_id), AssuranceInboxEvent.tenant_id, standing.NOTIFY
+        ).filter(
+            AssuranceInboxEvent.at >= now - timedelta(minutes=LOOKBACK_MINUTES),
+            AssuranceInboxEvent.event.in_(("created", "reoccurred")),
+            AssuranceInboxEvent.tenant_id.in_(
+                select(NotificationSubscription.tenant_id).where(NotificationSubscription.enabled.is_(True))),
+        ).distinct()
+        failed = standing.working(
+            db.query(NotificationDelivery.tenant_id), NotificationDelivery.tenant_id, standing.NOTIFY
+        ).filter(
+            NotificationDelivery.status == DELIVERY_FAILED,
+            NotificationDelivery.attempts < MAX_DELIVERY_ATTEMPTS,
+            NotificationDelivery.next_attempt_at <= now,
+        ).distinct()
+        return sorted({row[0] for query in (fresh, failed) for row in query})
+
+    def _dispatch_new_events(self, db: Session, now: datetime, tenant_id: Optional[str] = None) -> int:
         since = now - timedelta(minutes=LOOKBACK_MINUTES)
         rows: List[Tuple[AssuranceInboxEvent, AssuranceInboxItem]] = (
-            db.query(AssuranceInboxEvent, AssuranceInboxItem)
+            standing.working(
+                db.query(AssuranceInboxEvent, AssuranceInboxItem), AssuranceInboxItem.tenant_id, standing.NOTIFY)
             .join(
                 AssuranceInboxItem,
                 AssuranceInboxItem.id == AssuranceInboxEvent.item_id,
@@ -363,6 +388,7 @@ class NotificationDispatcher:
             .filter(
                 AssuranceInboxEvent.at >= since,
                 AssuranceInboxEvent.event.in_(("created", "reoccurred")),
+                *([AssuranceInboxEvent.tenant_id == tenant_id] if tenant_id is not None else []),
             )
             .order_by(AssuranceInboxEvent.at.asc())
             .all()
@@ -417,13 +443,14 @@ class NotificationDispatcher:
             db.commit()
         return sent
 
-    def _retry_failed(self, db: Session, now: datetime) -> int:
+    def _retry_failed(self, db: Session, now: datetime, tenant_id: Optional[str] = None) -> int:
         rows = (
-            db.query(NotificationDelivery)
+            standing.working(db.query(NotificationDelivery), NotificationDelivery.tenant_id, standing.NOTIFY)
             .filter(
                 NotificationDelivery.status == DELIVERY_FAILED,
                 NotificationDelivery.attempts < MAX_DELIVERY_ATTEMPTS,
                 NotificationDelivery.next_attempt_at <= now,
+                *([NotificationDelivery.tenant_id == tenant_id] if tenant_id is not None else []),
             )
             .order_by(NotificationDelivery.next_attempt_at.asc())
             .limit(50)

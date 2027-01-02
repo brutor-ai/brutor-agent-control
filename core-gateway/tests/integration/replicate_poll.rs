@@ -63,6 +63,8 @@ async fn a_replicate_prediction_is_polled_on_the_models_endpoint_not_where_the_a
         .mount(&provider)
         .await;
 
+    // The provider answers with a link to itself.
+    brutor_gateway_core::services::outbound_policy::links_reach_for_tests(&["127.0.0.0/8"]);
     seed_topology(&pool).await;
     let key = common::seed_api_key(&pool, T, "rg1", None, "k-replicate").await;
     common::seed_llm_provider(&pool, "prov-replicate", T, "replicate").await;

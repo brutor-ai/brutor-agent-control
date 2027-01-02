@@ -35,6 +35,7 @@ from app.database.models.tenant import Tenant
 from app.services.llm.model.llm_models_manager import LLModelsManager
 from tests.admin_endpoint_harness import build_admin_harness, throwaway_pg_database
 from tests.guardrail_payloads import surfaces
+from tests.two_tenant_world import keys_off
 
 NOBODYS = "of-nobody"
 OWNERS = {"t1": 101, "t2": 102}
@@ -95,6 +96,7 @@ def test_a_policy_stored_with_another_tenants_model_binds_nothing(h):
 
     assert _policy(h, "t1").status_code == 201
     with h.Factory() as s:
+        keys_off(s)
         s.query(SemanticPolicy).update({"judge_model_id": "model-t2"})
         assert system_model_bindings.sync_tenant(s, "t1")["added"] == 0
         assert s.query(resource_group_llm_models).count() == 0

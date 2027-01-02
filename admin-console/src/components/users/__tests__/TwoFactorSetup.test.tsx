@@ -4,385 +4,209 @@
  */
 
 /**
- * TOTP enrolment and removal for the signed-in admin.
+ * How the signed-in administrator signs in: passkeys, an authenticator app,
+ * recovery codes.
  *
- * The thing worth pinning is the status read. Run from a render-phase guard
- * (`status === null && !loading`) that swallows failures, one failing request
- * would clear `loading` with `status` still null and fire the next: a tight request
- * loop against the control plane, behind a spinner that never resolves. Unknown
- * status also has to stay unknown, never rendered as "2FA is off, enable it".
- *
- * Beyond that: the code sent on verify and disable, that a rejected code changes
- * nothing, that recovery codes are shown, copyable and downloadable once, that
- * how many remain is said, and that new ones are made with a current code.
+ * Pinned: that nothing is changed without a proof of now, which is sent with
+ * the act it was asked for; that a refused proof changes nothing and is said;
+ * that an unknown state stays unknown, never rendered as "off"; that recovery
+ * codes are shown once; and that a passkey that belongs to another address
+ * says so. The browser's part (`lib/passkey.ts`) is a double here; the real one
+ * was driven with a virtual authenticator.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
 const request = vi.fn();
-// The client's own methods, issued through `request`.
-const gateway = { gatewayClient: clientOver(request) };
+const browser = { here: null as string | null, create: vi.fn(), ask: vi.fn() };
 
-vi.mock('../../../hooks/useGateway', () => ({ useGateway: () => gateway }));
+vi.mock('../../../hooks/useAuth', () => ({ useAuth: () => auth }));
+vi.mock('../../../lib/passkey', async (original) => ({
+    ...(await original<object>()),
+    whyNoPasskeysHere: () => browser.here,
+    createPasskey: (options: unknown) => browser.create(options) as unknown,
+    askForPasskey: (options: unknown) => browser.ask(options) as unknown,
+}));
 
 import { TwoFactorSetup } from '../TwoFactorSetup';
 import { clientOver } from '../../../test/clientOver';
 
-const STATUS = '/v1/admin/users/me/2fa/status';
-const SETUP = '/v1/admin/users/me/2fa/setup';
-const VERIFY = '/v1/admin/users/me/2fa/verify';
-const DISABLE = '/v1/admin/users/me/2fa/disable';
-const RECOVERY = '/v1/admin/users/me/2fa/recovery-codes';
-
+const auth = { gatewayClient: clientOver(request) };
+const ME = '/v1/admin/users/me';
 const QR = { qr_code: 'data:image/png;base64,QQ==', secret: 'JBSWY3DPEHPK3PXP' };
 const CODES = ['AAAA-1111-BBBB', 'CCCC-2222-DDDD'];
+const mac = { id: 'p1', name: 'Mac', address: 'localhost', synced: false, created_at: '2026-12-01T10:00:00Z', last_used_at: null };
 
-type Handler = () => unknown;
+const status = (more: object = {}) => ({
+    enabled: false, passkeys: 0, recovery_codes_remaining: 0, required: false, passkeys_only: false, prove_with: ['password'], ...more,
+});
 
-function serve(routes: Partial<Record<string, Handler>>) {
-    request.mockImplementation((url: string) => {
-        const handler = routes[url];
-        if (!handler) return Promise.reject(new Error(`unexpected ${url}`));
-        return Promise.resolve().then(handler);
+let state = { status: status(), passkeys: [] as object[], console_address: null as string | null };
+let refuse: Record<string, Error> = {};
+
+function serve(answers: Record<string, unknown> = {}) {
+    request.mockImplementation((path: string) => {
+        if (path in refuse) return Promise.reject(refuse[path]);
+        if (path === `${ME}/2fa/status`) return Promise.resolve(state.status);
+        if (path === `${ME}/passkeys` && !(path in answers)) return Promise.resolve({ passkeys: state.passkeys, most: 20, console_address: state.console_address });
+        if (path === `${ME}/proof/passkey`) return Promise.resolve({ options: { challenge: 'for-a-proof' } });
+        return path in answers ? Promise.resolve(answers[path]) : Promise.reject(new Error(`unexpected ${path}`));
     });
 }
-
-function statusCalls(): number {
-    return (request.mock.calls as unknown as Array<[string]>).filter(([url]) => url === STATUS).length;
-}
-
-const enterCode = (value: string) =>
-    fireEvent.change(screen.getByPlaceholderText('000000'), { target: { value } });
-
-async function toQrStep(routes: Partial<Record<string, Handler>> = {}) {
-    serve({ [STATUS]: () => ({ enabled: false }), [SETUP]: () => QR, ...routes });
-    render(<TwoFactorSetup onStatusChange={onStatusChange} />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Enable 2FA' }));
-    await screen.findByAltText('2FA QR Code');
-}
-
-async function toDisableStep(routes: Partial<Record<string, Handler>> = {}) {
-    serve({ [STATUS]: () => ({ enabled: true }), ...routes });
-    render(<TwoFactorSetup onStatusChange={onStatusChange} />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Disable 2FA' }));
-    await screen.findByText(/Enter your current 6-digit code/);
-}
-
-const onStatusChange = vi.fn();
+const sent = (path: string) =>
+    (request.mock.calls as [string, RequestInit | undefined][])
+        .filter(([p, init]) => p === path && init?.method !== undefined)
+        .map(([, init]) => JSON.parse((init?.body as string | undefined) ?? '{}') as unknown);
+const click = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }));
+const type = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
 
 describe('TwoFactorSetup', () => {
     beforeEach(() => {
-        vi.clearAllMocks();
+        request.mockReset();
+        browser.here = null;
+        browser.create.mockReset().mockResolvedValue({ id: 'new' });
+        browser.ask.mockReset().mockResolvedValue({ id: 'mine' });
+        state = { status: status(), passkeys: [], console_address: null };
+        refuse = {};
         vi.spyOn(console, 'error').mockImplementation(() => {});
     });
-
     afterEach(() => {
         cleanup();
         vi.restoreAllMocks();
     });
 
-    describe('status', () => {
-        it('offers enable when 2FA is off', async () => {
-            serve({ [STATUS]: () => ({ enabled: false }) });
-            render(<TwoFactorSetup />);
-
-            expect(await screen.findByRole('button', { name: 'Enable 2FA' })).toBeInTheDocument();
-            expect(screen.getByText(/Add an extra layer/)).toBeInTheDocument();
-            expect(screen.queryByRole('button', { name: 'Disable 2FA' })).not.toBeInTheDocument();
-        });
-
-        it('offers disable when 2FA is on', async () => {
-            serve({ [STATUS]: () => ({ enabled: true }) });
-            render(<TwoFactorSetup />);
-
-            expect(await screen.findByRole('button', { name: 'Disable 2FA' })).toBeInTheDocument();
-            expect(screen.getByText(/your account is protected/)).toBeInTheDocument();
-            expect(screen.queryByRole('button', { name: 'Enable 2FA' })).not.toBeInTheDocument();
-        });
-
-        it('asks once, however often it re-renders', async () => {
-            serve({ [STATUS]: () => ({ enabled: false }) });
-            render(<TwoFactorSetup />);
-            await screen.findByRole('button', { name: 'Enable 2FA' });
-            expect(statusCalls()).toBe(1);
-        });
-
-        it('does not hammer the server when the status read fails', async () => {
-            serve({
-                [STATUS]: () => {
-                    throw new Error('status unavailable');
-                },
-            });
-            render(<TwoFactorSetup />);
-
-            expect(await screen.findByText('status unavailable')).toBeInTheDocument();
-            await new Promise((resolve) => setTimeout(resolve, 100));
-            expect(statusCalls()).toBe(1);
-        });
-
-        it('keeps a failed read unknown: no enable or disable on a guess, and Retry asks again', async () => {
-            let healthy = false;
-            serve({
-                [STATUS]: () => {
-                    if (!healthy) throw new Error('status unavailable');
-                    return { enabled: true };
-                },
-            });
-            render(<TwoFactorSetup />);
-            await screen.findByText('status unavailable');
-
-            expect(screen.queryByRole('button', { name: 'Enable 2FA' })).not.toBeInTheDocument();
-            expect(screen.queryByRole('button', { name: 'Disable 2FA' })).not.toBeInTheDocument();
-
-            healthy = true;
-            fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-
-            expect(await screen.findByRole('button', { name: 'Disable 2FA' })).toBeInTheDocument();
-            expect(statusCalls()).toBe(2);
-            expect(screen.queryByText('status unavailable')).not.toBeInTheDocument();
-        });
-    });
-
-    describe('enrolment', () => {
-        it('POSTs setup and shows the QR code and manual secret from the response', async () => {
-            await toQrStep();
-
-            expect(request).toHaveBeenCalledWith(SETUP, { method: 'POST' });
-            expect(screen.getByAltText('2FA QR Code')).toHaveAttribute('src', QR.qr_code);
-            expect(screen.getByText(QR.secret)).toBeInTheDocument();
-        });
-
-        it('shows why setup failed and stays on the enable button', async () => {
-            serve({
-                [STATUS]: () => ({ enabled: false }),
-                [SETUP]: () => {
-                    throw new Error('2FA is already enabled');
-                },
-            });
-            render(<TwoFactorSetup />);
-            fireEvent.click(await screen.findByRole('button', { name: 'Enable 2FA' }));
-
-            expect(await screen.findByText('2FA is already enabled')).toBeInTheDocument();
-            expect(screen.queryByAltText('2FA QR Code')).not.toBeInTheDocument();
-        });
-
-        it('takes digits only, at most six, and will not verify fewer', async () => {
-            await toQrStep();
-            const input = screen.getByPlaceholderText('000000');
-
-            enterCode('12a4');
-            expect(input).toHaveValue('124');
-            expect(screen.getByRole('button', { name: 'Verify' })).toBeDisabled();
-
-            enterCode('12345678');
-            expect(input).toHaveValue('123456');
-            expect(screen.getByRole('button', { name: 'Verify' })).toBeEnabled();
-        });
-
-        it('sends the code, then shows recovery codes and reports enabled', async () => {
-            await toQrStep({ [VERIFY]: () => ({ enabled: true, recovery_codes: CODES }) });
-
-            enterCode('123456');
-            fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
-
-            expect(await screen.findByText('AAAA-1111-BBBB')).toBeInTheDocument();
-            expect(screen.getByText('CCCC-2222-DDDD')).toBeInTheDocument();
-            expect(request).toHaveBeenCalledWith(VERIFY, {
-                method: 'POST',
-                body: JSON.stringify({ code: '123456' }),
-            });
-            expect(onStatusChange).toHaveBeenCalledWith(true);
-
-            fireEvent.click(screen.getByRole('button', { name: 'Done' }));
-            expect(screen.queryByText('AAAA-1111-BBBB')).not.toBeInTheDocument();
-            expect(screen.getByText(/your account is protected/)).toBeInTheDocument();
-        });
-
-        it('stays on the QR step when the code is rejected, and reports nothing as enabled', async () => {
-            await toQrStep({
-                [VERIFY]: () => {
-                    throw new Error('Invalid verification code');
-                },
-            });
-            enterCode('000000');
-            fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
-
-            expect(await screen.findByText('Invalid verification code')).toBeInTheDocument();
-            expect(screen.getByAltText('2FA QR Code')).toBeInTheDocument();
-            expect(onStatusChange).not.toHaveBeenCalled();
-        });
-
-        it('Cancel returns to idle with the code and the last error gone', async () => {
-            await toQrStep({
-                [VERIFY]: () => {
-                    throw new Error('Invalid verification code');
-                },
-            });
-            enterCode('000000');
-            fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
-            await screen.findByText('Invalid verification code');
-
-            fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-
-            expect(screen.getByRole('button', { name: 'Enable 2FA' })).toBeInTheDocument();
-            expect(screen.queryByText('Invalid verification code')).not.toBeInTheDocument();
-        });
-    });
-
-    describe('recovery codes', () => {
-        async function toBackup() {
-            await toQrStep({ [VERIFY]: () => ({ enabled: true, recovery_codes: CODES }) });
-            enterCode('123456');
-            fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
-            await screen.findByText('AAAA-1111-BBBB');
-        }
-
-        it('copies them one per line', async () => {
-            const writeText = vi.fn().mockResolvedValue(undefined);
-            Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
-            await toBackup();
-
-            fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
-
-            expect(writeText).toHaveBeenCalledWith('AAAA-1111-BBBB\nCCCC-2222-DDDD');
-        });
-
-        it('downloads them as a named text file', async () => {
-            const blobs: Blob[] = [];
-            vi.spyOn(URL, 'createObjectURL').mockImplementation((b) => {
-                blobs.push(b as Blob);
-                return 'blob:codes';
-            });
-            const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
-            const downloads: string[] = [];
-            vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
-                downloads.push(this.download);
-            });
-            await toBackup();
-
-            fireEvent.click(screen.getByRole('button', { name: 'Download' }));
-
-            expect(downloads).toEqual(['brutor-2fa-recovery-codes.txt']);
-            expect(await blobs[0].text()).toBe('AAAA-1111-BBBB\nCCCC-2222-DDDD');
-            expect(revoke).toHaveBeenCalledWith('blob:codes');
-        });
-    });
-
-    describe('making new recovery codes', () => {
-        it('says how many are left', async () => {
-            serve({ [STATUS]: () => ({ enabled: true, recovery_codes_remaining: 3 }) });
-            render(<TwoFactorSetup />);
-            expect(await screen.findByText('3 recovery codes left')).toBeInTheDocument();
-        });
-
-        it('takes a current code and shows the new ones once', async () => {
-            serve({ [STATUS]: () => ({ enabled: true, recovery_codes_remaining: 1 }), [RECOVERY]: () => ({ recovery_codes: CODES }) });
-            render(<TwoFactorSetup />);
-            fireEvent.click(await screen.findByRole('button', { name: 'Make new recovery codes' }));
-            enterCode('112233');
-            fireEvent.click(screen.getByRole('button', { name: 'Make new codes' }));
-            expect(await screen.findByText('AAAA-1111-BBBB')).toBeInTheDocument();
-            expect(request).toHaveBeenCalledWith(RECOVERY, { method: 'POST', body: JSON.stringify({ code: '112233' }) });
-            fireEvent.click(screen.getByRole('button', { name: 'Done' }));
-            expect(await screen.findByText('2 recovery codes left')).toBeInTheDocument();
-        });
-
-        it('a rejected code makes nothing new', async () => {
-            serve({
-                [STATUS]: () => ({ enabled: true, recovery_codes_remaining: 4 }),
-                [RECOVERY]: () => { throw new Error('Invalid TOTP code'); },
-            });
-            render(<TwoFactorSetup />);
-            fireEvent.click(await screen.findByRole('button', { name: 'Make new recovery codes' }));
-            enterCode('000000');
-            fireEvent.click(screen.getByRole('button', { name: 'Make new codes' }));
-            expect(await screen.findByText('Invalid TOTP code')).toBeInTheDocument();
-            expect(screen.queryByText('AAAA-1111-BBBB')).not.toBeInTheDocument();
-        });
-    });
-
-    describe('removal', () => {
-        it('needs a full code', async () => {
-            await toDisableStep();
-            enterCode('123');
-            expect(screen.getByRole('button', { name: 'Disable' })).toBeDisabled();
-        });
-
-        it('sends the code and reports disabled', async () => {
-            await toDisableStep({ [DISABLE]: () => ({ enabled: false }) });
-            enterCode('654321');
-            fireEvent.click(screen.getByRole('button', { name: 'Disable' }));
-
-            expect(await screen.findByRole('button', { name: 'Enable 2FA' })).toBeInTheDocument();
-            expect(request).toHaveBeenCalledWith(DISABLE, {
-                method: 'POST',
-                body: JSON.stringify({ code: '654321' }),
-            });
-            expect(onStatusChange).toHaveBeenCalledWith(false);
-        });
-
-        it('stays protected when the code is rejected', async () => {
-            await toDisableStep({
-                [DISABLE]: () => {
-                    throw new Error('Invalid TOTP code');
-                },
-            });
-            enterCode('000000');
-            fireEvent.click(screen.getByRole('button', { name: 'Disable' }));
-
-            expect(await screen.findByText('Invalid TOTP code')).toBeInTheDocument();
-            expect(onStatusChange).not.toHaveBeenCalled();
-            expect(screen.getByText(/your account is protected/)).toBeInTheDocument();
-        });
-
-        it("a 409 shows the policy's reason, closes the code entry and stays protected", async () => {
-            // The tenant's two-factor policy requires 2FA of its
-            // administrators, so the control plane refuses to switch it off.
-            const reason =
-                "Two-factor authentication is required for administrators by your organization's security policy and cannot be disabled.";
-            await toDisableStep({
-                [DISABLE]: () => {
-                    throw Object.assign(new Error(reason), { status: 409 });
-                },
-            });
-            enterCode('654321');
-            fireEvent.click(screen.getByRole('button', { name: 'Disable' }));
-
-            expect(await screen.findByText(reason)).toBeInTheDocument();
-            // Another code would not change the answer: no code entry left open.
-            await waitFor(() => expect(screen.queryByPlaceholderText('000000')).not.toBeInTheDocument());
-            expect(screen.getByText(/your account is protected/)).toBeInTheDocument();
-            expect(screen.getByRole('button', { name: 'Disable 2FA' })).toBeInTheDocument();
-            expect(onStatusChange).not.toHaveBeenCalled();
-        });
-
-        it('Cancel backs out without a request', async () => {
-            await toDisableStep();
-            fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-
-            expect(screen.getByRole('button', { name: 'Disable 2FA' })).toBeInTheDocument();
-            expect(request).not.toHaveBeenCalledWith(DISABLE, expect.anything());
-        });
-
-        it.todo(
-            'BUG: a rejected TOTP code reads "Authentication failed", not the server\'s "Invalid TOTP code". gatewayApiClient.ts:656 builds the 401 error from errorData.message and ignores FastAPI\'s errorData.detail. The fix belongs in the shared client',
-        );
-    });
-
-    it('disables the enable button while setup is in flight', async () => {
-        let release: (v: unknown) => void = () => {};
-        const pending = new Promise((resolve) => {
-            release = resolve;
-        });
-        serve({ [STATUS]: () => ({ enabled: false }), [SETUP]: () => pending });
+    it('a state that cannot be read stays unknown, and Retry asks again', async () => {
+        refuse = { [`${ME}/2fa/status`]: new Error('boom') };
+        serve();
         render(<TwoFactorSetup />);
-        fireEvent.click(await screen.findByRole('button', { name: 'Enable 2FA' }));
+        expect(await screen.findByRole('alert')).toHaveTextContent('boom');
+        expect(screen.queryByRole('button', { name: /passkey|app/ })).toBeNull();
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        expect(request.mock.calls.filter(([p]) => p === `${ME}/2fa/status`)).toHaveLength(1);
+        refuse = {};
+        click('Retry');
+        expect(await screen.findByRole('button', { name: 'Add a passkey' })).toBeInTheDocument();
+    });
 
-        const button = await screen.findByRole('button', { name: 'Setting up...' });
-        expect(button).toBeDisabled();
+    it('a first passkey: the password as proof, the browser, then the recovery codes, once', async () => {
+        serve({ [`${ME}/passkeys/options`]: { options: { challenge: 'to-make-one' } } });
+        const onStatusChange = vi.fn();
+        render(<TwoFactorSetup onStatusChange={onStatusChange} />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Add a passkey' }));
+        await screen.findByLabelText('Your current password');
+        type('Your current password', 'the-password');
+        click('Go on');
+        await waitFor(() => expect(sent(`${ME}/passkeys/options`)).toEqual([{ current_password: 'the-password' }]));
+        await screen.findByLabelText('Name');
+        type('Name', 'Work laptop');
+        state = { ...state, status: status({ passkeys: 1, recovery_codes_remaining: 10, prove_with: ['passkey'] }), passkeys: [{ ...mac, name: 'Work laptop' }] };
+        serve({ [`${ME}/passkeys`]: { passkey: mac, recovery_codes: CODES, passkeys: state.passkeys, most: 20 } });
+        click('Add a passkey');
+        for (const code of CODES) expect(await screen.findByText(code)).toBeInTheDocument();
+        expect(browser.create).toHaveBeenCalledWith({ challenge: 'to-make-one' });
+        expect(sent(`${ME}/passkeys`)).toEqual([{ name: 'Work laptop', credential: { id: 'new' } }]);
+        expect(onStatusChange).toHaveBeenCalledWith(true);
+        click('Done');
+        expect(screen.queryByText(CODES[0])).toBeNull();
+    });
 
-        release(QR);
-        await waitFor(() => expect(screen.getByAltText('2FA QR Code')).toBeInTheDocument());
+    it('removing takes a proof asked for that act, and a refused one changes nothing', async () => {
+        state = { ...state, status: status({ enabled: true, passkeys: 1, recovery_codes_remaining: 9, prove_with: ['passkey', 'totp', 'recovery_code'] }), passkeys: [mac] };
+        refuse = { [`${ME}/passkeys/p1/remove`]: new Error('This is not right, or it was used before. Try again.') };
+        serve();
+        render(<TwoFactorSetup />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Remove the passkey Mac' }));
+        fireEvent.click(await screen.findByRole('button', { name: 'Remove with your passkey' }));
+        expect(await screen.findByRole('alert')).toHaveTextContent('This is not right');
+        expect(sent(`${ME}/proof/passkey`)).toEqual([{ act: 'remove_passkey' }]);
+        expect(browser.ask).toHaveBeenCalledWith({ challenge: 'for-a-proof' });
+        expect(sent(`${ME}/passkeys/p1/remove`)).toEqual([{ passkey: { id: 'mine' } }]);
+        expect(screen.getByText('Mac')).toBeInTheDocument();
+
+        refuse = {};
+        serve({ [`${ME}/passkeys/p1/remove`]: { passkeys: [], most: 20 } });
+        click('Type a code instead');
+        type('Code of your authenticator app', '123456');
+        state = { ...state, passkeys: [], status: status({ enabled: true }) };
+        click('Remove');
+        expect(await screen.findByText(/The passkey Mac is removed/)).toBeInTheDocument();
+        expect(sent(`${ME}/passkeys/p1/remove`)[1]).toEqual({ code: '123456' });
+        expect(screen.queryByText('Mac')).toBeNull();
+    });
+
+    it('Cancel at the proof changes nothing', async () => {
+        state = { ...state, status: status({ enabled: true, prove_with: ['totp'] }) };
+        serve();
+        render(<TwoFactorSetup />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Remove the app' }));
+        await screen.findByLabelText('Code of your authenticator app');
+        click('Cancel');
+        expect(screen.getByRole('button', { name: 'Remove the app' })).toBeInTheDocument();
+        expect(sent(`${ME}/2fa/disable`)).toEqual([]);
+    });
+
+    it('an app: the proof, the picture, a first code; digits only, and a wrong one keeps the picture', async () => {
+        refuse = { [`${ME}/2fa/verify`]: new Error('Invalid verification code. Please try again.') };
+        serve({ [`${ME}/2fa/setup`]: QR });
+        render(<TwoFactorSetup />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Set up an app' }));
+        await screen.findByLabelText('Your current password');
+        type('Your current password', 'the-password');
+        click('Go on');
+        expect(await screen.findByAltText(/QR code for your authenticator app/)).toHaveAttribute('src', QR.qr_code);
+        expect(screen.getByText(QR.secret)).toBeInTheDocument();
+        type('Enter the 6-digit code from your app:', '12a34');
+        expect(screen.getByRole('button', { name: 'Verify' })).toBeDisabled();
+        type('Enter the 6-digit code from your app:', '1234567');
+        click('Verify');
+        expect(await screen.findByRole('alert')).toHaveTextContent('Invalid verification code');
+        expect(screen.getByAltText(/QR code/)).toBeInTheDocument();
+        expect(sent(`${ME}/2fa/verify`)).toEqual([{ code: '123456' }]);
+        refuse = {};
+        serve({ [`${ME}/2fa/verify`]: { recovery_codes: [] } });
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Verify' })).toBeEnabled());
+        click('Verify');
+        expect(await screen.findByText('Your authenticator app is set up.')).toBeInTheDocument();
+        expect(screen.queryByText(/won't be shown again/)).toBeNull();
+    });
+
+    it('new recovery codes: says how many are left, takes a proof, shows them once', async () => {
+        state = { ...state, status: status({ enabled: true, recovery_codes_remaining: 1, prove_with: ['totp'] }) };
+        serve({ [`${ME}/2fa/recovery-codes`]: { recovery_codes: CODES } });
+        render(<TwoFactorSetup />);
+        expect(await screen.findByText('1 recovery code left')).toBeInTheDocument();
+        click('Make new recovery codes');
+        await screen.findByLabelText('Code of your authenticator app');
+        type('Code of your authenticator app', '123456');
+        click('Make new codes');
+        const panel = await screen.findByRole('region', { name: 'New recovery codes' });
+        expect(within(panel).getByText(CODES[1])).toBeInTheDocument();
+        expect(sent(`${ME}/2fa/recovery-codes`)).toEqual([{ code: '123456' }]);
+    });
+
+    it('where browsers have no passkeys it says so, and offers the app', async () => {
+        browser.here = 'Browsers have passkeys only at an https:// address, and at localhost.';
+        serve();
+        render(<TwoFactorSetup />);
+        expect(await screen.findByText(/only at an https/)).toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Add a passkey' })).toBeNull();
+        expect(screen.getByRole('button', { name: 'Set up an app' })).toBeInTheDocument();
+    });
+
+    it('a passkey of another address says where it works, and what to do when the address changed', async () => {
+        state = { status: status({ passkeys: 1, prove_with: ['passkey'] }), passkeys: [{ ...mac, address: 'old.cloud.example' }], console_address: 'new.cloud.example' };
+        serve();
+        render(<TwoFactorSetup />);
+        expect(await screen.findByText(/Works at old.cloud.example only, not here/)).toBeInTheDocument();
+        expect(screen.getByText(/has a new address/)).toHaveTextContent(/new.cloud.example.*authenticator app or make new recovery codes/);
+    });
+
+    it('takes passkeys only: no app is offered', async () => {
+        state = { ...state, status: status({ passkeys: 1, passkeys_only: true, prove_with: ['passkey'] }), passkeys: [mac] };
+        serve();
+        render(<TwoFactorSetup />);
+        expect(await screen.findByText(/takes passkeys only/)).toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Set up an app' })).toBeNull();
     });
 });

@@ -19,6 +19,7 @@ from app.database.models.admin import (
 from app.database.models.admin_stream_ticket import AdminStreamTicket
 from app.database.models.admin_device_authorization import AdminDeviceAuthorization
 from app.database.models.admin_mfa import AdminMfaReset, AdminRecoveryCode
+from app.database.models.admin_passkey import AdminPasskey, UsedPasskeyChallenge
 from app.database.models.dcr import DcrInitialAccessToken
 from app.database.models.service_account import ServiceAccount, ServiceAccountToken
 from app.database.models.end_user import EndUser
@@ -83,6 +84,7 @@ from app.database.models.integration_credential import IntegrationCredential
 from app.database.models.integration_token_use import IntegrationTokenUse
 from app.database.models.external_finding import ExternalFinding
 from app.database.models.cost_rollup import CostRollupDaily, CostRollupDay, CostRollupPruned
+from app.database.models.allowed_address import AllowedAddress
 from app.database.models.currency_rate import CurrencyRate
 from app.database.models.exact_numeric import ExactNumeric  # noqa: F401
 from app.database.models.proxy_metric import ProxyMetricEntry
@@ -152,6 +154,7 @@ from app.database.models.agent_skill_dependency import AgentSkillDependency
 from app.database.models.agent_skill_admission import (
     AgentSkillAdmissionException,
     AgentSkillAdmissionPolicy,
+    AgentSkillRescanResult,
     AgentSkillScanEvidence,
     AgentSkillScanRequest,
 )
@@ -162,6 +165,7 @@ from app.database.models.agent_skill_inventory import (
 )
 from app.database.models.agent_skill_activation import AgentSkillActivation
 from app.database.models.agent_skill_active_version import AgentSkillActiveVersion
+from app.database.models.agent_skill_block import AgentSkillBlock
 from app.database.models.batch_job import BatchJob
 from app.database.models.batch_request import BatchRequest
 from app.database.models.policy_bundle import PolicyBundle, PolicyBundleVersion, PolicyTemplate
@@ -216,6 +220,18 @@ from app.database.models.notification import Notification
 from app.database.models.search_provider_config import SearchProviderConfig
 from app.database.models.schema_version import SchemaVersion
 from app.database.models.edition_marker import EditionMarker
+from app.database.models.cloud import (
+    AdminInvitation,
+    SupportGrant,
+    CloudEntraApplication,
+    WholeExport,
+    CloudIdempotencyKey,
+    CloudJob,
+    CloudTenant,
+    CloudTokenUse,
+    CloudUsageDay,
+    TenantAddress,
+)
 from app.database.models.agent_card import (
     AgentCard,
     TRUST_TIER_UNSIGNED,
@@ -473,6 +489,13 @@ from app.database.models.evidence_bundle import EvidenceBundle, BUNDLE_SELECTION
 from app.database.models.evidence_signing_key import EvidenceSigningKey, KEY_STATUSES
 from app.database.models.evidence_settings import EvidenceSettings
 from app.database.models.platform_settings import PlatformSettings
+from app.database.models.private_network import (
+    NetworkBridge,
+    NetworkBridgeEnrolment,
+    NetworkBridgeRootChange,
+    PrivateNetwork,
+    PrivateNetworkAddress,
+)
 from app.database.models.assurance_check_calibration import (
     AssuranceCheckRubric,
     AssuranceCheckReview,
@@ -503,7 +526,9 @@ __all__ = [
     "AdminDeviceAuthorization",
     "AdminStreamTicket",
     "AdminMfaReset",
+    "AdminPasskey",
     "AdminRecoveryCode",
+    "UsedPasskeyChallenge",
     "EndUserMfaReset",
     "EndUserRecoveryCode",
     "DcrInitialAccessToken",
@@ -643,6 +668,7 @@ __all__ = [
     'AgentSkillAsset',
     'AgentSkillExecution',
     'AgentSkillDependency',
+    'AgentSkillRescanResult',
     'AgentSkillScanEvidence',
     'AgentSkillScanRequest',
     'AgentSkillDependencyInventory',
@@ -652,6 +678,7 @@ __all__ = [
     'AgentSkillActivation',
     'AgentSkillDistributionClearance',
     'AgentSkillActiveVersion',
+    'AgentSkillBlock',
 
     # LLM Server and Router
     'LLModel',
@@ -712,6 +739,7 @@ __all__ = [
     'IntegrationTokenUse',
     'ExternalFinding',
     'CostRollupPruned',
+    'AllowedAddress',
     'CurrencyRate',
     'ProxyMetricEntry',
 
@@ -786,6 +814,23 @@ __all__ = [
     # Schema Version
     'SchemaVersion',
     'EditionMarker',
+
+    # Tenants provisioned from outside (Enterprise)
+    'CloudTenant',
+    'TenantAddress',
+    'CloudJob',
+    'CloudTokenUse',
+    'CloudIdempotencyKey',
+    'AdminInvitation',
+    'SupportGrant',
+    'CloudEntraApplication',
+    'WholeExport',
+    'NetworkBridge',
+    'NetworkBridgeEnrolment',
+    'NetworkBridgeRootChange',
+    'PrivateNetwork',
+    'PrivateNetworkAddress',
+    'CloudUsageDay',
 
     # MCP capability snapshots (historical tools/resources/prompts)
     'MCPCapabilitySnapshot',
@@ -984,3 +1029,8 @@ __all__ = [
     "PortalEmailOutbox",
     "PortalSignupToken",
 ]
+
+# After every model: both sides of a link are one tenant's.
+from app.database import Base as _Base, tenant_links as _tenant_links  # noqa: E402
+
+_tenant_links.hold(_Base.metadata)

@@ -26,12 +26,14 @@ import {
 } from 'lucide-react';
 
 import { useGateway } from '../../hooks/useGateway';
+import AddressReach from '../common/AddressReach';
 import { INBOX_CATEGORIES } from '../../lib/assuranceInboxTypes';
 import {
   NotificationChannel,
   NotificationDelivery,
   NotificationSubscription,
 } from '../../lib/notificationTypes';
+import { RoleButton } from '../common/RoleButton';
 
 const EVENT_CLASS_LABELS: Record<string, string> = {
   inbox_item_created: 'New inbox item',
@@ -208,13 +210,13 @@ export const NotificationSettingsTab: React.FC = () => {
       <div className="bg-surface rounded-lg border">
         <div className="px-4 py-3 border-b flex items-center justify-between">
           <h4 className="font-medium text-default">Channels</h4>
-          <button
+          <RoleButton needs="notification:manage"
             onClick={() => setShowChannelForm(true)}
             className="flex items-center space-x-1 px-3 py-1.5 bg-primary-500 text-white rounded-md text-sm hover:bg-primary-600"
           >
             <Plus className="w-4 h-4" />
             <span>Add channel</span>
-          </button>
+          </RoleButton>
         </div>
         {loading && channels.length === 0 ? (
           <div className="p-6 text-center text-sm text-muted">Loading…</div>
@@ -268,7 +270,7 @@ export const NotificationSettingsTab: React.FC = () => {
                       : (testResults[ch.id].error ?? 'Test failed')}
                   </span>
                 )}
-                <button
+                <RoleButton needs="notification:manage"
                   onClick={() => void testChannel(ch.id)}
                   disabled={testing === ch.id}
                   className="p-1.5 text-secondary hover:text-primary-600 rounded"
@@ -279,14 +281,14 @@ export const NotificationSettingsTab: React.FC = () => {
                   ) : (
                     <Send className="w-4 h-4" />
                   )}
-                </button>
-                <button
+                </RoleButton>
+                <RoleButton needs="notification:manage"
                   onClick={() => void removeChannel(ch.id)}
                   className="p-1.5 text-secondary hover:text-red-600 rounded"
                   title="Delete channel"
                 >
                   <Trash2 className="w-4 h-4" />
-                </button>
+                </RoleButton>
               </div>
             ))}
           </div>
@@ -297,7 +299,7 @@ export const NotificationSettingsTab: React.FC = () => {
       <div className="bg-surface rounded-lg border">
         <div className="px-4 py-3 border-b flex items-center justify-between">
           <h4 className="font-medium text-default">Alert subscriptions</h4>
-          <button
+          <RoleButton needs="notification:manage"
             onClick={() => {
               setSubChannel(channels[0]?.id ?? '');
               setShowSubForm(true);
@@ -307,7 +309,7 @@ export const NotificationSettingsTab: React.FC = () => {
           >
             <Plus className="w-4 h-4" />
             <span>Add subscription</span>
-          </button>
+          </RoleButton>
         </div>
         {subscriptions.length === 0 ? (
           <div className="p-6 text-center text-sm text-secondary">
@@ -330,13 +332,13 @@ export const NotificationSettingsTab: React.FC = () => {
                     {' '}· coalesce {Math.round(sub.coalesce_seconds / 60)}m
                   </span>
                 </div>
-                <button
+                <RoleButton needs="notification:manage"
                   onClick={() => void removeSubscription(sub.id)}
                   className="p-1.5 text-secondary hover:text-red-600 rounded"
                   title="Delete subscription"
                 >
                   <Trash2 className="w-4 h-4" />
-                </button>
+                </RoleButton>
               </div>
             ))}
           </div>
@@ -425,6 +427,7 @@ export const NotificationSettingsTab: React.FC = () => {
               />
               {chKind === 'webhook' && (
                 <>
+                  <AddressReach urls={[chUrl]} />
                   <label className="block text-sm font-medium text-default">
                     Signing secret{' '}
                     <span className="text-muted font-normal">
@@ -451,13 +454,13 @@ export const NotificationSettingsTab: React.FC = () => {
               >
                 Cancel
               </button>
-              <button
+              <RoleButton needs="notification:manage"
                 onClick={() => void createChannel()}
                 disabled={saving || !chName.trim() || !chUrl.trim()}
                 className="px-3 py-1.5 bg-primary-500 text-white rounded-md text-sm disabled:opacity-50"
               >
                 Create channel
-              </button>
+              </RoleButton>
             </div>
           </div>
         </div>
@@ -550,13 +553,13 @@ export const NotificationSettingsTab: React.FC = () => {
               >
                 Cancel
               </button>
-              <button
+              <RoleButton needs="notification:manage"
                 onClick={() => void createSubscription()}
                 disabled={saving || !subChannel}
                 className="px-3 py-1.5 bg-primary-500 text-white rounded-md text-sm disabled:opacity-50"
               >
                 Create subscription
-              </button>
+              </RoleButton>
             </div>
           </div>
         </div>

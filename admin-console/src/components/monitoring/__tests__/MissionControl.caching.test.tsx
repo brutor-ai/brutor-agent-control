@@ -25,6 +25,7 @@ const getPromptCacheAggregates = vi.fn();
 const getPromptCacheTimeseries = vi.fn();
 
 const page = vi.hoisted(() => () => import('../../../test/monitoring/missionControlPage'));
+vi.mock('../../../hooks/useAuth', async () => (await import('../../../test/auth/everyPermission')).everyPermissionModule());
 vi.mock('../../../hooks/useGateway', async () =>
     (await page()).useGatewayModule(() => ({ getCacheStats, getVPTMetrics, getPromptCacheAggregates, getPromptCacheTimeseries })),
 );

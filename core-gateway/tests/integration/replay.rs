@@ -27,6 +27,7 @@ use brutor_gateway_core::services::replay::{
 };
 
 use super::common;
+use brutor_gateway_core::services::tenant_gate::NoTenantGate;
 
 // ---------------------------------------------------------------------------
 // Seeding
@@ -960,7 +961,6 @@ async fn a_contract_that_cannot_be_evaluated_fails_the_run_with_its_reason(pool:
     for (contract, want) in [
         ("ctr-other", "belongs to another AI System"),
         ("ctr-old", "mint a new version"),
-        ("ctr-elsewhere", "does not exist in this tenant"),
     ] {
         let run_id = runner::run_suite(&pool, &keyring(), t, "suite-1", contract, "manual", None)
             .await
@@ -972,18 +972,13 @@ async fn a_contract_that_cannot_be_evaluated_fails_the_run_with_its_reason(pool:
         assert!(error.contains(want), "{contract}: {error}");
     }
 
-    // A run cannot even be stored naming a contract that does not exist.
-    let refused = runner::run_suite(
-        &pool,
-        &keyring(),
-        t,
-        "suite-1",
-        "ctr-missing",
-        "manual",
-        None,
-    )
-    .await;
-    assert!(refused.is_err(), "{refused:?}");
+    // A run cannot even be stored naming a contract that does not exist, or
+    // one of another tenant.
+    for contract in ["ctr-missing", "ctr-elsewhere"] {
+        let refused =
+            runner::run_suite(&pool, &keyring(), t, "suite-1", contract, "manual", None).await;
+        assert!(refused.is_err(), "{contract}: {refused:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1211,7 +1206,7 @@ async fn the_sweeper_executes_a_freshly_requested_run_on_its_next_tick(pool: PgP
     .unwrap();
 
     assert_eq!(
-        runner::sweep_pending(&pool, &keyring(), 10).await,
+        runner::sweep_pending(&pool, &NoTenantGate, &keyring(), 10).await,
         1,
         "a requested run nobody has claimed is executed on the very next sweep"
     );
@@ -1224,6 +1219,39 @@ async fn the_sweeper_executes_a_freshly_requested_run_on_its_next_tick(pool: PgP
     .unwrap();
     assert_ne!(done.0, status::RUNNING, "the run must have been evaluated");
     assert!(done.1.is_some(), "an executed run carries a finish time");
+}
+
+/// A run of a system the tenant's plan holds back waits, and is executed when
+/// the system goes on.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_replay_of_a_held_system_waits(pool: PgPool) {
+    let t = "t-rp-held";
+    common::seed_tenant(&pool, t).await;
+    seed_system(&pool, t, "sys", None).await;
+    let closure = closure("sys", "autonomous", &[]);
+    seed_contract(&pool, t, "ctr-1", "sys", 1, &closure).await;
+    seed_suite(&pool, t, "suite-1", "sys", true).await;
+    sqlx::query(
+        "INSERT INTO ai_system_replay_runs \
+         (id, tenant_id, suite_id, ai_system_id, contract_id, status, triggered_by, started_at) \
+         VALUES ('rpr-held', $1, 'suite-1', 'sys', 'ctr-1', 'running', 'manual', now())",
+    )
+    .bind(t)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (mark, ran) in [(Some(true), 0), (None, 1)] {
+        sqlx::query("UPDATE resource_groups SET paused_by_plan = $1 WHERE id = 'sys'")
+            .bind(mark)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            runner::sweep_pending(&pool, &NoTenantGate, &keyring(), 10).await,
+            ran,
+            "paused_by_plan = {mark:?}"
+        );
+    }
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
@@ -1273,7 +1301,7 @@ async fn the_sweeper_skips_a_stale_run_another_executor_still_holds(pool: PgPool
     assert!(locked, "the test needs to hold the claim itself");
 
     assert_eq!(
-        runner::sweep_pending(&pool, &keyring(), 10).await,
+        runner::sweep_pending(&pool, &NoTenantGate, &keyring(), 10).await,
         0,
         "a claimed run belongs to whoever claimed it"
     );
@@ -1296,7 +1324,7 @@ async fn the_sweeper_skips_a_stale_run_another_executor_still_holds(pool: PgPool
         .unwrap();
     drop(holder);
 
-    runner::sweep_pending(&pool, &keyring(), 10).await;
+    runner::sweep_pending(&pool, &NoTenantGate, &keyring(), 10).await;
     let after: (String,) =
         sqlx::query_as("SELECT status FROM ai_system_replay_runs WHERE id = 'rpr-stale'")
             .fetch_one(&pool)

@@ -7,7 +7,7 @@ Manages load balancing and routing configuration for groups of LLM models
 Configures the gateway's router for advanced routing strategies
 """
 
-from sqlalchemy import Column, String, Boolean, Integer, Float, DateTime, Text, ForeignKey, Index, JSON
+from sqlalchemy import Column, String, Boolean, Integer, Float, DateTime, Text, ForeignKey, Index, JSON, PrimaryKeyConstraint
 from sqlalchemy.sql import func
 from sqlalchemy.orm import validates, relationship
 from datetime import datetime, timezone
@@ -52,14 +52,20 @@ class LLMRoutingGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     """
 
     __tablename__ = "llm_routing_group"
+    # A key with an empty part names no row: a model without a group has its
+    # tenant and no id, and nothing is asked for it.
+    __mapper_args__ = {"allow_partial_pks": False}
 
     # Basic Information
+    # The caller types it, so it is one within the tenant and says nothing of
+    # another's: the key is the tenant and the id.
     id = Column(String(100), primary_key=True, comment="Routing group ID - the model name callers address the group by")
 
     # Multi-tenancy
     tenant_id = Column(
         String(255),
         ForeignKey("tenants.id", ondelete="CASCADE"),
+        primary_key=True,
         nullable=False,
         comment="Tenant this routing group belongs to"
     )
@@ -324,7 +330,8 @@ class LLMRoutingGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     models = relationship(
         "LLModel",
         back_populates="routing_group",
-        foreign_keys="LLModel.routing_group_id",
+        primaryjoin="and_(LLMRoutingGroup.id == foreign(LLModel.routing_group_id), "
+                    "LLMRoutingGroup.tenant_id == LLModel.tenant_id)",
         lazy="selectin",
         passive_deletes=True
     )
@@ -341,6 +348,7 @@ class LLMRoutingGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     # =========================================================================
 
     __table_args__ = (
+        PrimaryKeyConstraint('tenant_id', 'id', name='llm_routing_group_pkey'),
         Index('ix_llm_routing_group_tenant', 'tenant_id'),
         Index('ix_llm_routing_group_tenant_enabled', 'tenant_id', 'enabled'),
         Index('ix_llm_routing_group_enabled', 'enabled'),

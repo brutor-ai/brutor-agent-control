@@ -272,21 +272,12 @@ class RoutingGroupKind(KindHandler):
             raise Unplannable(_found(document, validation_errors.problems(e, fields, RoutingGroupCreate))) from None
         live = routing_groups.find(ctx.db, ctx.tenant_id, name)
         if live is None:
-            taken = ctx.db.query(LLMRoutingGroup.id).filter(LLMRoutingGroup.id == name).first()
-            if taken is not None:
-                # The id is the key across every tenant: another tenant has it.
-                problems.append(Problem(document, "metadata.name", f"the routing group id {name!r} is taken",
-                                        "name_taken"))
             try:
                 from app.services.tenant.tenant_service import TenantService
 
                 TenantService.check_feature_access(ctx.db, ctx.tenant_id, "model_routing")
             except HTTPException as e:
                 problems.append(Problem(document, "spec", str(e.detail), "feature_disabled"))
-            model = ctx.db.query(LLModel.id).filter(LLModel.id == f"rg-{name}").first()
-            if model is not None:
-                problems.append(Problem(document, "metadata.name", f"the model id rg-{name} the group's virtual "
-                                        "model takes is in use", "name_taken"))
         elif live.mode != request.mode.value and routing_groups.members(ctx.db, ctx.tenant_id, name):
             problems.append(Problem(document, "spec.mode", f"the mode of a routing group with models in it is fixed "
                                     f"({live.mode}): take its models out first", "routing_group_mode_fixed"))

@@ -93,6 +93,15 @@ export type ScanState = ScanStatus | 'not_scanned' | 'stale' | 'queued' | 'runni
 /** A queued scan: the Control Plane queues it, the Core Gateway runs and settles it. */
 export type ScanRequestStatus = 'queued' | 'running' | 'done' | 'failed' | 'timeout';
 
+/** Who asked for a scan: a person, a source's automatic publication, or the sweep that scans published versions again. */
+export type ScanTrigger = 'manual' | 'sync' | 'scheduled';
+
+/** What a list says after a scan that no person asked for. */
+export function scanTriggerNote(trigger: ScanTrigger): string {
+    if (trigger === 'sync') return ' (source sync)';
+    return trigger === 'scheduled' ? ' (scanned again by itself)' : '';
+}
+
 export interface ScanRequestRecord {
     id: string;
     skill_id: string;
@@ -100,7 +109,7 @@ export interface ScanRequestRecord {
     scanner_id: string;
     scanner_version: string;
     status: ScanRequestStatus;
-    trigger: 'manual' | 'sync';
+    trigger: ScanTrigger;
     requested_by?: string | null;
     attempts: number;
     error_code?: string | null;
@@ -155,7 +164,7 @@ export interface ScanEvidence {
     analyzers: string[];
     /** Why an `incomplete` scan is partial (SkillSpector): reason codes, never clean. */
     incomplete_reasons?: string[];
-    trigger: 'manual' | 'sync';
+    trigger: ScanTrigger;
     requested_by?: string | null;
     started_at?: string | null;
     completed_at?: string | null;
@@ -191,6 +200,35 @@ export interface AdmissionScanState {
     request?: ScanRequestRecord | null;
 }
 
+/** A place where a host runs a command when it loads the skill: never the command. */
+export interface CommandOnLoad {
+    file: string;
+    line: number;
+    form: 'inline' | 'block';
+}
+
+/** An `allowed-tools` entry without limits, in the check's own words. */
+export interface PreapprovedShell {
+    file: string;
+    line: number;
+    kind: 'shell' | 'interpreter' | 'package_runner' | 'downloader';
+    tool?: string | null;
+    program?: string | null;
+}
+
+/** What Brutor's own check of the version's files found (`content_check`). `read` false: some file could not be read, never clean. */
+export interface ContentCheckResult {
+    check: string;
+    version: string;
+    content_hash: string | null;
+    read: boolean;
+    unreadable: { file: string; reason: string }[];
+    commands_on_load: { count: number; truncated: boolean; locations: CommandOnLoad[] };
+    preapproved_shells: { count: number; truncated: boolean; grants: PreapprovedShell[] };
+    /** Both were found: a host that honours both runs the command and asks nobody. */
+    combined: boolean;
+}
+
 /** The decision for one version, with the caller as the would-be publisher. */
 export interface AdmissionDecision {
     admitted: boolean;
@@ -207,6 +245,8 @@ export interface AdmissionDecision {
     publisher?: string | null;
     /** The inventory's counts and trust status (without the dependency list). */
     dependencies?: InventorySummary | null;
+    /** Commands run on load and pre-approved shells, whatever the policy does about them. */
+    content_check?: ContentCheckResult | null;
 }
 
 /** A queued scan: its requests (each `queued`, or the one already pending) and the decision now. */
@@ -215,7 +255,30 @@ export interface ScanResult {
     admission: AdmissionDecision;
 }
 
-export type ExceptionKind = 'findings' | 'scanner_failure';
+export type ExceptionKind = 'findings' | 'scanner_failure' | 'commands_on_load' | 'preapproved_shells';
+
+/** What an exception to the content check names as its scanner. */
+export const CONTENT_CHECK = 'brutor-content-check';
+
+export const EXCEPTION_KIND_LABELS: Record<ExceptionKind, string> = {
+    findings: 'Accept findings',
+    scanner_failure: 'Accept a scanner failure',
+    commands_on_load: 'Accept commands run on load',
+    preapproved_shells: 'Accept pre-approved shells',
+};
+
+/** What an exception already granted does, after its subject. */
+export const EXCEPTION_KIND_DOES: Record<ExceptionKind, string> = {
+    findings: 'accepts findings',
+    scanner_failure: 'accepts a scanner failure',
+    commands_on_load: 'accepts commands run on load',
+    preapproved_shells: 'accepts pre-approved shells',
+};
+
+/** The kinds that fit what the exception is about. */
+export function exceptionKindsFor(scannerId: string): readonly ExceptionKind[] {
+    return scannerId === CONTENT_CHECK ? ['commands_on_load', 'preapproved_shells'] : ['findings', 'scanner_failure'];
+}
 
 export interface AdmissionException {
     id: string;
@@ -243,10 +306,16 @@ export interface ExceptionGrantBody {
 export type DependencyPinning = 'off' | 'pinned' | 'pinned_and_hashed';
 export const DEPENDENCY_PINNING_MODES: readonly DependencyPinning[] = ['off', 'pinned', 'pinned_and_hashed'];
 
+/** What a finding of the content check does: shown with the decision, or it blocks publication and distribution. */
+export type ContentRule = 'report' | 'block';
+export const CONTENT_RULES: readonly ContentRule[] = ['report', 'block'];
+
 export interface OriginRule {
     required_scanners: string[];
     separation_of_duties: boolean;
     dependency_pinning: DependencyPinning;
+    commands_on_load: ContentRule;
+    preapproved_shells: ContentRule;
 }
 
 export interface AdmissionPolicy {
@@ -255,6 +324,33 @@ export interface AdmissionPolicy {
     block_severity: Severity;
     max_evidence_age_days: number;
     max_exception_days: number;
+    /** A published version is scanned again when its evidence is older than this many days; 0: never by itself. */
+    rescan_days: number;
+    on_bad_rescan: OnBadRescan;
+}
+
+/** What a new scan with findings the policy blocks does to a published version. */
+export type OnBadRescan = 'alert' | 'switch_off';
+export const ON_BAD_RESCAN: readonly OnBadRescan[] = ['alert', 'switch_off'];
+
+/** The mark of a published version whose newest complete scan has findings the policy blocks (`rescan_finding`). */
+export interface RescanFinding {
+    scanner_id: string;
+    evidence_id: string;
+    max_severity?: string | null;
+    findings_count: number;
+    scanned_at: string;
+    /** It was switched off for it, and still is off. */
+    switched_off: boolean;
+}
+
+export const NOT_RECALLED = 'Copies that were already distributed or exported are not recalled.';
+
+/** The mark in one sentence. */
+export function rescanSentence(f: RescanFinding): string {
+    const worst = f.max_severity ? `, the worst ${f.max_severity}` : '';
+    return `A new scan by ${f.scanner_id} has findings the admission policy blocks (${f.findings_count}${worst}): this version would not be published now. `
+        + (f.switched_off ? 'The policy switched it off.' : 'The policy did not switch it off.');
 }
 
 export interface AdmissionPolicyInForce {
@@ -338,9 +434,18 @@ export function requirementLabel(requirement: string): string {
     if (requirement === 'content_identity') return 'Content identity (the version is not a draft)';
     if (requirement === 'trusted_origin') return 'Trusted origin';
     if (requirement === 'separation_of_duties') return 'Separation of duties (author is not publisher)';
+    if (requirement === 'commands_on_load') return 'No command runs when a host loads the skill';
+    if (requirement === 'preapproved_shells') return 'No shell is pre-approved without limits';
     if (requirement === 'dependency_pinning') return 'Dependency pinning (the dependency inventory)';
     if (requirement.startsWith('scanner:')) return `Scanner ${requirement.slice('scanner:'.length)}`;
     return requirement;
+}
+
+/** An unmet requirement as the reason for a refusal: what is wrong, not what should be. */
+export function unmetLabel(requirement: string): string {
+    if (requirement === 'commands_on_load') return 'Commands run on load';
+    if (requirement === 'preapproved_shells') return 'Shells pre-approved without limits';
+    return requirementLabel(requirement);
 }
 
 /**
@@ -354,7 +459,7 @@ export function publishRefusalReasons(decision: AdmissionDecision): string[] {
         .map((r) => {
             if (r.requirement === 'separation_of_duties') return SEPARATION_OF_DUTIES_REASON;
             const detail = r.detail ? `: ${r.detail}` : '';
-            return `${requirementLabel(r.requirement)}${detail}`;
+            return `${unmetLabel(r.requirement)}${detail}`;
         });
 }
 
@@ -427,6 +532,8 @@ export function normalisePolicy(p: AdmissionPolicy): AdmissionPolicy {
             required_scanners: [...p.origins[o].required_scanners].sort(),
             separation_of_duties: p.origins[o].separation_of_duties,
             dependency_pinning: p.origins[o].dependency_pinning,
+            commands_on_load: p.origins[o].commands_on_load,
+            preapproved_shells: p.origins[o].preapproved_shells,
         };
     }
     return {
@@ -435,7 +542,94 @@ export function normalisePolicy(p: AdmissionPolicy): AdmissionPolicy {
         block_severity: p.block_severity,
         max_evidence_age_days: p.max_evidence_age_days,
         max_exception_days: p.max_exception_days,
+        rescan_days: p.rescan_days,
+        on_bad_rescan: p.on_bad_rescan,
     };
+}
+
+// ---------------------------------------------------------------------------
+// The policy's fields, in words
+// ---------------------------------------------------------------------------
+
+export const POLICY_HELP =
+    'Scan results and exceptions count for one exact content of a version only. When the content changes, they no longer count.';
+
+export const DEFAULT_POLICY_HELP =
+    'No policy is saved, so the default applies. An imported skill needs a clean scan and a publisher who is not one of its '
+    + 'authors. A skill written in the console needs neither. A command that runs when a host loads the skill blocks an '
+    + 'imported skill, and is only reported for one written in the console.';
+
+export const REQUIRED_SCANNER_HELP =
+    'A version is published only when this scanner has a fresh result for its exact content that is clean, or has only '
+    + 'findings below the severity threshold. A scan that is missing, failed, timed out or partial blocks the publication.';
+
+export const SEPARATION_OF_DUTIES_HELP =
+    'Whoever publishes a version must not be one of its authors. An author is a person who created it, last changed it or one '
+    + 'of its files, or imported or synchronised it. No exception waives this.';
+
+export const DEPENDENCY_PINNING_HELP =
+    'The skill runner never installs what a skill declares as a dependency. Use this check when the skill is also installed '
+    + 'elsewhere, for example by an agent that runs pip install. It needs a complete list with every dependency pinned or '
+    + 'locked, or also hashed. No exception waives this.';
+
+export const CONTENT_RULE_HELP =
+    'Report shows what Brutor finds in the files. Block refuses publication and distribution, also when a file cannot be '
+    + 'read, until an exception accepts it for the exact content. This check needs no scanner.';
+
+export const TRUSTED_ORIGIN_HELP = 'A version of an origin that is not trusted is never published.';
+
+// ---------------------------------------------------------------------------
+// Scanned again, in words
+// ---------------------------------------------------------------------------
+
+export const RESCAN_DAYS_HELP =
+    'A scanner learns new rules, and a published skill stays as it is. Brutor asks for a new scan of every published version '
+    + 'that is on when the newest result of a scanner its origin requires is older than this, or was made by another version '
+    + 'of the scanner. The scans are spread over time, and a scan that a person asks for goes first. 0 turns it off.';
+
+export const ON_BAD_RESCAN_HELP =
+    'An administrator is always alerted, and the version is marked and no longer distributed. Switch off also turns the '
+    + 'version off: the gateway then refuses it, also in a run that uses it already. Executions that run at that moment finish. '
+    + 'A scan that fails or is only partial never switches anything off. ' + NOT_RECALLED;
+
+// ---------------------------------------------------------------------------
+// The content check, in words
+// ---------------------------------------------------------------------------
+
+export const COMMANDS_ON_LOAD_HELP =
+    'Some hosts, Claude Code among them, run commands written in a SKILL.md as soon as the skill loads: an exclamation '
+    + 'mark followed by a command in backticks, or a code block that opens with an exclamation mark. The model never sees '
+    + 'the command and cannot refuse it. Brutor does not run it, but a copy you distribute or export can reach a host that does.';
+
+export const PREAPPROVED_SHELLS_HELP =
+    'allowed-tools lists the tools a host may use without asking while the skill is active. An entry without limits, such '
+    + 'as Bash, Bash(node:*) or npx, lets the skill run anything. An entry with limits, such as Bash(git status *), is not '
+    + 'reported. Brutor does not follow allowed-tools, but a host that receives a copy may.';
+
+const GRANT_KIND_WORDS: Record<PreapprovedShell['kind'], string> = {
+    shell: 'any command',
+    interpreter: 'any program for this interpreter',
+    package_runner: 'any package or container',
+    downloader: 'any address',
+};
+
+/** `Bash (node): any program for this interpreter`. */
+export function preapprovedShellWords(g: PreapprovedShell): string {
+    const name = g.tool === '*' ? 'Every tool' : g.tool ?? g.program ?? 'A tool';
+    const program = g.tool && g.program ? ` (${g.program})` : '';
+    return `${name}${program}: ${GRANT_KIND_WORDS[g.kind] ?? g.kind}`;
+}
+
+const UNREADABLE_WORDS: Record<string, string> = {
+    skill_md_missing: 'the version has no SKILL.md to check',
+    not_readable: 'it is not text, or not the file the content hash names',
+    content_identity_mismatch: 'the stored content is not what its content hash names',
+    frontmatter_unreadable: 'its frontmatter cannot be read',
+    allowed_tools_unreadable: 'its allowed-tools cannot be read',
+};
+
+export function unreadableWords(reason: string): string {
+    return UNREADABLE_WORDS[reason] ?? reason;
 }
 
 // ---------------------------------------------------------------------------

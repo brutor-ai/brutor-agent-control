@@ -307,6 +307,23 @@ def client_ip(request) -> Optional[str]:
     return resolve(_peer(scope), scope.get("headers") or [], _configured()).client
 
 
+def from_trusted_proxy(scope) -> bool:
+    """Whether a request arrives from a listed proxy: its peer, before
+    `TrustedProxyMiddleware` has put the client's address there."""
+    return _trusted(_address(_peer(scope) or ""), _configured())
+
+
+def was_forwarded(scope) -> bool:
+    """Whether any proxy, listed or not, says that it passed the request on."""
+    return any(key.lower().decode("latin-1") in FORWARDED_HEADERS for key, _ in scope["headers"])
+
+
+def without_forwarded_host(scope) -> dict:
+    """`scope` without `X-Forwarded-Host`: for an application that goes by the
+    host it was sent, whoever passed the request on."""
+    return {**scope, "headers": [(k, v) for k, v in scope["headers"] if k.lower() != b"x-forwarded-host"]}
+
+
 class TrustedProxyMiddleware:
     """Applies the rules to the ASGI scope: `client`, `scheme`, `Host`."""
 

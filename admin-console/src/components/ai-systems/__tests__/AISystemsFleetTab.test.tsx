@@ -267,6 +267,27 @@ describe('AISystemsFleetTab', () => {
         });
     });
 
+    it('leads from the empty page to a new AI System', async () => {
+        mockFetchAISystems.mockResolvedValue(fleet([]));
+        const setActiveTab = vi.fn();
+        render(<AISystemsFleetTab setActiveTab={setActiveTab} />);
+        // One button, in the middle of the page.
+        fireEvent.click(await screen.findByRole('button', { name: 'Create an AI System' }));
+        expect(setActiveTab).toHaveBeenCalledWith('groups-create-ai-system');
+    });
+
+    it('leads to a new AI System also when there are some, and when a filter finds none', async () => {
+        const setActiveTab = vi.fn();
+        render(<AISystemsFleetTab setActiveTab={setActiveTab} />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Create an AI System' }));
+        expect(setActiveTab).toHaveBeenCalledWith('groups-create-ai-system');
+
+        mockFetchAISystems.mockResolvedValue(fleet([]));
+        fireEvent.change(screen.getByLabelText('Filter by kind'), { target: { value: 'workflow' } });
+        expect(await screen.findByText('No AI Systems match these filters.')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Create an AI System' })).toBeInTheDocument();
+    });
+
     it('shows a filter-specific empty state rather than the onboarding copy', async () => {
         render(<AISystemsFleetTab />);
         await waitFor(() => expect(mockFetchAISystems).toHaveBeenCalledTimes(1));

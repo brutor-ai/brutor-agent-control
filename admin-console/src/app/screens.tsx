@@ -6,7 +6,8 @@
 /**
  * The screens of the Admin Console: which component answers which tab id.
  *
- * The console has no URL router. The active screen is a tab id held in state
+ * The console has no URL router (a few screens have an address of their own:
+ * `screenAddress.ts`). The active screen is a tab id held in state
  * (`mission-control`, `groups:<uuid>:usage`, ...). This list is the one place
  * that maps a tab id to what is rendered; `App.tsx` resolves the active tab
  * against it and renders the result.
@@ -76,6 +77,8 @@ import A2ADelegationGraphsTab from '../components/a2a/A2ADelegationGraphsTab';
 import A2ATasksTab from '../components/a2a/A2ATasksTab';
 import A2ATenantKeyTab from '../components/a2a/A2ATenantKeyTab';
 import type { useAuth } from '../hooks/useAuth';
+import { GroupType, RESOURCE_GROUP_CREATE, RESOURCE_GROUP_READ } from '../lib/groupTypes';
+import type { PageAccess } from './access';
 import type { EnterpriseFeature } from './editions';
 
 /** What a screen is rendered from. */
@@ -97,8 +100,22 @@ export interface ScreenRoute {
     ids?: readonly string[];
     /** Deep-link prefixes this screen answers. */
     prefixes?: readonly string[];
+    /**
+     * The screen's web address, one word below the console's base, where it
+     * is linked to from outside (`screenAddress.ts`). It opens the first of
+     * `ids`. Mails have it: it does not change.
+     */
+    address?: string;
     /** Enterprise feature, or absent for the Community Edition. */
     edition?: EnterpriseFeature;
+    /**
+     * A screen about the plan itself: there for every tenant that has a plan,
+     * whatever its features, and neither it nor its entry where tenants have
+     * none (`planView.ts`).
+     */
+    aboutPlan?: true;
+    /** What a tab id of this screen asks for that no menu entry has; the others are read from the menu (`access.ts`). */
+    withoutEntry?: Readonly<Record<string, PageAccess>>;
     render: (ctx: ScreenContext) => React.ReactNode;
 }
 
@@ -114,6 +131,8 @@ export function gated(
 ): (ctx: ScreenContext) => React.ReactNode {
     return (ctx) => (ctx.isFeatureEnabled(flag) ? render(ctx) : <FeatureDisabled flag={flag} featureName={featureName} />);
 }
+
+const CREATES_A_GROUP: PageAccess = { name: 'New Resource Group', required: [RESOURCE_GROUP_READ, RESOURCE_GROUP_CREATE] };
 
 const A2A_NAME = 'Agent-to-Agent (A2A)';
 
@@ -293,12 +312,12 @@ export const SCREENS: readonly ScreenRoute[] = [
         name: 'a2a-identities',
         ids: ['a2a-identities'],
         prefixes: ['a2a-identities:'],
-        render: ({ activeTab }) => {
+        render: ({ activeTab, setActiveTab }) => {
             if (!activeTab.startsWith('a2a-identities:')) {
-                return <AgentIdentitiesResourceTab />;
+                return <AgentIdentitiesResourceTab setActiveTab={setActiveTab} />;
             }
             const [, agentId, section] = activeTab.split(':');
-            return <AgentIdentitiesResourceTab key={activeTab} initialAgentId={agentId} initialSection={section} />;
+            return <AgentIdentitiesResourceTab key={activeTab} initialAgentId={agentId} initialSection={section} setActiveTab={setActiveTab} />;
         },
     },
     {
@@ -308,7 +327,7 @@ export const SCREENS: readonly ScreenRoute[] = [
         // Agent policies are grants to agent identities: they follow the
         // agents flag (`a2a`), as the control plane's endpoint does — not
         // the Policy-as-Code flag.
-        render: gated('a2a', A2A_NAME, () => <AgentPoliciesTab />),
+        render: gated('a2a', A2A_NAME, ({ setActiveTab }) => <AgentPoliciesTab setActiveTab={setActiveTab} />),
     },
     {
         name: 'semantic-policies',
@@ -342,8 +361,9 @@ export const SCREENS: readonly ScreenRoute[] = [
         // `groups:<uuid>:governance:identity` (a Governance sub-tab) where it
         // reports workload identity unmet, or a level that cannot be presented.
         name: 'groups',
-        ids: ['groups', 'groups-create'],
+        ids: ['groups', 'groups-create', 'groups-create-ai-system'],
         prefixes: ['groups:'],
+        withoutEntry: { 'groups-create': CREATES_A_GROUP, 'groups-create-ai-system': CREATES_A_GROUP },
         render: ({ activeTab, setActiveTab, refreshGroupTree }) => {
             const [, selectedGroupId, detailTab, section] = activeTab.startsWith('groups:')
                 ? activeTab.split(':')
@@ -354,14 +374,23 @@ export const SCREENS: readonly ScreenRoute[] = [
                     initialDetailTab={detailTab}
                     initialGeneralSection={detailTab === 'general' ? (section as never) : undefined}
                     initialGovernanceSection={detailTab === 'governance' ? section : undefined}
-                    showCreateModal={activeTab === 'groups-create'}
+                    showCreateModal={activeTab === 'groups-create' || activeTab === 'groups-create-ai-system'}
+                    createType={activeTab === 'groups-create-ai-system' ? GroupType.AI_SYSTEM : undefined}
                     onGroupTreeChanged={refreshGroupTree}
                     onNavigateToGroup={(id) => setActiveTab(id ? `groups:${id}` : 'groups')}
+                    // An AI System has stages to go through: its Lifecycle tab says what comes next.
+                    onCreated={(id, type) => setActiveTab(type === GroupType.AI_SYSTEM ? `ai-systems:${id}:lifecycle` : `groups:${id}:general`)}
                 />
             );
         },
     },
-    { name: 'users', ids: ['users'], render: () => <UserManagementTab /> },
+    {
+        // `users:<section>` opens the page on that section.
+        name: 'users',
+        ids: ['users'],
+        prefixes: ['users:'],
+        render: ({ activeTab }) => <UserManagementTab key={activeTab} initialSection={activeTab.split(':')[1]} />,
+    },
     { name: 'video-gen-jobs', ids: ['video-gen-jobs'], render: () => <VideoGenJobsTab /> },
     {
         name: 'monitoring-audit-logs',

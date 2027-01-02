@@ -45,7 +45,7 @@ import {
     type WindowPreset,
 } from '../complianceFormat';
 import type { CompliancePageProps } from '../complianceSections';
-import { fetchEveryAISystem } from '../../../lib/aiSystemList';
+import { useAISystemChoices } from '../useAISystemChoices';
 
 const APPROVAL_KEYS: { key: string; label: string; help: string }[] = [
     { key: 'requested', label: 'Requested', help: 'Approval gates that opened in the window (awaiting_human records).' },
@@ -58,13 +58,12 @@ const APPROVAL_KEYS: { key: string; label: string; help: string }[] = [
 const EXCLUDED_KEY = 'excluded_in_incident_windows';
 
 export default function OversightPage({ setActiveTab }: CompliancePageProps) {
-    const { gatewayClient, fetchAISystems } = useGateway();
+    const { gatewayClient } = useGateway();
     const [preset, setPreset] = useState<WindowPreset>('30d');
     const [systemId, setSystemId] = useState('');
     const [openRecord, setOpenRecord] = useState<string | null>(null);
 
-    const systemsLoader = useCallback(() => fetchEveryAISystem(fetchAISystems), [fetchAISystems]);
-    const systems = useKeyedLoad('systems', systemsLoader).data?.systems ?? [];
+    const systems = useAISystemChoices();
 
     // Fixed until the preset changes. Recomputing it on every render would move
     // the window (and the load key) each time the clock crosses a minute, so

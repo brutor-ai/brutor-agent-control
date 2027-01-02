@@ -97,7 +97,9 @@ def remote(monkeypatch):
             return httpx.Response(200, content=state.body, headers={"content-type": "application/json"})
         return httpx.Response(404)
 
-    def client(**kwargs):
+    def client(*, purpose, answer_of=None, **kwargs):
+        # The keys' address is the card's: it leads only where a page of the partner may.
+        assert (purpose, answer_of) in (("a2a", None), ("identity", None), ("identity", f"{SOURCE}/.well-known/agent-card.json"))
         return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
 
     monkeypatch.setattr(ep, "outbound_async_client", client)

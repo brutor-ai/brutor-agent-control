@@ -1,0 +1,346 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SkillCheck",
+  "description": "`brutor skills check`.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "SkillCheck"
+    },
+    "gateway": {
+      "type": "string",
+      "description": "The gateway that was asked."
+    },
+    "counts": {
+      "$ref": "#/$defs/Counts",
+      "description": "How many there are."
+    },
+    "skills": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/CheckedSkill"
+      },
+      "description": "Each skill found."
+    },
+    "directories": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Directory"
+      },
+      "description": "Each directory, the ones that do not exist included."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "gateway",
+    "counts",
+    "skills",
+    "directories"
+  ],
+  "$defs": {
+    "Counts": {
+      "type": "object",
+      "properties": {
+        "skills": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Skills found."
+        },
+        "approved": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Approved, or shipped with this `brutor`."
+        },
+        "not_approved": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Not approved."
+        },
+        "unchecked": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Skills and directories that could not be looked at."
+        }
+      },
+      "required": [
+        "skills",
+        "approved",
+        "not_approved",
+        "unchecked"
+      ],
+      "description": "How many there are."
+    },
+    "CheckedSkill": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The name its `SKILL.md` states (`null`: none)."
+        },
+        "dir": {
+          "type": "string",
+          "description": "Its directory."
+        },
+        "state": {
+          "$ref": "#/$defs/State",
+          "description": "What it is."
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The version whose files these are."
+        },
+        "current_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The version approved now."
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why it is blocked, withdrawn or could not be looked at."
+        },
+        "differences": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Difference"
+          },
+          "description": "`changed`: the files that differ from the current version's (`null`:\nthe key may not see that version's files)."
+        },
+        "original_of": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The version that was imported from exactly these files. They are not\nits own: the import writes the header of `SKILL.md` anew."
+        },
+        "digest": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The portable bundle digest of its files."
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Anything else to know about it."
+        }
+      },
+      "required": [
+        "dir",
+        "state",
+        "notes"
+      ],
+      "description": "A skill on this computer."
+    },
+    "State": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "approved",
+          "description": "The files are those of the current approved version."
+        },
+        {
+          "type": "string",
+          "const": "shipped",
+          "description": "The `brutor-cli` skill, exactly as this `brutor` ships it."
+        },
+        {
+          "type": "string",
+          "const": "older",
+          "description": "The files are those of another approved version than the current one."
+        },
+        {
+          "type": "string",
+          "const": "changed",
+          "description": "A skill of this name is approved, and these are not its files."
+        },
+        {
+          "type": "string",
+          "const": "blocked",
+          "description": "On the block list."
+        },
+        {
+          "type": "string",
+          "const": "revoked",
+          "description": "A version that was withdrawn."
+        },
+        {
+          "type": "string",
+          "const": "not_cleared",
+          "description": "A version that is not approved for use on a computer."
+        },
+        {
+          "type": "string",
+          "const": "unknown",
+          "description": "Not approved for this key."
+        },
+        {
+          "type": "string",
+          "const": "unchecked",
+          "description": "It could not be looked at."
+        }
+      ],
+      "description": "What a skill on this computer is."
+    },
+    "Difference": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Its path in the skill's directory."
+        },
+        "change": {
+          "$ref": "#/$defs/Change",
+          "description": "How it differs."
+        }
+      },
+      "required": [
+        "path",
+        "change"
+      ],
+      "description": "A file that differs from the current version's."
+    },
+    "Change": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "added",
+          "description": "The version does not have it."
+        },
+        {
+          "type": "string",
+          "const": "missing",
+          "description": "The version has it, this copy does not."
+        },
+        {
+          "type": "string",
+          "const": "changed",
+          "description": "Its content is another."
+        }
+      ],
+      "description": "How a file differs from the current version's."
+    },
+    "Directory": {
+      "type": "object",
+      "properties": {
+        "dir": {
+          "type": "string",
+          "description": "The directory."
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope",
+          "description": "Whose it is."
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The tools that read it (`--tool` ids)."
+        },
+        "status": {
+          "$ref": "#/$defs/Looked",
+          "description": "Whether it was looked at."
+        },
+        "skills": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "How many skills are in it."
+        },
+        "problems": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "What could not be read, and why."
+        },
+        "not_skills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Folders in it with no `SKILL.md`: not skills."
+        }
+      },
+      "required": [
+        "dir",
+        "scope",
+        "tools",
+        "status",
+        "skills",
+        "problems",
+        "not_skills"
+      ],
+      "description": "A directory skills are loaded from."
+    },
+    "Scope": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "user",
+          "description": "The user's."
+        },
+        {
+          "type": "string",
+          "const": "project",
+          "description": "A project's."
+        },
+        {
+          "type": "string",
+          "const": "named",
+          "description": "Named with `--dir`."
+        }
+      ],
+      "description": "Whose a directory is."
+    },
+    "Looked": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "checked",
+          "description": "It was."
+        },
+        {
+          "type": "string",
+          "const": "absent",
+          "description": "It does not exist."
+        },
+        {
+          "type": "string",
+          "const": "unchecked",
+          "description": "It, or something in it, could not be read."
+        }
+      ],
+      "description": "Whether a directory was looked at."
+    }
+  }
+}

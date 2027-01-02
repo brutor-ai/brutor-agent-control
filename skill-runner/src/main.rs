@@ -77,15 +77,20 @@ async fn serve() -> anyhow::Result<()> {
     // Run directories a previous process left (it was killed mid-run): no
     // run of this process owns them.
     brutor_skill_runner::workspace::remove_leftover_runs(&config.workspace_root);
+    let workspace_root = config.workspace_root.clone();
     let init_program = std::env::current_exe()?;
     let state = api::AppState::new(config, init_program);
     // Fail closed: the self-test runs before the first request, and the
     // runner refuses executions (503) while any check fails.
     state.self_test().await;
     tokio::spawn(self_test_loop(state.clone()));
+    tokio::spawn(workspace_gc_loop(workspace_root));
+    let scanners = state.clone();
     let app = api::build_router(state).layer(TraceLayer::new_for_http());
 
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
+    // After the runner answers: a check takes seconds of processor time.
+    tokio::spawn(scanner_check_loop(scanners));
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -94,6 +99,34 @@ async fn serve() -> anyhow::Result<()> {
     .await?;
 
     Ok(())
+}
+
+/// Remove expired session files, whoever they are of, every
+/// [`GC_INTERVAL`](brutor_skill_runner::workspace::GC_INTERVAL).
+async fn workspace_gc_loop(root: std::path::PathBuf) {
+    use brutor_skill_runner::{config::WORKSPACE_TTL_SECS, workspace};
+    let mut every = tokio::time::interval(workspace::GC_INTERVAL);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let root = root.clone();
+        let swept =
+            tokio::task::spawn_blocking(move || workspace::gc_all(&root, WORKSPACE_TTL_SECS));
+        if let Err(e) = swept.await {
+            tracing::error!(error = %e, "expired session files could not be removed");
+        }
+    }
+}
+
+/// Try each installed scanner once, and one that does not work again later
+/// (`scanner_check.rs`).
+async fn scanner_check_loop(state: api::AppState) {
+    use brutor_skill_runner::scanner_check::{FIRST_AFTER, LOOK_EVERY};
+    tokio::time::sleep(FIRST_AFTER).await;
+    loop {
+        state.check_scanners().await;
+        tokio::time::sleep(LOOK_EVERY).await;
+    }
 }
 
 /// Run the self-test again every [`SELF_TEST_INTERVAL`] and on SIGHUP.
@@ -121,7 +154,10 @@ async fn self_test_loop(state: api::AppState) {
             };
             tokio::select! {
                 _ = every.tick() => {}
-                _ = on_hup => tracing::info!("SIGHUP: running the sandbox self-test"),
+                _ = on_hup => {
+                    tracing::info!("SIGHUP: running the sandbox self-test, then the scanners' checks");
+                    state.scanner_checks.again();
+                }
             }
         }
         #[cfg(not(unix))]

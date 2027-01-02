@@ -30,6 +30,7 @@ import { useToast } from '../../common/Toast';
 import { errorKind, errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import { withoutRefused } from '../../../lib/refusedSettings';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     isOpen: boolean;
@@ -575,13 +576,13 @@ const LLMGovernanceDialog: React.FC<Props> = ({
                 {/* Footer */}
                 <div className="flex items-center justify-between p-6 border-t border-default bg-surface-alt">
                     <div>
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             onClick={asyncHandler(handleClearAll, 'click')}
                             disabled={saving || loading}
                             className="text-sm text-red-600 hover:text-red-700 transition-colors disabled:opacity-50"
                         >
                             Clear All
-                        </button>
+                        </RoleButton>
                     </div>
                     <div className="flex items-center space-x-3">
                         <button
@@ -590,7 +591,7 @@ const LLMGovernanceDialog: React.FC<Props> = ({
                         >
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             onClick={asyncHandler(handleSave, 'click')}
                             disabled={saving || loading}
                             className="px-4 py-2 text-sm font-medium text-white bg-primary-600 rounded-lg hover:bg-primary-700 transition-colors disabled:opacity-50"
@@ -603,7 +604,7 @@ const LLMGovernanceDialog: React.FC<Props> = ({
                             ) : (
                                 'Save'
                             )}
-                        </button>
+                        </RoleButton>
                     </div>
                 </div>
             </div>

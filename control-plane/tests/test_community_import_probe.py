@@ -95,7 +95,7 @@ def test_the_probe_knows_the_enterprise_modules():
     # what counts is that every feature has a name and that every Enterprise
     # file of the tree is under a blocked name (the package itself is blocked
     # in `_run`).
-    assert len(names) >= len(boundary["enterprise_modules"]) == 12
+    assert len(names) >= len(boundary["enterprise_modules"]) == 13
     blocked = names + [ENTERPRISE_PACKAGE]
     files = [f for f in python_files() if is_enterprise(f, enterprise_paths(boundary))]
     # (None in a Community checkout, which has no Enterprise package.)

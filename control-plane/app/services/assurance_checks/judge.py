@@ -50,6 +50,7 @@ from app.database.models.tenant import Tenant
 from app.services.assurance_inbox import AssuranceInboxService
 from app.services.compliance import judged as judged_evidence
 from app.services.compliance import judged_seal
+from app.services.tenant import plan_pause
 
 JUDGE_LOOKBACK_HOURS = 24
 JUDGE_BATCH_PER_CHECK = 25
@@ -447,7 +448,8 @@ class JudgeExecutor:
             )
             .subquery()
         )
-        q = db.query(AISystemRun).filter(
+        # A paused system's runs cost no judge: they wait with it.
+        q = plan_pause.running(db.query(AISystemRun), AISystemRun.ai_system_id).filter(
             AISystemRun.tenant_id == check.tenant_id,
             AISystemRun.ended_at >= since,
             ~AISystemRun.id.in_(evaluated_run_ids.select()),

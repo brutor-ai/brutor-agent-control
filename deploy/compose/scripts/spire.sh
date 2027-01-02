@@ -15,7 +15,8 @@
 # spire_option has taken the switches.
 #
 # Each step is one the spire profile cannot do on its own; every one is safe
-# to run again. The join token is passed to Compose and never printed.
+# to run again. The join token is handed over in a file, for the agent's first
+# start alone, and never printed.
 
 WITH_SPIRE=0
 WITH_MTLS=0
@@ -33,6 +34,8 @@ SPIRE_WORKLOAD_UID=10201
 # The gateway's own identity (the mTLS override): its server certificate.
 SPIRE_CORE=spiffe://brutor.local/brutor-core
 SPIRE_CORE_UID=10202
+# The SPIRE Agent's join token (docker-compose.yml, spire-join-token).
+SPIRE_TOKEN_FILE=spire/runtime/join-token
 
 spire_fail() { echo "ERROR: $*" >&2; exit 1; }
 
@@ -141,14 +144,39 @@ reset_spire_agent() {
     echo "  the SPIRE Agent's identity had expired: it attests again"
   fi
 }
+# spire_join_token <word>: into the file the SPIRE Agent reads at its start,
+# which must not be empty. Written in place: a running container has it mounted.
+spire_join_token() {
+  (umask 077; printf '%s\n' "$1" > "$SPIRE_TOKEN_FILE")
+}
+# The gateway's certificate is renewed by spire-tls-helper, which stops with
+# the SPIRE Agent's container. Started here, before the gateway: a gateway
+# whose health check found the certificate not renewed is given the time to
+# find it renewed, and is no failed start.
+start_spire_tls_helper() {
+  local id i
+  id=$(spire_compose --profile spire ps -a -q spire-tls-helper)
+  if [ -n "$id" ] && [ "$(docker inspect -f '{{.State.Running}}' "$id")" = false ]; then
+    echo "  spire-tls-helper had stopped, so nobody renewed the gateway's certificate: it starts again"
+  fi
+  spire_compose --profile spire up -d --wait spire-tls-helper || spire_fail "spire-tls-helper did not become healthy, so the gateway has no certificate. See: docker compose --profile spire logs spire-tls-helper"
+  id=$(spire_compose --profile spire ps -q core)
+  [ -n "$id" ] || return 0
+  for ((i = 0; i < 90; i++)); do
+    [ "$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$id")" = unhealthy ] || return 0
+    [ "$i" -gt 0 ] || echo "  waiting for the gateway to find its certificate renewed"
+    sleep 1
+  done
+}
 start_spire_identity() {
-  local token="" agents expired generated
+  local token="" agents expired generated failed=0
   # https only, under the installation's CA (docker-compose.yml, install-ca).
   echo "Starting SPIRE (trust domain brutor.local, issuer https://spire-oidc:8443, bundle https://spire-server:8444)"
   mkdir -p spire/runtime
   # The agent's first connection needs the bundle file to exist; it is
   # written from the server once the server is up.
   [ -f spire/runtime/bundle.pem ] || : > spire/runtime/bundle.pem
+  [ -s "$SPIRE_TOKEN_FILE" ] || spire_join_token used
   spire_compose --profile spire up -d --wait spire-server spire-oidc
   spire_server bundle show > spire/runtime/bundle.pem.new
   mv spire/runtime/bundle.pem.new spire/runtime/bundle.pem
@@ -169,7 +197,11 @@ start_spire_identity() {
     # none), an hour's life, renewed at half of it.
     entry_once "$SPIRE_CORE" "$SPIRE_CORE_UID" -dns core -dns localhost -x509SVIDTTL 3600
   fi
-  SPIRE_JOIN_TOKEN="$token" spire_compose --profile spire up -d --wait spire-agent
+  [ -z "$token" ] || spire_join_token "$token"
+  spire_compose --profile spire up -d --wait spire-agent || failed=1
+  spire_join_token used
+  [ "$failed" -eq 0 ] || spire_fail "the SPIRE Agent did not become healthy. See: docker compose --profile spire logs spire-agent"
+  [ "$WITH_MTLS" -eq 0 ] || start_spire_tls_helper
 }
 # The sample agent's exit 3 (sample_agent.py): the gateway accepted its
 # JWT-SVID, exchanged it, and lists no model for it. The state of every first
@@ -239,26 +271,22 @@ spire_after_stack() {
 
 # What the start script prints last: how to use what started.
 spire_summary() {
-  local files
+  local compose
   [ "$WITH_SPIRE" -eq 1 ] || return 0
-  cat <<'SPIRE'
+  compose=$(pf_typed_compose) # scripts/preflight.sh
+  cat <<SPIRE
 
 SPIRE runs too (profile spire). The sample agent again:
-  docker compose --profile spire run --rm spire-sample-agent
-Stop it with the rest:  docker compose --profile spire down
+  $compose run --rm spire-sample-agent
+Stop it with the rest:  $compose down
 SPIRE
   [ "$WITH_MTLS" -eq 1 ] || return 0
-  if [ "${#SPIRE_COMPOSE_FLAGS[@]}" -gt 0 ]; then
-    files="${SPIRE_COMPOSE_FLAGS[*]}"
-  else
-    files="-f ${COMPOSE_FILE//:/ -f }"
-  fi
   cat <<MTLS
 
 The mTLS listener's certificate is the gateway's X.509-SVID, renewed by
 SPIRE. SPIRE's trust bundle, to verify it with curl:
   $SPIRE_SCRIPT --with-spire --print-bundle > bundle.pem
-The commands above need the override too:
-  docker compose $files --profile spire ...
+Every other docker compose command that is to reach SPIRE starts the same way:
+  $compose ...
 MTLS
 }

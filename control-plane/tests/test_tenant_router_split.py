@@ -122,7 +122,7 @@ OWN_TENANT_FIELDS = {
 # maximum price per call is stored as micro-dollars, and a raise of it is
 # confirmed by a flag of the request that is never stored
 # (`tests/test_tool_price_limit.py` holds both).
-OWN_TENANT_REQUEST_FIELDS = {"max_price_per_call_usd", "confirm_price_limit_raise"}
+OWN_TENANT_REQUEST_FIELDS = {"max_price_per_call_usd", "confirm_price_limit_raise", "proof"}
 # Reserved to tenant management: in `TenantUpdate`, not in `TenantSettingsUpdate`.
 MANAGEMENT_FIELDS = {
     "theme": {"primary_color": "#112233"},
@@ -137,6 +137,9 @@ MANAGEMENT_FIELDS = {
     "max_agent_cards": 5,
     "max_agent_identities": 5,
     "media_storage_quota_bytes": 5_000_000,
+    "max_registry_connections": 5,
+    "max_registry_servers": 5,
+    "max_registry_mirrored_servers": 5,
     "features": {"mcp": True},
     "is_trial": True,
     "trial_days": 14,
@@ -340,12 +343,16 @@ class TestEditions:
         )
         assert under == [
             ("GET", f"{BASE}/current"),
+            ("GET", f"{BASE}/current/passkeys-only"),
             ("GET", f"{BASE}/current/theme"),
             ("GET", f"{BASE}/current/theme-variants"),
             ("PATCH", f"{BASE}/current"),
+            ("POST", f"{BASE}/current/passkeys-only/off"),
+            ("PUT", f"{BASE}/current/passkeys-only"),
         ]
         assert sorted(p for p in community.openapi()["paths"] if p.startswith(BASE)) == [
-            f"{BASE}/current", f"{BASE}/current/theme", f"{BASE}/current/theme-variants",
+            f"{BASE}/current", f"{BASE}/current/passkeys-only", f"{BASE}/current/passkeys-only/off",
+            f"{BASE}/current/theme", f"{BASE}/current/theme-variants",
         ]
 
 

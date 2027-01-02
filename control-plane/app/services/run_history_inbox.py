@@ -46,6 +46,7 @@ from app.database.models.run_fact_extractor import RunFactExtractor
 from app.database.models.run_policy import RunPolicy
 from app.database.models.run_policy_decision import RunPolicyDecision
 from app.services.assurance_inbox import AssuranceInboxService
+from app.services.tenant import plan_pause, standing
 
 log = logging.getLogger("brutor-run-history-inbox")
 
@@ -97,10 +98,13 @@ def _system_names(db: Session, tenant_id: str, ids: Iterable[str]) -> Dict[str, 
 
 
 def _history_keeping(db: Session) -> Set[Tuple[str, str]]:
-    """Every (tenant, AI System) with a run policy or a fact extractor."""
-    pairs = set(db.query(RunPolicy.tenant_id, RunPolicy.group_id).distinct().all())
-    pairs |= set(db.query(RunFactExtractor.tenant_id, RunFactExtractor.group_id).distinct().all())
-    return {(t, g) for t, g in pairs}
+    """Every (tenant, AI System) with a run policy or a fact extractor,
+    but those of a tenant whose work waits, or of a system its plan holds."""
+    return {
+        (t, g) for kept in (RunPolicy, RunFactExtractor)
+        for t, g in plan_pause.running(standing.working(
+            db.query(kept.tenant_id, kept.group_id), kept.tenant_id, standing.START_WORK), kept.group_id).distinct()
+    }
 
 
 # ── audit hits ──────────────────────────────────────────────────────────
@@ -230,7 +234,8 @@ def sweep_history_levels(db: Session, now: datetime, service: AssuranceInboxServ
     raised = 0
     since = now - LOOKBACK
     runs = (
-        db.query(AISystemRun)
+        plan_pause.running(
+            standing.working(db.query(AISystemRun), AISystemRun.tenant_id, standing.START_WORK), AISystemRun.ai_system_id)
         .filter(
             (AISystemRun.run_history_level >= LEVEL_WARNING) | AISystemRun.run_history_incomplete.is_(True),
             func.coalesce(AISystemRun.ended_at, AISystemRun.started_at) >= since,

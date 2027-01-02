@@ -68,8 +68,8 @@ SSL_CONTEXTS = {"create_default_context", "SSLContext", "_create_unverified_cont
 OTHER_HTTP = {"requests", "urllib3", "urllib.request"}
 # The builders; a `verify=` given to one would be the caller's trust, not the installation's.
 BUILDER_CALLS = {"first_party_client", "first_party_async_client", "outbound_client", "outbound_async_client",
-                 "aws_client"}
-OUTBOUND_CALLS = {"outbound_client", "outbound_async_client", "aws_client"}
+                 "aws_client", "tenant_aws_client"}
+OUTBOUND_CALLS = {"outbound_client", "outbound_async_client", "aws_client", "tenant_aws_client"}
 QDRANT_CLIENTS = {"QdrantClient", "AsyncQdrantClient"}
 
 
@@ -142,7 +142,9 @@ def offences(path: Path, relative: str) -> List[str]:
         if httpx_attr in HTTPX_FUNCTIONS:
             found.append(f"{line}: httpx.{httpx_attr}() builds a default client")
         ssl_attr = last if head == "ssl" else ssl_names.get(name) if not head else None
-        if ssl_attr in SSL_CONTEXTS and relative != CONTEXT_BUILDER:
+        # A server asks for its peers' certificates by its own authority; it calls nobody.
+        serves = ssl_attr == "SSLContext" and [ast.unparse(a) for a in node.args] == ["ssl.PROTOCOL_TLS_SERVER"]
+        if ssl_attr in SSL_CONTEXTS and relative != CONTEXT_BUILDER and not serves:
             found.append(f"{line}: ssl.{ssl_attr} outside extra_ca")
         verify = _keyword(node, "verify")
         if verify is not None and relative not in CLIENT_BUILDERS and (

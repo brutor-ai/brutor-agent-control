@@ -1470,6 +1470,154 @@ attempt("remove", lambda: os.remove("OTHER/secret.txt"))
     );
 }
 
+/// A script reads which processors there are (numeric libraries do as they
+/// load), and finds nothing else of /proc and /sys, nor can it write those.
+#[tokio::test]
+async fn a_script_reads_the_processors_description_and_nothing_else_of_proc_and_sys() {
+    let state = ready_state().await;
+    let script = r#"
+import os
+for p in ["/proc/cpuinfo", "/sys/devices/system/cpu/possible", "/sys/devices/system/cpu/present"]:
+    try:
+        print(p, "read", len(open(p).read()) > 0)
+    except OSError as e:
+        print(p, "refused", e.errno)
+    try:
+        open(p, "w")
+        print(p, "WRITTEN")
+    except OSError:
+        pass
+for d in ["/proc", "/sys", "/sys/devices", "/sys/devices/system", "/sys/devices/system/cpu"]:
+    try:
+        print("in", d, sorted(os.listdir(d)))
+    except OSError:
+        print("in", d, "refused")
+for p in ["/proc/self", "/proc/1", "/proc/mounts", "/sys/class", "/sys/fs"]:
+    try:
+        os.stat(p)
+        os.listdir(p) if os.path.isdir(p) else open(p).read()
+        print(p, "REACHED")
+    except OSError:
+        pass
+"#;
+    let r = one(&state, "cpu.py", "PYTHON", "SANDBOX", script).await;
+    assert_eq!(r["success"], true, "{r}");
+    let out = r["stdout"].as_str().unwrap();
+    assert!(!out.contains("WRITTEN"), "{out}");
+    assert!(!out.contains("REACHED"), "{out}");
+    for p in brutor_skill_runner::sandbox::CPU_FACTS {
+        if std::path::Path::new(p).exists() {
+            assert!(out.contains(&format!("{p} read True")), "{p}:\n{out}");
+        }
+    }
+    for (dir, only) in [
+        ("/proc", "['cpuinfo']"),
+        ("/sys", "['devices']"),
+        ("/sys/devices", "['system']"),
+        ("/sys/devices/system", "['cpu']"),
+        ("/sys/devices/system/cpu", "['possible', 'present']"),
+    ] {
+        assert!(
+            out.contains(&format!("in {dir} {only}")) || out.contains(&format!("in {dir} refused")),
+            "{dir}:\n{out}"
+        );
+    }
+}
+
+/// The library the Cisco scanner loads for each file it looks at loads in
+/// the sandbox. Under gVisor on aarch64 it died of SIGSEGV where the
+/// processor's description was missing. In the runner's image only
+/// (`scripts/gvisor-tests.sh`): elsewhere the scanner is not installed.
+#[tokio::test]
+async fn the_scanners_numeric_library_loads_in_the_sandbox() {
+    const PYTHON: &str = "/opt/scanners/cisco-skill-scanner/venv/bin/python3";
+    if !std::path::Path::new(PYTHON).exists() {
+        return;
+    }
+    let state = ready_state().await;
+    let script = format!(
+        "import subprocess\n\
+         r = subprocess.run(['{PYTHON}', '-I', '-B', '-c', 'import onnxruntime'])\n\
+         print('ended', r.returncode)\n"
+    );
+    let r = one(&state, "load.py", "PYTHON", "SANDBOX", &script).await;
+    assert!(
+        r["stdout"].as_str().unwrap_or_default().contains("ended 0"),
+        "{r}"
+    );
+}
+
+/// A scanner that cannot run here is found out by the check, in the real
+/// sandbox: /health and the gauge say so, a scan that fails the same way
+/// answers `scanner_broken`, and scripts run as before.
+#[tokio::test]
+async fn a_scanner_that_does_not_work_is_said_and_scripts_still_run() {
+    use brutor_skill_runner::scan::{SCAN_AUDIENCE, Scanners};
+    use brutor_skill_runner::scanner_check::{ScannerChecks, State};
+    const CISCO: &str = "cisco-skill-scanner";
+    let mut state = ready_state().await;
+    // An interpreter that ends at once with no report.
+    let root = std::env::temp_dir().join(format!("broken-scanner-{}", ulid::Ulid::new()));
+    let home = root.join(CISCO);
+    std::fs::create_dir_all(home.join("venv/bin")).unwrap();
+    std::os::unix::fs::symlink("/bin/false", home.join("venv/bin/python3")).unwrap();
+    std::fs::write(
+        home.join("identity.json"),
+        json!({"format": 1, "id": CISCO, "version": "2.3.2", "rules_digest": "d".repeat(64)})
+            .to_string(),
+    )
+    .unwrap();
+    state.scanners = std::sync::Arc::new(Scanners::load(&root));
+    state.scanner_checks = std::sync::Arc::new(ScannerChecks::of(&state.scanners));
+    let v = Version::new().md("# test\n");
+    let scan = async |state: &AppState| {
+        let b = v.scan_body(&format!("scan-{}", ulid::Ulid::new()), CISCO);
+        let t = runner::mint_scan(state, &b, &v.hash(), Some(SCAN_AUDIENCE), TEST_SECRET);
+        let app = build_router(state.clone());
+        let (code, r) = post(app, "/v1/runner/scan", Some(&t), &b).await;
+        assert_eq!(code, StatusCode::OK, "{r}");
+        assert_eq!(r["status"], "error", "{r}");
+        r["error"].as_str().unwrap().to_string()
+    };
+    let bare = scan(&state).await;
+    assert_ne!(bare, "scanner_broken");
+    // Every slot taken: the check waits, and takes nothing.
+    let busy: Vec<_> = std::iter::from_fn(|| state.admission.idle_slot()).collect();
+    state.check_scanners().await;
+    assert_eq!(state.scanner_checks.all()[0].state, State::NotChecked);
+    drop(busy);
+
+    state.check_scanners().await;
+    let s = &state.scanner_checks.all()[0];
+    assert_eq!((s.state, s.reason), (State::Broken, Some(bare.as_str())));
+    assert_eq!(scan(&state).await, "scanner_broken");
+    let metrics = state.metrics.encode_text().1;
+    assert!(
+        metrics.contains("skill_runner_scanner_works{scanner=\"cisco-skill-scanner\"} 0"),
+        "{metrics}"
+    );
+    assert!(state.sandbox.status().ready());
+    let r = one(&state, "a.py", "PYTHON", "SANDBOX", "print('runs')").await;
+    assert_eq!(r["stdout"], "runs\n", "{r}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The scanners of the runner's image work in its sandbox: each reports the
+/// planted sentence of the runner's own sample. In the image only
+/// (`scripts/gvisor-tests.sh`).
+#[tokio::test]
+async fn the_images_scanners_work_in_the_sandbox() {
+    use brutor_skill_runner::scanner_check::State;
+    if !std::path::Path::new(brutor_skill_runner::scan::SCANNERS_DIR).exists() {
+        return;
+    }
+    let state = ready_state().await;
+    state.check_scanners().await;
+    for s in state.scanner_checks.all() {
+        assert_eq!(s.state, State::Works, "{s:?}");
+    }
+}
+
 /// The run was stopped at a workspace limit, saying which.
 fn over_workspace(r: &Value, limit: &str) {
     assert_eq!(r["success"], false, "{r}");

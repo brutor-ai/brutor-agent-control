@@ -40,14 +40,14 @@ from app.database.seed_icons import ICON_GITHUB, ICON_HUBSPOT, ICON_SLACK
 from app.composition.hooks import portal_oauth_callback_url
 
 
-def _get_oauth_redirect_uri(config_id: str, idp_id: str) -> str:
+def _get_oauth_redirect_uri(db: Session, tenant_id: str) -> str:
     """Build the OAuth redirect URI based on environment.
 
     The portal handles OAuth callbacks directly at {portal_url}/callback,
     then exchanges the auth code via the proxy. The redirect_uri must match
     what the portal sends to the IdP in the authorization request.
     """
-    return portal_oauth_callback_url()
+    return portal_oauth_callback_url(tenant_id, db)
 
 
 def _decode_icon(icon_b64: str) -> tuple:
@@ -228,7 +228,7 @@ def _seed_github(
             idp_id=idp_id,
             client_id=github_client_id,  # Placeholder -- update via Admin Console
             encrypted_client_secret=None,  # Cannot encrypt without encryption service; update via Admin Console
-            redirect_uri=_get_oauth_redirect_uri(config_id, idp_id),
+            redirect_uri=_get_oauth_redirect_uri(db, tenant_id),
             scopes=["openid", "profile", "email", "repo"],
             client_type="confidential",
             supports_pkce=False,
@@ -408,7 +408,7 @@ def _seed_hubspot(
             idp_id=idp_id,
             client_id=hubspot_client_id,  # Placeholder -- update via Admin Console
             encrypted_client_secret=None,  # Cannot encrypt without encryption service; update via Admin Console
-            redirect_uri=_get_oauth_redirect_uri(config_id, idp_id),
+            redirect_uri=_get_oauth_redirect_uri(db, tenant_id),
             scopes=[
                 "oauth crm.objects.tickets.read crm.objects.contacts.read "
                 "crm.objects.companies.read crm.objects.deals.read "
@@ -604,7 +604,7 @@ def _seed_slack(
             idp_id=idp_id,
             client_id=slack_client_id,  # Placeholder -- update via Admin Console
             encrypted_client_secret=None,  # Cannot encrypt without encryption service; update via Admin Console
-            redirect_uri=_get_oauth_redirect_uri(config_id, idp_id),
+            redirect_uri=_get_oauth_redirect_uri(db, tenant_id),
             scopes=[
                 "search:read.public search:read.private search:read.mpim "
                 "search:read.im search:read.files search:read.users "

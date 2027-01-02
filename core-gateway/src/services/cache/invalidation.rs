@@ -352,6 +352,10 @@ fn resource_group<'a>(
         // reads the new default instead of the one cached before.
         if let Some(ref state) = inv.state {
             state.tenant_cache.invalidate_tenant(&msg.tenant_id);
+            state.tenant_gate.forget(Some(&msg.tenant_id));
+            if let Some(addresses) = &state.addresses {
+                addresses.forget();
+            }
         }
         // The run-ceiling cache reads `operating_envelope`
         // off this same row. Its own doc said it was "called when the
@@ -488,9 +492,13 @@ fn idp_server<'a>(inv: &'a CacheInvalidator, msg: &'a InvalidationMessage) -> Ha
         crate::services::workload_identity::forget_jwks(&msg.id);
         // Its trust bundles (sources, grace, quorum, a distrust or a
         // re-trust) are read again now; the 30 s safety poll bounds a
-        // missed notification.
+        // missed notification. Whose an application of Entra is, may have
+        // changed with it.
         if let Some(state) = &inv.state {
             state.pop.bundles().notify_changed();
+            if let Some(addresses) = &state.addresses {
+                addresses.forget();
+            }
         }
     })
 }

@@ -204,7 +204,7 @@ class TestTheMapIsTheBoundaryFile:
         import app.database.models  # noqa: F401
         from app.database import Base
 
-        assert len(ALL_TABLES) == len(set(ALL_TABLES)) == 52
+        assert len(ALL_TABLES) == len(set(ALL_TABLES)) == 68
         assert set(ALL_TABLES) <= set(Base.metadata.tables)
         assert set(ENTERPRISE_ONLY_TABLES) <= ENTERPRISE_FEATURES
 

@@ -34,6 +34,7 @@
 //! `endpoint_spiffe_id_mismatch`, `endpoint_trust_domain_unavailable`,
 //! `bootstrap_invalid`), never a body.
 
+use crate::services::outbound_policy::PolicyClient;
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -421,7 +422,7 @@ pub struct Fetched {
 /// built once, and a client per `https_spiffe` fetch.
 #[derive(Clone)]
 pub struct Fetcher {
-    web: Option<reqwest::Client>,
+    web: Option<Arc<PolicyClient>>,
 }
 
 impl fmt::Debug for Fetcher {
@@ -449,11 +450,19 @@ impl Fetcher {
     }
 
     fn of(builder: reqwest::ClientBuilder) -> Self {
-        let web = builder
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(FETCH_TIMEOUT)
-            .connect_timeout(FETCH_TIMEOUT)
-            .build();
+        let build = |builder: reqwest::ClientBuilder| {
+            builder
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(FETCH_TIMEOUT)
+                .connect_timeout(FETCH_TIMEOUT)
+        };
+        let web = build(builder).build().map(|shared| {
+            Arc::new(PolicyClient::with_shared(
+                Some(crate::services::tenant_networks::Purpose::Identity),
+                shared,
+                build,
+            ))
+        });
         if let Err(e) = &web {
             tracing::error!(error = %e, "the trust bundle client could not be built: every endpoint fetch fails");
         }
@@ -467,7 +476,9 @@ impl Fetcher {
         auth: &EndpointAuth,
         now: UtcDateTime,
     ) -> Result<Fetched, FetchError> {
-        fetch_with(self.web.as_ref(), url, auth, now).await
+        // The client of whoever's source this is.
+        let web = self.web.as_ref().and_then(|web| web.get().ok());
+        fetch_with(web.as_ref(), url, auth, now).await
     }
 }
 
@@ -482,13 +493,15 @@ fn spiffe_client(verifier: Arc<SpiffeEndpointVerifier>) -> Result<reqwest::Clien
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    crate::services::outbound_policy::client_builder()
-        .use_preconfigured_tls(tls)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(FETCH_TIMEOUT)
-        .connect_timeout(FETCH_TIMEOUT)
-        .build()
-        .map_err(|_| FetchError::FetchFailed)
+    crate::services::outbound_policy::one_use_builder(
+        crate::services::tenant_networks::Purpose::Identity,
+    )
+    .use_preconfigured_tls(tls)
+    .redirect(reqwest::redirect::Policy::none())
+    .timeout(FETCH_TIMEOUT)
+    .connect_timeout(FETCH_TIMEOUT)
+    .build()
+    .map_err(|_| FetchError::FetchFailed)
 }
 
 /// Fetch and validate the bundle at `url` at `now`, authenticating the

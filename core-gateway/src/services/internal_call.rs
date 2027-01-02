@@ -132,6 +132,34 @@ pub fn internal_embedding(headers: &HeaderMap) -> Option<InternalEmbedding> {
     InternalEmbedding::from_wire(wire)
 }
 
+/// The client of this gateway's calls to itself. Its own, because the clients
+/// that go where a tenant's setting says refuse this machine
+/// (`outbound_policy`), and because it is given to nothing else: it reaches
+/// the loopback address of [`crate::constants::self_call::BASE_URL`] besides
+/// public ones, and no list of anybody's opens or closes that.
+pub fn client() -> reqwest::Client {
+    client_for(&[])
+}
+
+/// [`client`], for a service of the installation too: the hosts of `urls`,
+/// which the operator configured.
+pub fn client_for(urls: &[&str]) -> reqwest::Client {
+    let hosts = std::iter::once(crate::constants::self_call::BASE_URL)
+        .chain(urls.iter().copied())
+        .filter_map(|url| reqwest::Url::parse(url).ok())
+        .filter_map(|url| url.host_str().map(str::to_string));
+    let policy =
+        crate::services::outbound_policy::OutboundPolicy::with_allowed(&hosts.collect::<Vec<_>>())
+            .unwrap_or_default();
+    crate::services::outbound_policy::with_gateway_settings(
+        crate::services::outbound_policy::client_builder_with(policy),
+    )
+    .build()
+    // Building a client only fails if the TLS backend cannot initialise,
+    // which the clients built before it at the start would have hit.
+    .expect("the client of the gateway's own calls")
+}
+
 /// The platform's embedding self-call: `body` posted to this gateway's own
 /// `/v1/proxy/llm/embeddings` with the caller's forwarded headers
 /// (`routes::llm_helpers::embedding_self_call_headers`: the credential, the
@@ -139,12 +167,12 @@ pub fn internal_embedding(headers: &HeaderMap) -> Option<InternalEmbedding> {
 /// call is built, so that it is always attributed to the caller and always
 /// marked.
 pub fn embedding_self_call(
-    http_client: &reqwest::Client,
+    client: &reqwest::Client,
     purpose: InternalEmbedding,
     forwarded: &[(String, String)],
     body: &serde_json::Value,
 ) -> reqwest::RequestBuilder {
-    let mut req = http_client
+    let mut req = client
         .post(format!(
             "{}{}",
             crate::constants::self_call::BASE_URL,
@@ -162,6 +190,11 @@ pub fn embedding_self_call(
         crate::constants::headers::X_BRUTOR_INTERNAL_EMBEDDING,
         embedding_assertion(purpose),
     )
+}
+
+/// Whether `presented` is this process's token, whole.
+pub fn is_token(presented: &[u8]) -> bool {
+    constant_time_eq(presented, token().as_bytes())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

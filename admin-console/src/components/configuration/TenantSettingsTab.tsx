@@ -8,6 +8,7 @@ import { ownTenantOf, type CurrentTenant } from '../../lib/gatewayApi/tenant';
 import { mergeTabs, useSlot, type SlotIcon, type TenantModelField } from '../../app/slots';
 import { errorMessage, errorStatus, getString } from '../../lib/narrow';
 import { toModelOptions, type TenantModelOption } from '../../lib/tenantModelOptions';
+import { planLogDaysOf } from '../../lib/tenantPlan';
 import { gateFloorsOf } from '../../lib/lifecycleGates';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
@@ -29,6 +30,11 @@ import {
     Puzzle,
 } from 'lucide-react';
 import { useGateway } from '../../hooks/useGateway';
+import type { FreshProof } from '../../lib/freshProof';
+import { withServerDetail } from '../../lib/gatewayApi/base';
+import { addressIs } from '../../app/ownAddress';
+import { ProveItIsYou } from '../users/ProveItIsYou';
+import { PasskeysOnlyCard } from './PasskeysOnlyCard';
 import TenantEvidencePanel from './TenantEvidencePanel';
 import TenantIdentityDefaultPanel from './TenantIdentityDefaultPanel';
 import TenantPriceLimitPanel from './TenantPriceLimitPanel';
@@ -38,6 +44,7 @@ import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import type { ApiSendableBody } from '../../lib/api/controlPlaneTypes';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { RoleButton } from '../common/RoleButton';
 
 type SubTabId = 'identity' | 'profile' | 'security' | 'embedding' | 'residency' | 'retention' | 'assurance' | 'workload-identity' | 'evidence' | 'agent-skills';
 
@@ -190,6 +197,8 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
     // Retention policy. Same touched-gate as residency.
     const [retention, setRetention] = useState<DataRetentionPolicy | null>(null);
     const [retentionTouched, setRetentionTouched] = useState(false);
+    /** The most days the tenant's plan keeps logs; null where tenants have no plan. */
+    const [planLogDays, setPlanLogDays] = useState<number | null>(null);
 
     // Automatic assurance capture. Same touched-gate as
     // residency: a save from another sub-tab must not round-trip
@@ -263,6 +272,7 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
             setResidency(tenantResp.data_residency ?? null);
             setResidencyTouched(false);
             setRetention(tenantResp.data_retention ?? null);
+            setPlanLogDays(planLogDaysOf(tenantResp));
             setRetentionTouched(false);
             setCaptureHours(
                 tenantResp.assurance_capture_interval_hours != null
@@ -301,7 +311,16 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
     const sectionChanged = (field: string) => !!sectionValues[field] && sectionValues[field] !== sectionStored[field];
     const modelChanged = modelSections.some((section) => sectionChanged(section.field));
 
-    const handleSave = async () => {
+    // A policy that asks less than the one in force takes the protection down:
+    // the Control Plane wants a proof of now that it is the person.
+    const loosening = mfaTouched && tenant !== null && mfaRank(form.mfa_policy) < mfaRank(tenant.mfa_policy);
+    const [proving, setProving] = useState(false);
+
+    const handleSave = async (proof?: FreshProof) => {
+        if (loosening && proof === undefined) {
+            setProving(true);
+            return;
+        }
         if (!tenant) return;
 
         // If a section's model has changed, require an extra confirmation
@@ -339,6 +358,7 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
             // The two-factor policy, with the same touched gate.
             if (mfaTouched) {
                 payload.mfa_policy = form.mfa_policy;
+                if (proof !== undefined) payload.proof = proof;
             }
             if (retentionTouched) {
                 payload.data_retention = retention;
@@ -395,7 +415,11 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
             setForm((current) => ({ ...current, mfa_policy: mfaPolicy((updated as TenantRecord).mfa_policy) }));
             setMfaTouched(false);
             setMfaError(null);
+            setProving(false);
         } catch (err: any) {
+            // A wrong proof is said where it was given, and tried again there.
+            if (proof !== undefined && [401, 428].includes(errorStatus(err) ?? 0)) throw withServerDetail(err);
+            setProving(false);
             toast.error('Save failed', err?.message || 'Unknown error');
             // A refused two-factor policy is also said where it was chosen:
             // the toast goes away, the reason should not.
@@ -517,7 +541,8 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
                     }}
                     className="w-full px-3 py-2 border border-strong rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-primary"
                 >
-                    {MFA_OPTIONS.map((opt) => (
+                    {/* At an address of the tenant's own every administrator has a second factor. */}
+                    {MFA_OPTIONS.filter((opt) => opt.value !== 'optional' || addressIs() !== 'tenant').map((opt) => (
                         <option key={opt.value} value={opt.value}>
                             {opt.label}
                         </option>
@@ -534,6 +559,24 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
                         className="mt-3 p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-md text-sm text-red-700 dark:text-red-400"
                     >
                         {mfaError}
+                    </div>
+                )}
+
+                {loosening && !mfaError && (
+                    <div
+                        role="status"
+                        data-testid="mfa-policy-loosening"
+                        className="mt-3 p-3 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-md text-sm text-amber-800 dark:text-amber-300"
+                    >
+                        {form.mfa_policy === 'optional'
+                            ? 'Saving this lets administrators sign in with a password alone. Whoever steals or guesses one password can then change every policy, key and AI System here.'
+                            : 'Saving this lets Portal users sign in with a password alone.'}{' '}
+                        It is written in the audit log, and every administrator is told by e-mail, where e-mail is set up.
+                    </div>
+                )}
+                {proving && loosening && (
+                    <div className="mt-3">
+                        <ProveItIsYou act="change_policy" button="Save" danger onProved={(proof) => handleSave(proof)} onCancel={() => setProving(false)} />
                     </div>
                 )}
 
@@ -565,16 +608,17 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
                     <p>
                         When you make the policy stricter, the people it newly covers who have no 2FA
                         are signed out (within about half a minute). At their next sign-in they
-                        enter their password and must then set up 2FA, with an authenticator app,
-                        before they get a session.
+                        enter their password and must then set up 2FA before they get a session: a
+                        passkey, or an authenticator app (Portal users: an app).
                     </p>
                     <p>
                         You can choose a required policy only after 2FA is on for your own account,
-                        so that saving it does not sign you out. While the policy requires it, 2FA
-                        cannot be disabled by an administrator.
+                        so that saving it does not sign you out. While the policy requires it, nobody
+                        removes their last second factor. To make the policy less strict you show
+                        again that it is you.
                     </p>
                     <p>
-                        Administrators always sign in to the Admin Console with a password; there
+                        Administrators sign in to the Admin Console with a passkey or a password; there
                         is no sign-in through an external identity provider for them, so none is
                         exempt. Portal users who sign in through an external identity provider
                         (single sign-on) are not asked to set up 2FA here: that sign-in relies on
@@ -584,6 +628,7 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
                         System administrators belong to no tenant and are not covered by this policy.
                     </p>
                 </div>
+                <PasskeysOnlyCard />
             </div>
         );
     };
@@ -690,18 +735,20 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
                     <input
                         type="number"
                         min={1}
-                        max={3650}
+                        max={planLogDays ?? 3650}
                         value={retention?.[key] ?? ''}
                         onChange={(e) => {
                             if (!retention) return;
                             const v = e.target.value === '' ? null : Number(e.target.value);
                             setPolicy({ ...retention, [key]: v });
                         }}
-                        placeholder="keep"
+                        placeholder={planLogDays === null ? 'keep' : String(planLogDays)}
                         data-testid={`retention-${key}`}
                         className="w-32 px-3 py-2 text-sm border border-strong rounded-md focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
-                    <span className="text-xs text-muted">days · blank = keep</span>
+                    <span className="text-xs text-muted">
+                        {planLogDays === null ? 'days · blank = keep' : `days · blank = ${planLogDays}, as your plan`}
+                    </span>
                 </div>
                 <p className="text-xs text-secondary mt-1">{help}</p>
             </div>
@@ -729,6 +776,16 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
                     </div>
                 </div>
 
+                {planLogDays !== null && (
+                    <div className="flex items-start gap-2 bg-amber-50 border border-amber-200 rounded-md p-3" data-testid="retention-plan">
+                        <Info className="w-4 h-4 mt-0.5 text-amber-700 flex-shrink-0" aria-hidden="true" />
+                        <p className="text-sm text-amber-900">
+                            Your plan keeps logs, bodies and runs for {planLogDays} days. Older ones are deleted. You can choose
+                            fewer days here, and not more.
+                        </p>
+                    </div>
+                )}
+
                 <div>
                     <label className="flex items-center gap-3 cursor-pointer">
                         <input
@@ -747,7 +804,9 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
                         <div>
                             <span className="font-medium text-default">Set a retention policy</span>
                             <p className="text-xs text-secondary">
-                                When off, bodies are stored in full and nothing is ever removed.
+                                {planLogDays === null
+                                    ? 'When off, bodies are stored in full and nothing is ever removed.'
+                                    : `When off, bodies are stored in full and everything is removed after ${planLogDays} days.`}
                             </p>
                         </div>
                     </label>
@@ -1264,8 +1323,8 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
             {/* Save bar — pinned below the scrolling body, only on editable sub-tabs */}
             {showSaveBar && (
                 <div className="shrink-0 bg-surface border-t border-default py-3 -mx-6 px-6 flex items-center justify-end gap-3">
-                    <button
-                        onClick={asyncHandler(handleSave, 'save')}
+                    <RoleButton needs="gateway:config:update"
+                        onClick={asyncHandler(() => handleSave(), 'save')}
                         disabled={saving}
                         className="inline-flex items-center gap-2 px-4 py-2 bg-primary-500 text-white text-sm font-medium rounded-md hover:bg-primary-600 disabled:opacity-50"
                     >
@@ -1275,7 +1334,7 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
                             <Save className="w-4 h-4" />
                         )}
                         {modelChanged && !confirmModelSwitch ? 'Review changes…' : 'Save changes'}
-                    </button>
+                    </RoleButton>
                 </div>
             )}
         </div>

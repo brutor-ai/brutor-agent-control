@@ -26,6 +26,7 @@ import {
 import { ServerConfigInfo } from '../../../lib/groupTypes';
 import ServerHealthBadge from '../../mcp/ServerHealthBadge';
 import { env } from '../../../env';
+import { RoleButton } from '../../common/RoleButton';
 
 interface ServerIconDisplayProps {
     server: ServerConfigInfo;
@@ -399,7 +400,7 @@ const GroupMCPServersTableView: React.FC<GroupMCPServersTableViewProps> = ({
                                             )}
                                         </button>
                                         {isDirect && (
-                                            <button
+                                            <RoleButton needs="resourcegroup:update"
                                                 onClick={() => onRemove(server.id, server.name)}
                                                 disabled={isRemoving}
                                                 className="p-1.5 text-red-600 hover:text-red-700 hover:bg-surface-alt rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
@@ -410,7 +411,7 @@ const GroupMCPServersTableView: React.FC<GroupMCPServersTableViewProps> = ({
                                                 ) : (
                                                     <Trash2 className="w-4 h-4" />
                                                 )}
-                                            </button>
+                                            </RoleButton>
                                         )}
                                     </div>
                                 </td>

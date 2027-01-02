@@ -48,6 +48,7 @@ from tests.env_reads import offences, python_files
 REPO = Path(__file__).resolve().parents[1]
 COMMUNITY = REGISTRY.view(enterprise=False)
 
+AWS_ROLE = "how AWS hands a process its role, set by EKS or ECS; Amazon SES is used with it"
 AMBIENT_PROXY = (
     "the environment's proxy variable, every HTTP library's: never used to route anything, read only to "
     "refuse a start whose environment disagrees with BRUTOR_OUTBOUND_PROXY / BRUTOR_OUTBOUND_NO_PROXY"
@@ -70,6 +71,11 @@ KEPT_NAMES = {
     "IDENTITY_ENDPOINT": "Azure App Service's and Container Apps' managed identity endpoint, which the keyring's "
                          "Key Vault backend signs in through",
     "IDENTITY_HEADER": "beside IDENTITY_ENDPOINT, set by the same platforms",
+    "AWS_ROLE_ARN": AWS_ROLE,
+    "AWS_WEB_IDENTITY_TOKEN_FILE": AWS_ROLE,
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI": AWS_ROLE,
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE": AWS_ROLE,
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": AWS_ROLE,
 }
 
 
@@ -78,7 +84,7 @@ KEPT_NAMES = {
 
 def test_the_table_is_sound():
     assert COMMUNITY.defects() == []
-    assert len(COMMUNITY.vars) == 91
+    assert len(COMMUNITY.vars) == 103
     assert all(var.edition == BOTH for var in COMMUNITY.vars)
     # Registered once, under the name of its constant.
     for var in COMMUNITY.vars:
@@ -713,6 +719,8 @@ SHARED = {
     "BRUTOR_CORS_ORIGINS": [GATEWAY],
     "BRUTOR_GATEWAY_DB_POOL_SIZE": [GATEWAY],
     "BRUTOR_OUTBOUND_ALLOW_HOSTS": [GATEWAY],
+    "BRUTOR_OUTBOUND_LIST_LIMITS": [GATEWAY],
+    "BRUTOR_OUTBOUND_OWN_SERVICES": [GATEWAY],
     "BRUTOR_OUTBOUND_PROXY": [GATEWAY],
     "BRUTOR_OUTBOUND_PROXY_CREDENTIALS_FILE": [GATEWAY],
     "BRUTOR_OUTBOUND_NO_PROXY": [GATEWAY],

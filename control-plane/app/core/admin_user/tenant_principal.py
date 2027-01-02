@@ -139,6 +139,25 @@ def active_sessions(db: Session, admin_id: Any) -> List[TenantAdminSession]:
     )
 
 
+def second_factor_rule(db: Session, admin: Any):
+    """What a tenant administrator has to prove beside the password: the
+    tenant's policy, and whether it takes passkeys only."""
+    from app.database.models.tenant import Tenant
+    from app.services.mfa.factors import Rule
+    from app.services.mfa.policy import requires_2fa_for_admins
+
+    row = (
+        db.query(Tenant.mfa_policy, Tenant.passkeys_only_app_until)
+        .filter(Tenant.id == admin.tenant_id)
+        .first()
+    )
+    if row is None:
+        return Rule()
+    policy, app_until = row
+    # Passkeys only is a demand of its own: nobody goes without a passkey then.
+    return Rule(required=requires_2fa_for_admins(policy) or app_until is not None, app_until=app_until)
+
+
 def audit_entry(
     db: Session,
     logger,
@@ -205,8 +224,9 @@ def complete_sign_in(
     ip_address: Optional[str] = None,
     user_agent: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """The answer of `POST /login/2fa` to a tenant administrator whose code
-    was right: a session of the tenant the challenge names.
+    """The answer of `POST /login/2fa` to a tenant administrator whose second
+    factor was right: a session of the tenant the challenge names. The route
+    adds `second_factor` to the challenge: what it was given with.
 
     `create_admin_jwt` also persists the matching TenantAdminSession row so
     subsequent requests pass the session lookup in verify_token (the JWT
@@ -222,6 +242,7 @@ def complete_sign_in(
     if cli is not None:
         session = cli_sessions.sign_in(
             db, PRINCIPALS.get(NAME), admin, cli, ip_address=ip_address, user_agent=user_agent,
+            second_factor=challenge.get("second_factor"),
         )
     else:
         session = {
@@ -231,6 +252,7 @@ def complete_sign_in(
                 db=db,
                 ip_address=ip_address,
                 user_agent=user_agent,
+                second_factor=challenge.get("second_factor"),
             ),
             "session_kind": ClientKind.CONSOLE.value,
         }

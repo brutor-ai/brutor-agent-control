@@ -258,7 +258,7 @@ def test_a_bearer_header_wins_over_the_cookie_and_needs_no_csrf_token(harness):
 def _enrol(harness) -> str:
     token = harness.client.post(LOGIN, json=CREDENTIALS).json()["access_token"]
     bearer = {"Authorization": f"Bearer {token}"}
-    secret = harness.client.post("/v1/admin/users/me/2fa/setup", headers=bearer).json()["secret"]
+    secret = harness.client.post("/v1/admin/users/me/2fa/setup", headers=bearer, json={"current_password": PASSWORD}).json()["secret"]
     r = harness.client.post("/v1/admin/users/me/2fa/verify", headers=bearer, json={"code": next_code(secret)})
     assert r.status_code == 200, r.text
     return secret

@@ -392,8 +392,9 @@ pub struct Installed {
 #[derive(Debug, Clone, Default)]
 pub struct Scanners {
     installed: HashMap<&'static str, Installed>,
-    /// Why a scanner directory that exists was not taken (logged at start).
-    pub refused: Vec<String>,
+    /// The scanners whose directory exists and was not taken, and why
+    /// (logged at start).
+    pub refused: Vec<(&'static str, String)>,
 }
 
 impl Scanners {
@@ -412,7 +413,7 @@ impl Scanners {
                 Ok(i) => {
                     s.installed.insert(adapter.id(), i);
                 }
-                Err(why) => s.refused.push(format!("{}: {why}", adapter.id())),
+                Err(why) => s.refused.push((adapter.id(), why)),
             }
         }
         s
@@ -780,14 +781,53 @@ pub async fn scan(
     workspace_root: &Path,
     quotas: &Arc<Quotas>,
 ) -> ScanResponse {
-    let started = Instant::now();
-    let outcome = match bundle_files(req, |a| verified.asset(a)) {
-        None => Err(Failure::Error("bundle_refused")),
-        Some(files) => run(req, installed, files, sandbox, workspace_root, quotas).await,
+    let Some(files) = bundle_files(req, |a| verified.asset(a)) else {
+        let refused = Err(Failure::Error("bundle_refused"));
+        return response(&req.scan_id, &verified.content_hash, installed, refused);
     };
+    let who = Asker {
+        scan_id: &req.scan_id,
+        tenant_id: &req.tenant_id,
+        content_hash: &verified.content_hash,
+    };
+    scan_files(who, installed, files, sandbox, workspace_root, quotas).await
+}
+
+/// Whose scan it is and of what.
+#[derive(Debug, Clone, Copy)]
+pub struct Asker<'a> {
+    pub scan_id: &'a str,
+    pub tenant_id: &'a str,
+    pub content_hash: &'a str,
+}
+
+/// [`scan`], of `files` as they are (the version's, verified; or the
+/// runner's own sample, `scanner_check.rs`).
+pub async fn scan_files(
+    who: Asker<'_>,
+    installed: &Installed,
+    files: Vec<(String, Vec<u8>)>,
+    sandbox: &Sandbox,
+    workspace_root: &Path,
+    quotas: &Arc<Quotas>,
+) -> ScanResponse {
+    let started = Instant::now();
+    let outcome = run(who, installed, files, sandbox, workspace_root, quotas).await;
+    let mut resp = response(who.scan_id, who.content_hash, installed, outcome);
+    resp.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    resp
+}
+
+/// The answer that says `outcome`.
+fn response(
+    scan_id: &str,
+    content_hash: &str,
+    installed: &Installed,
+    outcome: Result<Parsed, Failure>,
+) -> ScanResponse {
     let mut resp = ScanResponse {
-        scan_id: req.scan_id.clone(),
-        content_hash: verified.content_hash.clone(),
+        scan_id: scan_id.to_string(),
+        content_hash: content_hash.to_string(),
         scanner: installed.identity.clone(),
         status: ScanStatus::Error,
         error: None,
@@ -820,12 +860,11 @@ pub async fn scan(
             resp.error = Some(code);
         }
     }
-    resp.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     resp
 }
 
 async fn run(
-    req: &ScanRequest,
+    who: Asker<'_>,
     installed: &Installed,
     files: Vec<(String, Vec<u8>)>,
     sandbox: &Sandbox,
@@ -874,7 +913,7 @@ async fn run(
     spec.scratch = Some(scratch.0.clone());
     spec.home = Some(home.0.clone());
     spec.limits = limits();
-    let quota = Arc::new(quotas.begin(&req.tenant_id, None).await);
+    let quota = Arc::new(quotas.begin(who.tenant_id, None).await);
     let file_ceiling = spec.limits.file_bytes.min(quota.limits().run_bytes);
     spec.limits.file_bytes = file_ceiling;
     let writable = vec![run.data.clone(), home.0.clone(), scratch.0.clone()];
@@ -949,9 +988,25 @@ async fn run(
     // 2), or a signal, is a failure.
     let exit_code = match status.code() {
         Some(c @ (0 | 1)) => c,
-        _ => return Err(Failure::Error("scanner_failed")),
+        code => {
+            // The number alone: its output can echo the content. 128 + n is
+            // the signal n (139: SIGSEGV), 123 the process limit.
+            tracing::warn!(
+                scan_id = %who.scan_id,
+                scanner = %installed.identity.id,
+                exit_code = ?code,
+                "the scanner ended without a report"
+            );
+            return Err(Failure::Error("scanner_failed"));
+        }
     };
     if stdout.trim().is_empty() {
+        tracing::warn!(
+            scan_id = %who.scan_id,
+            scanner = %installed.identity.id,
+            exit_code,
+            "the scanner ended without a report"
+        );
         return Err(Failure::Error("scanner_failed"));
     }
     installed

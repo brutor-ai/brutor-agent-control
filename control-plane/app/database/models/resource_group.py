@@ -218,9 +218,11 @@ resource_group_llm_models = Table(
     # the routing group to resolve to (`app/services/routing_group_bindings.py`
     # keeps these rows equal to the memberships, in the transaction of every
     # change). Never a row an administrator or a feature made: a model bound
-    # directly keeps its direct row.
-    Column('bound_via_routing_group_id', String(100), ForeignKey('llm_routing_group.id', ondelete='CASCADE', name='fk_rg_llm_models_bound_via'),
-           nullable=True,
+    # directly keeps its direct row. The routing group is of the resource group's
+    # tenant; triggers hold that and remove the row with the routing group
+    # (`app/database/tenant_links.py`), since this table has no tenant column
+    # for a key.
+    Column('bound_via_routing_group_id', String(100), nullable=True,
            comment="Derived: bound because the group binds this routing group and the model is its member. "
                    "Removed when either ends; a direct or feature binding is never derived."),
     UniqueConstraint('resource_group_id', 'llm_model_id', name='uq_group_llm_model'),
@@ -1837,6 +1839,22 @@ class ResourceGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
 
     # Succession, recorded at deprecation.
     #
+    # What a tenant's plan holds back, where tenants have plans; NULL in every
+    # other installation. Written by the Enterprise Edition's tenant
+    # management with the plan and by nothing else: an administrator neither
+    # sets nor lifts it. A group with the mark, and every group below it, is
+    # refused in the gateway (`services/plan_pause.rs`).
+    paused_by_plan = Column(
+        Boolean,
+        nullable=True,
+        comment="Held back by the tenant's plan, with every group below it; no administrator changes it. NULL: not paused",
+    )
+    plan_keep_order = Column(
+        Integer,
+        nullable=True,
+        comment="The system's place among those the tenant wants to stay on when its plan holds fewer. NULL: not chosen",
+    )
+
     # The deprecate gate asks "is there a successor, or is there explicitly
     # none?". These two columns keep the answer, so a deprecated system can
     # tell you where its capability went.
@@ -2387,6 +2405,8 @@ class ResourceGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
             f"OR run_continuity = '{RUN_CONTINUITY_REQUIRED}'",
             name='ck_resource_groups_skill_activation_needs_continuity',
         ),
+        # The paused groups only: empty where no tenant has a plan.
+        Index('ix_resource_groups_paused_by_plan', 'tenant_id', postgresql_where=text('paused_by_plan')),
         CheckConstraint(
             AI_SYSTEM_STAGE_CHECK,
             name='ck_resource_groups_ai_system_lifecycle_stage',
@@ -3420,3 +3440,21 @@ def _install_production_entry_guard() -> None:
 
 
 _install_production_entry_guard()
+
+
+def _ask_counted_writes(session, _flush_context, _instances) -> None:
+    """What an extension holds a write of groups to (`app.services.tenant.
+    counted_writes`): asked here, where every writer passes."""
+    from app.services.tenant import counted_writes
+
+    counted_writes.ask(session)
+
+
+def _install_counted_writes() -> None:
+    from sqlalchemy.orm import Session
+
+    if not event.contains(Session, "before_flush", _ask_counted_writes):
+        event.listen(Session, "before_flush", _ask_counted_writes)
+
+
+_install_counted_writes()

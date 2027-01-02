@@ -131,8 +131,10 @@ class AdmissionResponse(BrutorModel):
 class ExceptionRequest(BrutorModel):
     model_config = ConfigDict(extra="forbid")
 
-    scanner_id: str = Field(max_length=64)
-    kind: ExceptionKind
+    scanner_id: str = Field(max_length=64, description="A scanner's id, or brutor-content-check for the content "
+                                                       "check")
+    kind: ExceptionKind = Field(description="findings or scanner_failure for a scanner; commands_on_load or "
+                                            "preapproved_shells for the content check")
     reason: str = Field(min_length=1, max_length=2000)
     expires_at: datetime
 
@@ -308,9 +310,13 @@ def create_agent_skills_admission_router(logger: BrutorLogger) -> APIRouter:
         summary="Admission status of an Agent Skill version",
         description="The admission decision for the version under the policy in force, with the caller as "
                     "the would-be publisher: each requirement (content identity, trusted origin, each "
-                    "required scanner, dependency pinning when the policy asks it, separation of duties), "
+                    "required scanner, dependency pinning, commands on load and pre-approved shells when the "
+                    "policy asks it, separation of duties), "
                     "each scanner's state (not_scanned, stale, clean, findings, error, timeout, not_run, "
-                    "incomplete) and the dependency inventory's summary. Not scanned is never clean.",
+                    "incomplete), the dependency inventory's summary and what the content check found "
+                    "(content_check: commands that run when a host loads the skill and shells that "
+                    "allowed-tools pre-approves without limits, by file and line, never their text). Not "
+                    "scanned is never clean.",
     )
     def admission_status(
         skill_id: str,
@@ -391,7 +397,9 @@ def create_agent_skills_admission_router(logger: BrutorLogger) -> APIRouter:
         status_code=201,
         summary="Grant an admission exception",
         description="Waive one scanner requirement (kind findings: accept findings at or above the threshold; "
-                    "scanner_failure: accept an error, timeout, partial analysis or a scan that did not run) for "
+                    "scanner_failure: accept an error, timeout, partial analysis or a scan that did not run), or "
+                    "one of the content check's (scanner_id brutor-content-check, kind commands_on_load or "
+                    "preapproved_shells: accept what it found), for "
                     "the version's current content hash only, with a reason, until an expiry within the policy's "
                     "max_exception_days. The granter is none of the version's authors. It never waives "
                     "separation of duties, the trusted origins or any runtime rule. Audited.",
@@ -477,9 +485,10 @@ def create_agent_skills_admission_router(logger: BrutorLogger) -> APIRouter:
         summary="Change the Agent Skill admission policy",
         description="Stores the policy as the next version. `expected_version` must be the version in force "
                     "(409 policy_changed otherwise). The whole policy is given: every origin's rule "
-                    "(required_scanners, separation_of_duties, dependency_pinning), trusted_origins, "
+                    "(required_scanners, separation_of_duties, dependency_pinning, commands_on_load, "
+                    "preapproved_shells), trusted_origins, "
                     "block_severity, "
-                    "max_evidence_age_days, max_exception_days. Audited with the policy before and after.",
+                    "max_evidence_age_days, max_exception_days, rescan_days, on_bad_rescan. Audited with the policy before and after.",
     )
     def put_policy(
         body: SkillAdmissionPolicyUpdate,

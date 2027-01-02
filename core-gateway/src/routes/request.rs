@@ -159,6 +159,7 @@ impl SessionRefusal {
             | AuthError::GroupRequired
             | AuthError::CredentialAssuranceInsufficient(_)
             | AuthError::NetworkPolicyRefused(_)
+            | AuthError::TenantStanding(_)
             | AuthError::Internal(_)
             | AuthError::Unavailable(_)
             | AuthError::InvalidClientCertificate(_)
@@ -347,6 +348,18 @@ pub struct ConnectionFacts {
     verified: Option<Arc<VerifiedPeer>>,
     /// The proxy listener's pinned proxy.
     proxy: Option<Arc<ProxyPeer>>,
+}
+
+/// The listener a request arrived on and its TCP peer, for what stands before
+/// the application and has no [`Caller`] yet (`services::address`).
+pub fn arrived_by(extensions: &axum::http::Extensions) -> (Listener, Option<std::net::IpAddr>) {
+    let listener = extensions
+        .get::<ConnectionFacts>()
+        .map_or(Listener::Plain, |facts| facts.listener);
+    let peer = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(peer)| peer.ip());
+    (listener, peer)
 }
 
 /// The application router as one TLS connection serves it (the TLS

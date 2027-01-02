@@ -9,6 +9,7 @@ import { useGateway } from '../../../../hooks/useGateway.ts';
 import { useToast } from '../../../common/Toast.tsx';
 import { asyncHandler, runBackground } from '../../../../lib/asyncSafe';
 import { errorKind } from '../../../../lib/narrow';
+import { RoleButton } from '../../../common/RoleButton';
 
 interface ServerIconProps {
     serverId: string;
@@ -425,14 +426,14 @@ const ServerIcon: React.FC<ServerIconProps> = ({
                                             className="w-full px-3 py-2 border border-strong rounded-md focus:outline-none focus:ring-2 focus:ring-primary"
                                         />
                                     </div>
-                                    <button
+                                    <RoleButton needs="mcp:server:update"
                                         onClick={asyncHandler(handleUrlUpload, 'click')}
                                         disabled={isUploading || !inputIconUrl.trim()}
                                         className="w-full px-4 py-2 bg-primary text-white rounded-md hover:bg-primary-600 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                                         type="button"
                                     >
                                         {isUploading ? 'Uploading...' : 'Upload from URL'}
-                                    </button>
+                                    </RoleButton>
                                 </div>
                             )}
 
@@ -445,13 +446,13 @@ const ServerIcon: React.FC<ServerIconProps> = ({
                                           <span className="text-default font-medium">
                                             {Math.round(iconInfo.size / 1024)}KB
                                           </span>
-                                            <button
+                                            <RoleButton needs="mcp:server:update"
                                                 onClick={handleDelete}
                                                 className="text-red-600 hover:text-red-800 text-sm font-medium transition-colors"
                                                 type="button"
                                             >
                                                 Delete
-                                            </button>
+                                            </RoleButton>
                                         </div>
                                     </div>
                                     {iconInfo.available_sizes && (

@@ -31,6 +31,8 @@ from app.core.admin_user.permissions import Permission
 from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
 from app.core.logging_system import BrutorLogger
 from app.database import Base, get_db
+from app.database.models.admin_passkey import AdminPasskey
+from app.database.models.platform_settings import PlatformSettings
 from app.database.models.admin import (
     SystemAdmin,
     SystemAdminAuditLog,
@@ -96,7 +98,7 @@ REQUIRED_TABLES = [
     TenantAdmin.__table__,
     IdPServer.__table__,        # TenantAdmin.idp_server_id FKs here
     SystemAdminSession.__table__,
-    TenantAdminSession.__table__,
+    TenantAdminSession.__table__, AdminPasskey.__table__, PlatformSettings.__table__,
     SystemAdminAuditLog.__table__,
     TenantAdminAuditLog.__table__,
 ]

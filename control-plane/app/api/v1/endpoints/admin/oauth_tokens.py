@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Union
 
 import httpx
 from app.services.outbound_http import outbound_async_client
+from app.services.tenant import outgoing
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import Field, ConfigDict
 from app.core.model_base import BrutorModel
@@ -342,6 +343,12 @@ class BulkRevokeRequest(BrutorModel):
 # ---------------------------------------------------------------------------
 
 
+def _not_told(token: OAuthToken, why: str) -> RevokeTokenResult:
+    """The token is revoked here; its identity provider was not called."""
+    return RevokeTokenResult(token_id=token.id, mcp_server_id=token.mcp_server_id, idp_id=token.idp_id,
+                             idp_revoked=False, idp_error=f"not told: {why}")
+
+
 async def _revoke_at_idp(
     token: OAuthToken,
     idp: Optional[IdPServer],
@@ -413,7 +420,7 @@ async def _revoke_at_idp(
         auth = (client_id, client_secret)
 
     try:
-        async with outbound_async_client(timeout=5.0) as client:
+        async with outbound_async_client(timeout=5.0, purpose="identity") as client:
             resp = await client.post(
                 idp.revocation_endpoint,
                 data=form,
@@ -584,7 +591,7 @@ def create_admin_oauth_tokens_router(
         mcps: Dict[str, Any] = {
             m.id: m
             for m in (
-                db.query(MCPServer).filter(MCPServer.id.in_(mcp_ids)).all()
+                db.query(MCPServer).filter(MCPServer.tenant_id == tenant_id, MCPServer.id.in_(mcp_ids)).all()
                 if mcp_ids
                 else []
             )
@@ -592,7 +599,7 @@ def create_admin_oauth_tokens_router(
         users: Dict[int, EndUser] = {
             u.id: u
             for u in (
-                db.query(EndUser).filter(EndUser.id.in_(user_ids)).all()
+                db.query(EndUser).filter(EndUser.tenant_id == tenant_id, EndUser.id.in_(user_ids)).all()
                 if user_ids
                 else []
             )
@@ -763,7 +770,9 @@ def create_admin_oauth_tokens_router(
             token.idp_id
         )
 
-        idp_result = block_on(_revoke_at_idp(token, idp, encryption_service, logger))
+        with outgoing.place() as refused:
+            idp_result = (block_on(_revoke_at_idp(token, idp, encryption_service, logger)) if refused is None
+                          else _not_told(token, refused))
         # Snapshot identifiers before commit for the audit record.
         token_mcp_server_id = token.mcp_server_id
         token_idp_id = token.idp_id
@@ -891,13 +900,14 @@ def create_admin_oauth_tokens_router(
         # HTTP call, so a sequential loop over dozens of rows would
         # be painfully slow. `gather` preserves order so we can zip
         # back onto `candidates`.
-        idp_tasks = [
-            _revoke_at_idp(c, idps.get(c.idp_id), encryption_service, logger)
-            for c in candidates
-        ]
-        idp_results: List[RevokeTokenResult] = (
-            list(block_on_all(*idp_tasks)) if idp_tasks else []
-        )
+        with outgoing.place(len(candidates)) as refused:
+            idp_results: List[RevokeTokenResult] = (
+                list(block_on_all(*(
+                    _revoke_at_idp(c, idps.get(c.idp_id), encryption_service, logger)
+                    for c in candidates
+                )))
+                if refused is None else [_not_told(c, refused) for c in candidates]
+            )
 
         # Snapshot identifiers before commit for the audit record.
         revoked_token_ids = [c.id for c in candidates]

@@ -8,7 +8,7 @@ Handles tenant isolation and context for multi-tenant requests
 
 import hashlib
 from contextvars import ContextVar
-from typing import Optional, Any, Tuple
+from typing import Any, Callable, Optional, Tuple
 from fastapi import Request, HTTPException, status
 from sqlalchemy.orm import Session
 
@@ -18,6 +18,7 @@ from app.constants.tenant import TenantResourceTypes
 from app.database.models.tenant import Tenant
 from app.database.models.api_key import APIKey
 from app.core.logging_system import BrutorLogger
+from app.services.tenant import address
 
 logger = BrutorLogger("tenant_context")
 
@@ -125,7 +126,25 @@ class TenantService:
             if admin_type == 'system':
                 return None, None
 
-        # Priority 3: Parse JWT token directly to extract tenant_id from payload
+        # Priority 3: the credential itself
+        return TenantService.tenant_of_credential(request, db)
+
+    @staticmethod
+    def tenant_of_credential(request: Request, db: Session) -> Tuple[Optional[str], Optional[str]]:
+        """`_tenant_of_credential`, for a credential that belongs to the
+        address the request came to (`app/services/tenant/address.py`): one
+        of another address says nothing here, like one that does not verify."""
+        tenant_id, source = TenantService._tenant_of_credential(request, db)
+        if tenant_id and not address.admits(installation_wide=False, tenant_id=tenant_id):
+            return None, None
+        return tenant_id, source
+
+    @staticmethod
+    def _tenant_of_credential(request: Request, db: Session) -> Tuple[Optional[str], Optional[str]]:
+        """The tenant of the credential the request carries, and which kind
+        of credential it is: `(None, None)` without one, for one that does
+        not verify and for one of no tenant (a system administrator's). Reads
+        nothing else of the request: no header names a tenant here."""
         # The bearer header, or else the Admin Console's session cookie.
         from app.core.admin_user.browser_session import presented_token
 
@@ -308,7 +327,9 @@ class TenantService:
         return tenant
 
     @staticmethod
-    def check_quota(db: Session, tenant_id: str, resource_type: str) -> None:
+    def check_quota(
+        db: Session, tenant_id: str, resource_type: str, promised: Optional[Callable[[], int]] = None,
+    ) -> None:
         """
         Check if tenant has exceeded quota for a resource type
 
@@ -316,6 +337,8 @@ class TenantService:
             db: Database session
             tenant_id: Tenant ID
             resource_type: Type of resource to check
+            promised: Counts what is no row yet and has a place already (an
+                invitation that somebody may accept); counted with the rows
 
         Raises:
             HTTPException: If quota exceeded
@@ -344,7 +367,7 @@ class TenantService:
             from app.database.models.llm_model import LLModel
             count_queries['llm_models'] = lambda: db.query(LLModel).filter(
                 LLModel.tenant_id == tenant_id, LLModel.enabled == True,
-                # A routing group's virtual row (`rg-<id>`) is how the
+                # A routing group's virtual row (mode `routing`) is how the
                 # group is addressed, not a model of the tenant.
                 LLModel.mode != "routing"
             ).count()
@@ -413,15 +436,20 @@ class TenantService:
                 logger.warning(f"Unknown resource type for quota check: {resource_type}")
             return
 
+        count_rows = count_queries[resource_type]
+
+        def count() -> int:
+            return count_rows() + (promised() if promised is not None else 0)
+
         # A bound above the tenant's own quota belongs to whoever registered
         # at the hook point; this module knows of none. A hook refuses by
         # raising, and one that fails is an error, not a bound left out.
         from app.composition.hooks import TENANT_QUOTA_CEILINGS
 
         for ceiling in HOOKS.all(TENANT_QUOTA_CEILINGS):
-            ceiling(db=db, tenant=tenant, resource_type=resource_type, count=count_queries[resource_type])
+            ceiling(db=db, tenant=tenant, resource_type=resource_type, count=count)
 
-        current_count = count_queries[resource_type]()
+        current_count = count()
 
         if tenant.is_quota_exceeded(resource_type, current_count):
             # The tenant's own quota, by the name of its column (the name

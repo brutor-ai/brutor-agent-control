@@ -14,7 +14,10 @@
 //!    (queued and due, or running under a lease that lapsed: a worker that
 //!    stopped), at most [`SCANS_IN_FLIGHT`] at once, each under a lease of
 //!    [`LEASE_SECS`] and one more attempt, so two workers (two replicas, or
-//!    one after a restart) never run one request at once;
+//!    one after a restart) never run one request at once. A scan that the
+//!    Control Plane's sweep asked for ([`SCHEDULED`]) waits while one that
+//!    somebody asked for is due, of whichever tenant, for up to
+//!    [`SCHEDULED_WAITS_SECS`]; then it takes its turn;
 //! 2. **builds the bundle** as an execution does, from one snapshot of the
 //!    version (`REPEATABLE READ`): its content manifest and every script,
 //!    resource and asset, plus the canonical SKILL.md the scanner reads. A
@@ -48,17 +51,19 @@
 
 use brutor_time::SignedDurationExt as _;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use brutor_time::UtcDateTime;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
+use crate::services::lanes::Lanes;
 use crate::services::skill_runner_client::{
     self as runner, AssetInput, EXECUTION_TOKEN_TTL_SECS, ResourceInput, RunnerFailure,
     RunnerInstanceCache, ScriptInput, TokenBinding, TokenPurpose,
 };
 use crate::services::tenant_gate::{NoTenantGate, TenantGate, held_sql};
+use crate::services::tenant_limits::{Share, Shares};
 
 pub use crate::services::skill_runner_client::SCAN_AUDIENCE;
 
@@ -95,6 +100,15 @@ pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_FINDINGS: usize = 1000;
 pub const MAX_ANALYZERS: usize = 32;
 pub const MAX_INCOMPLETE_REASONS: usize = 32;
+
+/// The trigger of a scan that nobody asked for: a published version whose
+/// evidence is old (`control-plane app/services/agent_skill_rescan_sweep.py`).
+pub const SCHEDULED: &str = "scheduled";
+
+/// How long a scheduled scan lets the others go first, from when it was
+/// queued: well inside its deadline (2 hours), so a tenant that asks for scan
+/// after scan delays it and never prevents it.
+pub const SCHEDULED_WAITS_SECS: i64 = 30 * 60;
 
 /// The backoff before attempt `attempt + 1`: 15 s, 30 s, 60 s, then 120 s.
 pub fn retry_after_secs(attempt: i32) -> i64 {
@@ -452,14 +466,66 @@ pub async fn claim(
     limit: i64,
     lease_secs: i64,
 ) -> Result<Vec<ClaimedScan>, sqlx::Error> {
+    claim_of(db, gate, None, worker, limit, lease_secs).await
+}
+
+/// Which requests are due, of the request with the alias `q`.
+fn due(q: &'static str) -> String {
+    format!(
+        "(({q}.status = 'queued' AND {q}.next_attempt_at <= now()) \
+          OR ({q}.status = 'running' AND {q}.lease_expires_at < now()))"
+    )
+}
+
+/// Which due requests have their turn: a scheduled one only when none that
+/// somebody asked for is due and may run, or when it has waited long enough.
+fn due_now(gate: &dyn TenantGate) -> String {
+    format!(
+        "({} AND (q.trigger <> '{SCHEDULED}' \
+           OR q.created_at < now() - make_interval(secs => {SCHEDULED_WAITS_SECS}) \
+           OR NOT EXISTS (SELECT 1 FROM agent_skill_scan_requests p \
+                           WHERE p.trigger <> '{SCHEDULED}' AND {} AND NOT {})))",
+        due("q"),
+        due("p"),
+        held_sql(gate, "p.tenant_id")
+    )
+}
+
+/// The tenants with a request [`claim`] would take.
+pub async fn tenants_with_due(
+    db: &PgPool,
+    gate: &dyn TenantGate,
+) -> Result<Vec<String>, sqlx::Error> {
+    // The text is built from constants only.
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT q.tenant_id FROM agent_skill_scan_requests q \
+          WHERE {} AND NOT {} \
+          GROUP BY q.tenant_id ORDER BY bool_and(q.trigger = '{SCHEDULED}'), min(q.next_attempt_at)",
+        due_now(gate),
+        held_sql(gate, "q.tenant_id")
+    )))
+    .fetch_all(db)
+    .await
+}
+
+/// [`claim`], of `tenant` alone unless it is `None`.
+async fn claim_of(
+    db: &PgPool,
+    gate: &dyn TenantGate,
+    tenant: Option<&str>,
+    worker: &str,
+    limit: i64,
+    lease_secs: i64,
+) -> Result<Vec<ClaimedScan>, sqlx::Error> {
     let held = held_sql(gate, "q.tenant_id");
+    let due = due_now(gate);
     let sql = format!(
         r#"WITH next AS (
                SELECT id FROM agent_skill_scan_requests q
-                WHERE ((status = 'queued' AND next_attempt_at <= now())
-                    OR (status = 'running' AND lease_expires_at < now()))
+                WHERE {due}
                   AND NOT {held}
-                ORDER BY next_attempt_at, id
+                  AND ($4::text IS NULL OR q.tenant_id = $4)
+                ORDER BY (q.trigger = '{SCHEDULED}'), next_attempt_at, id
                 LIMIT $2
                 FOR UPDATE SKIP LOCKED)
            UPDATE agent_skill_scan_requests r
@@ -478,6 +544,7 @@ pub async fn claim(
         .bind(worker)
         .bind(limit)
         .bind(lease_secs as f64)
+        .bind(tenant)
         .fetch_all(db)
         .await
 }
@@ -882,6 +949,7 @@ pub struct ScanWorker {
     id: String,
     instance: Arc<RunnerInstanceCache>,
     gate: Arc<dyn TenantGate>,
+    shares: Option<Shares>,
 }
 
 impl ScanWorker {
@@ -894,6 +962,42 @@ impl ScanWorker {
             id: format!("sw-{}", ulid::Ulid::new()),
             instance: Arc::new(RunnerInstanceCache::default()),
             gate: Arc::new(NoTenantGate),
+            shares: None,
+        }
+    }
+
+    /// With the tenants' shares of the scans at once.
+    pub fn sharing(mut self, shares: Shares) -> Self {
+        self.shares = Some(shares).filter(|shares| shares.limits.on());
+        self
+    }
+
+    /// Scan the tenant's oldest due request. A lane does one and then makes
+    /// room: the runner scans one at a time, so whoever waits comes next.
+    async fn next_of(&self, tenant_id: &str) {
+        let share = match &self.shares {
+            None => None,
+            Some(shares) => {
+                let taken = shares.take(&self.db, tenant_id, Share::SKILL_SCANS).await;
+                let Some(taken) = taken else { return };
+                Some(taken)
+            }
+        };
+        let (db, gate) = (&self.db, self.gate.as_ref());
+        match claim_of(db, gate, Some(tenant_id), &self.id, 1, LEASE_SECS).await {
+            Ok(claimed) => {
+                for scan in claimed {
+                    if let Err(e) = self.process(&scan).await {
+                        // The lease lapses and the request is claimed
+                        // again: nothing is lost.
+                        tracing::warn!(scan_request_id = %scan.id, error = %e, "skill scan not settled");
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "claiming skill scans failed"),
+        }
+        if let Some(share) = share {
+            share.give_back().await;
         }
     }
 
@@ -1038,45 +1142,46 @@ impl ScanWorker {
         results.into_iter().collect()
     }
 
-    /// Run until `shutdown`: every [`POLL_INTERVAL`], claim into the free
-    /// slots and process each claim in a task of its own. On shutdown the
+    /// Run until `shutdown`: every [`POLL_INTERVAL`], see that each tenant
+    /// with a due request has its lane (`services::lanes`). On shutdown the
     /// scans in flight are dropped; their leases lapse and another claim
     /// (this gateway restarted, or another replica) takes them.
     pub fn spawn(self, shutdown: tokio_util::sync::CancellationToken) {
         let worker = Arc::new(self);
         tokio::spawn(async move {
-            let mut in_flight = tokio::task::JoinSet::new();
+            let lanes = Lanes::new("skill_scan", SCANS_IN_FLIGHT);
+            // Where tenants have shares, never all the places of a gateway.
+            let most = match worker.shares {
+                Some(_) => (SCANS_IN_FLIGHT / 2).max(1),
+                None => SCANS_IN_FLIGHT,
+            };
             let mut tick = tokio::time::interval(POLL_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
-                    _ = shutdown.cancelled() => {
-                        in_flight.abort_all();
-                        break;
-                    }
+                    _ = shutdown.cancelled() => break,
                     _ = tick.tick() => {}
-                    Some(_) = in_flight.join_next(), if !in_flight.is_empty() => continue,
                 }
-                let free = SCANS_IN_FLIGHT.saturating_sub(in_flight.len());
-                if free == 0 {
-                    continue;
-                }
-                let begun = Instant::now();
-                match worker.claim(free as i64).await {
-                    Ok(claimed) => {
-                        for scan in claimed {
-                            let w = worker.clone();
-                            in_flight.spawn(async move {
-                                if let Err(e) = w.process(&scan).await {
-                                    // The lease lapses and the request is
-                                    // claimed again: nothing is lost.
-                                    tracing::warn!(scan_request_id = %scan.id, error = %e, "skill scan not settled");
+                match tenants_with_due(&worker.db, worker.gate.as_ref()).await {
+                    Ok(tenants) => {
+                        for tenant_id in tenants {
+                            let (worker, shutdown, of) =
+                                (worker.clone(), shutdown.clone(), tenant_id.clone());
+                            lanes.drive(&tenant_id, most, move || {
+                                let (worker, shutdown, of) =
+                                    (worker.clone(), shutdown.clone(), of.clone());
+                                async move {
+                                    tokio::select! {
+                                        _ = shutdown.cancelled() => {}
+                                        () = worker.next_of(&of) => {}
+                                    }
+                                    false
                                 }
                             });
                         }
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, elapsed_ms = begun.elapsed().as_millis() as u64, "claiming skill scans failed")
+                        tracing::warn!(error = %e, "whose skill scans are due cannot be read")
                     }
                 }
             }

@@ -25,7 +25,6 @@ from app.api.v1.models.admin.retention import DataRetentionPolicy
 from app.database import SessionLocal
 from app.database.models.system_alert import SystemAlert
 from app.database.models.tenant import Tenant
-from app.services.data_retention.policy import effective_policy
 from app.services.data_retention.sweeper import SweepResult, sweep_tenant
 from app.services.scheduler_leader import run_as_leader
 
@@ -56,18 +55,19 @@ def run_once(*, now: Optional[datetime] = None) -> list[SweepResult]:
         # rows, but its credentials' sightings still expire (90 days).
         tenants = db.query(Tenant).all()
         for tenant in tenants:
-            policy = effective_policy(tenant) or DataRetentionPolicy()
+            policy = DataRetentionPolicy()
             # Framework retention floors: never prune ledger
             # rows or runs younger than the largest floor of any of the
-            # tenant's AI Systems (EU AI Act high-risk 183 d, HIPAA 6 y …).
+            # tenant's AI Systems (EU AI Act high-risk 183 d, HIPAA 6 y …),
+            # and under the days the tenant's plan keeps, where it has one.
             try:
                 from app.services.compliance.retention_floors import effective_tenant_policy
 
                 policy = effective_tenant_policy(db, tenant) or policy
             except Exception:  # noqa: BLE001 — a floor lookup must not stop the sweep
                 log.exception(
-                    "retention: floor composition failed for tenant %s — "
-                    "skipping the sweep rather than pruning below a floor",
+                    "retention: the policy in force cannot be told for tenant %s — "
+                    "skipping the sweep rather than pruning too much",
                     tenant.id,
                 )
                 continue

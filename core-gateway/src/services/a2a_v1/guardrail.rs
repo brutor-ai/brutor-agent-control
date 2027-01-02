@@ -311,10 +311,22 @@ async fn run(
 
     let outcome = match direction {
         Direction::Input => {
-            guardrails::check_input(text, &configs, surface, &state.http_client).await
+            guardrails::check_input(
+                text,
+                &configs,
+                surface,
+                &state.http_client(crate::services::tenant_networks::Purpose::Guardrails),
+            )
+            .await
         }
         Direction::Output => {
-            guardrails::check_output(text, &configs, surface, &state.http_client).await
+            guardrails::check_output(
+                text,
+                &configs,
+                surface,
+                &state.http_client(crate::services::tenant_networks::Purpose::Guardrails),
+            )
+            .await
         }
     };
 

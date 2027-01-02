@@ -631,6 +631,8 @@ pub enum StreamOutcome {
     Completed,
     /// An operator stopped the run mid-stream.
     RunAborted,
+    /// The stream's tenant was suspended or is being closed.
+    TenantStopped(crate::services::tenant_gate::TenantBlock),
     /// An output guardrail stopped the content.
     GuardrailBlocked(crate::services::guardrails::GuardrailViolation),
     /// The policy attachments refused the held response, or a hold bound
@@ -653,6 +655,12 @@ impl StreamOutcome {
                 log.http_status_code = Some(403);
                 log.error_message =
                     Some(crate::services::run_intervention::ABORTED_MESSAGE.to_string());
+            }
+            StreamOutcome::TenantStopped(why) => {
+                log.success = false;
+                log.http_status_code = Some(403);
+                log.error_type = Some(why.code.to_string());
+                log.error_message = Some(why.message.clone());
             }
             StreamOutcome::GuardrailBlocked(v) => {
                 crate::services::llm_refusal::stamp_guardrail_block(log, v)
@@ -681,11 +689,9 @@ pub struct HeldUpstream {
 }
 
 /// A route's upstream after [`StreamGuard::hold_or_pass`].
-pub struct Passed<S> {
-    pub stream: futures::future::Either<
-        S,
+pub struct Passed {
+    pub stream:
         std::pin::Pin<Box<dyn futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>>,
-    >,
     /// The bytes are frames rebuilt from a transformed response, already in
     /// the held (normalized) shape.
     pub rebuilt: bool,
@@ -736,6 +742,12 @@ pub struct StreamGuard {
     /// The run was aborted while this stream was open. Recorded on the
     /// stream's outcome row by [`stamp_outcome`](Self::stamp_outcome).
     aborted: bool,
+    /// The stream among what its tenant has open.
+    open: crate::services::open_work::Hold,
+    /// The family of the client's stream, for its last event.
+    family: crate::services::refusal_envelope::StreamFamily,
+    /// Why the tenant was stopped, once the stream has seen it.
+    stopped: Option<crate::services::tenant_gate::TenantBlock>,
     /// Reasoning text actually put on the wire, for the audit row. Kept apart
     /// from the answer: the answer also feeds the semantic cache.
     reasoning: String,
@@ -820,6 +832,9 @@ impl StreamGuard {
             run: None,
             abort_polls: 0,
             aborted: false,
+            open: Default::default(),
+            family: crate::services::refusal_envelope::StreamFamily::OpenAiChat,
+            stopped: None,
             reasoning: String::new(),
             reasoning_withheld: false,
             held: None,
@@ -897,21 +912,23 @@ impl StreamGuard {
         decode: impl FnOnce() -> hold::Decode,
         family: crate::services::refusal_envelope::StreamFamily,
         tx: &tokio::sync::mpsc::Sender<Result<axum::response::sse::Event, axum::Error>>,
-    ) -> Passed<S>
+    ) -> Passed
     where
         S: futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
     {
         use futures::StreamExt;
+        self.family = family;
+        let upstream = crate::services::open_work::until_stopped(upstream, self.open.again());
         if !self.holds() {
             return Passed {
-                stream: upstream.left_stream(),
+                stream: upstream.boxed(),
                 rebuilt: false,
                 refused: false,
             };
         }
         match self.hold_upstream(upstream, shape, decode(), tx).await {
             Ok(h) => Passed {
-                stream: h.stream.right_stream(),
+                stream: h.stream.boxed(),
                 rebuilt: h.rebuilt,
                 refused: false,
             },
@@ -921,8 +938,7 @@ impl StreamGuard {
                 Passed {
                     stream: hold::released::<reqwest::Error>(bytes::Bytes::new())
                         .filter(|_| std::future::ready(false))
-                        .boxed()
-                        .right_stream(),
+                        .boxed(),
                     rebuilt: false,
                     refused: true,
                 }
@@ -968,9 +984,49 @@ impl StreamGuard {
     }
 
     /// Arm the mid-stream abort poll for the run this stream is a step of.
-    pub fn for_run(mut self, tenant_id: impl Into<String>, run_id: impl Into<String>) -> Self {
-        self.run = Some((tenant_id.into(), run_id.into()));
+    /// The stream is open work of its tenant from now on
+    /// ([`tenant_stopped`](Self::tenant_stopped)).
+    pub fn for_run(
+        mut self,
+        state: &crate::services::AppState,
+        tenant_id: impl Into<String>,
+        run_id: impl Into<String>,
+    ) -> Self {
+        let tenant_id = tenant_id.into();
+        self.open = state
+            .open_work
+            .hold(state.tenant_gate.everywhere(), &tenant_id);
+        self.run = Some((tenant_id, run_id.into()));
         self
+    }
+
+    /// Was the stream's tenant stopped while it was open
+    /// (`services::open_work`)? Then the stream has just been ended on `tx`,
+    /// in the client's own family. Ask once per chunk of the upstream, which
+    /// wakes with an empty one when that happens
+    /// ([`hold_or_pass`](Self::hold_or_pass)). The caller drops the upstream
+    /// and records the outcome, as for an aborted run.
+    pub async fn ended_with_tenant(
+        &mut self,
+        tx: &tokio::sync::mpsc::Sender<Result<axum::response::sse::Event, axum::Error>>,
+    ) -> bool {
+        use crate::services::refusal_envelope::{StreamFamily, stream_error};
+        use axum::response::sse::Event;
+        let Some(why) = self.open.why() else {
+            return false;
+        };
+        let (name, data) = stream_error(&why.refusal(), self.family);
+        let event = Event::default().data(data.to_string());
+        let event = match name {
+            Some(name) => event.event(name),
+            None => event,
+        };
+        // A client that is gone needs no last event.
+        if tx.send(Ok(event)).await.is_ok() && self.family == StreamFamily::OpenAiChat {
+            let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+        }
+        self.stopped = Some(why);
+        true
     }
 
     /// Has an operator stopped this stream's run? Ask once per upstream
@@ -1012,6 +1068,8 @@ impl StreamGuard {
     pub fn outcome(&self) -> StreamOutcome {
         if let Some(r) = &self.hold_refused {
             StreamOutcome::HoldRefused(r.clone())
+        } else if let Some(why) = &self.stopped {
+            StreamOutcome::TenantStopped(why.clone())
         } else if self.aborted {
             StreamOutcome::RunAborted
         } else if let Some(v) = self.checker.violation() {

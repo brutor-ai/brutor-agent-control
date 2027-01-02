@@ -2,7 +2,7 @@
 name = "brutor-cli"
 description = "Brutor CLI: one command line for people and agents (the `brutor` binary)"
 # The platform's version, a place of release/version/set_version.py (the workspace's says the same).
-version = "0.11.37"
+version = "0.11.38"
 edition.workspace = true
 rust-version.workspace = true
 license = "Apache-2.0"
@@ -95,13 +95,15 @@ getrandom = "0.4"
 # The OS credential stores: the macOS Keychain, the Windows Credential
 # Manager, and on Linux the Secret Service through the pure-Rust zbus client
 # (no libdbus, so a static musl build links), with its own executor
-# (async-io: no Tokio runtime needed around a keychain call).
+# (async-io: no Tokio runtime needed around a keychain call). A pre-release,
+# pinned: no release of keyring takes the zbus without RUSTSEC-2026-0724
+# (6.9.0) yet; 5.0.0 replaces it when it is out. The Runtime's CLI has the same.
 [target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3.6", default-features = false, features = ["apple-native"] }
+keyring = { version = "=5.0.0-alpha.2", default-features = false, features = ["keychain"] }
 [target.'cfg(target_os = "windows")'.dependencies]
-keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+keyring = { version = "=5.0.0-alpha.2", default-features = false, features = ["windows"] }
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3.6", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust"] }
+keyring = { version = "=5.0.0-alpha.2", default-features = false, features = ["zsecret"] }
 
 [dev-dependencies]
 assert_cmd = "2"

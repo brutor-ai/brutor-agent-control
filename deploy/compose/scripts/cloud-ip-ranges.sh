@@ -101,6 +101,16 @@ apply to this download. $CLOUD_RANGES_SCRIPT --no-cloud-ranges starts without it
 SOURCES
 }
 
+# docker compose for the steps below. With the mTLS override in COMPOSE_FILE
+# the project is whole only with the spire profile (the gateway depends on a
+# service of it): without it Compose refuses every command.
+cloud_ranges_compose() {
+  case ":${COMPOSE_FILE:-}:" in
+    *":docker-compose.mtls.yml:"*) docker compose --profile spire "$@" ;;
+    *) docker compose "$@" ;;
+  esac
+}
+
 # The egress proxy's credentials as a file for the run, when there are any.
 # The value is the one Compose substitutes (the shell's variable, else the
 # line in .env), read from Compose itself and never printed. The file is in
@@ -108,7 +118,7 @@ SOURCES
 # cloud-ip-ranges/ from it), and goes when the run ends, however it ends.
 cloud_ranges_credentials() {
   local environment value folder
-  if ! environment=$(docker compose config --environment); then
+  if ! environment=$(cloud_ranges_compose config --environment); then
     echo "ERROR: Docker Compose could not say whether the egress proxy has credentials (above)." >&2
     return 1
   fi
@@ -136,9 +146,9 @@ cloud_ranges_forget_credentials() {
 # lines. Fails when Docker cannot say, and then nothing is removed.
 cloud_ranges_project_state() {
   local project containers volumes networks
-  project=$(docker compose config --no-interpolate | sed -n 's/^name: //p' | head -n 1) || return 1
+  project=$(cloud_ranges_compose config --no-interpolate | sed -n 's/^name: //p' | head -n 1) || return 1
   [ -n "$project" ] || return 1
-  containers=$(docker compose --profile cloud-ip-ranges ps -a -q) || return 1
+  containers=$(cloud_ranges_compose --profile cloud-ip-ranges ps -a -q) || return 1
   volumes=$(docker volume ls -q --filter "label=com.docker.compose.project=$project") || return 1
   networks=$(docker network ls --format '{{.Name}}' --filter "label=com.docker.compose.project=$project") || return 1
   printf '%s\n' "$containers" | sed -n 's/^./container &/p'
@@ -177,7 +187,7 @@ cloud_ranges_fetch() {
     mount+=(-v "$CLOUD_RANGES_CREDENTIALS_FILE:$CLOUD_RANGES_CREDENTIALS_IN_CONTAINER:ro")
   fi
   if before=$(cloud_ranges_project_state); then known=1; fi
-  docker compose --profile cloud-ip-ranges run --rm --user "$(id -u):$(id -g)" \
+  cloud_ranges_compose --profile cloud-ip-ranges run --rm --user "$(id -u):$(id -g)" \
     ${mount[@]+"${mount[@]}"} cloud-ip-ranges ${command[@]+"${command[@]}"} || status=$?
   cloud_ranges_forget_credentials
   if [ "$status" -ne 0 ] && [ "$known" -eq 1 ]; then

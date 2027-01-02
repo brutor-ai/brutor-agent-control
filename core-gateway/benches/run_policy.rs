@@ -664,9 +664,14 @@ fn backtest_window(c: &mut Criterion) {
                     encryption: encryption.clone(),
                 };
                 let id = spec.job_id.clone();
-                backtest::start_job(&store, &pool, spec)
-                    .await
-                    .expect("the job starts");
+                backtest::start_job(
+                    &store,
+                    &pool,
+                    spec,
+                    brutor_gateway_core::services::tenant_limits::Shares::unlimited(),
+                )
+                .await
+                .expect("the job starts");
                 // The job runs on its own task; its end is in the store.
                 let mut tick = tokio::time::interval(Duration::from_millis(20));
                 loop {

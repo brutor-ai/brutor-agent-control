@@ -6,11 +6,16 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { AlertCircle } from 'lucide-react';
 
-import { env } from './env';
+import { consoleBasePath, env } from './env';
 
 // Import components
 import AppSidebar from './components/AppSidebar';
-import { renderScreen } from './app/screens';
+import { PlanContext } from './app/plan';
+import { accessOf, firstPageOf, mayUse, navForViewer } from './app/access';
+import { NotInYourRole } from './app/NotInYourRole';
+import { leadsNowhere, navForPlan, renderScreenByPlan } from './app/planView';
+import { tabAtAddress, useScreenAddress } from './app/screenAddress';
+import { resolveScreen } from './app/screens';
 import { composeAdmin, type AdminComposition, type AdminExtension } from './app/extensions';
 import { useSlot } from './app/slots';
 import { SlotProvider } from './app/SlotProvider';
@@ -26,22 +31,28 @@ import { useAuth, AuthProvider } from './hooks/useAuth';
 import { useServiceVersion } from './hooks/useServiceVersion';
 import { ThemeProvider } from './hooks/ThemeProvider';
 import { TenantThemeProvider } from './context/TenantThemeContext';
+import RefusedAddressNotice from './components/private-addresses/RefusedAddressNotice';
 import { TabNavigationProvider } from './context/TabNavigationContext';
 import { TenantFeaturesProvider, useTenantFeatures } from './context/TenantFeaturesContext';
-import { GroupHierarchyTree as GroupTree } from './lib/groupTypes';
+import { RESOURCE_GROUP_READ, type GroupHierarchyTree as GroupTree } from './lib/groupTypes';
+import { ASSURANCE_INBOX_READ } from './lib/assuranceInboxTypes';
 import { asyncHandler, runBackground } from './lib/asyncSafe';
 import { useReadFailures } from './hooks/useRead';
 import ReadFailureNotice from './components/common/ReadFailureNotice';
 import { errorKind } from './lib/narrow';
+import { onWorkingForChange, workingFor } from './lib/workingFor';
 import { deviceScreenFor } from './lib/deviceSignIn';
 
 
-const AppContent: React.FC<{ composition: AdminComposition }> = ({ composition }) => {
-    const [activeTab, setActiveTabRaw] = useState('mission-control');
+/** Where the console opens for whoever may read it. */
+const HOME_TAB = 'mission-control';
 
-    const setActiveTab = React.useCallback((tab: string) => {
-        setActiveTabRaw(tab);
-    }, []);
+const NO_GATE = (): boolean => false;
+
+const AppContent: React.FC<{ composition: AdminComposition }> = ({ composition }) => {
+    const [chosenTab, setActiveTabRaw] = useState(HOME_TAB);
+    // What the tenant's plan has of the contributed features, where it has one.
+    const plan = React.useContext(PlanContext);
 
     // Authentication
     const {
@@ -55,6 +66,27 @@ const AppContent: React.FC<{ composition: AdminComposition }> = ({ composition }
         getCurrentTenantId,
         hasPermission,
     } = useAuth();
+
+    const operatesInstallation = user?.is_installation_operator === true;
+
+    const [planNotice] = useSlot('plan.notice');
+    const navSections = React.useMemo(
+        () => navForPlan(composition.navSections, composition.screens, plan.plan, planNotice?.marks),
+        [composition, plan.plan, planNotice],
+    );
+
+    // Where the person's console opens: Overview, or the first page of the
+    // menu their role includes. A page behind a deployment gate is not
+    // counted: whether it is there is not known yet.
+    const accessTo = (tab: string) => accessOf(composition.navSections, resolveScreen(composition.screens, tab), tab);
+    const mayOpen = (tab: string) => (accessTo(tab)?.required ?? []).every((required) => mayUse(required, hasPermission));
+    const homeTab =
+        principal || mayOpen(HOME_TAB)
+            ? HOME_TAB
+            : firstPageOf(navForViewer(navSections, { isTenantAdmin: isTenantAdmin(), hasPermission, operatesInstallation, gateOpen: NO_GATE })) ?? HOME_TAB;
+    // An address of a page that this console does not have is the address of nothing.
+    const activeTab = leadsNowhere(composition.screens, chosenTab, plan) ? homeTab : chosenTab;
+    const setActiveTab = useScreenAddress(composition.screens, activeTab, setActiveTabRaw);
 
     // The screen the address names, read once: the CLI's device sign-in
     // sends the person to `<console>/device` (`lib/deviceSignIn.ts`).
@@ -73,7 +105,9 @@ const AppContent: React.FC<{ composition: AdminComposition }> = ({ composition }
         (landingFor !== null && landedFor !== null && landingFor.every((part, i) => Object.is(part, landedFor[i])));
     if (!landedAlready) {
         setLandedFor(landingFor);
-        if (landingFor) setActiveTabRaw(addressScreen ?? principal?.landingTab ?? 'mission-control');
+        // A screen with an address of its own is a tenant's: a contributed principal opens where it says.
+        const addressed = principal ? null : tabAtAddress(composition.screens, window.location);
+        if (landingFor) setActiveTabRaw(addressScreen ?? addressed ?? principal?.landingTab ?? homeTab);
     }
 
     // Use the useGateway hook
@@ -96,8 +130,9 @@ const AppContent: React.FC<{ composition: AdminComposition }> = ({ composition }
     // severity, refreshed on a slow poll. Best-effort — a failed read leaves
     // the badges as they were rather than blanking them.
     const [inboxBadges, setInboxBadges] = useState<{ critical: number; warning: number } | null>(null);
+    const readsInbox = hasPermission(ASSURANCE_INBOX_READ);
     useEffect(() => {
-        if (!isAuthenticated || !isTenantAdmin()) return;
+        if (!isAuthenticated || !isTenantAdmin() || !readsInbox) return;
         let cancelled = false;
         const read = async () => {
             try {
@@ -113,12 +148,14 @@ const AppContent: React.FC<{ composition: AdminComposition }> = ({ composition }
             cancelled = true;
             clearInterval(t);
         };
-    }, [isAuthenticated, isTenantAdmin, fetchAssuranceInboxCounts, activeTab]);
+    }, [isAuthenticated, isTenantAdmin, readsInbox, fetchAssuranceInboxCounts, activeTab]);
 
     // Tenant feature flags + display name — loaded by TenantFeaturesProvider
     // from /v1/admin/tenants/current (always fresh; avoids stale login cache).
     const { isFeatureEnabled, displayName: tenantDisplayNameFromApi, failure: tenantFeaturesFailure, reload: reloadTenantFeatures } = useTenantFeatures();
     const banners = useSlot('app.banners');
+    // The tenant an administrator of no tenant works for on every page.
+    const worksFor = React.useSyncExternalStore(onWorkingForChange, workingFor)?.tenantId;
 
     // ── Group hierarchy tree (shared between sidebar and content) ────────────
     const [groupTree, setGroupTree] = useState<GroupTree[]>([]);
@@ -142,12 +179,13 @@ const AppContent: React.FC<{ composition: AdminComposition }> = ({ composition }
     // Fetch tree on mount and whenever version bumps (create/update/delete).
     // The tree is one tenant's: an administrator of no tenant (a contributed
     // principal) has none to show, and the control plane refuses the request
-    // without a tenant.
+    // without a tenant. Nor is it asked for a role that does not read it.
+    const readsGroups = hasPermission(RESOURCE_GROUP_READ);
     useEffect(() => {
-        if (isAuthenticated && user && !principal) {
+        if (isAuthenticated && user && readsGroups && (!principal || worksFor)) {
             runBackground(loadGroupTree(), 'group tree');
         }
-    }, [isAuthenticated, user?.id, principal, groupTreeVersion]);
+    }, [isAuthenticated, user?.id, readsGroups, principal, worksFor, groupTreeVersion]);
 
     const refreshGroupTree = useCallback(() => {
         setGroupTreeVersion(v => v + 1);
@@ -202,23 +240,31 @@ const AppContent: React.FC<{ composition: AdminComposition }> = ({ composition }
 
     // ── Tab content routing ─────────────────────────────────────────────────
     // Which screen answers which tab id is defined in `app/screens.tsx`.
-    const renderTabContent = () =>
-        renderScreen(composition.screens, { activeTab, setActiveTab, user, isFeatureEnabled, refreshGroupTree });
+    // A page the role does not include is not mounted, so it asks nothing.
+    const renderTabContent = () => mayOpen(activeTab) ? renderScreenByPlan(composition.screens, { activeTab, setActiveTab, user, isFeatureEnabled, refreshGroupTree }, plan, planNotice) : (
+        <NotInYourRole
+            page={accessTo(activeTab)?.name ?? 'this page'}
+            role={user.role_name}
+            onLeave={homeTab !== activeTab && mayOpen(homeTab) ? () => setActiveTab(homeTab) : undefined}
+        />
+    );
 
-    const userIsTenantAdmin = isTenantAdmin?.() ?? false;
+    const userIsTenantAdmin = (isTenantAdmin?.() ?? false) || worksFor !== undefined;
 
     return (
         <TabNavigationProvider openTab={setActiveTab}>
+        <RefusedAddressNotice platform={principal !== undefined && principal !== null && worksFor === undefined} />
         <div className="app-shell bg-surface-raised">
             {/* ── Left Sidebar ────────────────────────────────────────────── */}
             <AppSidebar
-                sections={composition.navSections}
+                sections={navSections}
                 activeTab={activeTab}
                 onTabChange={setActiveTab}
                 username={username}
                 tenantId={tenantId}
                 tenantDisplayName={tenantDisplayName}
                 isTenantAdmin={userIsTenantAdmin}
+                operatesInstallation={operatesInstallation}
                 principal={principal}
                 avatarUrl={user?.avatar_url}
                 onLogout={asyncHandler(handleLogout, 'logout')}
@@ -279,7 +325,7 @@ const AppContent: React.FC<{ composition: AdminComposition }> = ({ composition }
                 )}
 
                 {/* Page content */}
-                <div className="scroll-region">
+                <div key={worksFor ?? 'own'} className="scroll-region">
                     {renderTabContent()}
                 </div>
             </div>
@@ -300,13 +346,24 @@ const PasswordChangeGate: React.FC<{ children: React.ReactNode }> = ({ children 
     return passwordChangeRequired ? <PasswordChangeRequiredScreen /> : <>{children}</>;
 };
 
+/** The contributed page for a visitor at this address, if there is one. */
+function visitorPage(composition: AdminComposition) {
+    const path = window.location.pathname.replace(/\/+$/, '');
+    return (composition.slots['app.visitor-pages'] ?? []).find((page) => path === `${consoleBasePath}/${page.path}` && page.isHere());
+}
+
 /**
  * The console rendered from a composition: its slots, screens and
  * navigation. The slots are provided outermost, because the auth provider
  * reads one (`app.principals`: who can sign in beside the tenant
- * administrator).
+ * administrator). A page for a visitor takes the place of all of it.
  */
-export const AppShell: React.FC<{ composition: AdminComposition }> = ({ composition }) => (
+export const AppShell: React.FC<{ composition: AdminComposition }> = ({ composition }) => {
+    const [visitors] = useState(() => visitorPage(composition));
+    return visitors ? <ThemeProvider><visitors.Page /></ThemeProvider> : <Console composition={composition} />;
+};
+
+const Console: React.FC<{ composition: AdminComposition }> = ({ composition }) => (
     <SlotProvider slots={composition.slots}>
         <AuthProvider gatewayUrl={env.BRUTOR_CONTROL_PLANE_PUBLIC_URL}>
             <ThemeProvider>

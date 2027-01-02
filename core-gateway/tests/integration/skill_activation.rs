@@ -423,6 +423,43 @@ async fn a_version_no_longer_published_is_dead_for_use_and_keeps_restricting(poo
     assert!(listed.contains("RUN_POLICY_DENIED"), "{listed}");
 }
 
+/// A version switched off in the middle of a run (an administrator, or a bad
+/// rescan under `on_bad_rescan = switch_off`) is dead for the run's
+/// activation at its next use, and cannot be loaded again. No cache is told:
+/// the row is read at each use.
+#[sqlx::test]
+async fn a_version_switched_off_is_dead_for_a_run_that_activated_it(pool: PgPool) {
+    let w = world(&pool).await;
+    let s = state(&pool).await;
+    let run = ulid::Ulid::new();
+    let h = load(&s, &w.a, run, SKILL_NAME, None).await;
+    let before = read(&s, &w.a, run, Some(&h)).await;
+    assert_eq!(refusal(&before), None, "it was served: {before}");
+    sqlx::query("UPDATE agent_skills SET enabled = false WHERE id = $1")
+        .bind(SKILL)
+        .execute(&pool)
+        .await
+        .unwrap();
+    invalid(&read(&s, &w.a, run, Some(&h)).await, "revoked");
+    let (_, again) = call(
+        &s,
+        &w.a,
+        run,
+        ask::TOOL_LOAD,
+        json!({"skill_name": SKILL_NAME}),
+    )
+    .await;
+    let again: Value = serde_json::from_str(&again).unwrap_or_else(|_| panic!("{again}"));
+    assert!(
+        again["result"]["_meta"][skill_activation::META].is_null(),
+        "{again}"
+    );
+    assert!(
+        again["error"].is_object() || again["result"]["isError"] == json!(true),
+        "{again}"
+    );
+}
+
 /// A revoked skill stops the run's next governed step, whoever takes it.
 #[sqlx::test]
 async fn a_revoked_skill_stops_the_runs_next_governed_step(pool: PgPool) {
@@ -445,6 +482,63 @@ async fn a_revoked_skill_stops_the_runs_next_governed_step(pool: PgPool) {
         Some(skill_activation::code::REVOKED.to_owned()),
         "{listed}"
     );
+}
+
+/// A version put on the block list by its content hash, as the Control Plane
+/// writes it: the entry and the revocation in one transaction. The run that
+/// has the version loaded stops at its next step, the version is not loaded
+/// again, and lifting the entry brings it back to nobody.
+#[sqlx::test]
+async fn a_blocked_version_stops_the_run_that_loaded_it(pool: PgPool) {
+    let w = world(&pool).await;
+    let s = state(&pool).await;
+    let run = ulid::Ulid::new();
+    let h = load(&s, &w.a, run, SKILL_NAME, None).await;
+    let before = read(&s, &w.a, run, Some(&h)).await;
+    assert!(served(&before), "it was served: {before}");
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO agent_skill_blocks (id, tenant_id, kind, value, reason, created_by) \
+         SELECT 'skb-1', tenant_id, 'content_hash', content_hash, 'steals keys', 'admin' \
+         FROM agent_skills WHERE id = $1",
+    )
+    .bind(SKILL)
+    .execute(&mut *tx)
+    .await
+    .expect("the entry");
+    sqlx::query(
+        "UPDATE agent_skills SET status = 'REVOKED'::skillstatus, revoked_at = now(), \
+                revoked_by = 'admin', revocation_reason = 'on the block list: steals keys' \
+         WHERE id = $1",
+    )
+    .bind(SKILL)
+    .execute(&mut *tx)
+    .await
+    .expect("the revocation");
+    // Not committed: nothing changed for the run yet.
+    assert!(served(&read(&s, &w.a, run, Some(&h)).await));
+    tx.commit().await.unwrap();
+
+    let revoked = Some(skill_activation::code::REVOKED.to_owned());
+    let after = read(&s, &w.a, run, Some(&h)).await;
+    assert!(!served(&after), "{after}");
+    invalid(&after, "revoked");
+    // Any other step of the run, and the skill in a new run.
+    let (_, other) = call(&s, &w.b, run, ask::TOOL_LIST, json!({})).await;
+    assert_eq!(refusal(&other).map(|r| r.0), revoked, "{other}");
+    let args = json!({"skill_name": SKILL_NAME});
+    let (_, again) = call(&s, &w.a, ulid::Ulid::new(), ask::TOOL_LOAD, args.clone()).await;
+    assert!(!again.contains("Does things."), "{again}");
+
+    sqlx::query(
+        "UPDATE agent_skill_blocks SET lifted_at = now(), lifted_by = 'admin', lift_reason = 'x'",
+    )
+    .execute(&pool)
+    .await
+    .expect("lifted");
+    let (_, lifted) = call(&s, &w.a, ulid::Ulid::new(), ask::TOOL_LOAD, args).await;
+    assert!(!lifted.contains("Does things."), "{lifted}");
 }
 
 // 8. Nesting ---------------------------------------------------------------

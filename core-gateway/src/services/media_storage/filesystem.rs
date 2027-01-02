@@ -67,7 +67,7 @@ use sha2::Sha256;
 use tokio::io::AsyncWriteExt;
 
 use super::path::ObjectKey;
-use super::storage::{ObjectMetadata, Storage, StorageError};
+use super::storage::{ListedObject, ObjectMetadata, Storage, StorageError, tenant_prefix};
 
 /// The directory of writes in progress, under the store's root.
 pub const TMP_DIR: &str = ".tmp";
@@ -317,6 +317,12 @@ impl FilesystemStorage {
         self.max_bytes
     }
 
+    /// The folder that holds everything of a tenant.
+    fn tenant_folder(&self, tenant_id: &str) -> Result<PathBuf, StorageError> {
+        tenant_prefix(tenant_id)?;
+        Ok(self.root.join(tenant_id))
+    }
+
     /// The directory.
     pub fn root(&self) -> &Path {
         &self.root
@@ -401,6 +407,28 @@ impl Storage for FilesystemStorage {
         }
     }
 
+    async fn get_range(&self, key: &str, offset: u64, length: u64) -> Result<Bytes, StorageError> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+        let (_, data, _) = self.paths_of(key)?;
+        let mut file = match tokio::fs::File::open(&data).await {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StorageError::NotFound { key: key.into() });
+            }
+            Err(err) => return Err(io_error(err, "open")),
+        };
+        file.seek(std::io::SeekFrom::Start(offset))
+            .await
+            .map_err(|err| io_error(err, "seek"))?;
+        let mut piece = Vec::new();
+        file.take(length)
+            .read_to_end(&mut piece)
+            .await
+            .map_err(|err| io_error(err, "read"))?;
+        Ok(Bytes::from(piece))
+    }
+
     async fn head(&self, key: &str) -> Result<ObjectMetadata, StorageError> {
         let (_, data, meta) = self.paths_of(key)?;
         let metadata = match tokio::fs::metadata(&data).await {
@@ -451,11 +479,105 @@ impl Storage for FilesystemStorage {
             .as_secs()
             .saturating_add(ttl.as_secs());
         let signature = self.signer.sign(&parsed, expires)?;
+        // The key begins with the tenant, which a published address does not
+        // name where tenants have addresses of their own.
+        let (tenant_id, rest) = parsed
+            .as_str()
+            .split_once('/')
+            .unwrap_or((parsed.as_str(), ""));
         Ok(format!(
-            "{}{DOWNLOAD_PREFIX}{}?expires={expires}&signature={signature}",
-            self.public_url,
-            parsed.as_str()
+            "{}{DOWNLOAD_PREFIX}{}/{rest}?expires={expires}&signature={signature}",
+            crate::services::address::gateway_url(&self.public_url),
+            crate::services::address::tenant_in_url(tenant_id),
         ))
+    }
+
+    async fn list(
+        &self,
+        tenant_id: &str,
+        after: Option<&str>,
+        max: usize,
+    ) -> Result<Vec<ListedObject>, StorageError> {
+        let folder = self.tenant_folder(tenant_id)?;
+        let prefix = tenant_prefix(tenant_id)?;
+        let after = after.map(str::to_string);
+        let mut found = blocking("list", move || {
+            let mut found = Vec::new();
+            walk(&folder, &prefix, &mut found)?;
+            Ok(found)
+        })
+        .await?;
+        found.retain(|object| after.as_deref().is_none_or(|a| object.key.as_str() > a));
+        found.sort_by(|a, b| a.key.cmp(&b.key));
+        found.truncate(max);
+        Ok(found)
+    }
+
+    async fn tidy(&self, tenant_id: &str) -> Result<(), StorageError> {
+        let folder = self.tenant_folder(tenant_id)?;
+        blocking("tidy", move || remove_empty_folders(&folder)).await
+    }
+}
+
+/// Run a walk of the directory off the runtime's threads.
+async fn blocking<T: Send + 'static>(
+    what: &'static str,
+    walk: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, StorageError> {
+    tokio::task::spawn_blocking(walk)
+        .await
+        .map_err(|err| StorageError::Backend(format!("media directory {what}: {err}")))?
+        .map_err(|err| io_error(err, what))
+}
+
+/// The files below `folder`, by key; links are not followed. The files that
+/// hold a Content-Type go with their object and are not named.
+fn walk(folder: &Path, prefix: &str, found: &mut Vec<ListedObject>) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            walk(&entry.path(), &format!("{prefix}{name}/"), found)?;
+        } else if !name.ends_with(META_SUFFIX) {
+            found.push(ListedObject {
+                key: format!("{prefix}{name}"),
+                size_bytes: entry.metadata()?.len(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Remove `folder` and the folders below it that hold no file. A folder
+/// that got one meanwhile stays: only empty ones can be removed.
+fn remove_empty_folders(folder: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_empty_folders(&entry.path())?;
+        }
+    }
+    match std::fs::remove_dir(folder) {
+        Err(err)
+            if !matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Err(err)
+        }
+        _ => Ok(()),
     }
 }
 
@@ -675,6 +797,57 @@ mod tests {
             ]
         );
         assert_eq!(s.get(OTHER_TENANT_KEY).await.unwrap().as_ref(), b"bb");
+    }
+
+    #[tokio::test]
+    async fn a_tenant_is_listed_and_tidied_away_and_its_neighbour_stays() {
+        let dir = TempDir::new();
+        let store = store(&dir, 1_000_000).await;
+        let key = |tenant: &str, n: u8| format!("{tenant}/image/2026/12/file_0000000{n}.png");
+        for n in 1..=3 {
+            store
+                .put(&key("ten-1", n), Bytes::from_static(b"one"), "image/png")
+                .await
+                .unwrap();
+        }
+        // An id that only begins like the other's.
+        store
+            .put(&key("ten-10", 1), Bytes::from_static(b"ten"), "image/png")
+            .await
+            .unwrap();
+        let listed = store.list("ten-1", None, 2).await.unwrap();
+        assert_eq!(
+            listed.iter().map(|o| o.key.clone()).collect::<Vec<_>>(),
+            [key("ten-1", 1), key("ten-1", 2)]
+        );
+        assert_eq!(listed[0].size_bytes, 3);
+        for (offset, length, piece) in [(0, 2, "on"), (2, 9, "e"), (3, 9, ""), (9, 9, "")] {
+            let got = store.get_range(&key("ten-1", 1), offset, length).await;
+            assert_eq!(got.unwrap().as_ref(), piece.as_bytes());
+        }
+        assert!(matches!(
+            store.get_range(&key("ten-1", 9), 0, 1).await,
+            Err(StorageError::NotFound { .. })
+        ));
+        let rest = store
+            .list("ten-1", Some(&key("ten-1", 2)), 10)
+            .await
+            .unwrap();
+        assert_eq!(rest.len(), 1);
+        // Folders with a file in them stay.
+        store.tidy("ten-1").await.unwrap();
+        assert_eq!(store.list("ten-1", None, 10).await.unwrap().len(), 3);
+        for object in store.list("ten-1", None, 10).await.unwrap() {
+            store.delete(&object.key).await.unwrap();
+        }
+        store.tidy("ten-1").await.unwrap();
+        assert!(!store.root().join("ten-1").exists());
+        assert_eq!(store.list("ten-1", None, 10).await.unwrap(), []);
+        assert_eq!(store.list("ten-10", None, 10).await.unwrap().len(), 1);
+        for nobody in ["", ".", "..", "a/b", ".tmp"] {
+            assert!(store.list(nobody, None, 10).await.is_err(), "{nobody:?}");
+            assert!(store.tidy(nobody).await.is_err(), "{nobody:?}");
+        }
     }
 
     #[tokio::test]

@@ -201,6 +201,16 @@ async fn rpc(pool: &PgPool, key: &str, method: &str, params: Value) -> Value {
     .await
 }
 
+/// The whole answer of such a call as text, whatever its status.
+pub(crate) async fn rpc_text(pool: &PgPool, key: &str, method: &str, params: Value) -> String {
+    let body = json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": modern(params)});
+    let app = common::build_mcp_proxy_app(common::build_test_state(pool.clone()));
+    let req = common::build_post_request("/v1/proxy/mcp/ms-skills-mcp", body, Some(key), Some(T));
+    let resp = app.oneshot(req).await.expect("router call");
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 async fn rpc_raw(pool: &PgPool, key: &str, body: Value) -> Value {
     let app = common::build_mcp_proxy_app(common::build_test_state(pool.clone()));
     let req = common::build_post_request("/v1/proxy/mcp/ms-skills-mcp", body, Some(key), Some(T));

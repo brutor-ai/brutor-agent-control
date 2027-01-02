@@ -159,13 +159,14 @@ class TenantProvisioner:
         self,
         db: Session,
         tenant: Tenant,
-        admin_username: str,
-        admin_password: str,
-        admin_email: str,
+        admin_username: Optional[str],
+        admin_password: str = "",
+        admin_email: str = "",
         admin_full_name: str = "Tenant Administrator",
         admin_avatar_url: str = "",
         seed_llms: bool = True,
         portal_user: dict = None,
+        whole: bool = False,
     ) -> ProvisioningResult:
         """
         Fully provision a new tenant.
@@ -176,11 +177,14 @@ class TenantProvisioner:
         Args:
             db: Database session (caller manages transaction)
             tenant: Tenant ORM object (must already be flushed with a valid id)
-            admin_username: Username for the default tenant admin
+            admin_username: Username for the default tenant admin; None: no
+                administrator is created
             admin_password: Plaintext password (will be hashed)
             admin_email: Email for the default tenant admin
             admin_full_name: Full name for the admin
             seed_llms: Whether to seed default LLM configurations
+            whole: Everything or nothing: the first step that fails raises
+                `ProvisioningIncomplete`, and no step commits
 
         Returns:
             ProvisioningResult with IDs of all created resources
@@ -211,8 +215,10 @@ class TenantProvisioner:
                 admin_avatar_url=admin_avatar_url,
                 seed_llms=seed_llms,
                 portal_user=portal_user,
+                whole=whole,
             ),
             PROVISIONING.steps(),
+            whole=whole,
         )
 
         return result
@@ -243,6 +249,9 @@ class TenantProvisioner:
             # The installation keyring is the system administrator's to
             # rotate where one exists.
             not_tenant_admins.add(Permission.KEYRING_MANAGE.value)
+            # An entry opens an address to every tenant, and the list says how
+            # the installation's network is laid out.
+            not_tenant_admins |= {Permission.ALLOWED_ADDRESS_READ.value, Permission.ALLOWED_ADDRESS_MANAGE.value}
 
         roles = {
             TenantDefaultRole.ADMIN_USER.value: {
@@ -263,7 +272,7 @@ class TenantProvisioner:
                 ]
             },
             TenantDefaultRole.END_USER.value: {
-                "description": "Standard user access to portal endpoints",
+                "description": "For people of the Portal. Not given to administrators",
                 "is_system": True,
                 "permissions": [
                     Permission.AI_MODEL_READ.value,
@@ -336,6 +345,9 @@ class TenantProvisioner:
                 "is_system": True,
                 "permissions": [
                     Permission.GUARDRAIL_READ.value,
+                    Permission.ARGUMENT_POLICY_READ.value,
+                    Permission.TOOL_APPROVAL_READ.value,
+                    Permission.CURRENCY_RATE_READ.value,
                     Permission.MCP_SERVER_READ.value,
                     Permission.MCP_SERVER_HEALTH.value,
                     Permission.VIRTUAL_SERVER_READ.value,

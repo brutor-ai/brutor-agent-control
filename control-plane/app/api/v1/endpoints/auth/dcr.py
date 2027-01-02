@@ -77,6 +77,7 @@ from app.composition.identity import IDENTITY_PROTOCOLS
 from app.constants.admin import AdminType
 from app.core.admin_user.dependencies import get_audit_logger
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
+from app.core.refusal import Refusal
 from app.database import get_db
 from app.database.models.dcr import DCR_INITIAL_ACCESS_TOKEN, DCR_OPEN, DcrInitialAccessToken
 from app.database.models.idp_server import IdPServer
@@ -84,6 +85,7 @@ from app.database.models.oauth_app_client import OAuthAppClient
 from app.middleware import rate_limit
 from app.middleware.trusted_proxies import client_ip
 from app.services.keyring.context import Row
+from app.services.tenant import address, standing
 
 log = logging.getLogger("brutor-dcr")
 
@@ -264,6 +266,26 @@ def create_dcr_router(
             f"IdP '{idp_id}' not found in tenant '{tenant_id}', or dynamic client registration is off for it.",
         )
 
+    def registration_uri(request: Request, db: Session, tenant_id: str, idp_id: str, client_id: str) -> str:
+        """Where the client manages its registration: under the tenant's own
+        address, where tenants have one, else under the one it was made at."""
+        own = address.public_url(tenant_id, address.CONSOLE, db)
+        named = {"tenant_id": address.SELF if own else tenant_id, "idp_id": idp_id, "client_id": client_id}
+        if own:
+            return own + str(request.app.url_path_for("dcr_registration", **named))
+        return str(request.url_for("dcr_registration", **named))
+
+    def held(db: Session, tenant_id: str, does: str) -> Optional[JSONResponse]:
+        """The refusal of a caller who has shown a token of this tenant, when
+        the tenant's standing does not allow what it asks
+        (`app/services/tenant/standing.py`)."""
+        try:
+            standing.require(db, tenant_id, does)
+        except Refusal as refusal:
+            return _error(
+                refusal.status_code, "access_denied", f"{refusal.detail['code']}: {refusal.detail['message']}")
+        return None
+
     def spend_initial_access_token(db: Session, idp: IdPServer, token: Optional[str]) -> Optional[str]:
         """Spend one use of the initial access token `token` for `idp`, or
         None. ONE conditional UPDATE: the last use cannot be spent twice."""
@@ -347,6 +369,14 @@ def create_dcr_router(
                     _invalid_token("This provider registers clients with an initial access token only."),
                 )
 
+        held_back = held(db, tenant_id, standing.WRITE)
+        if held_back is not None:
+            db.rollback()
+            # Without a token of the tenant's the caller is a stranger, and
+            # is told what a provider without registration answers.
+            return refused(held_back.status_code, "the tenant's standing", held_back) if initial_token_id else refused(
+                404, "the tenant's standing", not_found(tenant_id, idp_id))
+
         existing_count = (
             db.query(OAuthAppClient)
             .filter(OAuthAppClient.tenant_id == tenant_id, OAuthAppClient.auto_registered.is_(True))
@@ -378,9 +408,7 @@ def create_dcr_router(
             supports_pkce=True,
             registered_by=None,  # no admin user — self-registered
             auto_registered=True,
-            registration_client_uri=str(
-                request.url_for("dcr_registration", tenant_id=tenant_id, idp_id=idp_id, client_id=client_id_value)
-            ),
+            registration_client_uri=registration_uri(request, db, tenant_id, idp_id, client_id_value),
             registration_access_token_sha256=sha256_hex(registration_token),
         )
         _apply(row, answered)
@@ -451,6 +479,9 @@ def create_dcr_router(
         row = registered(db, request, tenant_id, idp_id, client_id)
         if row is None:
             return _invalid_token("A registration access token for this client is required.")
+        held_back = held(db, tenant_id, standing.READ)
+        if held_back is not None:
+            return held_back
         return JSONResponse(content=_information(row), headers={"Cache-Control": "no-store"})
 
     @router.put(
@@ -475,6 +506,9 @@ def create_dcr_router(
         row = registered(db, request, tenant_id, idp_id, client_id)
         if row is None:
             return _invalid_token("A registration access token for this client is required.")
+        held_back = held(db, tenant_id, standing.WRITE)
+        if held_back is not None:
+            return held_back
         if sent_id != client_id:
             return _error(400, "invalid_client_metadata", "The body must carry this registration's client_id.")
         if isinstance(metadata, JSONResponse):
@@ -506,6 +540,9 @@ def create_dcr_router(
         row = registered(db, request, tenant_id, idp_id, client_id)
         if row is None:
             return _invalid_token("A registration access token for this client is required.")
+        held_back = held(db, tenant_id, standing.WRITE)
+        if held_back is not None:
+            return held_back
         row.is_active = False
         row.registration_access_token_sha256 = None
         db.commit()

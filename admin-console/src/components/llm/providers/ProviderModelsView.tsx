@@ -49,6 +49,7 @@ import GenericDeleteConfirmationModal from '../../common/GenericDeleteConfirmati
 import { TABLE_TH_TYPE, TABLE_THEAD, TABLE_TBODY } from '../../ui/tableStyles';
 import { errorMessage } from '../../../lib/narrow';
 import { asyncHandler } from '../../../lib/asyncSafe';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     provider: LlmProviderResponse;
@@ -220,7 +221,7 @@ const RowActionsMenu: React.FC<RowActionsMenuProps> = ({
                             <span>Edit</span>
                         </button>
 
-                        <button
+                        <RoleButton needs="ai:model:update"
                             role="menuitem"
                             onClick={() => {
                                 onToggleEnabled();
@@ -231,9 +232,9 @@ const RowActionsMenu: React.FC<RowActionsMenuProps> = ({
                         >
                             <Power className={`w-4 h-4 ${model.enabled ? 'text-yellow-600' : 'text-green-600'}`} />
                             <span>{model.enabled ? 'Disable' : 'Enable'}</span>
-                        </button>
+                        </RoleButton>
 
-                        <button
+                        <RoleButton needs="ai:model:create"
                             role="menuitem"
                             onClick={() => {
                                 onCopy();
@@ -244,11 +245,11 @@ const RowActionsMenu: React.FC<RowActionsMenuProps> = ({
                         >
                             <Copy className="w-4 h-4 text-muted" />
                             <span>Copy</span>
-                        </button>
+                        </RoleButton>
 
                         <div className="border-t border-default my-1" />
 
-                        <button
+                        <RoleButton needs="ai:model:delete"
                             role="menuitem"
                             onClick={() => {
                                 onDelete();
@@ -258,12 +259,34 @@ const RowActionsMenu: React.FC<RowActionsMenuProps> = ({
                         >
                             <Trash2 className="w-4 h-4" />
                             <span>Delete</span>
-                        </button>
+                        </RoleButton>
                     </div>
                 </>,
                 document.body
             )}
         </div>
+    );
+};
+
+interface SortHeaderProps {
+    label: string;
+    columnKey: SortKey;
+    sort: { by: SortKey; dir: 'asc' | 'desc' };
+    onSort: (by: SortKey, dir: 'asc' | 'desc') => void;
+}
+
+const SortHeader: React.FC<SortHeaderProps> = ({ label, columnKey, sort, onSort }) => {
+    const active = sort.by === columnKey;
+    return (
+        <button
+            type="button"
+            onClick={() => onSort(columnKey, active && sort.dir === 'asc' ? 'desc' : 'asc')}
+            className={`flex items-center gap-1 font-medium transition-colors ${active ? 'text-default' : 'text-muted hover:text-default'}`}
+            title={`Sort by ${label}`}
+        >
+            <span>{label}</span>
+            <span className="text-xs">{active ? (sort.dir === 'asc' ? '↑' : '↓') : '↕'}</span>
+        </button>
     );
 };
 
@@ -491,34 +514,10 @@ const ProviderModelsView: React.FC<Props> = ({
         }
     };
 
-    const SortHeader: React.FC<{ label: string; columnKey: SortKey; align?: 'left' | 'right' }> = ({
-        label,
-        columnKey,
-        align = 'left',
-    }) => {
-        const active = sortBy === columnKey;
-        return (
-            <button
-                type="button"
-                onClick={() => {
-                    if (active) {
-                        setSortDir(sortDir === 'asc' ? 'desc' : 'asc');
-                    } else {
-                        setSortBy(columnKey);
-                        setSortDir('asc');
-                    }
-                }}
-                className={`flex items-center gap-1 font-medium transition-colors ${
-                    active ? 'text-default' : 'text-muted hover:text-default'
-                } ${align === 'right' ? 'ml-auto' : ''}`}
-                title={`Sort by ${label}`}
-            >
-                <span>{label}</span>
-                <span className="text-xs">
-                    {active ? (sortDir === 'asc' ? '↑' : '↓') : '↕'}
-                </span>
-            </button>
-        );
+    const sort = { by: sortBy, dir: sortDir };
+    const onSort = (by: SortKey, dir: 'asc' | 'desc') => {
+        setSortBy(by);
+        setSortDir(dir);
     };
 
     return (
@@ -720,20 +719,20 @@ const ProviderModelsView: React.FC<Props> = ({
                             <thead className={TABLE_THEAD}>
                                 <tr className="text-left">
                                     <th className={`px-4 py-2 ${TABLE_TH_TYPE}`}>
-                                        <SortHeader label="Name" columnKey="name" />
+                                        <SortHeader label="Name" columnKey="name" sort={sort} onSort={onSort} />
                                     </th>
                                     <th className={`px-4 py-2 ${TABLE_TH_TYPE}`}>
-                                        <SortHeader label="Model" columnKey="model" />
+                                        <SortHeader label="Model" columnKey="model" sort={sort} onSort={onSort} />
                                     </th>
                                     <th className={`px-4 py-2 ${TABLE_TH_TYPE}`}>
-                                        <SortHeader label="Mode" columnKey="mode" />
+                                        <SortHeader label="Mode" columnKey="mode" sort={sort} onSort={onSort} />
                                     </th>
                                     <th className={`px-4 py-2 ${TABLE_TH_TYPE}`}>Cost</th>
                                     <th className={`px-4 py-2 ${TABLE_TH_TYPE}`}>
-                                        <SortHeader label="Status" columnKey="status" />
+                                        <SortHeader label="Status" columnKey="status" sort={sort} onSort={onSort} />
                                     </th>
                                     <th className={`px-4 py-2 ${TABLE_TH_TYPE}`}>
-                                        <SortHeader label="Health" columnKey="health" />
+                                        <SortHeader label="Health" columnKey="health" sort={sort} onSort={onSort} />
                                     </th>
                                     <th className={`px-4 py-2 text-right ${TABLE_TH_TYPE}`}>Actions</th>
                                 </tr>

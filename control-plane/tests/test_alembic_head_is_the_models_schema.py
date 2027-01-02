@@ -13,7 +13,7 @@ the application works against a database it does not describe. This test
 builds one empty database with the revisions and one with
 `Base.metadata.create_all()` and compares what Postgres holds in each:
 tables, columns (type, nullability, default, generated expression, comment),
-constraints, indexes, enum types, sequences and table comments. Column order
+constraints, indexes, enum types, sequences, functions, triggers and table comments. Column order
 is not compared: a revision appends a column, a model may declare it anywhere.
 
 Both builds run in a subprocess: `DATABASE_URL` is read at import and the
@@ -77,13 +77,13 @@ _SNAPSHOT = {
         SELECT s.sequencename, s.data_type::text, s.start_value, s.increment_by
           FROM pg_sequences s WHERE s.schemaname = 'public'
     """,
-    "functions_triggers_extensions": """
-        SELECT 'function', p.proname FROM pg_proc p
+    "functions_triggers_extensions": r"""
+        SELECT 'function', p.proname, regexp_replace(pg_get_functiondef(p.oid), '\s+', ' ', 'g') FROM pg_proc p
           JOIN pg_namespace n ON n.oid = p.pronamespace AND n.nspname = 'public'
         UNION ALL
-        SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal
+        SELECT 'trigger', tgname, pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal
         UNION ALL
-        SELECT 'extension', extname FROM pg_extension WHERE extname <> 'plpgsql'
+        SELECT 'extension', extname, '' FROM pg_extension WHERE extname <> 'plpgsql'
     """,
 }
 

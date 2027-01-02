@@ -126,3 +126,15 @@ of credential and compare with `tests/fixtures/`. Re-record only on purpose, on 
 composition, and say why in the change; the header of each file gives the command. A re-record
 writes every cell as it answers now: when only some kinds are meant to change, merge those kinds
 into the previous recording.
+
+## The second-tenant sweep
+
+`second_tenant_sweep.rs` asks every mounted route, as tenant A, about the objects of tenant B: each
+path parameter, each text of the body, the query parameters and headers that name an object. The
+answer is the one an id nobody has gets, shows nothing of B and changes nothing of B. The objects are
+`tests/fixtures/two_tenant_world.sql`, written by the control plane's own sweep
+(`control-plane/tests/two_tenant_world.py`; after a change of the schema run
+`BRUTOR_WRITE_GATEWAY_WORLD=1 pytest tests/test_two_tenant_world.py` there). A new route needs a row in
+`ROUTES` (`credential_surface_matrix.rs`), as for the matrices; when its body or its query names an
+object, an entry in `BODIES` or `QUERIES`. The Enterprise workspace runs it on the full composition
+(`enterprise/tests/integration/full_second_tenant_sweep.rs`).

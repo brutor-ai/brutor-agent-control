@@ -82,6 +82,21 @@ describe('ProxyLogsViewer', () => {
         window.history.replaceState(null, '', '/');
     });
 
+    it('shows a model\'s seconds as usual and a tool\'s as slow, and the details as wide as the screen', async () => {
+        const log = (id: string, proxy_type: string) => ({
+            id, proxy_type, timestamp: '2031-01-01T10:00:00Z', success: true, method: 'POST', target_url: 'https://x.example',
+            request: { size_bytes: 1 }, response: { status_code: 200, duration_ms: 3210, size_bytes: 1 },
+        });
+        mockFetchProxyLogs.mockResolvedValue({ logs: [log('a', 'llm'), log('b', 'mcp')], pagination: { ...emptyPage.pagination, total: 2, returned: 2 } });
+        render(<ProxyLogsViewer />);
+        const [model, tool] = await screen.findAllByText(/^3[.,]21/);
+        expect(model.className).toContain('text-secondary');
+        expect(tool.className).toContain('text-orange-600');
+        fireEvent.click(model);
+        const details = await screen.findByTestId('proxy-log-details');
+        expect(details.className).toMatch(/sticky left-0 .*w-\[100cqw\]/);
+    });
+
     it('debounces the free-text search rather than querying per keystroke', async () => {
         render(<ProxyLogsViewer />);
         await waitFor(() => expect(mockFetchProxyLogs).toHaveBeenCalled());

@@ -64,6 +64,9 @@ function usageAlertQuery(params: UsageAlertQueryParams | undefined, page: { limi
 }
 import type { ApiBodyExactly, ApiRequestBody, ApiResponse } from '../api/controlPlaneTypes';
 
+/** `ofNoTenant`: the installation's own alerts, also for who works for a tenant on every page (`workingFor`). */
+type AlertsOf = { ofNoTenant?: boolean };
+
 export class AlertsApi extends GatewayApiBase {
 
     // =============================================================================
@@ -512,7 +515,7 @@ export class AlertsApi extends GatewayApiBase {
             | 'resource_health'
             | 'infrastructure_threshold'
             | 'internal_error';
-    }): Promise<SystemAlertsListResponse> {
+    }, whose: AlertsOf = {}): Promise<SystemAlertsListResponse> {
         const filter = new URLSearchParams();
         if (params?.status) filter.append('status', params.status);
         if (params?.severity) filter.append('severity', params.severity);
@@ -523,7 +526,7 @@ export class AlertsApi extends GatewayApiBase {
                 const q = new URLSearchParams(filter);
                 q.append('limit', String(page.limit));
                 q.append('offset', String(page.offset));
-                return this.request<SystemAlertsListResponse>(`/v1/admin/system-alerts?${q.toString()}`);
+                return this.request<SystemAlertsListResponse>(`/v1/admin/system-alerts?${q.toString()}`, whose);
             },
             (r) => r.alerts,
             SYSTEM_ALERTS_PAGE_MAX,
@@ -542,10 +545,11 @@ export class AlertsApi extends GatewayApiBase {
      */
     async acknowledgeSystemAlert(
         alertId: string,
+        whose: AlertsOf = {},
     ): Promise<SystemAlertAcknowledgeResponse> {
         return this.request<SystemAlertAcknowledgeResponse>(
             `/v1/admin/system-alerts/${alertId}/acknowledge`,
-            { method: 'POST' },
+            { method: 'POST', ofNoTenant: whose.ofNoTenant },
         );
     }
 
@@ -561,6 +565,7 @@ export class AlertsApi extends GatewayApiBase {
     async resolveSystemAlert(
         alertId: string,
         resolutionNote?: string,
+        whose: AlertsOf = {},
     ): Promise<SystemAlertResolveResponse> {
         const body = { resolution_note: resolutionNote ?? null } satisfies ApiRequestBody<'/v1/admin/system-alerts/{alert_id}/resolve', 'post'>;
         return this.request<SystemAlertResolveResponse>(
@@ -568,6 +573,7 @@ export class AlertsApi extends GatewayApiBase {
             {
                 method: 'POST',
                 body: JSON.stringify(body),
+                ofNoTenant: whose.ofNoTenant,
             },
         );
     }

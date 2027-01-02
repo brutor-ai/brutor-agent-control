@@ -23,6 +23,7 @@ import {
 } from '../../../lib/mcpCatalogTypes';
 import { errorMessage } from '../../../lib/narrow';
 import { asyncHandler } from '../../../lib/asyncSafe';
+import { RoleButton } from '../../common/RoleButton';
 
 interface MCPCatalogEntryFormProps {
     isOpen: boolean;
@@ -695,7 +696,7 @@ const MCPCatalogEntryForm: React.FC<MCPCatalogEntryFormProps> = ({ isOpen, onClo
                     >
                         Cancel
                     </button>
-                    <button
+                    <RoleButton needs={isEditMode ? 'mcp:catalog:update' : 'mcp:catalog:create'}
                         onClick={asyncHandler(handleSubmit, 'click')}
                         disabled={saving || !name.trim() || !slug.trim()}
                         className="px-4 py-2 text-sm bg-primary-500 hover:bg-primary-600 text-white rounded-md transition-colors flex items-center space-x-2 disabled:opacity-50 disabled:cursor-not-allowed"
@@ -711,7 +712,7 @@ const MCPCatalogEntryForm: React.FC<MCPCatalogEntryFormProps> = ({ isOpen, onClo
                                 <span>{isEditMode ? 'Update Entry' : 'Create Entry'}</span>
                             </>
                         )}
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
         </div>

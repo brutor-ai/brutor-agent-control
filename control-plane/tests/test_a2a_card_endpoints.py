@@ -45,6 +45,8 @@ from app.core.logging_system import BrutorLogger
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.agent_cards import create_agent_cards_router
 from app.database import Base, get_db
+from app.database.models.admin_passkey import AdminPasskey
+from app.database.models.platform_settings import PlatformSettings
 from app.database.models.admin import (
     SystemAdmin,
     SystemAdminAuditLog,
@@ -98,7 +100,7 @@ REQUIRED_TABLES = [
     IdPServer.__table__,
     EndUser.__table__,
     SystemAdminSession.__table__,
-    TenantAdminSession.__table__,
+    TenantAdminSession.__table__, AdminPasskey.__table__, PlatformSettings.__table__,
     SystemAdminAuditLog.__table__,
     TenantAdminAuditLog.__table__,
     AgentCard.__table__,
@@ -803,7 +805,7 @@ class TestPartnerImport:
         async def _fetch(url, timeout):
             return card, source, _json.dumps(card).encode()
 
-        async def _jwks(url, timeout):
+        async def _jwks(url, timeout, named_by=None):
             assert url == "https://partner.example/jwks.json"
             return jwks
 

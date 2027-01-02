@@ -49,6 +49,7 @@ import { RecordLink } from './ComplianceUi';
 import { useFrameworkCatalog } from './useFrameworkCatalog';
 import { HIGH_RISK_CLASSIFICATIONS } from '../../lib/aiAssetTypes';
 import { useIdentityFloorPreview } from '../identity/useIdentityFloorPreview';
+import { RoleButton } from '../common/RoleButton';
 
 interface ProfileEditorProps {
     aiSystemId: string;
@@ -309,7 +310,7 @@ export default function ProfileEditor({ aiSystemId, framework, frameworks, onSav
                         )
                     )}
                 </div>
-                <button
+                <RoleButton needs="compliance:manage"
                     type="button"
                     onClick={() => void save()}
                     disabled={!dirty || saving || floorPreview.busy}
@@ -318,7 +319,7 @@ export default function ProfileEditor({ aiSystemId, framework, frameworks, onSav
                 >
                     {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
                     Declare
-                </button>
+                </RoleButton>
             </div>
 
             {/* Core */}

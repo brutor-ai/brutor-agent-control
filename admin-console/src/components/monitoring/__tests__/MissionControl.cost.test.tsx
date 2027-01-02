@@ -30,6 +30,7 @@ const autoStub = (overrides: Record<string, unknown>): Record<string, unknown> =
 
 const stubClient = autoStub({ fetchCostBreakdown, fetchCostSeries, fetchCostBudgets });
 
+vi.mock('../../../hooks/useAuth', async () => (await import('../../../test/auth/everyPermission')).everyPermissionModule());
 vi.mock('../../../hooks/useGateway', () => ({
     useGateway: () =>
         autoStub({

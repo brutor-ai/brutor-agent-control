@@ -37,6 +37,7 @@ from app.composition.features import (
     MCP_REGISTRY,
     POLICY_AS_CODE,
     PORTAL,
+    PRIVATE_NETWORKS,
     RUNTIME_HOOKS,
 )
 from app.composition.permissions import (
@@ -119,6 +120,7 @@ RECORDED_ENTERPRISE = {
     PORTAL: ["enduser:mfa:reset"],
     # The runtime hooks and the ACS attachments of an agent's host.
     RUNTIME_HOOKS: ["runtime_hooks:read", "runtime_hooks:manage", "acs:manage"],
+    PRIVATE_NETWORKS: ["private_network:read", "private_network:manage", "private_network:enrol"],
 }
 
 # What the registry grants to Tenant Read-Only. Until C4 these were entries of
@@ -130,6 +132,7 @@ RECORDED_READ_ONLY_GRANTS = [
     "docker:images:read",
     "docker:containers:read",
     "docker:system:read",
+    "knowledge_base:read",
     "batch_jobs:read",
     "llm:runner:machine:read",
     "llm:runner:model:catalog:read",
@@ -139,11 +142,14 @@ RECORDED_READ_ONLY_GRANTS = [
     "runtime_hooks:read",
     "policy:read",
     "policy:template:read",
+    "private_network:read",
 ]
 
 # Everything Tenant Read-Only holds, sorted: what it held before the registry
 # existed, without the two permissions that change something
-# (`registry:config`) and with `prompt_cache:read`.
+# (`registry:config`), with `prompt_cache:read`, and with the four read
+# permissions it was given later (argument policies, tool approvals,
+# exchange rates, Knowledge Base).
 READ_ONLY_BEFORE_C4 = [
     "a2a:card:read",
     "a2a:delegation:read",
@@ -155,10 +161,12 @@ READ_ONLY_BEFORE_C4 = [
     "agent_skill:read",
     "ai:model:read",
     "ai_asset:read",
+    "argument_policy:read",
     "assurance_check:read",
     "assurance_inbox:read",
     "batch_jobs:read",
     "compliance:read",
+    "currency_rate:read",
     "discovery:read",
     "docker:containers:read",
     "docker:images:read",
@@ -172,6 +180,7 @@ READ_ONLY_BEFORE_C4 = [
     "identity_policy:read",
     "idp:server:read",
     "integration_credentials:read",
+    "knowledge_base:read",
     "llm:router:read",
     "llm:runner:machine:read",
     "llm:runner:model:catalog:read",
@@ -183,6 +192,7 @@ READ_ONLY_BEFORE_C4 = [
     "permissions:read",
     "policy:read",
     "policy:template:read",
+    "private_network:read",
     "prompt_cache:read",
     "proxy:logs:read",
     "proxy:logs:read_bodies",
@@ -199,6 +209,7 @@ READ_ONLY_BEFORE_C4 = [
     "server:config:read",
     "service_account:read",
     "system:read",
+    "tool_approval:read",
     "virtual:server:read",
 ]
 

@@ -24,6 +24,7 @@ import { formatDate } from './a2aFormatters';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { errorMessage } from '../../lib/narrow';
 import { TABLE_TBODY, TABLE_TH, TABLE_THEAD } from '../ui/tableStyles';
+import { useCopy } from '../../hooks/useCopy';
 
 const DAY = 24 * 3600;
 
@@ -317,23 +318,14 @@ const A2ATenantKeyTab: React.FC = () => {
 export default A2ATenantKeyTab;
 
 const CopyText: React.FC<{ value: string }> = ({ value }) => {
-    const [copied, setCopied] = useState(false);
-    function copy() {
-        navigator.clipboard?.writeText(value).then(
-            () => {
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1500);
-            },
-            () => {},
-        );
-    }
+    const { said, copy } = useCopy();
     return (
         <span className="inline-flex items-center gap-1">
             <a href={value} target="_blank" rel="noreferrer" className="font-mono text-xs text-primary-700 hover:underline">
                 {value}
             </a>
-            <button onClick={copy} className="p-1 text-muted hover:text-secondary rounded" title="Copy to clipboard">
-                {copied ? <Check className="w-4 h-4 text-green-600" /> : <Copy className="w-4 h-4" />}
+            <button onClick={() => copy(value)} className="p-1 text-muted hover:text-secondary rounded" title="Copy to clipboard">
+                {said === 'copied' ? <Check className="w-4 h-4 text-green-600" /> : <Copy className="w-4 h-4" />}
             </button>
         </span>
     );

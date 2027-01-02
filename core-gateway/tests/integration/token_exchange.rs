@@ -223,7 +223,7 @@ impl Sts for NoSts {
     }
 }
 
-const JWT: &str = "urn:ietf:params:oauth:token-type:jwt";
+pub(crate) const JWT: &str = "urn:ietf:params:oauth:token-type:jwt";
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn the_route_is_mounted_and_needs_a_tenant(pool: PgPool) {

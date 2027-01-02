@@ -17,6 +17,11 @@
 //!   ready replica behind its Kubernetes Service);
 //! * `not_configured`: `BRUTOR_SKILL_RUNNER_URL` is unset.
 //!
+//! Beside it, for each skill scanner, whether it works where the runner is
+//! ([`Scanner`]): the runner tries each once after its start. It never
+//! changes the state, as scripts run without a scanner; what stops is the
+//! publishing of a version whose admission needs the scanner.
+//!
 //! The platform reads it on `GET /health` with the platform service key
 //! (`components.skill_runner`), which the Control Plane's System Overview
 //! and Agent Skills pages show. The gateway also logs it once at its start
@@ -45,6 +50,101 @@ pub enum State {
     NotConfigured,
 }
 
+/// Whether a scanner works where the runner is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScannerState {
+    Works,
+    Broken,
+    NotChecked,
+    NotInstalled,
+}
+
+/// A skill scanner, as the runner's `/health` says it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Scanner {
+    pub id: String,
+    pub state: ScannerState,
+    /// What that means and why, in words an administrator reads.
+    pub detail: String,
+    /// When the runner last tried it (RFC 3339).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
+}
+
+/// The most scanners read from an answer.
+const MAX_SCANNERS: usize = 16;
+
+/// Why a scanner does not work, for the runner's code (its own words for the
+/// codes it has; the code itself for one this gateway does not know).
+fn scanner_reason(code: &str) -> String {
+    match code {
+        "scanner_failed" => "it ends without a report".into(),
+        "timeout" => "it does not finish in time".into(),
+        "memory_limit" => "it needs more memory than a scan may use".into(),
+        "found_nothing" => "it does not find what the test skill holds".into(),
+        "incomplete" => "it analyses the test skill only in part".into(),
+        "install_refused" => {
+            "its installation in the runner's image is not the one this version is built with"
+                .into()
+        }
+        "sandbox_failed" => "its sandbox does not start".into(),
+        "output_invalid" | "output_inconsistent" | "output_too_large" | "analyzer_not_local" => {
+            format!("its report is not one the runner accepts ({code})")
+        }
+        _ => code.to_string(),
+    }
+}
+
+/// The scanners in a `/health` answer. One that does not read, or whose
+/// state this gateway does not know, is left out: nothing is said of it.
+fn scanners(v: &Value) -> Vec<Scanner> {
+    use crate::services::skill_scan_worker::is_code;
+    let entries = v["scanners"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    entries
+        .iter()
+        .take(MAX_SCANNERS)
+        .filter_map(|s| {
+            let id = s["id"].as_str().filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 64
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })?;
+            let (state, detail) = match s["state"].as_str()? {
+                "works" => (
+                    ScannerState::Works,
+                    "It scanned the runner's test skill.".to_string(),
+                ),
+                "broken" => {
+                    let code = s["reason"].as_str().filter(|c| is_code(c));
+                    let why = code.map_or("no reason given".to_string(), scanner_reason);
+                    let detail = format!(
+                        "It does not work on the machine the skill runner is on: {why}. Scans with \
+                         it fail, and no version whose origin requires it can be published. Skill \
+                         scripts run as usual."
+                    );
+                    (ScannerState::Broken, detail)
+                }
+                "not_checked" => (
+                    ScannerState::NotChecked,
+                    "The runner has not tried it yet: it does so after its start.".to_string(),
+                ),
+                "not_installed" => (
+                    ScannerState::NotInstalled,
+                    "It is not in the runner's image.".to_string(),
+                ),
+                _ => return None,
+            };
+            Some(Scanner {
+                id: id.to_string(),
+                state,
+                detail,
+                checked_at: s["checked_at"].as_str().map(str::to_string),
+            })
+        })
+        .collect()
+}
+
 /// What the gateway knows of the runner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RunnerStatus {
@@ -63,6 +163,9 @@ pub struct RunnerStatus {
     /// When the runner's self-test last ran (RFC 3339), as it reported it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checked_at: Option<String>,
+    /// Each skill scanner, and whether it works there.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scanners: Vec<Scanner>,
 }
 
 const RUNS: &str = "Agent Skill scripts run.";
@@ -82,6 +185,7 @@ impl RunnerStatus {
             backend: None,
             failed_checks: BTreeMap::new(),
             checked_at: None,
+            scanners: Vec::new(),
         }
     }
 
@@ -93,6 +197,7 @@ impl RunnerStatus {
             backend: None,
             failed_checks: BTreeMap::new(),
             checked_at: None,
+            scanners: Vec::new(),
         }
     }
 }
@@ -134,6 +239,7 @@ pub fn from_health(status: u16, body: &[u8]) -> RunnerStatus {
             backend,
             failed_checks: failed,
             checked_at,
+            scanners: scanners(&v),
         },
         (503, Some("unavailable")) | (200, Some("ok")) => RunnerStatus {
             state: State::Unavailable,
@@ -146,6 +252,7 @@ pub fn from_health(status: u16, body: &[u8]) -> RunnerStatus {
             backend,
             failed_checks: failed,
             checked_at,
+            scanners: scanners(&v),
         },
         _ => RunnerStatus::unreachable(format!(
             "the skill runner's /health answered {status}, not the runner's answer"
@@ -227,7 +334,8 @@ pub async fn probe() -> RunnerStatus {
 }
 
 /// Log the runner's state once at the gateway's start: a runner still
-/// starting is asked again for up to [`START_PROBE_WINDOW`]. Ready is INFO;
+/// starting, or still trying its scanners, is asked again for up to
+/// [`START_PROBE_WINDOW`]. A scanner that does not work is a WARN. Ready is INFO;
 /// a sandbox that is not ready, or a runner that never answered, is a WARN
 /// that says what it means for skills and why.
 pub async fn log_at_start() {
@@ -235,7 +343,11 @@ pub async fn log_at_start() {
     let status = loop {
         let status = probe().await;
         let settled = match status.state {
-            State::Ready | State::NotConfigured => true,
+            State::Ready => !status
+                .scanners
+                .iter()
+                .any(|s| s.state == ScannerState::NotChecked),
+            State::NotConfigured => true,
             // A self-test that has not finished yet is the runner starting.
             State::Unavailable => status.checked_at.is_some(),
             State::Unreachable => false,
@@ -245,6 +357,11 @@ pub async fn log_at_start() {
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     };
+    for s in &status.scanners {
+        if s.state == ScannerState::Broken {
+            tracing::warn!(scanner = %s.id, "a skill scanner does not work: {}", s.detail);
+        }
+    }
     match status.state {
         State::Ready => tracing::info!(detail = %status.detail, "skill runner ready"),
         _ => tracing::warn!(
@@ -290,6 +407,48 @@ mod tests {
         assert_eq!(s.state, State::Ready);
         assert_eq!(s.effect, RUNS);
         assert!(s.failed_checks.is_empty());
+    }
+
+    /// A scanner that does not work is said beside a runner that is ready;
+    /// what the runner's answer holds is not taken on trust.
+    #[test]
+    fn a_broken_scanner_is_said_and_the_runner_stays_ready() {
+        let mut v: Value =
+            serde_json::from_slice(&health("ok", json!({"landlock": "pass"}), Some("t"))).unwrap();
+        assert!(
+            from_health(200, v.to_string().as_bytes())
+                .scanners
+                .is_empty()
+        );
+        v["scanners"] = json!([
+            {"id": "cisco-skill-scanner", "state": "broken", "reason": "scanner_failed", "checked_at": "t1"},
+            {"id": "skillspector", "state": "works", "reason": null, "checked_at": "t2"},
+            {"id": "a", "state": "not_checked"},
+            {"id": "b", "state": "not_installed"},
+            {"id": "c", "state": "broken", "reason": "<b>Text of the runner's</b>"},
+            {"id": "<script>", "state": "works"},
+            {"id": "d", "state": "in_love"},
+        ]);
+        let s = from_health(200, v.to_string().as_bytes());
+        assert_eq!((s.state, s.effect), (State::Ready, RUNS));
+        let states: Vec<_> = s
+            .scanners
+            .iter()
+            .map(|x| (x.id.as_str(), x.state))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("cisco-skill-scanner", ScannerState::Broken),
+                ("skillspector", ScannerState::Works),
+                ("a", ScannerState::NotChecked),
+                ("b", ScannerState::NotInstalled),
+                ("c", ScannerState::Broken),
+            ]
+        );
+        assert!(s.scanners[0].detail.contains("it ends without a report"));
+        assert!(s.scanners[4].detail.contains("no reason given"));
+        assert_eq!(s.scanners[0].checked_at.as_deref(), Some("t1"));
     }
 
     #[test]

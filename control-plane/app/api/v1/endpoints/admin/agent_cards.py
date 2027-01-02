@@ -79,6 +79,7 @@ from app.core.admin_user.dependencies import (
 )
 from app.core.admin_user.permissions import Permission
 from app.constants.tenant import TenantResourceTypes
+from app.services.tenant import address, outgoing
 from app.services.tenant.tenant_service import TenantService
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.core.logging_system import BrutorLogger
@@ -210,7 +211,7 @@ async def _fetch_well_known_card(
     last_url: str = candidates[-1]
     try:
         async with outbound_async_client(
-            timeout=timeout_secs, follow_redirects=False
+            timeout=timeout_secs, follow_redirects=False, purpose="a2a"
         ) as client:
             for url in candidates:
                 try:
@@ -355,11 +356,14 @@ class _PartnerCheck:
     pinned_jwks_url: Optional[str]
 
 
-async def _fetch_partner_jwks(url: str, timeout_secs: float) -> dict:
+async def _fetch_partner_jwks(url: str, timeout_secs: float, named_by: Optional[str] = None) -> dict:
     """A partner's JWK Set, read through the outbound policy (no redirects,
-    at most `_PARTNER_JWKS_MAX_BYTES`). Raises `SignatureRefused`."""
+    at most `_PARTNER_JWKS_MAX_BYTES`). `named_by`: where the card is that names
+    it; None: an administrator pinned it. Raises `SignatureRefused`."""
     try:
-        async with outbound_async_client(timeout=timeout_secs, follow_redirects=False) as client:
+        async with outbound_async_client(
+            timeout=timeout_secs, follow_redirects=False, purpose="identity", answer_of=named_by
+        ) as client:
             async with client.stream("GET", url, headers={"Accept": "application/jwk-set+json, application/json"}) as resp:
                 if resp.status_code != 200:
                     raise SignatureRefused(f"the partner's key set {url} answered HTTP {resp.status_code}")
@@ -391,7 +395,7 @@ async def _check_partner_signatures(card_json: dict, resolved_url: str, pinned_j
     jwks_url = None
     try:
         jwks_url = card_signing.partner_key_source(card_json, resolved_url, pinned_jwks_url)
-        jwks = await _fetch_partner_jwks(jwks_url, timeout_secs)
+        jwks = await _fetch_partner_jwks(jwks_url, timeout_secs, None if pinned_jwks_url else resolved_url)
         verified = card_signing.verify_partner_signatures(card_json, jwks, jwks_url, pinned=bool(pinned_jwks_url))
     except SignatureRefused as e:
         return _PartnerCheck(
@@ -669,7 +673,7 @@ async def _probe_agent_card(
     last_error: Optional[str] = None
     last_url = advertised_url
     async with outbound_async_client(
-        timeout=timeout_seconds, follow_redirects=True
+        timeout=timeout_seconds, follow_redirects=True, purpose="a2a"
     ) as client:
         for candidate in candidates:
             last_url = candidate
@@ -807,7 +811,7 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
     def _keys_response(db: Session, tenant: str) -> TenantCardKeysResponse:
         return TenantCardKeysResponse(
             tenant_id=tenant,
-            jwks_path=f"/.well-known/a2a-jwks/{tenant}",
+            jwks_path=f"/.well-known/a2a-jwks/{tenant if address.current() is None else address.SELF}",
             jwks=card_keys.jwk_set(db, tenant),
             keys=[CardSigningKeyResponse(**k) for k in card_keys.describe(db, tenant)],
             default_overlap_secs=card_keys.DEFAULT_OVERLAP_SECS,
@@ -1374,6 +1378,7 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
         if enabled_only:
             query = query.filter(AgentCard.enabled == True)  # noqa: E712
         cards = query.all()
+        outgoing.more(len(cards))
 
         async def _probe(card: AgentCard) -> AgentCardHealthResult:
             status, error, target_url = await _probe_agent_card(card, timeout)
@@ -1603,8 +1608,10 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
         succeeded = 0
         failed = 0
 
-        for item in body.imports:
+        for number, item in enumerate(body.imports):
             try:
+                if number:
+                    outgoing.more(1, typed_now=True)
                 card_json, resolved_url, raw = block_on(_fetch_well_known_card(
                     item.source_url, body.timeout_secs
                 ))

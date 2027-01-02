@@ -2,14 +2,16 @@
 # Copyright 2026 Brutor AI Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-# Registers the spire profile with the Control Plane, as the tenant
-# administrator. The start script copies it INTO the control-plane container
+# Registers the spire profile with the Control Plane, as the service account
+# `spire-profile`: administrators sign in with a second factor, which no script
+# has. The start script copies it INTO the control-plane container
 # and runs it there (`docker compose cp spire/register.sh
 # control-plane:/tmp/register.sh`, then `docker compose exec -T control-plane
 # sh /tmp/register.sh <command>`),
-# where the Control Plane answers on localhost:5050 and the administrator's
-# first sign-in is already in the environment: no credential leaves the
-# container and none is printed.
+# where the Control Plane answers on localhost:5050 and its operator command
+# `automation-token` issues that account a token for fifteen minutes: no
+# credential leaves the container and none is printed. The account is listed
+# in the Admin Console under Service Accounts, and its use in the audit log.
 #
 #   register         the workload issuer, the AI System and the agent identity
 #                    (again on every run: what exists is kept)
@@ -125,25 +127,6 @@ def find(found, **match):
         if all(row.get(k) == v for k, v in match.items()):
             return row
     return None
-
-
-def login():
-    password = os.environ.get("BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD", "")
-    if not password:
-        raise Refused("BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD is not set in the control-plane container")
-    status, body = call("POST", "/v1/admin/users/tenant/login", {
-        "username": os.environ.get("BRUTOR_DEFAULT_TENANT_ADMIN_USERNAME", "admin"),
-        "password": password,
-        "tenant_id": TENANT,
-    }, tolerate=(401, 403))
-    token = body.get("access_token") if isinstance(body, dict) else None
-    if status != 200 or not token:
-        raise Refused(
-            f"the administrator's sign-in was refused (HTTP {status}). It uses the first password, "
-            "BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD in .env: if it was changed in the Admin Console, "
-            "register the issuer, the AI System and the identity there instead (README, Workload identity)"
-        )
-    return token
 
 
 def issuer_idp(token):
@@ -304,7 +287,7 @@ def level(token, run_id):
 
 
 def main(command, argument):
-    token = login()
+    token = os.environ["REGISTER_TOKEN"]
     if command == "level":
         return level(token, argument)
     idp_id = issuer_idp(token)
@@ -322,5 +305,14 @@ except Refused as refused:
     sys.exit(1)
 PYTHON
 )
+
+entry=main.py
+[ ! -f enterprise/main.py ] || entry=enterprise/main.py
+said=$(python3 "$entry" automation-token spire-profile \
+  --reason "docker-start.sh --with-spire: the issuer, the AI System and the agent identity") || {
+  echo "register.sh: the Control Plane's command automation-token issued no token (above)" >&2; exit 1; }
+REGISTER_TOKEN=$(printf '%s\n' "$said" | sed -n '/^bsa_/p' | tail -n 1)
+[ -n "$REGISTER_TOKEN" ] || { echo "register.sh: automation-token printed no token" >&2; exit 1; }
+export REGISTER_TOKEN
 
 exec python3 -I -c "$PROGRAM" "$command" "$argument"

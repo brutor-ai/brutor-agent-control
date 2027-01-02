@@ -46,6 +46,7 @@ import GenericDeleteConfirmationModal from '../common/GenericDeleteConfirmationM
 import AuditExportForm from './AuditExportForm';
 import { AuditExportDestination } from '../../lib/types';
 import { asyncHandler } from '../../lib/asyncSafe';
+import { RoleButton } from '../common/RoleButton';
 
 
 const AuditExportTab: React.FC = () => {
@@ -150,13 +151,13 @@ const AuditExportTab: React.FC = () => {
                         <RefreshCw className={`w-4 h-4 mr-1 ${loading ? 'animate-spin' : ''}`} />
                         Refresh
                     </button>
-                    <button
+                    <RoleButton needs="proxy:management"
                         onClick={() => setShowCreateModal(true)}
                         className="px-4 py-2 bg-primary-600 text-white rounded-md hover:bg-primary-700 flex items-center"
                     >
                         <Plus className="w-4 h-4 mr-1" />
                         New Destination
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 
@@ -181,13 +182,13 @@ const AuditExportTab: React.FC = () => {
                     <p className="text-sm text-secondary mb-4">
                         Configure your first S3 bucket or SIEM webhook to start exporting proxy logs.
                     </p>
-                    <button
+                    <RoleButton needs="proxy:management"
                         onClick={() => setShowCreateModal(true)}
                         className="px-4 py-2 bg-primary-600 text-white rounded-md hover:bg-primary-700 inline-flex items-center"
                     >
                         <Plus className="w-4 h-4 mr-1" />
                         New Destination
-                    </button>
+                    </RoleButton>
                 </div>
             ) : (
                 <div className="bg-surface border border-default rounded-lg overflow-hidden">
@@ -303,14 +304,14 @@ const DestinationRow: React.FC<DestinationRowProps> = ({
             </td>
             <td className="px-4 py-3 text-right">
                 <div className="flex justify-end space-x-1">
-                    <button
+                    <RoleButton needs="proxy:management"
                         onClick={onRunNow}
                         disabled={isRunning}
                         title="Run now — manually trigger export"
                         className="p-2 text-secondary hover:text-default hover:bg-surface-raised rounded disabled:opacity-50"
                     >
                         {isRunning ? <Loader size={14} className="animate-spin" /> : <Play size={14} />}
-                    </button>
+                    </RoleButton>
                     <button
                         onClick={onEdit}
                         title="Edit"
@@ -318,13 +319,13 @@ const DestinationRow: React.FC<DestinationRowProps> = ({
                     >
                         <Edit size={14} />
                     </button>
-                    <button
+                    <RoleButton needs="proxy:management"
                         onClick={onDelete}
                         title="Delete"
                         className="p-2 text-red-600 hover:bg-red-50 rounded"
                     >
                         <Trash2 size={14} />
-                    </button>
+                    </RoleButton>
                 </div>
             </td>
         </tr>

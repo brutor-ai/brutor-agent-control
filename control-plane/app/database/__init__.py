@@ -466,6 +466,7 @@ def get_or_create_default_tenant(db):
     turned off). Idempotent.
     """
     from app.database.models.tenant import Tenant
+    from app.services.mfa.policy import MFA_REQUIRED_ADMINS
 
     default_tenant = (
         db.query(Tenant).filter(Tenant.is_default == True).first()  # noqa: E712
@@ -486,6 +487,10 @@ def get_or_create_default_tenant(db):
         default_tenant.theme_logo_url = None  # No custom logo for default tenant
         default_tenant.theme_company_name = "Brutor Agent Control"
         default_tenant.theme_favicon_url = None  # No custom favicon for default tenant
+
+        # A new installation's administrators have a second factor. One that
+        # is there keeps what it has.
+        default_tenant.mfa_policy = MFA_REQUIRED_ADMINS
 
         db.add(default_tenant)
         db.commit()

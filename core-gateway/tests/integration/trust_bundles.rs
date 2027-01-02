@@ -79,7 +79,14 @@ pub(crate) mod rig {
     impl Replica {
         /// A load (configuration, snapshots, deny list); its signals raised.
         pub(crate) async fn load(&self, pool: &PgPool) -> Vec<Signal> {
-            let signals = self.bundles.reload(pool).await.expect("the load");
+            let signals = self
+                .bundles
+                .reload(
+                    pool,
+                    &brutor_gateway_core::services::tenant_gate::NoTenantGate,
+                )
+                .await
+                .expect("the load");
             brutor_gateway_core::mtls::bundle_signals::raise_all(pool, signals.clone()).await;
             signals
         }

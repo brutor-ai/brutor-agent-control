@@ -42,6 +42,8 @@ from app.constants.admin import AdminType
 from app.constants.tenant import TenantDefaultRole
 from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
 from app.database import Base
+from app.database.models.admin_passkey import AdminPasskey
+from app.database.models.platform_settings import PlatformSettings
 from app.database.models.admin import (
     SystemAdmin,
     SystemAdminSession,
@@ -75,7 +77,7 @@ def db() -> Session:
         SystemAdmin.__table__,
         TenantAdmin.__table__,
         SystemAdminSession.__table__,
-        TenantAdminSession.__table__,
+        TenantAdminSession.__table__, AdminPasskey.__table__, PlatformSettings.__table__,
         IssuerSigningKey.__table__,
     ]
     Base.metadata.create_all(bind=engine, tables=tables)

@@ -45,16 +45,32 @@ describe('the second factor of the signed-in administrator', () => {
         expect(request).toHaveBeenCalledWith('/v1/admin/users/me/2fa/status');
     });
 
-    it('starts a setup with no body', async () => {
-        await client.startTwoFactorSetup();
-        expect(request).toHaveBeenCalledWith('/v1/admin/users/me/2fa/setup', { method: 'POST' });
+    it('every change of a factor carries its proof', async () => {
+        const proof = { current_password: 'the-password' };
+        const sent = (path: string, body: unknown, method = 'POST') =>
+            expect(request).toHaveBeenLastCalledWith(path, { method, body: JSON.stringify(body), retries: 0 });
+        await client.startTwoFactorSetup(proof);
+        sent('/v1/admin/users/me/2fa/setup', proof);
+        await client.regenerateRecoveryCodes(proof);
+        sent('/v1/admin/users/me/2fa/recovery-codes', proof);
+        request.mockResolvedValue({ options: { challenge: 'x' } });
+        await expect(client.askToAddPasskey(proof)).resolves.toEqual({ challenge: 'x' });
+        sent('/v1/admin/users/me/passkeys/options', proof);
+        await client.askForProof('remove_passkey');
+        sent('/v1/admin/users/me/proof/passkey', { act: 'remove_passkey' });
+        await client.removePasskey('p/1', proof);
+        sent('/v1/admin/users/me/passkeys/p%2F1/remove', proof);
+        await client.switchPasskeysOnlyOn(proof);
+        sent('/v1/admin/tenants/current/passkeys-only', { proof }, 'PUT');
+        await client.switchPasskeysOnlyOff(proof);
+        sent('/v1/admin/tenants/current/passkeys-only/off', { proof });
     });
 
     it('verifies and disables with the code', async () => {
         await client.verifyTwoFactorSetup('123456');
         expect(request).toHaveBeenLastCalledWith('/v1/admin/users/me/2fa/verify', { method: 'POST', body: JSON.stringify({ code: '123456' }) });
-        await client.disableTwoFactor('654321');
-        expect(request).toHaveBeenLastCalledWith('/v1/admin/users/me/2fa/disable', { method: 'POST', body: JSON.stringify({ code: '654321' }) });
+        await client.disableTwoFactor({ code: '654321' });
+        expect(request).toHaveBeenLastCalledWith('/v1/admin/users/me/2fa/disable', { method: 'POST', body: JSON.stringify({ code: '654321' }), retries: 0 });
     });
 });
 

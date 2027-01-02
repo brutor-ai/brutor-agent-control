@@ -46,14 +46,15 @@ import {
 } from '../complianceFormat';
 import { basisCountsText, groupReportRows, readReportRow, ROW_GROUP_TITLE, ROW_GROUPS } from '../reportRows';
 import type { CompliancePageProps } from '../complianceSections';
-import { fetchEveryAISystem } from '../../../lib/aiSystemList';
+import { useAISystemChoices } from '../useAISystemChoices';
 import { Pagination } from '../../ui/Pagination';
+import { RoleButton } from '../../common/RoleButton';
 
 /** Reports per page; the server pages the list (`limit` + `offset` against `total`). */
 const PAGE_SIZE = 50;
 
 export default function ReportsPage({ framework, frameworks }: CompliancePageProps) {
-    const { gatewayClient, fetchAISystems } = useGateway();
+    const { gatewayClient } = useGateway();
     const [scope, setScope] = useState<string>(''); // '' any · 'estate' · a system id
     const [cadence, setCadence] = useState<string>('');
     const [offset, setOffset] = useState(0);
@@ -71,8 +72,7 @@ export default function ReportsPage({ framework, frameworks }: CompliancePagePro
     const [genError, setGenError] = useState('');
     const [generated, setGenerated] = useState<ReportGenerateResponse | null>(null);
 
-    const systemsLoader = useCallback(() => fetchEveryAISystem(fetchAISystems), [fetchAISystems]);
-    const systems = useKeyedLoad('systems', systemsLoader).data?.systems ?? [];
+    const systems = useAISystemChoices();
     const systemName = (id: string | null | undefined) =>
         id ? (systems.find((s) => s.id === id)?.display_name ?? systems.find((s) => s.id === id)?.name ?? id) : 'estate';
 
@@ -150,10 +150,10 @@ export default function ReportsPage({ framework, frameworks }: CompliancePagePro
                         <input type="checkbox" checked={genForce} onChange={(e) => setGenForce(e.target.checked)} data-testid="gen-force" />
                         regenerate in place
                     </label>
-                    <button type="button" className={BUTTON_PRIMARY} onClick={() => void generate()} disabled={generating} data-testid="gen-run">
+                    <RoleButton needs="compliance:manage" type="button" className={BUTTON_PRIMARY} onClick={() => void generate()} disabled={generating} data-testid="gen-run">
                         {generating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileText className="w-3.5 h-3.5" />}
                         Generate
-                    </button>
+                    </RoleButton>
                     <span className="text-muted pb-1.5">Leave the day empty for the last complete period.</span>
                 </div>
                 {genError && <ErrorNote message={genError} testId="gen-error" />}

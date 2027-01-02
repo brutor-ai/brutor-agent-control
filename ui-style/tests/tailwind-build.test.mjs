@@ -15,6 +15,11 @@
  * silently paints no background.
  */
 
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { JSDOM } from 'jsdom';
 import postcss from 'postcss';
 import tailwindcss from 'tailwindcss';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -181,5 +186,34 @@ describe('no global utility overrides', () => {
     it('emits no layout utility with a compound selector', () => {
         expect(css).not.toMatch(/\.h-full\.flex/);
         expect(css).not.toMatch(/\.flex-1\s*\{[^}]*min-height/);
+    });
+});
+
+/*
+ * A dialog is written where it is opened from, which is often one of several
+ * children of a `space-y-*` box. The margin such a box gives its children
+ * moved the dark layer down: a light strip stayed at the top of the window.
+ */
+describe('a layer over the whole window', () => {
+    const LAYERS = ['fixed inset-0 bg-black bg-opacity-50 z-50', 'modal-overlay'];
+    let sheet = '';
+
+    beforeAll(async () => {
+        const markup = '<div class="space-y-4 space-x-2 divide-y fixed inset-0 bg-black bg-opacity-50 z-50"></div>';
+        const utilities = await postcss([
+            tailwindcss({ presets: [preset], content: [{ raw: markup, extension: 'html' }] }),
+        ]).process('@tailwind components;@tailwind utilities;', { from: undefined });
+        // As the consoles have them: Tailwind first, the shared sheets after it.
+        const shared = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../src/css/components.css'), 'utf8');
+        sheet = `${utilities.css}\n${shared}`;
+    }, 60_000);
+
+    it.each(LAYERS)('covers it wherever it is written: %s', (layer) => {
+        const { window } = new JSDOM(`<style>${sheet}</style><div class="space-y-4 space-x-2 divide-y"><p>a</p><p id="text">b</p><div id="layer" class="${layer}"></div></div>`);
+        const styleOf = (id) => window.getComputedStyle(window.document.getElementById(id));
+        // The box does move what is in the page.
+        expect(styleOf('text').marginTop).not.toMatch(/^0?(px)?$/);
+        const sides = ['marginTop', 'marginBottom', 'marginLeft', 'marginRight', 'borderTopWidth', 'borderBottomWidth'];
+        expect(sides.filter((side) => !/^0(px)?$/.test(styleOf('layer')[side]))).toEqual([]);
     });
 });

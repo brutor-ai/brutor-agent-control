@@ -74,8 +74,8 @@ const TenantAdminProfile: React.FC = () => {
                         <div className="mb-6">
                             <h2 className="text-2xl font-bold text-default mb-2">Account Security</h2>
                             <p className="text-secondary">
-                                Two-factor authentication for your admin account. Settings here apply
-                                only to you; other admins manage their own 2FA independently.
+                                How you sign in. What you change here is yours alone; other admins
+                                manage their own sign-in.
                                 {principal && <principal.profile.SecurityNote />}
                             </p>
                         </div>

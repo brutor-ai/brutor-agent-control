@@ -29,6 +29,7 @@ import SkillLimitsDialog from './SkillLimitsDialog';
 import SkillGovernanceDialog from './SkillGovernanceDialog';
 import { errorKind, errorMessage, failureSentence } from '../../../lib/narrow';
 import { asyncHandler, runBackground, runUserAction } from '../../../lib/asyncSafe';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     group: ResourceGroup;
@@ -271,7 +272,7 @@ const GroupAgentSkillsTab: React.FC<Props> = ({ group, onUpdate }) => {
                     </p>
                 </div>
                 <div className="flex items-center space-x-2 ml-4">
-                    <button
+                    <RoleButton needs="resourcegroup:update"
                         onClick={asyncHandler(() => handleToggleDiscovery(true), 'click')}
                         disabled={updatingDiscovery}
                         className={`px-3 py-1.5 text-sm font-medium rounded-l-lg border transition-colors ${
@@ -281,8 +282,8 @@ const GroupAgentSkillsTab: React.FC<Props> = ({ group, onUpdate }) => {
                         }`}
                     >
                         Enabled
-                    </button>
-                    <button
+                    </RoleButton>
+                    <RoleButton needs="resourcegroup:update"
                         onClick={asyncHandler(() => handleToggleDiscovery(false), 'click')}
                         disabled={updatingDiscovery}
                         className={`px-3 py-1.5 text-sm font-medium rounded-r-lg border transition-colors -ml-2 ${
@@ -292,7 +293,7 @@ const GroupAgentSkillsTab: React.FC<Props> = ({ group, onUpdate }) => {
                         }`}
                     >
                         Disabled
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 

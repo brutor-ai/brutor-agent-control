@@ -98,17 +98,18 @@ curl -s localhost:5050/health
 
 The answer is a JSON document that begins `{"status":"healthy"`. It needs no credential.
 
-## 4. Sign in
+## 4. A token for the admin API
+
+Administrators sign in to the Admin Console with a second factor, which they set up at the first
+sign-in: a passkey, or an authenticator app. A script has none, and uses a service account. From the
+folder and with the environment of step 3:
 
 ```bash
-TOKEN=$(curl -s -X POST localhost:5050/v1/admin/users/tenant/login \
-  -H 'Content-Type: application/json' \
-  -d "{\"username\":\"admin\",\"password\":\"$BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD\",\"tenant_id\":\"default\"}" \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+TOKEN=$(python main.py automation-token first-steps --reason "the getting-started guide" | grep '^bsa_')
 ```
 
-Wrong passwords never lock an account: after a few in a row the sign-in waits, and then asks
-the console for a second or two of proof of work.
+The token ends after fifteen minutes (`--minutes`). The account is in the Admin Console under Service
+Accounts, and the issue is in the audit log.
 
 ## 5. A resource group and an API key
 

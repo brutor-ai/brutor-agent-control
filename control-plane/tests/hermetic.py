@@ -27,7 +27,9 @@ test module is imported, for both suites and both editions:
    `KUBECONFIG` an empty file, for this process and every process it starts
    (the import probes, a seed's subprocess). The in-cluster variables are
    removed, and so is `REDIS_URL`: the developer's own Redis is no store of
-   the suite's.
+   the suite's. `GIT_ALLOW_PROTOCOL` leaves `git` the repositories of this
+   machine: the image builder clones whatever address a request names, in a
+   process of its own that the fourth wall does not see.
 3. **A guard.** Constructing a real `docker.DockerClient` / `docker.APIClient`
    for anything but that dead socket, constructing a `kubernetes` `ApiClient`
    for a host that is not the library's default, a request of the
@@ -403,6 +405,7 @@ def _wall_environment() -> None:
         pass
     os.environ["DOCKER_HOST"] = DEAD_DOCKER_HOST
     os.environ["KUBECONFIG"] = EMPTY_KUBECONFIG
+    os.environ["GIT_ALLOW_PROTOCOL"] = "file"
     os.environ["BRUTOR_GATEWAY_INTERNAL_URL"] = DEAD_GATEWAY_URL
     for name in REMOVED_ENV + REMOVED_SERVICE_ENV:
         os.environ.pop(name, None)
@@ -506,6 +509,11 @@ DEAD_PORTS = frozenset({1, 9})
 # A path that ends in `/` is a directory. Nothing is ever allowed to leave
 # the machine.
 LOOPBACK_OPT_IN: Dict[str, str] = {
+    "tests/mail_stand_in.py": (
+        "the mail senders against stand-ins for Amazon SES and the AWS credential endpoints, which the "
+        "test serves on loopback itself"
+    ),
+    "tests/test_allowed_addresses.py": "the clients under the list of allowed addresses, against a local server the test starts and stops",
     "tests/test_outbound_http.py": (
         "the outbound policy's own clients, tested against a local server the test starts and stops"
     ),
@@ -516,6 +524,24 @@ LOOPBACK_OPT_IN: Dict[str, str] = {
     "tests/test_cost_rollup_watermark_redis.py": (
         "the cost day close's read of the gateways' audit watermarks and spool on the throwaway Redis "
         "`TEST_REDIS_URL` names (skipped without it; the test clears that database's watermark and spool keys)"
+    ),
+    "enterprise/tests/test_shares_window.py": (
+        "the counts of what a customer may take of our mail and calls, on the throwaway Redis `TEST_REDIS_URL` "
+        "names (skipped without it; the test's keys name customers of its own and are deleted)"
+    ),
+    "enterprise/tests/test_provisioning_gateways.py": (
+        "what the gateways say of a customer's document, on the throwaway Redis `TEST_REDIS_URL` names "
+        "(skipped without it; the test's keys have a prefix of its own and are deleted)"
+    ),
+    **dict.fromkeys(
+        ("enterprise/tests/test_deletion_whole_pg.py", "enterprise/tests/test_deletion_over_plan_pg.py",
+         "enterprise/tests/test_deletion_restored_pg.py", "enterprise/tests/test_deletion_and_addresses_pg.py",
+         "enterprise/tests/test_deletion_and_invitations_pg.py", "enterprise/tests/test_log_days_pg.py",
+         "enterprise/tests/test_export_whole_pg.py", "enterprise/tests/test_export_jobs_pg.py",
+         "enterprise/tests/test_export_unreadable_pg.py", "enterprise/tests/test_export_download_pg.py"),
+        "the stores a customer's deletion empties, on the throwaway Valkey `TEST_REDIS_URL` names and, where "
+        "`BRUTOR_TEST_QDRANT_URL` and `BRUTOR_TEST_S3_URL` name throwaway ones, Qdrant and an S3 store (skipped "
+        "without Valkey, stand-ins in memory for the other two; every key, collection and bucket is the test's own)"
     ),
     "tests/test_integration_abuse_controls.py": (
         "the integration abuse counters and the burst limit on the throwaway Redis `TEST_REDIS_URL` names, "
@@ -559,6 +585,18 @@ LOOPBACK_OPT_IN: Dict[str, str] = {
     "enterprise/tests/test_deploy_stop.py": (
         "the relay's and the deployer's own servers, started by the test on a loopback port to be stopped "
         "with a request in progress"
+    ),
+    "enterprise/tests/test_private_networks_issuer_pg.py": (
+        "the issuer's own server, started by the test on a loopback port, asked with the certificates of a "
+        "relay, of a caller, of a bridge and with none"
+    ),
+    "enterprise/tests/test_private_networks_own_calls_pg.py": (
+        "the places of calls into private networks, on the throwaway Redis `TEST_REDIS_URL` names (skipped without "
+        "it; the test's keys name tenants of its own and are deleted)"
+    ),
+    "enterprise/tests/test_private_networks_own_calls.py": (
+        "the outbound clients through private networks: a stand-in for the dialler, the servers behind it and "
+        "one that stands for the internet, all served by the test on loopback"
     ),
     "tests/live/": (
         "the live suites (`-m live_e2e`, `-m live_api`): they are deselected by default and exist to "

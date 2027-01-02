@@ -205,7 +205,9 @@ impl<S> CorsPolicy<S> {
         let Some(origin) = origin.and_then(|o| o.to_str().ok()) else {
             return Grant::None;
         };
-        let listed = self.origins.iter().any(|allowed| allowed == origin);
+        let listed = crate::services::address::origins(&self.origins)
+            .iter()
+            .any(|allowed| allowed == origin);
         if listed {
             if credentials_allowed(true, path) {
                 Grant::Credentialed

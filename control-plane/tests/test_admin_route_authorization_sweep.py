@@ -65,6 +65,14 @@ PUBLIC = {
     # `test_mfa_policy_enforcement.py` proves nothing else opens them.
     ("POST", "/v1/admin/users/login/2fa/enroll/setup"),
     ("POST", "/v1/admin/users/login/2fa/enroll/verify"),
+    # Passkeys (`test_passkeys.py`): the question is the same for everybody, a
+    # passkey is a credential of its own, and the rest take the token of the
+    # password step.
+    ("POST", "/v1/admin/users/login/passkey/options"),
+    ("POST", "/v1/admin/users/login/passkey"),
+    ("POST", "/v1/admin/users/login/2fa/passkey"),
+    ("POST", "/v1/admin/users/login/2fa/enroll/passkey/options"),
+    ("POST", "/v1/admin/users/login/2fa/enroll/passkey"),
     ("POST", "/v1/admin/users/system/login"),
     ("POST", "/v1/admin/users/tenant/login"),
     # The CLI's device sign-in: the client starts and polls with nothing but
@@ -99,6 +107,13 @@ ANY_ADMIN = {
     ("POST", "/v1/admin/users/me/2fa/setup"),
     ("POST", "/v1/admin/users/me/2fa/verify"),
     ("POST", "/v1/admin/users/me/2fa/recovery-codes"),
+    # The caller's own passkeys, and the question for a fresh proof.
+    ("GET", "/v1/admin/users/me/passkeys"),
+    ("POST", "/v1/admin/users/me/passkeys"),
+    ("POST", "/v1/admin/users/me/passkeys/options"),
+    ("PATCH", "/v1/admin/users/me/passkeys/{passkey_id}"),
+    ("POST", "/v1/admin/users/me/passkeys/{passkey_id}/remove"),
+    ("POST", "/v1/admin/users/me/proof/passkey"),
     ("POST", "/v1/admin/users/me/change-password"),
     ("POST", "/v1/admin/users/logout"),
     # Own photo needs nothing; another admin's needs ADMIN_USER_UPDATE (checked

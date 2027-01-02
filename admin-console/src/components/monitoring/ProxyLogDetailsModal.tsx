@@ -26,6 +26,7 @@ import React from 'react';
 import { X, Copy, Check } from 'lucide-react';
 import { UnifiedProxyLogEntry } from '../../lib/types';
 import { refusedCredentialKind, refusedCredentialOf, refusedCredentialSentence } from '../../lib/refusedCredential';
+import { useCopy } from '../../hooks/useCopy';
 
 interface Props {
     log: UnifiedProxyLogEntry;
@@ -87,19 +88,15 @@ function fmtDuration(ms?: number | null): string {
 // icon for 1.5 s as feedback. Common need on this modal — every
 // ID-shaped field is something operators paste into a search box.
 const CopyButton: React.FC<{ value: string }> = ({ value }) => {
-    const [copied, setCopied] = React.useState(false);
+    const { said, copy } = useCopy();
     return (
         <button
             type="button"
-            onClick={() => {
-                void navigator.clipboard.writeText(value);
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1500);
-            }}
+            onClick={() => copy(value)}
             className="inline-flex items-center text-muted hover:text-default p-0.5 rounded transition-colors"
-            title="Copy"
+            title={said === 'refused' ? 'Not copied: your browser did not allow it' : 'Copy'}
         >
-            {copied ? <Check className="w-3 h-3 text-green-600" /> : <Copy className="w-3 h-3" />}
+            {said === 'copied' ? <Check className="w-3 h-3 text-green-600" /> : <Copy className="w-3 h-3" />}
         </button>
     );
 };
@@ -148,6 +145,7 @@ const Pre: React.FC<{ children: string; maxHeight?: string }> = ({ children, max
 );
 
 const ProxyLogDetailsModal: React.FC<Props> = ({ log, onClose }) => {
+    const copyEntry = useCopy();
     const reqHeaders = parsedHeaders(log.request?.headers);
     const respHeaders = parsedHeaders(log.response?.headers);
     const refused = refusedCredentialOf(log);
@@ -481,12 +479,12 @@ const ProxyLogDetailsModal: React.FC<Props> = ({ log, onClose }) => {
                     <button
                         type="button"
                         onClick={() => {
-                            void navigator.clipboard.writeText(JSON.stringify(log, null, 2));
+                            copyEntry.copy(JSON.stringify(log, null, 2));
                         }}
                         className="text-xs text-secondary hover:text-default px-3 py-1.5 rounded border border-default hover:bg-surface transition-colors inline-flex items-center gap-1.5"
                         title="Copy the full log entry as JSON"
                     >
-                        <Copy className="w-3.5 h-3.5" /> Copy as JSON
+                        <Copy className="w-3.5 h-3.5" /> {copyEntry.said === 'copied' ? 'Copied' : copyEntry.said === 'refused' ? 'Not copied: your browser did not allow it' : 'Copy as JSON'}
                     </button>
                     <button
                         type="button"

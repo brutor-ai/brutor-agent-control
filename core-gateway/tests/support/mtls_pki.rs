@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use brutor_gateway_core::mtls::authority::{Authority, UnionAnchors};
+use brutor_gateway_core::mtls::authority::{Authority, TenantAnchors, UnionAnchors};
 use brutor_gateway_core::mtls::{
     BundleRefusal, CertRefusal, CertificateTrust, Generation, StatusCheck, TrustDomainProvider,
     VerifyingBundle,
@@ -383,6 +383,20 @@ impl CertificateTrust for TestTrust {
         ))
     }
 
+    fn anchors_of(&self, tenant_id: &str, _now: UtcDateTime) -> TenantAnchors {
+        let providers = self.providers.lock().expect("lock");
+        let own = providers
+            .values()
+            .filter(|p| p.tenant_id == tenant_id && p.state == State::Ok);
+        let (generations, bundles) = own
+            .map(|p| (Generation(p.generation), p.authorities.clone().into()))
+            .unzip();
+        TenantAnchors {
+            generations,
+            bundles,
+        }
+    }
+
     fn certificate_status<'a>(
         &'a self,
         check: StatusCheck<'a>,
@@ -439,9 +453,18 @@ pub fn client_config(
     Arc::new(config)
 }
 
-/// Connect to `addr` as `name` and complete the handshake.
+/// Connect to `addr` as `localhost` and complete the handshake.
 pub async fn connect(
     addr: SocketAddr,
+    config: Arc<rustls::ClientConfig>,
+) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    connect_to(addr, "localhost", config).await
+}
+
+/// Connect to `addr`, asking for the server `name` in the handshake.
+pub async fn connect_to(
+    addr: SocketAddr,
+    name: &str,
     config: Arc<rustls::ClientConfig>,
 ) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
     let tcp = tokio::net::TcpStream::connect(addr).await?;
@@ -449,6 +472,6 @@ pub async fn connect(
     // A TLS 1.3 server refuses a client certificate after the client's
     // Finished: the refusal shows on the first read or write.
     connector
-        .connect(ServerName::try_from("localhost").expect("name"), tcp)
+        .connect(ServerName::try_from(name.to_string()).expect("name"), tcp)
         .await
 }

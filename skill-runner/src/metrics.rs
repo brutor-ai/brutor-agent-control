@@ -23,6 +23,9 @@ pub struct Metrics {
     /// `/scan` requests, labelled by scanner and outcome (a scan status, or
     /// the refusal's code).
     pub scans_total: IntCounterVec,
+    /// 1 for a scanner that works on this host, 0 for one that does not; no
+    /// value before it was tried (`scanner_check.rs`).
+    pub scanner_works: IntGaugeVec,
 }
 
 impl Default for Metrics {
@@ -100,6 +103,16 @@ impl Metrics {
         )
         .expect("metric registration");
 
+        let scanner_works = register_int_gauge_vec_with_registry!(
+            opts!(
+                "skill_runner_scanner_works",
+                "1 for an installed scanner that reported what it had to in the runner's own sample skill, 0 for one that did not. No value until it was tried, after the start. Scripts run either way."
+            ),
+            &["scanner"],
+            registry
+        )
+        .expect("metric registration");
+
         Self {
             registry,
             executions_total,
@@ -108,6 +121,7 @@ impl Metrics {
             sandbox_ready,
             memory_limit_mechanism,
             scans_total,
+            scanner_works,
         }
     }
 

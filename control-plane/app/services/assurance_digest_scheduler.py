@@ -48,7 +48,9 @@ from app.services.assurance_digest import (
     store_digest,
 )
 from app.services.assurance_notifications import NotificationDispatcher
+from app.services.concurrency.tenant_lanes import TenantLanes
 from app.services.scheduler_leader import run_as_leader
+from app.services.tenant import standing
 from ulid import ULID
 
 log = logging.getLogger("brutor.assurance-digest")
@@ -58,22 +60,44 @@ TICK_INTERVAL_SECONDS = 300
 _dispatcher: Optional[NotificationDispatcher] = None
 
 
-def run_once(*, now: Optional[datetime] = None) -> int:
-    """One tick; returns the number of digest deliveries attempted."""
+LANES = TenantLanes("assurance_digest", places=4)
+
+
+def tick() -> int:
+    """See that every tenant that wants a digest has its lane."""
+    if _dispatcher is None:
+        return 0
+    db = SessionLocal()
+    try:
+        tenants = [row[0] for row in standing.working(
+            db.query(NotificationSubscription.tenant_id), NotificationSubscription.tenant_id, standing.NOTIFY
+        ).filter(
+            NotificationSubscription.event_class == EVENT_CLASS_DIGEST, NotificationSubscription.enabled.is_(True),
+        ).distinct()]
+    finally:
+        db.close()
+    return LANES.drive(tenants, lambda tenant_id: run_once(tenant_id=tenant_id))
+
+
+def run_once(*, now: Optional[datetime] = None, tenant_id: Optional[str] = None) -> int:
+    """One tick; returns the number of digest deliveries attempted. Of
+    `tenant_id` alone, when it is given."""
     if _dispatcher is None:
         return 0
     now = now or datetime.now(timezone.utc)
     db = SessionLocal()
     try:
-        return _run(db, now)
+        return _run(db, now, tenant_id)
     finally:
         db.close()
 
 
-def _run(db: Session, now: datetime) -> int:
+def _run(db: Session, now: datetime, of_tenant: Optional[str] = None) -> int:
     sent = 0
     subscription_rows = (
-        db.query(NotificationSubscription, NotificationChannel)
+        standing.working(
+            db.query(NotificationSubscription, NotificationChannel), NotificationSubscription.tenant_id, standing.NOTIFY
+        )
         .join(
             NotificationChannel,
             NotificationSubscription.channel_id == NotificationChannel.id,
@@ -82,6 +106,7 @@ def _run(db: Session, now: datetime) -> int:
             NotificationSubscription.event_class == EVENT_CLASS_DIGEST,
             NotificationSubscription.enabled.is_(True),
             NotificationChannel.enabled.is_(True),
+            *([NotificationSubscription.tenant_id == of_tenant] if of_tenant is not None else []),
         )
         .all()
     )
@@ -234,7 +259,7 @@ async def assurance_digest_loop() -> None:
             # it is the unique index, not a preceding SELECT, that decides
             # who gets to send.
             sent = await asyncio.to_thread(
-                run_as_leader, "assurance_digest", run_once
+                run_as_leader, "assurance_digest", tick
             )
             if sent:
                 log.info("assurance digest tick: %d deliveries", sent)

@@ -27,7 +27,7 @@ import type { PriceChoice, PriceRow } from '../../../lib/priceTableModel';
 import { usePriceCurrencies } from '../../../hooks/usePriceCurrencies';
 import { useOpenTab } from '../../../context/TabNavigationContext';
 
-/** The tab of the Exchange rates page. */
+/** The tab of the Exchange Rates page. */
 export const EXCHANGE_RATES_TAB = 'exchange-rates';
 
 /**
@@ -51,7 +51,7 @@ export const UsdBeside: React.FC<{ amount: string; currency: string; testId: str
 
 /**
  * A price table refused because the tenant has no exchange rate for its
- * currency: says so, and links to the Exchange rates page where there is a
+ * currency: says so, and links to the Exchange Rates page where there is a
  * link to give. Edits not saved are lost on the way, and the text says so.
  */
 export const RateMissingNotice: React.FC<{ currency: string }> = ({ currency }) => {
@@ -63,10 +63,10 @@ export const RateMissingNotice: React.FC<{ currency: string }> = ({ currency }) 
                 This tenant has no exchange rate for {currency}, so the price cannot be saved in it.{' '}
                 {openTab ? (
                     <button type="button" onClick={() => openTab(EXCHANGE_RATES_TAB)} className="underline font-medium">
-                        Set it on the Exchange rates page
+                        Set it on the Exchange Rates page
                     </button>
                 ) : (
-                    <>Set it on the Exchange rates page</>
+                    <>Set it on the Exchange Rates page</>
                 )}{' '}
                 (edits not saved here are lost on the way).
             </span>
@@ -124,7 +124,7 @@ export const CurrencyField: React.FC<{
                 {isUsd
                     ? 'The gateway charges declared prices in US dollars.'
                     : unrated && !(rate && storedCurrency === value)
-                      ? `This tenant has no exchange rate for ${value} yet: set one on the Exchange rates page before a price can be saved in it.`
+                      ? `This tenant has no exchange rate for ${value} yet: set one on the Exchange Rates page before a price can be saved in it.`
                     : rate && storedCurrency === value
                       ? `Converted to US dollars when saved, at 1 ${value} = ${formatMoney(Number(rate.usd_per_unit), CHARGE_CURRENCY)} (the rate in effect since ${rate.effective_at}). The gateway charges the US dollar amount.`
                       : `Converted to US dollars when saved, at the tenant's exchange rate for ${value}. The gateway charges the US dollar amount.`}

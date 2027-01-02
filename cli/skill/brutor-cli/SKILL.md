@@ -67,10 +67,11 @@ work around.
 | 6 | `conflict` | Conflict (409): a stale plan, owned by another stack, an unowned resource, already decided |
 | 7 | `refused` | Refused by the server's validation (400, 422) or plan: a document the server will not accept |
 | 8 | `changes` | `diff --exit-code`: there are changes |
-| 9 | `gate_failed` | Gate failed: the assurance gate, `lifecycle --check` with missing requirements, evidence that does not verify, a `doctor` check, or a `models probe` of a model that is not healthy |
+| 9 | `gate_failed` | Gate failed: the assurance gate, `lifecycle --check` with missing requirements, evidence that does not verify, a `doctor` check, a `models probe` of a model that is not healthy, or a skill on this computer that is not an approved one (`skills check`) |
 | 10 | `pending` | Accepted but pending: admission, a scan, a backtest, or `--wait` timed out before completion |
 | 11 | `unavailable` | Unavailable: network, TLS, a server error (5xx but 501), or rate-limited (429) after the retry budget |
 | 12 | `not_available` | Not available here: the feature is not on this server or not licensed, or the server lacks the operation (405, 501) |
+| 13 | `incomplete` | Incomplete: `skills check` could not look at every skill, and found nothing wrong in the rest |
 | 130 | `interrupted` | Interrupted (SIGINT, Ctrl-C) |
 
 ## The safe workflow for a configuration change
@@ -137,7 +138,7 @@ Every command group (each takes `--json`; details in `references/commands.md`):
 - `brutor assurance` (gate, report, snapshot, history, certificate): The release gate, the Assurance Report, snapshots and certificates of an AI System
 - `brutor evidence` (records, show, proof, bundle, keys, verify): Evidence bundles, the signing keys to pin, and offline verification
 - `brutor reports` (list, generate, show, bundle): Compliance Evidence Reports and their evidence bundles
-- `brutor skills` (init, validate, import, export, publish, versions, activate, pin, scan, scans, distribution, available, install, update, uninstall): Agent Skills: author, validate, import, export, publish, and choose the version callers get
+- `brutor skills` (init, validate, import, export, publish, versions, activate, pin, scan, scans, distribution, available, check, install, update, uninstall): Agent Skills: author, validate, import, export, publish, and choose the version callers get
 - `brutor models` (list, show, probe, available): Models: the ones configured (list, show, probe) and the ones your runtime key may call
 - `brutor mcp` (list, show, refresh, available, connect): MCP servers: the ones configured (list, show, refresh), the ones your runtime key may use, and connecting a local tool to one
 - `brutor keys` (list, create, rotate, disable, enable, revoke): Runtime API keys of a resource group: list, create (shown once), rotate, disable, enable, revoke

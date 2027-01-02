@@ -158,6 +158,12 @@ INGEST_MODULES = [
     "app/api/v1/models/integrations.py",
     *sorted(str(p.relative_to(ROOT)) for p in (ROOT / "app/services/integrations").glob("*.py")),
 ]
+#: The one of the tenant's modules that only asks: whether the tenant's
+#: standing lets a finding in. `test_what_the_ingest_asks_of_the_tenant_writes_nothing`
+#: holds it to that.
+ASKS_ONLY = "app.services.tenant.standing"
+#: And the one that asks whether a partner's keys may be fetched now.
+ASKS_FOR_A_PLACE = "app.services.tenant.outgoing"
 #: Modules that write API keys, identity policies, agent identities or
 #: groups (or route to what does).
 FORBIDDEN = re.compile(
@@ -182,10 +188,24 @@ def imports_of(path: Path) -> Set[str]:
 def test_the_ingest_imports_nothing_that_writes_enforcement():
     found = {}
     for relative in INGEST_MODULES:
-        bad = sorted(m for m in imports_of(ROOT / relative) if FORBIDDEN.match(m))
+        bad = sorted(m for m in imports_of(ROOT / relative) if FORBIDDEN.match(m) and m not in (ASKS_ONLY, ASKS_FOR_A_PLACE, f"{ASKS_FOR_A_PLACE}.place"))
         if bad:
             found[relative] = bad
     assert not found, f"the ingest imports modules that write keys, policies, identities or groups: {found}"
+
+
+def test_what_the_ingest_asks_of_the_tenant_writes_nothing():
+    path = ROOT / (ASKS_ONLY.replace(".", "/") + ".py")
+    assert not [m for m in imports_of(path) if FORBIDDEN.match(m)]
+    calls = {node.func.attr for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)}
+    # Its hooks are asked, and a query is narrowed: nothing is added, changed or committed.
+    assert calls and calls <= {"all", "filter", "is_", "notin_", "where"}, calls
+
+
+def test_the_place_for_a_call_touches_no_table():
+    imports = imports_of(ROOT / (ASKS_FOR_A_PLACE.replace(".", "/") + ".py"))
+    assert not [m for m in imports if FORBIDDEN.match(m) or m.startswith(("app.database", "sqlalchemy"))], imports
 
 
 def test_the_source_scan_knows_the_writers():

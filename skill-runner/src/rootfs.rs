@@ -13,6 +13,8 @@
 //!   is a symbolic link (`/bin -> usr/bin`) is the same link;
 //! * the device files (`/dev/null`, ...) bound read-write, `nosuid`,
 //!   `noexec`;
+//! * the processor's description (`CPU_FACTS`), as read-only copies: nothing
+//!   of the runner's /proc or /sys is mounted;
 //! * the run's code (its own copy of the version's files) bound read-only,
 //!   `nosuid`, `nodev`, `noexec`, at its own path;
 //! * the script's data directory, TMPDIR and HOME bound read-write,
@@ -30,7 +32,8 @@
 //! root it ends in.
 //!
 //! Nothing else of the runner's filesystem exists in it: not the other
-//! sessions' workspaces, not the runner's binary, not /proc, not /tmp. The
+//! sessions' workspaces, not the runner's binary, not /proc or /sys (but
+//! for those copies), not /tmp. The
 //! runner's own view is untouched (the mounts are in the sandbox's mount
 //! namespace). The technique is bubblewrap's: a tmpfs over a directory that
 //! certainly exists (the workspace), `pivot_root` into it so the old root is
@@ -257,6 +260,30 @@ fn bind(path: &Path, how: Bind) -> Result<(), String> {
     }
 }
 
+/// The most a copied fact may be: `/proc/cpuinfo` has about 1.5 KB for each
+/// processor.
+const MAX_FACT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Copy a file the kernel makes up as it is read into the new root, where
+/// it is read-only once the root is. One that cannot be read, or is larger
+/// than any such file is, stays absent: a script then finds what it found
+/// before there were copies.
+fn copy_fact(path: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+    let source = inside(OLD, path)?;
+    let target = inside(NEW, path)?;
+    let mut content = Vec::new();
+    let read = std::fs::File::open(&source)
+        .and_then(|f| f.take(MAX_FACT_BYTES + 1).read_to_end(&mut content));
+    if read.is_err() || content.len() as u64 > MAX_FACT_BYTES {
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    std::fs::write(&target, content).map_err(|e| format!("{}: {e}", target.display()))
+}
+
 /// Why the private root was not built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RootFailure {
@@ -320,6 +347,9 @@ fn build(spec: &InitSpec) -> Result<(), String> {
     }
     for d in &spec.devices {
         bind(d, Bind::Device)?;
+    }
+    for f in &spec.facts {
+        copy_fact(f)?;
     }
     bind(&spec.code, Bind::Code)?;
     bind(&spec.workspace, Bind::Workspace)?;
@@ -393,6 +423,7 @@ mod tests {
             gid: 10001,
             read_exec: vec!["/usr".into(), "/etc".into()],
             devices: vec!["/dev/null".into()],
+            facts: Vec::new(),
             backend: crate::sandbox::Backend::Native,
             mode: crate::sandbox::Mode::ProcessProbe,
             limits: crate::sandbox::ScriptLimits::DEFAULT,

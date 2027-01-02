@@ -55,6 +55,9 @@ import {
     type WitnessScope,
 } from '../../lib/complianceEvidenceTypes';
 import { TABLE_CONTAINER, TABLE_TBODY, TABLE_TH, TABLE_THEAD } from '../ui/tableStyles';
+import { RoleButton } from '../common/RoleButton';
+import { RoleFields } from '../common/RoleFields';
+import { useRoleReason } from '../../app/role';
 
 interface WitnessForm {
     scope: WitnessScope;
@@ -143,6 +146,7 @@ export default function TenantEvidencePanel() {
     const settings = data?.settings ?? null;
     const keys = data?.keys ?? null;
 
+    const mayManage = useRoleReason('evidence:manage') === null;
     const [settingsBusy, setSettingsBusy] = useState(false);
     const [rotating, setRotating] = useState(false);
     const [rotateNote, setRotateNote] = useState<{ tone: 'ok' | 'warn' | 'error'; text: string } | null>(null);
@@ -376,7 +380,7 @@ export default function TenantEvidencePanel() {
                     )}
 
                     <div className="mt-3 flex items-center gap-2 flex-wrap">
-                        <button
+                        <RoleButton needs="evidence:manage"
                             type="button"
                             onClick={() => void rotate()}
                             disabled={rotating}
@@ -385,7 +389,7 @@ export default function TenantEvidencePanel() {
                         >
                             {rotating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCw className="w-3.5 h-3.5" />}
                             Rotate key
-                        </button>
+                        </RoleButton>
                         {settings && !settings.per_tenant_key && (
                             <span className="text-[11px] text-muted">Needs the per-tenant key switched on.</span>
                         )}
@@ -409,14 +413,16 @@ export default function TenantEvidencePanel() {
                 {settings ? (
                     <>
                         <label className="flex items-start gap-3">
-                            <input
-                                type="checkbox"
-                                checked={settings.salt_digests_default}
-                                disabled={settingsBusy}
-                                onChange={(e) => void saveSetting('salt_digests_default', e.target.checked)}
-                                className="mt-0.5 h-4 w-4 rounded border-gray-300"
-                                data-testid="evidence-salt-default"
-                            />
+                            <RoleFields needs="evidence:manage">
+                                <input
+                                    type="checkbox"
+                                    checked={settings.salt_digests_default}
+                                    disabled={settingsBusy || !mayManage}
+                                    onChange={(e) => void saveSetting('salt_digests_default', e.target.checked)}
+                                    className="mt-0.5 h-4 w-4 rounded border-gray-300"
+                                    data-testid="evidence-salt-default"
+                                />
+                            </RoleFields>
                             <span className="text-xs">
                                 <span className="font-medium text-default inline-flex items-center gap-1">
                                     Salt content digests by default
@@ -428,14 +434,16 @@ export default function TenantEvidencePanel() {
                             </span>
                         </label>
                         <label className="flex items-start gap-3">
-                            <input
-                                type="checkbox"
-                                checked={settings.per_tenant_key}
-                                disabled={settingsBusy}
-                                onChange={(e) => void saveSetting('per_tenant_key', e.target.checked)}
-                                className="mt-0.5 h-4 w-4 rounded border-gray-300"
-                                data-testid="evidence-per-tenant-key"
-                            />
+                            <RoleFields needs="evidence:manage">
+                                <input
+                                    type="checkbox"
+                                    checked={settings.per_tenant_key}
+                                    disabled={settingsBusy || !mayManage}
+                                    onChange={(e) => void saveSetting('per_tenant_key', e.target.checked)}
+                                    className="mt-0.5 h-4 w-4 rounded border-gray-300"
+                                    data-testid="evidence-per-tenant-key"
+                                />
+                            </RoleFields>
                             <span className="text-xs">
                                 <span className="font-medium text-default inline-flex items-center gap-1">
                                     Per-tenant key
@@ -474,14 +482,14 @@ export default function TenantEvidencePanel() {
                             witnessed; two independently operated witnesses make it plural.
                         </p>
                     </div>
-                    <button
+                    <RoleButton needs="evidence:manage"
                         type="button"
                         onClick={openCreate}
                         className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-md bg-blue-600 text-white hover:bg-blue-700"
                         data-testid="witness-add"
                     >
                         <Plus className="w-3.5 h-3.5" /> Add witness
-                    </button>
+                    </RoleButton>
                 </div>
 
                 {error && (
@@ -551,7 +559,7 @@ export default function TenantEvidencePanel() {
                                                 >
                                                     <Pencil className="w-3.5 h-3.5" />
                                                 </button>
-                                                <button
+                                                <RoleButton needs="evidence:manage"
                                                     type="button"
                                                     onClick={() => void remove(w)}
                                                     aria-label={`Remove ${w.operator_label}`}
@@ -559,7 +567,7 @@ export default function TenantEvidencePanel() {
                                                     data-testid={`witness-delete-${w.id}`}
                                                 >
                                                     <Trash2 className="w-3.5 h-3.5" />
-                                                </button>
+                                                </RoleButton>
                                             </>
                                         )}
                                     </td>

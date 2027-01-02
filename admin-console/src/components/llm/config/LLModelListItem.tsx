@@ -25,6 +25,7 @@ import LLModelStatsModal from './LLModelStatsModal';
 import GroupTreeDisplay from '../../common/GroupTreeDisplay';
 import { ManagedAsCodeBadge } from '../../common/ManagedAsCode';
 import type { OwnedResource } from '../../../lib/configOwnership';
+import { RoleButton } from '../../common/RoleButton';
 
 interface LLModelListItemProps {
     model: LLModelConfig;
@@ -252,7 +253,7 @@ const LLModelListItem: React.FC<LLModelListItemProps> = ({
                     {/* Actions */}
                     <div className="flex items-center justify-end space-x-2 w-24 flex-shrink-0">
                         {/* Enable/Disable Toggle */}
-                        <button
+                        <RoleButton needs="ai:model:update"
                             onClick={() => onToggleEnabled(!model.enabled)}
                             className={`p-2 rounded-lg transition-colors ${
                                 model.enabled
@@ -266,7 +267,7 @@ const LLModelListItem: React.FC<LLModelListItemProps> = ({
                             ) : (
                                 <PowerOff className="w-5 h-5" />
                             )}
-                        </button>
+                        </RoleButton>
 
                         {/* Quick Actions Menu */}
                         <div className="relative" ref={menuButtonRef}>
@@ -324,7 +325,7 @@ const LLModelListItem: React.FC<LLModelListItemProps> = ({
                                             <span>Edit</span>
                                         </button>
 
-                                        <button
+                                        <RoleButton needs="ai:model:create"
                                             onClick={() => {
                                                 onCopy();
                                                 setShowMenu(false);
@@ -333,7 +334,7 @@ const LLModelListItem: React.FC<LLModelListItemProps> = ({
                                         >
                                             <Copy className="w-4 h-4 text-muted" />
                                             <span>Copy</span>
-                                        </button>
+                                        </RoleButton>
 
                                         {(model.provider === 'huggingface' || model.api_url?.includes('huggingface.co') || model.tags?.includes('huggingface')) && (
                                             <button
@@ -350,7 +351,7 @@ const LLModelListItem: React.FC<LLModelListItemProps> = ({
 
                                         <div className="border-t border-default my-1" />
 
-                                        <button
+                                        <RoleButton needs="ai:model:delete"
                                             onClick={() => {
                                                 onDelete();
                                                 setShowMenu(false);
@@ -359,7 +360,7 @@ const LLModelListItem: React.FC<LLModelListItemProps> = ({
                                         >
                                             <Trash2 className="w-4 h-4" />
                                             <span>Delete</span>
-                                        </button>
+                                        </RoleButton>
                                     </div>
                                 </>
                             )}

@@ -4,7 +4,7 @@
  */
 
 /**
- * The Exchange rates page: the rate in effect per currency and its history,
+ * The Exchange Rates page: the rate in effect per currency and its history,
  * setting a rate (what it converts again said before saving, the Control
  * Plane's refusal shown at the currency's row), and who may do what
  * (`currency_rate:read` to see, `currency_rate:manage` to set).

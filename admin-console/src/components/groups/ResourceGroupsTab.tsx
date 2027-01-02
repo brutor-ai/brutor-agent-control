@@ -11,12 +11,13 @@ import {
     Search,
 } from 'lucide-react';
 import { useGateway } from '../../hooks/useGateway';
-import { ResourceGroup } from '../../lib/groupTypes';
+import type { GroupType, ResourceGroup } from '../../lib/groupTypes';
 import GroupDetailsPanel from './GroupDetailsPanel';
 import type { TabType } from './GroupDetailsPanel';
 import CreateGroupModal from './CreateGroupModal';
 import { errorKind, errorMessage } from '../../lib/narrow';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
+import { RoleButton } from '../common/RoleButton';
 
 // ============================================================================
 // Props
@@ -27,6 +28,8 @@ interface ResourceGroupsTabProps {
     selectedGroupId?: string;
     /** Whether to open the create-group modal immediately */
     showCreateModal?: boolean;
+    /** The type that is chosen in it at first. */
+    createType?: GroupType;
     /** Deep-link detail tab (e.g. 'usage' from Mission Control's
      *  "Open usage details"). */
     initialDetailTab?: TabType;
@@ -41,6 +44,8 @@ interface ResourceGroupsTabProps {
     onGroupTreeChanged: () => void;
     /** Navigate sidebar to a specific group */
     onNavigateToGroup: (groupId: string) => void;
+    /** Open what was made just now, where it says what comes next */
+    onCreated: (groupId: string, type: GroupType) => void;
 }
 
 // ============================================================================
@@ -50,11 +55,13 @@ interface ResourceGroupsTabProps {
 const ResourceGroupsTab: React.FC<ResourceGroupsTabProps> = ({
     selectedGroupId,
     showCreateModal: showCreateProp,
+    createType,
     initialDetailTab,
     initialGeneralSection,
     initialGovernanceSection,
     onGroupTreeChanged,
     onNavigateToGroup,
+    onCreated,
 }) => {
     const { fetchResourceGroup } = useGateway();
 
@@ -122,12 +129,10 @@ const ResourceGroupsTab: React.FC<ResourceGroupsTabProps> = ({
         onNavigateToGroup('');
     };
 
-    const handleGroupCreated = (newGroupId?: string) => {
+    const handleGroupCreated = (newGroupId: string, type: GroupType) => {
         setCreateModalOpen(false);
         onGroupTreeChanged();
-        if (newGroupId) {
-            onNavigateToGroup(newGroupId);
-        }
+        onCreated(newGroupId, type);
     };
 
     // ── Loading state ───────────────────────────────────────────────────────
@@ -171,6 +176,7 @@ const ResourceGroupsTab: React.FC<ResourceGroupsTabProps> = ({
                 />
                 {createModalOpen && (
                     <CreateGroupModal
+                    initialType={createType}
                         onClose={() => setCreateModalOpen(false)}
                         onSuccess={handleGroupCreated}
                     />
@@ -191,17 +197,18 @@ const ResourceGroupsTab: React.FC<ResourceGroupsTabProps> = ({
                     <p className="text-sm max-w-sm mx-auto mb-6">
                         Choose a group from the sidebar tree, or create a new one to get started.
                     </p>
-                    <button
+                    <RoleButton needs="resourcegroup:create"
                         onClick={() => setCreateModalOpen(true)}
                         className="inline-flex items-center space-x-2 px-5 py-2.5 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors"
                     >
                         <Plus className="w-4 h-4" />
                         <span>New Group</span>
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
             {createModalOpen && (
                 <CreateGroupModal
+                    initialType={createType}
                     onClose={() => setCreateModalOpen(false)}
                     onSuccess={handleGroupCreated}
                 />

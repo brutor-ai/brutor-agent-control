@@ -24,6 +24,7 @@ pub mod runtime;
 pub mod service_accounts;
 pub mod setup;
 pub mod skills;
+pub mod skills_check;
 pub mod skills_local;
 pub mod systems;
 pub mod verify;
@@ -49,6 +50,7 @@ pub fn register(registry: &mut CommandRegistry) -> Result<(), RegistryError> {
         .chain(evidence::kinds())
         .chain(reports::kinds())
         .chain(skills::kinds())
+        .chain(skills_check::kinds())
         .chain(skills_local::kinds())
         .chain(runtime::kinds())
         .chain(catalog::kinds())

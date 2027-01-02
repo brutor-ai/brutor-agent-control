@@ -902,8 +902,9 @@ export interface paths {
          *             `not_configured`; `unknown` when the gateway does not answer), why,
          *             and what it means. `unavailable` is a runner whose sandbox self-test
          *             fails (a kernel without Landlock, for one): every script is refused
-         *             (`sandbox_unavailable`) and the detail names the remedy. Kept for
-         *             ten seconds.
+         *             (`sandbox_unavailable`) and the detail names the remedy. `scanners`
+         *             says of each skill scanner whether it works there. Kept for ten
+         *             seconds.
          */
         get: operations["get_runner_status_v1_admin_agent_skills_runner_status_get"];
         put?: never;
@@ -980,7 +981,7 @@ export interface paths {
         };
         /**
          * Admission status of an Agent Skill version
-         * @description The admission decision for the version under the policy in force, with the caller as the would-be publisher: each requirement (content identity, trusted origin, each required scanner, dependency pinning when the policy asks it, separation of duties), each scanner's state (not_scanned, stale, clean, findings, error, timeout, not_run, incomplete) and the dependency inventory's summary. Not scanned is never clean.
+         * @description The admission decision for the version under the policy in force, with the caller as the would-be publisher: each requirement (content identity, trusted origin, each required scanner, dependency pinning, commands on load and pre-approved shells when the policy asks it, separation of duties), each scanner's state (not_scanned, stale, clean, findings, error, timeout, not_run, incomplete), the dependency inventory's summary and what the content check found (content_check: commands that run when a host loads the skill and shells that allowed-tools pre-approves without limits, by file and line, never their text). Not scanned is never clean.
          */
         get: operations["admission_status_v1_admin_agent_skills__skill_id__admission_get"];
         put?: never;
@@ -1003,7 +1004,7 @@ export interface paths {
         put?: never;
         /**
          * Grant an admission exception
-         * @description Waive one scanner requirement (kind findings: accept findings at or above the threshold; scanner_failure: accept an error, timeout, partial analysis or a scan that did not run) for the version's current content hash only, with a reason, until an expiry within the policy's max_exception_days. The granter is none of the version's authors. It never waives separation of duties, the trusted origins or any runtime rule. Audited.
+         * @description Waive one scanner requirement (kind findings: accept findings at or above the threshold; scanner_failure: accept an error, timeout, partial analysis or a scan that did not run), or one of the content check's (scanner_id brutor-content-check, kind commands_on_load or preapproved_shells: accept what it found), for the version's current content hash only, with a reason, until an expiry within the policy's max_exception_days. The granter is none of the version's authors. It never waives separation of duties, the trusted origins or any runtime rule. Audited.
          */
         post: operations["grant_exception_v1_admin_agent_skills__skill_id__admission_exceptions_post"];
         delete?: never;
@@ -1476,6 +1477,46 @@ export interface paths {
          * @description Update a script file's content or metadata
          */
         patch: operations["update_script_v1_admin_agent_skills__skill_id__scripts__script_id__patch"];
+        trace?: never;
+    };
+    "/v1/admin/agent-skills/{skill_id}/use": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Who used an Agent Skill version
+         * @description Loads, script runs and distributions, counted on their own, with the first and last of each and how far back the records go (`records`). Only calls that were answered count. Never arguments or output.
+         */
+        get: operations["version_use_v1_admin_agent_skills__skill_id__use_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/agent-skills/{skill_id}/use/entries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Who used an Agent Skill version, by AI System, caller or run
+         * @description One page of the uses, the latest first, grouped by AI System (`by=system`; a group outside any AI System stands for itself), by caller (`by=caller`: agent, user or key) or by run (`by=run`, to open; a use that recorded no run is left out).
+         */
+        get: operations["version_use_entries_v1_admin_agent_skills__skill_id__use_entries_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/admin/agent-skills/{skill_id}/validate": {
@@ -3170,6 +3211,68 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/allowed-addresses": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The private addresses allowed for the installation */
+        get: operations["listed_v1_admin_allowed_addresses_get"];
+        put?: never;
+        /**
+         * Allow a private address
+         * @description It holds in every service within about five seconds, with no restart. Takes a fresh proof.
+         */
+        post: operations["allow_v1_admin_allowed_addresses_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/allowed-addresses/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * What the outbound policy says of an address
+         * @description Nothing is connected to, and no address that a name resolves to is told.
+         */
+        post: operations["test_v1_admin_allowed_addresses_test_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/allowed-addresses/{entry_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Change why an address is allowed, or until when */
+        put: operations["change_v1_admin_allowed_addresses__entry_id__put"];
+        post?: never;
+        /**
+         * Take an allowed address back
+         * @description New calls to it are refused in every service within about five seconds.
+         */
+        delete: operations["remove_v1_admin_allowed_addresses__entry_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -7339,26 +7442,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/admin/llms/test-connection": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Test connection to LLM
-         * @description Test connection to an LLM.
-         */
-        post: operations["test_llm_connection_v1_admin_llms_test_connection_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/v1/admin/llms/user-access": {
         parameters: {
             query?: never;
@@ -10941,6 +11024,90 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/skill-admission/block-list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The block list for skills
+         * @description The tenant's entries, the newest first: content hashes and repositories no skill may come from. A lifted entry stays in the list with who lifted it, when and why. `state`: live, lifted or all.
+         */
+        get: operations["list_entries_v1_admin_skill_admission_block_list_get"];
+        put?: never;
+        /**
+         * Block a skill's content or a repository
+         * @description From then on a matching version is not published, switched on, distributed or exported, none is imported or synchronised, and no source of the repository is created or synchronised (409 skill_blocked, skill_source_blocked, with the reason). No admission exception waives it: only lifting the entry does. In the same transaction, the published and deprecated versions with a blocked content hash are revoked, and those of a repository when `revoke_versions` is true; otherwise they go on running and `left_running` names them. An entry for a content hash also holds for versions with the same files (`bundle_digest`): it refuses them, never revokes them, and `same_files_running` names those that go on running. Revoking is final, and lifting the entry brings no version back. Copies that were distributed or exported are not recalled. Safe to repeat: a live entry for the same is found (200, created false), and versions are revoked as asked. Needs agent_skill:admission:manage and agent_skill:update.
+         */
+        post: operations["add_entry_v1_admin_skill_admission_block_list_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/skill-admission/block-list/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * What an entry of the block list would hold for
+         * @description Writes nothing. The value the entry would have, a live entry there is already, the versions it matches with their status, the AI Systems they are assigned to and their use in the last 30 days, and the skill sources that would stop synchronising. 422 repository_invalid or repository_is_owner for an address that names no repository.
+         */
+        post: operations["preview_v1_admin_skill_admission_block_list_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/skill-admission/block-list/{entry_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * An entry of the block list
+         * @description The entry, live or lifted, with the versions and sources it matches now.
+         */
+        get: operations["get_entry_v1_admin_skill_admission_block_list__entry_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/skill-admission/block-list/{entry_id}/lift": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Lift an entry of the block list
+         * @description The entry no longer holds; it stays in the list with who lifted it, when and why. Sources of the repository synchronise again, and matching versions may be published again if admission admits them. A version that was revoked stays revoked. 409 skill_block_lifted when it was lifted already. Needs agent_skill:admission:manage.
+         */
+        post: operations["lift_entry_v1_admin_skill_admission_block_list__entry_id__lift_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/skill-admission/dependencies": {
         parameters: {
             query?: never;
@@ -10975,7 +11142,7 @@ export interface paths {
         get: operations["get_policy_v1_admin_skill_admission_policy_get"];
         /**
          * Change the Agent Skill admission policy
-         * @description Stores the policy as the next version. `expected_version` must be the version in force (409 policy_changed otherwise). The whole policy is given: every origin's rule (required_scanners, separation_of_duties, dependency_pinning), trusted_origins, block_severity, max_evidence_age_days, max_exception_days. Audited with the policy before and after.
+         * @description Stores the policy as the next version. `expected_version` must be the version in force (409 policy_changed otherwise). The whole policy is given: every origin's rule (required_scanners, separation_of_duties, dependency_pinning, commands_on_load, preapproved_shells), trusted_origins, block_severity, max_evidence_age_days, max_exception_days, rescan_days, on_bad_rescan. Audited with the policy before and after.
          */
         put: operations["put_policy_v1_admin_skill_admission_policy_put"];
         post?: never;
@@ -10994,6 +11161,46 @@ export interface paths {
         };
         /** Every version of the Agent Skill admission policy, newest first */
         get: operations["policy_versions_v1_admin_skill_admission_policy_versions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/skill-admission/use": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Who used a skill's content
+         * @description Loads, script runs and distributions, counted on their own, with the first and last of each and how far back the records go (`records`). Only calls that were answered count. Never arguments or output. By content hash: also for a version that was deleted.
+         */
+        get: operations["content_use_v1_admin_skill_admission_use_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/skill-admission/use/entries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Who used a skill's content, by AI System, caller or run
+         * @description One page of the uses, the latest first, grouped by AI System (`by=system`; a group outside any AI System stands for itself), by caller (`by=caller`: agent, user or key) or by run (`by=run`, to open; a use that recorded no run is left out).
+         */
+        get: operations["content_use_entries_v1_admin_skill_admission_use_entries_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -11101,6 +11308,34 @@ export interface paths {
         put?: never;
         /** Scheduler payload — discovered skills for this source */
         post: operations["sync_ingest_v1_admin_skill_sources__source_id__sync_ingest_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/skill-sources/{source_id}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Make a new version of a skill from its repository
+         * @description Read the skill `skill_id` from the source's repository now and write
+         *             what is there as a new draft. The version addressed stays as it is.
+         *             The number is the one the repository's brutor.skill.yaml states when
+         *             it is higher than every version of the skill, else the next patch.
+         *             The draft takes the version's groups and switches, unless the source
+         *             publishes automatically: then it is in no group and switched off, so
+         *             that no later commit reaches callers without a person. Until it is
+         *             published, the draft follows the repository. Whoever asks for it is
+         *             one of its authors.
+         */
+        post: operations["new_version_from_source_v1_admin_skill_sources__source_id__versions_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -11328,7 +11563,7 @@ export interface paths {
         };
         /**
          * List audit rows from the System Console
-         * @description Faceted search across `system_operation_log`. Every filter is AND-across, multi-value OR-within. `q` searches the JSONB payload + before/after state + scope_id via ILIKE. Requires `system:read`.
+         * @description Faceted search across `system_operation_log`. Every filter is AND-across, multi-value OR-within. `q` searches the JSONB payload + before/after state + scope_id via ILIKE. Where the installation has a system administrator, a tenant's administrator gets the tenant's own part only: nothing of the installation is shown, named or counted. Requires `system:read`.
          */
         get: operations["list_audit_endpoint_v1_admin_system_audit_get"];
         put?: never;
@@ -11348,7 +11583,7 @@ export interface paths {
         };
         /**
          * Stream filtered audit rows as CSV
-         * @description Streams audit rows matching the same envelope as `/audit`. Auditors with wide windows can hit hundreds of thousands of rows; the response is generator-streamed so worker memory stays flat. Schema-versioned meta-comment header on top of the CSV for downstream tooling. Requires `system:read`.
+         * @description Streams audit rows matching the same envelope as `/audit`. Auditors with wide windows can hit hundreds of thousands of rows; the response is generator-streamed so worker memory stays flat. Schema-versioned meta-comment header on top of the CSV for downstream tooling. Where the installation has a system administrator, a tenant's administrator gets the tenant's own part only: nothing of the installation is shown, named or counted. Requires `system:read`.
          */
         get: operations["export_audit_csv_endpoint_v1_admin_system_audit_export_get"];
         put?: never;
@@ -11368,7 +11603,7 @@ export interface paths {
         };
         /**
          * Distinct values per facetable column
-         * @description Returns top-N (value, count) for every facetable audit column (action / scope_kind / actor_admin_id / actor_type), scoped to the same filter envelope the list endpoint sees. Shared scope is the contract that keeps the FacetSidebar's counts in lock-step with the table. Requires `system:read`.
+         * @description Returns top-N (value, count) for every facetable audit column (action / scope_kind / actor_admin_id / actor_type), scoped to the same filter envelope the list endpoint sees. Shared scope is the contract that keeps the FacetSidebar's counts in lock-step with the table. Where the installation has a system administrator, a tenant's administrator gets the tenant's own part only: nothing of the installation is shown, named or counted. Requires `system:read`.
          */
         get: operations["list_audit_facets_endpoint_v1_admin_system_audit_facets_get"];
         put?: never;
@@ -11388,7 +11623,7 @@ export interface paths {
         };
         /**
          * Per-layer cache stats
-         * @description Returns one entry per cache layer. Semantic-layer hit/miss counts come from `proxy_logs.llm_cache_hit` over the last 60 minutes; the other 4 layers (policy / group / tool / response) live in the gateway-core in-process moka stores and surface zero-valued counters with a truthful `detail` string until the fan-out reply round-trip ships. `last_flushed_at` is read from the system_operation_log so the Caches and Audit tabs stay consistent. Requires the `system:read` permission.
+         * @description Returns one entry per cache layer. Semantic-layer hit/miss counts come from `proxy_logs.llm_cache_hit` over the last 60 minutes; the other 4 layers (policy / group / tool / response) live in the gateway-core in-process moka stores and surface zero-valued counters with a truthful `detail` string until the fan-out reply round-trip ships. `last_flushed_at` is read from the system_operation_log so the Caches and Audit tabs stay consistent. Where the installation has a system administrator, a tenant's administrator gets the tenant's own part only: nothing of the installation is shown, named or counted. Requires the `system:read` permission.
          */
         get: operations["list_caches_endpoint_v1_admin_system_caches_get"];
         put?: never;
@@ -11428,7 +11663,7 @@ export interface paths {
         };
         /**
          * List outbound connection pools
-         * @description Returns one entry per outbound dependency the control plane knows about: Postgres (real SQLAlchemy pool stats), Redis (honest 'unknown' until a persistent client lands), Qdrant (single client per request — most-recent latency comes from `system_alerts`), and one entry per configured LLM provider with a pointer to the Rust proxy's /metrics for the actual pool numbers. Requires `system:read`.
+         * @description Returns one entry per outbound dependency the control plane knows about: Postgres (real SQLAlchemy pool stats), Redis (honest 'unknown' until a persistent client lands), Qdrant (single client per request — most-recent latency comes from `system_alerts`), and one entry per configured LLM provider with a pointer to the Rust proxy's /metrics for the actual pool numbers. This belongs to the installation, not to a tenant: it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's. Requires `system:read`.
          */
         get: operations["list_connections_endpoint_v1_admin_system_connections_get"];
         put?: never;
@@ -11490,7 +11725,7 @@ export interface paths {
         put?: never;
         /**
          * Release a counter cooldown
-         * @description Ends every cooldown of the subject: on the shared counters in one atomic script and in each replica's own state (for a model, the router's cooldown too). Every live gateway replica carries the action out and acknowledges it: the replicas are counted first (the application names of their listener connections), the action is sent, and their answers are collected until each answered or the deadline (5 s) passed. The audit row is written after that, with the count. `status` is `applied` when every live replica carried it out, `partial` when some did (`acknowledgement.missing` names those that did not answer, `failed` those that answered without carrying it out), `not_applied` when none did. 404 for a subject that is not the caller's tenant's; 503, and no audit row, when the action could not be sent. Requires `system:operate`.
+         * @description Ends every cooldown of the subject: on the shared counters in one atomic script and in each replica's own state (for a model, the router's cooldown too). Every live gateway replica carries the action out and acknowledges it: the replicas are counted first (the application names of their listener connections), the action is sent, and their answers are collected until each answered or the deadline (5 s) passed. The audit row is written after that, with the count. `status` is `applied` when every live replica carried it out, `partial` when some did (`acknowledgement.missing` names those that did not answer, `failed` those that answered without carrying it out), `not_applied` when none did. 404 for a subject that is not the caller's tenant's; 503, and no audit row, when the action could not be sent. To a tenant's administrator, where the installation has a system administrator, the replicas are `instance-1`, `instance-2`: their names are the operator's. Requires `system:operate`.
          */
         post: operations["release_cooldown_v1_admin_system_counters_release_cooldown_post"];
         delete?: never;
@@ -11510,7 +11745,7 @@ export interface paths {
         put?: never;
         /**
          * Reset a counter bucket
-         * @description Resets the subject's rate-limit state (the kinds in `limit_types`, or every kind): one atomic script on the shared counters in Redis, and each replica's own state. Every live gateway replica carries the action out and acknowledges it: the replicas are counted first (the application names of their listener connections), the action is sent, and their answers are collected until each answered or the deadline (5 s) passed. The audit row is written after that, with the count. `status` is `applied` when every live replica carried it out, `partial` when some did (`acknowledgement.missing` names those that did not answer, `failed` those that answered without carrying it out), `not_applied` when none did. 404 for a subject that is not the caller's tenant's; 503, and no audit row, when the action could not be sent. Requires `system:operate`.
+         * @description Resets the subject's rate-limit state (the kinds in `limit_types`, or every kind): one atomic script on the shared counters in Redis, and each replica's own state. Every live gateway replica carries the action out and acknowledges it: the replicas are counted first (the application names of their listener connections), the action is sent, and their answers are collected until each answered or the deadline (5 s) passed. The audit row is written after that, with the count. `status` is `applied` when every live replica carried it out, `partial` when some did (`acknowledgement.missing` names those that did not answer, `failed` those that answered without carrying it out), `not_applied` when none did. 404 for a subject that is not the caller's tenant's; 503, and no audit row, when the action could not be sent. To a tenant's administrator, where the installation has a system administrator, the replicas are `instance-1`, `instance-2`: their names are the operator's. Requires `system:operate`.
          */
         post: operations["reset_counter_v1_admin_system_counters_reset_post"];
         delete?: never;
@@ -11638,7 +11873,7 @@ export interface paths {
         };
         /**
          * Tenant runtime health grid
-         * @description Returns the System Operations Overview payload — one card per dependency (database / Redis / Qdrant / configured LLM upstreams / configured MCP servers), plus aggregate counters and the current maintenance mode. Infrastructure probes run live with a 1.5s cap; LLM and MCP card status reads from the system_alerts table to stay consistent with Mission Control. Requires the `system:read` permission.
+         * @description Returns the System Operations Overview payload — one card per dependency (database / Redis / Qdrant / configured LLM upstreams / configured MCP servers), plus aggregate counters and the current maintenance mode. Infrastructure probes run live with a 1.5s cap; LLM and MCP card status reads from the system_alerts table to stay consistent with Mission Control. Where the installation has a system administrator, a tenant's administrator gets the tenant's own part only: nothing of the installation is shown, named or counted. Requires the `system:read` permission.
          */
         get: operations["get_overview_v1_admin_system_overview_get"];
         put?: never;
@@ -11698,7 +11933,7 @@ export interface paths {
         };
         /**
          * List background scheduler status
-         * @description Returns one entry per KNOWN_SCHEDULERS constant. Rows that have never been paused appear with default state (paused=False, state='unknown' / 'running' based on recent audit activity). Requires `system:read`.
+         * @description Returns one entry per KNOWN_SCHEDULERS constant. Rows that have never been paused appear with default state (paused=False, state='unknown' / 'running' based on recent audit activity). This belongs to the installation, not to a tenant: it is the system administrator's where the installation has one, and in a single-tenant installation the tenant administrator's. Requires `system:read`.
          */
         get: operations["list_tasks_endpoint_v1_admin_system_tasks_get"];
         put?: never;
@@ -11848,9 +12083,50 @@ export interface paths {
         head?: never;
         /**
          * Update current tenant
-         * @description Update the settings of the logged-in admin's tenant: display fields, the two-factor policy, data residency, data retention, the assurance capture interval, the default approval window, the AI System gate policy, the default models and the Portal's Google Drive picker (client id and browser API key, set and cleared together; public values). Any other field is refused. A two-factor policy other than `optional` is refused with 409 unless the caller's own account has 2FA; making the policy stricter signs out the people it now covers who have no 2FA.
+         * @description Update the settings of the logged-in admin's tenant: display fields, the two-factor policy, data residency, data retention, the assurance capture interval, the default approval window, the AI System gate policy, the default models and the Portal's Google Drive picker (client id and browser API key, set and cleared together; public values). Any other field is refused. A two-factor policy other than `optional` is refused with 409 unless the caller's own account has 2FA; making the policy stricter signs out the people it now covers who have no 2FA; making it less strict takes a fresh `proof` (428 `fresh_proof_required` without one).
          */
         patch: operations["update_current_tenant_v1_admin_tenants_current_patch"];
+        trace?: never;
+    };
+    "/v1/admin/tenants/current/passkeys-only": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Passkeys only: the state */
+        get: operations["look_v1_admin_tenants_current_passkeys_only_get"];
+        /**
+         * Passkeys only: switch it on
+         * @description Takes a passkey as fresh proof (`act`: `change_policy`). Refused (409 `administrators_without_passkey`) while an administrator who can reset another's second factor has none. Signs out everybody who signed in without a passkey, and every CLI session. Audited, and told to every administrator by e-mail.
+         */
+        put: operations["switch_on_v1_admin_tenants_current_passkeys_only_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/tenants/current/passkeys-only/off": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Passkeys only: switch it off
+         * @description Takes a passkey as fresh proof. Authenticator apps are taken again. Audited, and told to every administrator by e-mail.
+         */
+        post: operations["switch_off_v1_admin_tenants_current_passkeys_only_off_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/admin/tenants/current/theme": {
@@ -12065,16 +12341,57 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Complete login with 2FA code
+         * Complete login with a passkey or a 2FA code
          * @description Second step of 2FA login.
          *
          *     After password verification returns requires_2fa=true with a temp_token,
-         *     the client calls this endpoint with the temp_token and a TOTP or recovery code.
+         *     the client calls this endpoint with the temp_token and a TOTP or recovery
+         *     code, or with a passkey's answer (a browser; asked for with
+         *     `POST /v1/admin/users/login/2fa/passkey`). Where administrators use
+         *     passkeys only, a code issues no session: the answer is
+         *     `requires_2fa_enrollment`, to add a passkey.
          *     Handles every registered principal — the admin_type field
          *     baked into the challenge JWT names the principal, which looks up
          *     its administrator and issues its session.
          */
         post: operations["login_with_2fa_v1_admin_users_login_2fa_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/users/login/2fa/enroll/passkey": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Set up a passkey at sign-in, and sign in
+         * @description Adds the passkey and completes the sign-in. `recovery_codes` are shown this once.
+         */
+        post: operations["enrol_v1_admin_users_login_2fa_enroll_passkey_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/users/login/2fa/enroll/passkey/options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Set up a passkey at sign-in: what to ask the browser */
+        post: operations["ask_to_enrol_v1_admin_users_login_2fa_enroll_passkey_options_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -12092,7 +12409,7 @@ export interface paths {
         put?: never;
         /**
          * Enrol in 2FA at sign-in — generate QR code
-         * @description First step of the enrolment a password sign-in asks for with `requires_2fa_enrollment` (the tenant's two-factor policy requires 2FA of administrators and this one has none). Takes the `temp_token` of that answer; returns what `POST /admin/users/me/2fa/setup` returns.
+         * @description First step of the enrolment a password sign-in asks for with `requires_2fa_enrollment` (administrators must have a second factor and this one has none). Takes the `temp_token` of that answer; returns what `POST /admin/users/me/2fa/setup` returns.
          */
         post: operations["enroll_setup_v1_admin_users_login_2fa_enroll_setup_post"];
         delete?: never;
@@ -12115,6 +12432,66 @@ export interface paths {
          * @description Second step: verifies a code from the authenticator app, enables 2FA and completes the sign-in. Returns the response of a tenant admin sign-in (`access_token`, ...; for a browser the session cookie instead) plus `recovery_codes`, which are shown this once.
          */
         post: operations["enroll_verify_v1_admin_users_login_2fa_enroll_verify_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/users/login/2fa/passkey": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * The second step with a passkey: what to ask the browser
+         * @description The answer goes to `POST /v1/admin/users/login/2fa` as `passkey`. 404 when the person has none here.
+         */
+        post: operations["ask_second_step_v1_admin_users_login_2fa_passkey_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/users/login/passkey": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sign in with a passkey
+         * @description A passkey alone signs in, with nothing typed: the device recognised the person. Every refusal is the same `401 passkey_sign_in_failed`, whether we know the passkey or not. Browsers only: the session is a cookie.
+         */
+        post: operations["sign_in_v1_admin_users_login_passkey_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/users/login/passkey/options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sign in with a passkey: what to ask the browser
+         * @description The same for everyone, and it writes nothing. The question is good for five minutes, once, and for this browser: a cookie binds it. Browsers only.
+         */
+        post: operations["ask_anybody_v1_admin_users_login_passkey_options_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -12170,7 +12547,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Disable 2FA */
+        /**
+         * Remove the authenticator app
+         * @description Takes a fresh proof. Refused (409 `last_second_factor`) when it is the caller's only second factor and administrators must have one. Every other session of the caller ends.
+         */
         post: operations["disable_2fa_v1_admin_users_me_2fa_disable_post"];
         delete?: never;
         options?: never;
@@ -12189,7 +12569,7 @@ export interface paths {
         put?: never;
         /**
          * Make new recovery codes
-         * @description Replaces the caller's recovery codes with new ones, shown this once; the old ones, used or not, stop working. Takes a current code from the authenticator app.
+         * @description Replaces the caller's recovery codes with new ones, shown this once; the old ones, used or not, stop working. Takes a fresh proof.
          */
         post: operations["regenerate_recovery_codes_v1_admin_users_me_2fa_recovery_codes_post"];
         delete?: never;
@@ -12207,7 +12587,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Start 2FA setup — generate QR code */
+        /**
+         * Start 2FA setup — generate QR code
+         * @description Gives the caller a new secret for an authenticator app, to be confirmed with a code of it (`POST /v1/admin/users/me/2fa/verify`). Takes a fresh proof: the current password from somebody who has no second factor yet, else the one they have.
+         */
         post: operations["setup_2fa_v1_admin_users_me_2fa_setup_post"];
         delete?: never;
         options?: never;
@@ -12263,6 +12646,104 @@ export interface paths {
          * @description Requires the current password. Only changes the caller's own password — admins updating other admins still use PATCH /v1/admin/users/tenant/{id}. Rate limited per account and address (429 with Retry-After); a wrong current password is answered 401 and never locks the account.
          */
         post: operations["change_my_password_v1_admin_users_me_change_password_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/users/me/passkeys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Your passkeys */
+        get: operations["list_mine_v1_admin_users_me_passkeys_get"];
+        put?: never;
+        /**
+         * Add a passkey
+         * @description The one the browser made for `POST /v1/admin/users/me/passkeys/options`. Audited, and told by e-mail.
+         */
+        post: operations["add_v1_admin_users_me_passkeys_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/users/me/passkeys/options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Add a passkey: what to ask the browser
+         * @description Takes a fresh proof: the current password from somebody who has no second factor yet, else the one they have. The question is good for five minutes, once, in this session.
+         */
+        post: operations["ask_to_add_v1_admin_users_me_passkeys_options_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/users/me/passkeys/{passkey_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Name a passkey */
+        patch: operations["rename_v1_admin_users_me_passkeys__passkey_id__patch"];
+        trace?: never;
+    };
+    "/v1/admin/users/me/passkeys/{passkey_id}/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Remove a passkey
+         * @description Takes a fresh proof. Refused (409 `last_second_factor`) when nothing else would be left that signs the caller in here and administrators must have a second factor. Every other session of the caller ends: whoever has the device is out.
+         */
+        post: operations["remove_v1_admin_users_me_passkeys__passkey_id__remove_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/users/me/proof/passkey": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * A fresh proof with a passkey: what to ask the browser
+         * @description The browser's answer goes, as `passkey`, into the request of the act it was asked for.
+         */
+        post: operations["ask_for_proof_v1_admin_users_me_proof_passkey_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -14643,6 +15124,15 @@ export interface components {
              */
             server_config_id: string;
         };
+        /** AddedPasskey */
+        AddedPasskey: {
+            passkey: components["schemas"]["Passkey"];
+            /**
+             * Recovery Codes
+             * @description With the first second factor: new recovery codes, shown this once. Else empty: the old ones go on
+             */
+            recovery_codes: string[];
+        };
         /**
          * AdminAccessInfo
          * @description Information about the admin who accessed the resource
@@ -14797,6 +15287,11 @@ export interface components {
              */
             last_login?: string | null;
             /**
+             * Passkeys
+             * @description How many passkeys the administrator has (said by the lists and the single administrator)
+             */
+            passkeys?: number | null;
+            /**
              * Password Change Required
              * @description The account's password was generated for it (the first administrator of a tenant created without credentials) and must be changed, with `POST /v1/admin/users/me/change-password`, before any other admin route answers it.
              * @default false
@@ -14824,7 +15319,7 @@ export interface components {
             tenant_id?: string | null;
             /**
              * Totp Enabled
-             * @description Whether the administrator has a second factor (a 2FA reset applies)
+             * @description Whether the administrator has an authenticator app
              * @default false
              */
             totp_enabled?: boolean;
@@ -14908,12 +15403,25 @@ export interface components {
              */
             max_exception_days: number;
             /**
+             * On Bad Rescan
+             * @description What happens when a new result means the version would not be admitted now because of its findings: alert (an alert and an audit entry) or switch_off (also enabled=false on the version, so the gateway refuses it by name and by id). A scan that fails switches nothing off. Copies already distributed are not recalled.
+             * @default alert
+             * @enum {string}
+             */
+            on_bad_rescan?: "alert" | "switch_off";
+            /**
              * Origins
              * @description The rule of each origin (every origin named)
              */
             origins: {
                 [key: string]: components["schemas"]["OriginRule"];
             };
+            /**
+             * Rescan Days
+             * @description A published, enabled version is scanned again when the newest evidence of a scanner its origin requires is older than this many days, or was made by another scanner version. 0: never by itself. Longer than max_evidence_age_days, the evidence is stale before the scan.
+             * @default 7
+             */
+            rescan_days?: number;
             /**
              * Trusted Origins
              * @description The origins whose versions may be published at all; a version of another origin never is.
@@ -17013,6 +17521,8 @@ export interface components {
              * @description Paths of its binary assets
              */
             asset_filenames?: string[];
+            /** @description Set while the block list has a live entry for the version's content or its repository: it is not published, switched on, distributed or exported. A version that was running before a repository was blocked goes on until it is revoked. */
+            blocked?: components["schemas"]["SkillBlockMark"] | null;
             /**
              * Bundle Digest
              * @description sha256:<hex>: the portable bundle digest (SKILL.md and every file) that every export and distribution of the version carries. Null while a draft.
@@ -17118,6 +17628,11 @@ export interface components {
              */
             origin_type?: string;
             /**
+             * Original Digest
+             * @description sha256:<hex>: the digest of the files the version was imported from, as they came, before the frontmatter was written anew. Null for a draft, for a version that was not imported or was changed after its import, and for an import that did not keep it.
+             */
+            original_digest?: string | null;
+            /**
              * Parent Version Id
              * @description The version this one was made from; null for an original or a deleted parent.
              */
@@ -17134,6 +17649,10 @@ export interface components {
             published_at?: string | null;
             /** Published By */
             published_by?: string | null;
+            /** @description Whether the repository it came from still holds its files. Only for the newest version a skill source has of a skill, once it is published; null for any other. */
+            repository?: components["schemas"]["SkillRepositoryState"] | null;
+            /** @description Set while the newest scan of a published version has findings the admission policy blocks and no exception accepts. */
+            rescan_finding?: components["schemas"]["SkillRescanFinding"] | null;
             /**
              * Resource Filenames
              * @description Paths of its reference files
@@ -17179,6 +17698,11 @@ export interface components {
              * @description Where it was imported from, redacted: zip:<file name> or the repository URL.
              */
             source_locator?: string | null;
+            /**
+             * Source Repository
+             * @description The one key of the repository the lineage was synchronised from (github.com/owner/repository), which the block list compares; null for any other.
+             */
+            source_repository?: string | null;
             /** Status */
             status: string;
             /** Tenant Governance */
@@ -17724,6 +18248,81 @@ export interface components {
             message?: string | null;
             /** Status */
             status: string;
+        };
+        /** AllowAddressIn */
+        AllowAddressIn: {
+            /**
+             * Address
+             * @description A host name, *.domain, an IP address or a CIDR range (from /16, IPv6 /48)
+             */
+            address: string;
+            /**
+             * Expires At
+             * @description From when it holds no more; without it, it does not end
+             */
+            expires_at?: string | null;
+            proof?: components["schemas"]["FreshProof"] | null;
+            /**
+             * Reason
+             * @description What it is for. It is shown in the list and in the audit trail
+             */
+            reason: string;
+        };
+        /** AllowedAddressOut */
+        AllowedAddressOut: {
+            /**
+             * Added At
+             * Format: date-time
+             */
+            added_at: string;
+            /** Added By */
+            added_by: string;
+            /**
+             * Address
+             * @description A host name, *.domain, an IP address or a CIDR range
+             */
+            address: string;
+            /**
+             * Expires At
+             * @description From when it holds no more; null: it does not end
+             */
+            expires_at?: string | null;
+            /** Id */
+            id: string;
+            /** Problem */
+            problem?: string | null;
+            /** Reason */
+            reason: string;
+            /**
+             * State
+             * @description in_force, expired, or not_in_force (`problem` says why)
+             */
+            state: string;
+        };
+        /** AllowedAddressesOut */
+        AllowedAddressesOut: {
+            /** Entries */
+            entries: components["schemas"]["AllowedAddressOut"][];
+            /**
+             * From Configuration
+             * @description What BRUTOR_OUTBOUND_ALLOW_HOSTS allows; changed there only
+             */
+            from_configuration: string[];
+            /**
+             * Limits
+             * @description An entry holds only inside one of these; empty: no limit
+             */
+            limits: string[];
+            /**
+             * Locked
+             * @description The operator has locked the list: it can be read and not changed
+             */
+            locked: boolean;
+            /**
+             * Most
+             * @description The most entries the list holds
+             */
+            most: number;
         };
         /**
          * ApiDocument
@@ -19589,6 +20188,261 @@ export interface components {
             /** Server Config Id */
             server_config_id: string;
         };
+        /** BlockAdded */
+        BlockAdded: {
+            /**
+             * Created
+             * @description False: there was a live entry for it, which stays as it was written
+             */
+            created: boolean;
+            /**
+             * Distribution Ended
+             * @description Of both, the ones no longer distributed
+             */
+            distribution_ended: components["schemas"]["NamedVersion"][];
+            entry: components["schemas"]["BlockEntry"];
+            /**
+             * Left Running
+             * @description Published or deprecated versions of the repository that go on running until each is revoked
+             */
+            left_running: components["schemas"]["NamedVersion"][];
+            /**
+             * Revoked
+             * @description Revoked now. Final.
+             */
+            revoked: components["schemas"]["NamedVersion"][];
+            /**
+             * Same Files Running
+             * @description Published or deprecated versions with the same files as the blocked one, which go on running until each is revoked: an entry never revokes them
+             */
+            same_files_running: components["schemas"]["NamedVersion"][];
+        };
+        /** BlockDetail */
+        BlockDetail: {
+            entry: components["schemas"]["BlockEntry"];
+            /**
+             * Files Known
+             * @description kind content_hash: false when no version here has the hash, so versions with the same files cannot be told and are not refused
+             */
+            files_known: boolean;
+            /**
+             * Same Files
+             * @description kind content_hash: versions that are not the one named and have the same files, the first 200, those served first. The entry refuses them and never revokes them: one that is served goes on running and is no longer distributed.
+             */
+            same_files: components["schemas"]["MatchedVersion"][];
+            /** Same Files Served Total */
+            same_files_served_total: number;
+            /** Same Files Total */
+            same_files_total: number;
+            /**
+             * Served Total
+             * @description Of all of them, how many are published or deprecated
+             */
+            served_total: number;
+            /**
+             * Sources
+             * @description The skill sources that stop synchronising
+             */
+            sources: components["schemas"]["MatchedSource"][];
+            /**
+             * Versions
+             * @description The first 200, those served first
+             */
+            versions: components["schemas"]["MatchedVersion"][];
+            /** Versions Total */
+            versions_total: number;
+        };
+        /** BlockEntry */
+        BlockEntry: {
+            /**
+             * Bundle Digest
+             * @description kind content_hash: the digest of the version's files, and versions with the same files are refused too. Null: no version here had this content hash when the entry was added, so its files are not known and only the hash itself is refused.
+             */
+            bundle_digest?: string | null;
+            /** Created At */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /** Id */
+            id: string;
+            kind: components["schemas"]["BlockKind"];
+            /** Lift Reason */
+            lift_reason?: string | null;
+            /** Lifted At */
+            lifted_at?: string | null;
+            /** Lifted By */
+            lifted_by?: string | null;
+            /** Live */
+            live: boolean;
+            /**
+             * Original Digest
+             * @description kind content_hash: the digest of the files the version was imported from, as they came. The entry holds for them too, also on a computer (`brutor skills check`). Null: the version was not imported, or its import did not keep the digest.
+             */
+            original_digest?: string | null;
+            /** Reason */
+            reason: string;
+            /** Tenant Id */
+            tenant_id: string;
+            /**
+             * Value
+             * @description The content hash, or the key of the repository or owner
+             */
+            value: string;
+            /**
+             * Versions
+             * @description kind content_hash: the version here that has it, revoked or not; empty when there is none, and for a repository
+             */
+            versions: components["schemas"]["NamedVersion"][];
+            /**
+             * Whole Owner
+             * @description The key names an owner: everything of it is blocked
+             */
+            whole_owner: boolean;
+        };
+        /**
+         * BlockKind
+         * @description What an entry names. CONTENT_HASH: one exact version, by its content
+         *     hash. REPOSITORY: a repository, or everything of an owner, by its key
+         *     (`app/services/repository_identity.py`).
+         * @enum {string}
+         */
+        BlockKind: "content_hash" | "repository";
+        /** BlockLifted */
+        BlockLifted: {
+            /**
+             * Distribution Decided
+             * @description Versions with standard distribution on, whose clearance was decided again
+             */
+            distribution_decided: components["schemas"]["NamedVersion"][];
+            entry: components["schemas"]["BlockEntry"];
+        };
+        /** BlockList */
+        BlockList: {
+            /** Entries */
+            entries: components["schemas"]["BlockEntry"][];
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
+            limit: number;
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
+            offset: number;
+            /**
+             * Total
+             * @description Every item that matches, over all pages
+             */
+            total: number;
+        };
+        /**
+         * BlockMatch
+         * @description How an entry matches a version. CONTENT_HASH: it is the very version.
+         *     FILES: a version with the same files (its `bundle_digest`: SKILL.md and
+         *     every other file, byte for byte, or the files it was imported from) and
+         *     another version number or settings.
+         *     REPOSITORY: it came from there.
+         * @enum {string}
+         */
+        BlockMatch: "content_hash" | "files" | "repository";
+        /** BlockPreview */
+        BlockPreview: {
+            /** @description The live entry for exactly this, if there is one */
+            existing?: components["schemas"]["BlockEntry"] | null;
+            /**
+             * Files Known
+             * @description kind content_hash: false when no version here has the hash, so versions with the same files cannot be told and are not refused
+             */
+            files_known: boolean;
+            kind: components["schemas"]["BlockKind"];
+            /**
+             * Same Files
+             * @description kind content_hash: versions that are not the one named and have the same files, the first 200, those served first. The entry refuses them and never revokes them: one that is served goes on running and is no longer distributed.
+             */
+            same_files: components["schemas"]["MatchedVersion"][];
+            /** Same Files Served Total */
+            same_files_served_total: number;
+            /** Same Files Total */
+            same_files_total: number;
+            /**
+             * Served Total
+             * @description Of all of them, how many are published or deprecated
+             */
+            served_total: number;
+            /**
+             * Sources
+             * @description The skill sources that stop synchronising
+             */
+            sources: components["schemas"]["MatchedSource"][];
+            /**
+             * Value
+             * @description What the entry would hold
+             */
+            value: string;
+            /**
+             * Versions
+             * @description The first 200, those served first
+             */
+            versions: components["schemas"]["MatchedVersion"][];
+            /** Versions Total */
+            versions_total: number;
+            /** Whole Owner */
+            whole_owner: boolean;
+        };
+        /** BlockRequest */
+        BlockRequest: {
+            /**
+             * Content Hash
+             * @description kind content_hash: the version's content hash. It covers the name, the version number, every file and every setting. When a version here has it, the entry also refuses versions with the same files under another version number (`bundle_digest`), and the files it was imported from (`original_digest`).
+             */
+            content_hash?: string | null;
+            kind: components["schemas"]["BlockKind"];
+            /**
+             * Reason
+             * @description Why: shown with every refusal and on every version it revokes
+             */
+            reason: string;
+            /**
+             * Repository
+             * @description kind repository: its address in any form (https, ssh, git@host:owner/repository). It is kept as one key, host/owner/repository in lower case, without scheme, user, port or .git.
+             */
+            repository?: string | null;
+            /**
+             * Revoke Versions
+             * @description Revoke the published and deprecated versions it matches. A content_hash always does (false is refused). For a repository the default is false: they go on running and the answer names them. Revoking is final: lifting the entry brings no version back.
+             */
+            revoke_versions?: boolean | null;
+            /**
+             * Whole Owner
+             * @description kind repository: every repository of the owner (or of the group) the address names. An address without a repository is refused (repository_is_owner) unless this is set.
+             * @default false
+             */
+            whole_owner?: boolean;
+        };
+        /**
+         * BlockTarget
+         * @description What an entry names.
+         */
+        BlockTarget: {
+            /**
+             * Content Hash
+             * @description kind content_hash: the version's content hash. It covers the name, the version number, every file and every setting. When a version here has it, the entry also refuses versions with the same files under another version number (`bundle_digest`), and the files it was imported from (`original_digest`).
+             */
+            content_hash?: string | null;
+            kind: components["schemas"]["BlockKind"];
+            /**
+             * Repository
+             * @description kind repository: its address in any form (https, ssh, git@host:owner/repository). It is kept as one key, host/owner/repository in lower case, without scheme, user, port or .git.
+             */
+            repository?: string | null;
+            /**
+             * Whole Owner
+             * @description kind repository: every repository of the owner (or of the group) the address names. An address without a repository is refused (repository_is_owner) unless this is set.
+             * @default false
+             */
+            whole_owner?: boolean;
+        };
         /** BoardObligation */
         BoardObligation: {
             /** Aliases */
@@ -19735,6 +20589,19 @@ export interface components {
              * @description Why guardrails are being degraded to log-and-allow. Recorded on the audit trail and surfaced in the Assurance Report.
              */
             reason: string;
+        };
+        /**
+         * BrowserOptions
+         * @description For the browser, as WebAuthn's JSON writes it (bytes in Base64url).
+         */
+        BrowserOptions: {
+            /**
+             * Options
+             * @description The `publicKey` of `navigator.credentials.create()` or `.get()`
+             */
+            options: {
+                [key: string]: unknown;
+            };
         };
         /** BuildSuiteRequest */
         BuildSuiteRequest: {
@@ -21261,6 +22128,18 @@ export interface components {
             snapshot_id: string;
             /** Trigger */
             trigger: string;
+        };
+        /** ChangeAddressIn */
+        ChangeAddressIn: {
+            /**
+             * Expires At
+             * @description From when it holds no more; null: it does not end
+             */
+            expires_at?: string | null;
+            /** @description Needed when the entry is to hold longer than before */
+            proof?: components["schemas"]["FreshProof"] | null;
+            /** Reason */
+            reason: string;
         };
         /**
          * ChangeOptions
@@ -24747,6 +25626,11 @@ export interface components {
              */
             last_login?: string | null;
             /**
+             * Passkeys
+             * @description How many passkeys the administrator has (said by the lists and the single administrator)
+             */
+            passkeys?: number | null;
+            /**
              * Password Change Required
              * @description The account's password was generated for it (the first administrator of a tenant created without credentials) and must be changed, with `POST /v1/admin/users/me/change-password`, before any other admin route answers it.
              * @default false
@@ -24774,7 +25658,7 @@ export interface components {
             tenant_id?: string | null;
             /**
              * Totp Enabled
-             * @description Whether the administrator has a second factor (a 2FA reset applies)
+             * @description Whether the administrator has an authenticator app
              * @default false
              */
             totp_enabled?: boolean;
@@ -26869,6 +27753,26 @@ export interface components {
                 [key: string]: unknown;
             }[];
         };
+        /** EnrollPasskeyRequest */
+        EnrollPasskeyRequest: {
+            /**
+             * Credential
+             * @description What the browser answered
+             */
+            credential: {
+                [key: string]: unknown;
+            };
+            /**
+             * Name
+             * @description The person's own name for it
+             */
+            name: string;
+            /**
+             * Temp Token
+             * @description Of the password step. A browser sends none: it is in a cookie
+             */
+            temp_token?: string | null;
+        };
         /** EnrollmentSetupRequest */
         EnrollmentSetupRequest: {
             /**
@@ -27529,18 +28433,21 @@ export interface components {
         };
         /**
          * ExceptionKind
-         * @description What an admission exception waives, for one scanner and one content
-         *     hash, until it expires.
+         * @description What an admission exception waives, for one scanner (or the content
+         *     check) and one content hash, until it expires.
          *
          *     FINDINGS: findings at or above the policy's threshold are accepted.
          *     SCANNER_FAILURE: the scanner's error, timeout, partial analysis or not
          *     running is accepted (the version has no clean result).
          *
-         *     No exception waives separation of duties, the trusted origins, or any
-         *     runtime rule.
+         *     COMMANDS_ON_LOAD and PREAPPROVED_SHELLS: what the content check
+         *     (`CONTENT_CHECK`) found is accepted; each is waived on its own.
+         *
+         *     No exception waives separation of duties, the trusted origins, content
+         *     the content check cannot read, or any runtime rule.
          * @enum {string}
          */
-        ExceptionKind: "findings" | "scanner_failure";
+        ExceptionKind: "findings" | "scanner_failure" | "commands_on_load" | "preapproved_shells";
         /** ExceptionList */
         ExceptionList: {
             /** Exceptions */
@@ -27555,10 +28462,14 @@ export interface components {
              * Format: date-time
              */
             expires_at: string;
+            /** @description findings or scanner_failure for a scanner; commands_on_load or preapproved_shells for the content check */
             kind: components["schemas"]["ExceptionKind"];
             /** Reason */
             reason: string;
-            /** Scanner Id */
+            /**
+             * Scanner Id
+             * @description A scanner's id, or brutor-content-check for the content check
+             */
             scanner_id: string;
         };
         /** ExceptionResponse */
@@ -28340,6 +29251,30 @@ export interface components {
             verified_against_instrument: boolean;
             /** Verified On */
             verified_on?: string | null;
+        };
+        /**
+         * FreshProof
+         * @description One of the three. Which ones a person has: `methods` of the refusal, or
+         *     `GET /v1/admin/users/me/2fa/status`.
+         */
+        FreshProof: {
+            /**
+             * Code
+             * @description A code of the authenticator app not used before, or a recovery code
+             */
+            code?: string | null;
+            /**
+             * Current Password
+             * @description The current password, from somebody without a second factor
+             */
+            current_password?: string | null;
+            /**
+             * Passkey
+             * @description The browser's answer to `POST /v1/admin/users/me/proof/passkey`, asked for this act
+             */
+            passkey?: {
+                [key: string]: unknown;
+            } | null;
         };
         /**
          * FunctionDefinition
@@ -30810,17 +31745,6 @@ export interface components {
              * @description Username of admin who last updated this
              */
             updated_by?: string | null;
-        };
-        /**
-         * HealthCheckRequest
-         * @description Request to perform health check on model
-         */
-        HealthCheckRequest: {
-            /**
-             * Model Id
-             * @description Model ID to health check
-             */
-            model_id: string;
         };
         /**
          * HealthCheckResponse
@@ -36028,6 +36952,11 @@ export interface components {
             /** Transitions */
             transitions: components["schemas"]["TransitionOption"][];
         };
+        /** LiftRequest */
+        LiftRequest: {
+            /** Reason */
+            reason: string;
+        };
         /**
          * LimitCapacityInfo
          * @description Capacity breakdown against the budget this group draws on: the nearest
@@ -37986,6 +38915,48 @@ export interface components {
             /** Tenant Id */
             tenant_id: string;
         };
+        /** MatchedSource */
+        MatchedSource: {
+            /** Enabled */
+            enabled: boolean;
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Repo Url */
+            repo_url: string;
+        };
+        /** MatchedVersion */
+        MatchedVersion: {
+            /** Content Hash */
+            content_hash?: string | null;
+            /** Distribution Enabled */
+            distribution_enabled: boolean;
+            /** Enabled */
+            enabled: boolean;
+            /** Name */
+            name: string;
+            /** @description Null: no record in the window, or a draft */
+            recent_use?: components["schemas"]["RecentUse"] | null;
+            /**
+             * Served
+             * @description Published or deprecated
+             */
+            served: boolean;
+            /** Skill Id */
+            skill_id: string;
+            /** Source Repository */
+            source_repository?: string | null;
+            /** Status */
+            status: string;
+            /**
+             * Systems
+             * @description The AI Systems and resource groups it is assigned to
+             */
+            systems: components["schemas"]["UseSystem"][];
+            /** Version */
+            version: string;
+        };
         /**
          * McpDataLimitsDocument
          * @description How much a call may carry.
@@ -38931,6 +39902,15 @@ export interface components {
             /** Pattern */
             pattern: string;
         };
+        /** NamedVersion */
+        NamedVersion: {
+            /** Name */
+            name: string;
+            /** Skill Id */
+            skill_id: string;
+            /** Version */
+            version: string;
+        };
         /** NetworkBoundChange */
         NetworkBoundChange: {
             after?: components["schemas"]["NetworkBoundSetting"] | null;
@@ -39059,6 +40039,21 @@ export interface components {
             applies: boolean;
             /** Statement */
             statement: string;
+        };
+        /** NewPasskeyRequest */
+        NewPasskeyRequest: {
+            /**
+             * Credential
+             * @description What the browser answered
+             */
+            credential: {
+                [key: string]: unknown;
+            };
+            /**
+             * Name
+             * @description The person's own name for it
+             */
+            name: string;
         };
         /**
          * NoCurrentTenant
@@ -39902,6 +40897,8 @@ export interface components {
         };
         /** OffendingCredential */
         OffendingCredential: {
+            /** Api Key Name */
+            api_key_name?: string | null;
             /** Calls */
             calls: number;
             /** Credential Assurance */
@@ -39954,12 +40951,26 @@ export interface components {
          */
         OriginRule: {
             /**
+             * Commands On Load
+             * @description Commands in SKILL.md that some hosts run when they load the skill, before the model sees it, as Brutor's content check finds them: report (shown with the decision) or block. Block also refuses content the check cannot read. An exception of the kind commands_on_load accepts them for one content hash.
+             * @default block
+             * @enum {string}
+             */
+            commands_on_load?: "report" | "block";
+            /**
              * Dependency Pinning
              * @description What the version's dependency inventory needs: off (nothing), pinned (every declared or locked dependency pinned to one version, or resolved by a lockfile of its directory) or pinned_and_hashed (also hashed). Both need a complete inventory: a manifest that is not supported or does not parse blocks. No exception waives it.
              * @default off
              * @enum {string}
              */
             dependency_pinning?: "off" | "pinned" | "pinned_and_hashed";
+            /**
+             * Preapproved Shells
+             * @description Entries of allowed-tools that pre-approve a shell, an interpreter, a package runner or a downloader without limits (Bash, Bash(*), Bash(node:*), npx, curl): report or block, as for commands_on_load. An exception of the kind preapproved_shells accepts them.
+             * @default report
+             * @enum {string}
+             */
+            preapproved_shells?: "report" | "block";
             /**
              * Required Scanners
              * @description Scanners whose clean (or below-threshold) fresh result for the version's exact content hash is required. A scanner's error, timeout, partial analysis or not running blocks.
@@ -40443,6 +41454,67 @@ export interface components {
             scanned?: number;
             /** Store */
             store: string;
+        };
+        /** Passkey */
+        Passkey: {
+            /**
+             * Address
+             * @description The host of the console it was made at. It works there and nowhere else
+             */
+            address: string;
+            /** Created At */
+            created_at?: string | null;
+            /** Id */
+            id: string;
+            /** Last Used At */
+            last_used_at?: string | null;
+            /** Name */
+            name: string;
+            /**
+             * Synced
+             * @description Whether the device keeps a copy with its maker's account, for the person's other devices
+             */
+            synced: boolean;
+        };
+        /** PasskeyList */
+        PasskeyList: {
+            /**
+             * Console Address
+             * @description The host of the tenant's main address today, where tenants have one each
+             */
+            console_address?: string | null;
+            /**
+             * Most
+             * @description How many a person can have
+             */
+            most: number;
+            /** Passkeys */
+            passkeys: components["schemas"]["Passkey"][];
+        };
+        /** PasskeysOnly */
+        PasskeysOnly: {
+            /**
+             * App Until
+             * @description While it is on: until when password and app let somebody add the first passkey (ISO 8601)
+             */
+            app_until?: string | null;
+            /**
+             * Days
+             * @description How many days that is, or would be
+             */
+            days: number;
+            /**
+             * Must First
+             * @description User names of administrators without a passkey here who can reset another's second factor: they need one before it can be switched on
+             */
+            must_first: string[];
+            /** On */
+            on: boolean;
+            /**
+             * Others Without
+             * @description User names of the other active administrators without a passkey here
+             */
+            others_without: string[];
         };
         /**
          * PerModelCapacityInfo
@@ -41130,6 +42202,20 @@ export interface components {
              */
             nonce: string;
         };
+        /** ProofRequest */
+        ProofRequest: {
+            /**
+             * About
+             * @description The id of the one thing it is about, where the act names one (`download_export`: the export). It proves nothing about another
+             */
+            about?: string | null;
+            /**
+             * Act
+             * @description What it is to prove. It proves nothing else
+             * @enum {string}
+             */
+            act: "add_passkey" | "remove_passkey" | "set_up_app" | "remove_app" | "new_recovery_codes" | "change_policy" | "approve_recovery" | "download_export" | "private_networks" | "allow_address";
+        };
         /** Proposal */
         Proposal: {
             /** Drafts */
@@ -41451,6 +42537,22 @@ export interface components {
              */
             window_success_rate?: number | null;
         };
+        /** RecentUse */
+        RecentUse: {
+            /**
+             * Days
+             * @description The window, up to now
+             */
+            days: number;
+            /** Distributions */
+            distributions: number;
+            /** Last At */
+            last_at?: string | null;
+            /** Loads */
+            loads: number;
+            /** Script Runs */
+            script_runs: number;
+        };
         /** RecommendedControl */
         RecommendedControl: {
             /** Control */
@@ -41621,14 +42723,6 @@ export interface components {
              */
             p95?: number | null;
         };
-        /** RecoveryCodesRequest */
-        RecoveryCodesRequest: {
-            /**
-             * Code
-             * @description Current TOTP code to confirm
-             */
-            code: string;
-        };
         /** RecycledConnection */
         RecycledConnection: {
             /**
@@ -41794,6 +42888,11 @@ export interface components {
              * @description EndUser ids to ensure are NOT members.
              */
             end_user_ids: number[];
+        };
+        /** RenameRequest */
+        RenameRequest: {
+            /** Name */
+            name: string;
         };
         /** RenewIntegrationCredential */
         RenewIntegrationCredential: {
@@ -43812,6 +44911,7 @@ export interface components {
          *         {
          *           "created_at": "2025-01-01T00:00:00Z",
          *           "description": "Full administrative access within tenant",
+         *           "for_administrators": true,
          *           "id": "role-tenant-admin",
          *           "is_system": true,
          *           "name": "Tenant Admin",
@@ -43855,6 +44955,7 @@ export interface components {
          * @example {
          *       "created_at": "2025-01-01T00:00:00Z",
          *       "description": "Full administrative access within tenant",
+         *       "for_administrators": true,
          *       "id": "role-tenant-admin",
          *       "is_system": true,
          *       "name": "Tenant Admin",
@@ -43879,6 +44980,11 @@ export interface components {
              * @description Role description
              */
             description?: string | null;
+            /**
+             * For Administrators
+             * @description Whether an administrator can have it. False for the built-in role of the Portal's people
+             */
+            for_administrators: boolean;
             /**
              * Id
              * @description Role ID
@@ -47021,11 +48127,13 @@ export interface components {
         ScanStatus: "clean" | "findings" | "error" | "timeout" | "not_run" | "incomplete";
         /**
          * ScanTrigger
-         * @description Why a scan ran: asked for (`manual`, a rescan included) or by a
-         *     skill source's automatic publication (`sync`).
+         * @description Why a scan ran: asked for (`manual`, a rescan included), by a skill
+         *     source's automatic publication (`sync`), or because the newest evidence
+         *     of a published version is old (`scheduled`,
+         *     `app/services/agent_skill_rescan_sweep.py`).
          * @enum {string}
          */
-        ScanTrigger: "manual" | "sync";
+        ScanTrigger: "manual" | "sync" | "scheduled";
         /**
          * SchedulerActionRequest
          * @description Body of `POST /v1/admin/system/tasks/pause`, `/tasks/resume` and
@@ -47361,6 +48469,44 @@ export interface components {
             searxng_base_url?: string | null;
             /** Tenant Id */
             tenant_id?: string | null;
+        };
+        /**
+         * SecondFactorStatus
+         * @description How the caller proves who they are, and what is asked of them.
+         */
+        SecondFactorStatus: {
+            /**
+             * Enabled
+             * @description Whether the caller has an authenticator app
+             */
+            enabled: boolean;
+            /**
+             * Passkeys
+             * @description How many passkeys the caller has, at every address of the console
+             */
+            passkeys: number;
+            /**
+             * Passkeys Only
+             * @description Whether administrators here use passkeys only
+             */
+            passkeys_only: boolean;
+            /**
+             * Prove With
+             * @description What a fresh proof can be given with, best first: passkey, totp, recovery_code, password
+             */
+            prove_with: string[];
+            /** Recovery Codes Remaining */
+            recovery_codes_remaining: number;
+            /**
+             * Required
+             * @description Whether the caller must have a second factor
+             */
+            required: boolean;
+            /**
+             * Verified At
+             * @description Since when (ISO 8601)
+             */
+            verified_at?: string | null;
         };
         /** SectionFact */
         SectionFact: {
@@ -49019,6 +50165,26 @@ export interface components {
              */
             method: "password" | "device";
         };
+        /** SignInPasskeyRequest */
+        SignInPasskeyRequest: {
+            /**
+             * Admin Type
+             * @description Whose sign-in page this is: `tenant` or `system`; the passkey must be of one
+             */
+            admin_type?: string | null;
+            /**
+             * Credential
+             * @description What the browser answered
+             */
+            credential: {
+                [key: string]: unknown;
+            };
+            /**
+             * Tenant Id
+             * @description The tenant typed, if one was; the passkey must be of it
+             */
+            tenant_id?: string | null;
+        };
         /**
          * SignInResponse
          * @description What a sign-in step answers, for every administrator principal (the
@@ -49042,8 +50208,9 @@ export interface components {
          *     * Second factor owed: `requires_2fa` and `temp_token`, with `admin_type`,
          *       `admin` (user name and email) and, for a tenant administrator,
          *       `tenant_id` and `tenant_display_name`.
-         *     * Enrolment owed (the tenant requires 2FA of administrators and this one
-         *       has none): `requires_2fa_enrollment` and `temp_token`, with the same
+         *     * Enrolment owed (administrators must have a second factor and this one
+         *       has none, or has no passkey where only those are taken):
+         *       `requires_2fa_enrollment`, `enroll_with` and `temp_token`, with the same
          *       members as a challenge.
          *
          *     A browser (a request with a listed `Origin`) gets no token member: the
@@ -49069,6 +50236,11 @@ export interface components {
              */
             csrf_token?: string | null;
             /**
+             * Enroll With
+             * @description With `requires_2fa_enrollment`: what can be set up, best first (`passkey`, `totp`)
+             */
+            enroll_with?: string[] | null;
+            /**
              * Expires In
              * @description Seconds the session lasts at the most
              */
@@ -49081,6 +50253,16 @@ export interface components {
             /** Is Trial */
             is_trial?: boolean | null;
             /**
+             * Passkeys At
+             * @description With `requires_2fa`: other addresses of the console the person has passkeys at; they work only there
+             */
+            passkeys_at?: string[] | null;
+            /**
+             * Passkeys Only
+             * @description With `requires_2fa`: administrators here use passkeys only; a code only lets one add a passkey
+             */
+            passkeys_only?: boolean | null;
+            /**
              * Password Change Required
              * @description A generated password: change it before anything else
              */
@@ -49092,12 +50274,12 @@ export interface components {
             recovery_codes?: string[] | null;
             /**
              * Requires 2Fa
-             * @description A code of the second factor is owed: send it to `POST /login/2fa`
+             * @description A second factor is owed: send it to `POST /login/2fa`
              */
             requires_2fa?: boolean | null;
             /**
              * Requires 2Fa Enrollment
-             * @description The administrator has to enrol a second factor first
+             * @description The administrator has to set up a second factor first
              */
             requires_2fa_enrollment?: boolean | null;
             /**
@@ -49105,6 +50287,11 @@ export interface components {
              * @description A CLI session: the permissions it may use; null for every permission the person holds
              */
             scope?: string[] | null;
+            /**
+             * Second Factors
+             * @description With `requires_2fa`: what it can be given with here, best first (`passkey`, `totp`, `recovery_code`)
+             */
+            second_factors?: string[] | null;
             /**
              * Session Expires At
              * @description When the session ends at the latest (ISO 8601): a CLI session's absolute end, or a browser's cookie session
@@ -49323,6 +50510,31 @@ export interface components {
         SkillAdmissionPolicyVersions: {
             /** Versions */
             versions: components["schemas"]["SkillAdmissionPolicyResponse"][];
+        };
+        /**
+         * SkillBlockMark
+         * @description The live entry of the block list that holds for a version or a source.
+         */
+        SkillBlockMark: {
+            /** Created At */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /**
+             * Id
+             * @description skb-<ULID> (GET /skill-admission/block-list/{id})
+             */
+            id: string;
+            kind: components["schemas"]["BlockKind"];
+            /** @description content_hash: this very version. files: a blocked version has the same files, byte for byte, under another version number or with other settings. repository: it came from there. */
+            matched_by: components["schemas"]["BlockMatch"];
+            /** Reason */
+            reason: string;
+            /**
+             * Value
+             * @description The content hash, or the key of the repository or owner
+             */
+            value: string;
         };
         /**
          * SkillBulkDeleteRequest
@@ -49897,6 +51109,60 @@ export interface components {
          */
         SkillOrigin: "manual" | "zip" | "git" | "new_version" | "mcp";
         /**
+         * SkillRepositoryState
+         * @description Whether a version's repository still holds its files.
+         */
+        SkillRepositoryState: {
+            /**
+             * Checked At
+             * @description When it was read (RFC 3339).
+             */
+            checked_at?: string | null;
+            /**
+             * Commit Sha
+             * @description The commit read last.
+             */
+            commit_sha: string;
+            /**
+             * Source Id
+             * @description The skill source that reads the repository.
+             */
+            source_id: string;
+            /** Source Name */
+            source_name: string;
+            /**
+             * State
+             * @description same: at the commit read last, the skill's own files are this version's. changed: they are not (a file was changed, added or removed, or the skill is no longer there).
+             * @enum {string}
+             */
+            state: "same" | "changed";
+        };
+        /**
+         * SkillRescanFinding
+         * @description A published version whose newest complete scan has findings the
+         *     admission policy blocks: it would not be published now.
+         */
+        SkillRescanFinding: {
+            /**
+             * Evidence Id
+             * @description The scan evidence (GET /agent-skills/{id}/scans)
+             */
+            evidence_id: string;
+            /** Findings Count */
+            findings_count: number;
+            /** Max Severity */
+            max_severity?: string | null;
+            /** Scanned At */
+            scanned_at: string;
+            /** Scanner Id */
+            scanner_id: string;
+            /**
+             * Switched Off
+             * @description The version was switched off for it (the policy's on_bad_rescan) and is still off. Copies already distributed are not recalled.
+             */
+            switched_off: boolean;
+        };
+        /**
          * SkillRunnerStatusResponse
          * @description GET /v1/admin/agent-skills/runner-status: the skill runner's state, as
          *     the Core Gateway sees it (the only service that reaches the runner).
@@ -49930,11 +51196,43 @@ export interface components {
                 [key: string]: string;
             };
             /**
+             * Scanners
+             * @description Each skill scanner, and whether it works there. It never changes `state`: scripts run without a scanner. Empty when the runner did not say.
+             */
+            scanners?: components["schemas"]["SkillScannerStatus"][];
+            /**
              * State
              * @description ready: Agent Skill scripts run. unavailable: the runner's sandbox self-test fails, so every script is refused (sandbox_unavailable) while LLM, MCP and A2A traffic is governed as usual. unreachable: the gateway cannot reach the runner. not_configured: no runner is configured. unknown: the gateway did not answer.
              * @enum {string}
              */
             state: "ready" | "unavailable" | "unreachable" | "not_configured" | "unknown";
+        };
+        /**
+         * SkillScannerStatus
+         * @description Whether a skill scanner works where the skill runner is.
+         */
+        SkillScannerStatus: {
+            /**
+             * Checked At
+             * @description When the runner last tried it (RFC 3339).
+             */
+            checked_at?: string | null;
+            /**
+             * Detail
+             * @description What that means and why, in one or two sentences.
+             */
+            detail: string;
+            /**
+             * Id
+             * @description The scanner, as an admission policy names it.
+             */
+            id: string;
+            /**
+             * State
+             * @description works: it found what the runner's own test skill holds. broken: it did not, so scans with it fail (scanner_broken) and no version whose origin requires it can be published. not_checked: the runner has not tried it yet. not_installed: it is not in the runner's image.
+             * @enum {string}
+             */
+            state: "works" | "broken" | "not_checked" | "not_installed";
         };
         /**
          * SkillSourceCreate
@@ -50079,6 +51377,8 @@ export interface components {
         SkillSourceResponse: {
             /** Auto Publish */
             auto_publish: boolean;
+            /** @description The entry of the block list that holds for this repository: the source is not synchronised until it is lifted */
+            blocked?: components["schemas"]["SkillBlockMark"] | null;
             /** Created At */
             created_at?: string | null;
             /** Created By */
@@ -50165,6 +51465,42 @@ export interface components {
             sync_interval_seconds?: number | null;
         };
         /**
+         * SkillSourceVersionRequest
+         * @description Which skill to make a new version of.
+         */
+        SkillSourceVersionRequest: {
+            /**
+             * Skill Id
+             * @description A published, deprecated, archived or revoked version that this source brought in.
+             */
+            skill_id: string;
+        };
+        /**
+         * SkillSourceVersionResponse
+         * @description The new draft.
+         */
+        SkillSourceVersionResponse: {
+            /**
+             * Commit Sha
+             * @description The commit it was read at.
+             */
+            commit_sha: string;
+            /**
+             * Groups Carried
+             * @description Whether it has the groups and switches of the version it follows. Not for a renamed skill, nor when the source publishes automatically.
+             */
+            groups_carried: boolean;
+            /**
+             * Name
+             * @description The skill's name. Another one than before when the repository renamed the skill.
+             */
+            name: string;
+            /** Skill Id */
+            skill_id: string;
+            /** Version */
+            version: string;
+        };
+        /**
          * SkillUsageInfo
          * @description Per-skill usage rollup for the Skills panel.
          */
@@ -50224,6 +51560,28 @@ export interface components {
              * @default 0
              */
             total_cost?: number;
+        };
+        /** SkillUse */
+        SkillUse: {
+            /**
+             * Content Hash
+             * @description Null for a draft, which nobody can use
+             */
+            content_hash?: string | null;
+            /** @description Answers that handed the files to a host that runs them itself. What it did is not seen. */
+            distributions: components["schemas"]["UseCount"];
+            /** @description Downloads of the version by an administrator (the audit trail's agent_skill_export). The callers are administrators; the audit trail names them. None from before the trail recorded them, and a draft's are not here. */
+            exports: components["schemas"]["UseCount"];
+            /** @description The content was handed to an agent through the gateway */
+            loads: components["schemas"]["UseCount"];
+            records: components["schemas"]["UseRecords"];
+            /** @description Executions in the skill runner, whatever became of them */
+            script_runs: components["schemas"]["UseCount"];
+            /**
+             * Versions
+             * @description The versions with this content now; none when deleted
+             */
+            versions: components["schemas"]["NamedVersion"][];
         };
         /**
          * SkillValidationResponse
@@ -50398,6 +51756,14 @@ export interface components {
              * @default 0
              */
             total_errors?: number;
+        };
+        /** StepRequest */
+        StepRequest: {
+            /**
+             * Temp Token
+             * @description Of the password step. A browser sends none: it is in a cookie
+             */
+            temp_token?: string | null;
         };
         /** StepRunCount */
         StepRunCount: {
@@ -50894,6 +52260,15 @@ export interface components {
              * @description Why the credential is suspended (audited)
              */
             reason: string;
+        };
+        /** SwitchOff */
+        SwitchOff: {
+            proof: components["schemas"]["FreshProof"];
+        };
+        /** SwitchOn */
+        SwitchOn: {
+            /** @description With `passkey`: nothing else will do */
+            proof: components["schemas"]["FreshProof"];
         };
         /** SystemAlertResolveRequest */
         SystemAlertResolveRequest: {
@@ -51528,7 +52903,7 @@ export interface components {
             max_price_per_call_usd?: number | string | null;
             /**
              * Mfa Policy
-             * @description Two-factor policy of the tenant. `optional`: nobody is required to have 2FA. `required_admins`: every administrator of the tenant must have 2FA; one without it gets no session at sign-in until they enrol. `required_all`: the same, and Portal users too. A tenant administrator can set a value other than `optional` only when their own account has 2FA (409 otherwise). Making the policy stricter signs out the people it now covers who have no 2FA. Omit to leave unchanged.
+             * @description Two-factor policy of the tenant. `optional`: nobody is required to have 2FA. `required_admins`: every administrator of the tenant must have 2FA; one without it gets no session at sign-in until they enrol. `required_all`: the same, and Portal users too. A tenant administrator can set a value other than `optional` only when their own account has 2FA (409 otherwise). Making the policy stricter signs out the people it now covers who have no 2FA; making it less strict takes `proof`. Omit to leave unchanged.
              */
             mfa_policy?: ("optional" | "required_admins" | "required_all") | null;
             /**
@@ -51552,6 +52927,8 @@ export interface components {
             primary_contact_email?: string | null;
             /** Primary Contact Name */
             primary_contact_name?: string | null;
+            /** @description Needed when `mfa_policy` becomes less strict: a proof of now that it is you (`act`: `change_policy`). Not stored. */
+            proof?: components["schemas"]["FreshProof"] | null;
             /** Settings */
             settings?: {
                 [key: string]: unknown;
@@ -51731,6 +53108,33 @@ export interface components {
              * @default 0
              */
             total_runs?: number;
+        };
+        /** TestAddressIn */
+        TestAddressIn: {
+            /**
+             * Destination
+             * @description A host name, an IP address or an http(s) URL. A name is looked up; nothing is connected to
+             */
+            destination: string;
+        };
+        /** TestAddressOut */
+        TestAddressOut: {
+            /**
+             * Add
+             * @description What to add to the list to allow it; null: no entry would
+             */
+            add?: string | null;
+            /** Allowed */
+            allowed: boolean;
+            /** Because */
+            because: string;
+            /**
+             * By
+             * @description What allows it: public, configuration or list
+             */
+            by?: string | null;
+            /** Host */
+            host: string;
         };
         /** TestSendResponse */
         TestSendResponse: {
@@ -52229,14 +53633,6 @@ export interface components {
              * @default 0
              */
             total_execution_time_ms?: number;
-        };
-        /** TotpDisableRequest */
-        TotpDisableRequest: {
-            /**
-             * Code
-             * @description Current TOTP code to confirm
-             */
-            code: string;
         };
         /** TotpVerifyRequest */
         TotpVerifyRequest: {
@@ -52926,7 +54322,14 @@ export interface components {
              * Code
              * @description A 6-digit TOTP code, or a recovery code (`XXXX-XXXX-XXXX`; dashes, spaces and case do not matter)
              */
-            code: string;
+            code?: string | null;
+            /**
+             * Passkey
+             * @description Instead of a code: the browser's answer to `POST /v1/admin/users/login/2fa/passkey`
+             */
+            passkey?: {
+                [key: string]: unknown;
+            } | null;
             /**
              * Temp Token
              * @description Temporary token from password login. A browser sends none: its token is the second-step cookie the password step set.
@@ -53523,6 +54926,116 @@ export interface components {
              * @default 0
              */
             unique_users?: number;
+        };
+        /** UseCaller */
+        UseCaller: {
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "agent" | "user" | "api_key" | "other";
+            /**
+             * Name
+             * @description Null when it is gone or has none
+             */
+            name?: string | null;
+        };
+        /** UseCount */
+        UseCount: {
+            /**
+             * Callers
+             * @description How many different callers are known
+             */
+            callers: number;
+            /** Count */
+            count: number;
+            /** First At */
+            first_at?: string | null;
+            /** Last At */
+            last_at?: string | null;
+        };
+        /** UseEntries */
+        UseEntries: {
+            /**
+             * By
+             * @enum {string}
+             */
+            by: "system" | "caller" | "run";
+            /** Entries */
+            entries: components["schemas"]["UseEntry"][];
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
+            limit: number;
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
+            offset: number;
+            /**
+             * Total
+             * @description Every item that matches, over all pages
+             */
+            total: number;
+        };
+        /**
+         * UseEntry
+         * @description One AI System, caller or run. What is null was not recorded.
+         */
+        UseEntry: {
+            caller?: components["schemas"]["UseCaller"] | null;
+            /**
+             * Callers
+             * @description by=system, by=run: how many different known callers
+             */
+            callers?: number | null;
+            /** Distributions */
+            distributions: number;
+            /** First At */
+            first_at: string;
+            /** Last At */
+            last_at: string;
+            /** Loads */
+            loads: number;
+            /**
+             * Run Id
+             * @description by=run: GET /v1/admin/runs/{run_id}
+             */
+            run_id?: string | null;
+            /** Script Runs */
+            script_runs: number;
+            system?: components["schemas"]["UseSystem"] | null;
+            /**
+             * Systems
+             * @description by=caller: in how many AI Systems and groups
+             */
+            systems?: number | null;
+        };
+        /** UseRecords */
+        UseRecords: {
+            /**
+             * Log Days
+             * @description Distributions, and loads by a caller without a principal, are read from the proxy log, which keeps this many days (the tenant's data retention); null: until somebody deletes them. Other loads and script runs are kept as long as the tenant.
+             */
+            log_days?: number | null;
+        };
+        /** UseSystem */
+        UseSystem: {
+            /** Id */
+            id: string;
+            /**
+             * Is Ai System
+             * @description False: a resource group outside any AI System
+             */
+            is_ai_system: boolean;
+            /**
+             * Name
+             * @description Null when it is gone
+             */
+            name?: string | null;
         };
         /**
          * UsedBy
@@ -57926,6 +59439,72 @@ export interface operations {
             };
         };
     };
+    version_use_v1_admin_agent_skills__skill_id__use_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillUse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    version_use_entries_v1_admin_agent_skills__skill_id__use_entries_get: {
+        parameters: {
+            query?: {
+                by?: "system" | "caller" | "run";
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UseEntries"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     validate_skill_v1_admin_agent_skills__skill_id__validate_post: {
         parameters: {
             query?: never;
@@ -61975,6 +63554,240 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SystemObligationsResponse"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    listed_v1_admin_allowed_addresses_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AllowedAddressesOut"];
+                };
+            };
+        };
+    };
+    allow_v1_admin_allowed_addresses_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AllowAddressIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AllowedAddressOut"];
+                };
+            };
+            /** @description `proof_wrong`: the proof is not right, or was used before; or no session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `list_locked`: the operator locked the list; or `address_is_listed`, `list_is_full` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description `fresh_proof_required`: send a proof of now, by one of `methods` */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    test_v1_admin_allowed_addresses_test_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestAddressIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TestAddressOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    change_v1_admin_allowed_addresses__entry_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                entry_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChangeAddressIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AllowedAddressOut"];
+                };
+            };
+            /** @description `proof_wrong`: the proof is not right, or was used before; or no session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `address_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `list_locked`: the operator locked the list; or `address_is_listed`, `list_is_full` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description `fresh_proof_required`: send a proof of now, by one of `methods` */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    remove_v1_admin_allowed_addresses__entry_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                entry_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `address_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `list_locked`: the operator locked the list; or `address_is_listed`, `list_is_full` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -66725,6 +68538,13 @@ export interface operations {
             };
             /** @description `step_up_failed`: the code is wrong or was used already; or no session */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `step_up_in_console`: the person has a passkey and no app to send a code of; or no permission */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -71635,39 +73455,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LLModelSearchWithSummaryResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    test_llm_connection_v1_admin_llms_test_connection_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["HealthCheckRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HealthCheckResponse"];
                 };
             };
             /** @description Validation Error */
@@ -79394,6 +81181,181 @@ export interface operations {
             };
         };
     };
+    list_entries_v1_admin_skill_admission_block_list_get: {
+        parameters: {
+            query?: {
+                state?: "live" | "lifted" | "all";
+                kind?: components["schemas"]["BlockKind"] | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BlockList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_entry_v1_admin_skill_admission_block_list_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BlockRequest"];
+            };
+        };
+        responses: {
+            /** @description There was a live entry for it */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BlockAdded"];
+                };
+            };
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BlockAdded"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_v1_admin_skill_admission_block_list_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BlockTarget"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BlockPreview"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_entry_v1_admin_skill_admission_block_list__entry_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                entry_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BlockDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    lift_entry_v1_admin_skill_admission_block_list__entry_id__lift_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                entry_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LiftRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BlockLifted"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     package_uses_v1_admin_skill_admission_dependencies_get: {
         parameters: {
             query: {
@@ -79497,6 +81459,73 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SkillAdmissionPolicyVersions"];
+                };
+            };
+        };
+    };
+    content_use_v1_admin_skill_admission_use_get: {
+        parameters: {
+            query: {
+                /** @description The content hash */
+                content_hash: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillUse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    content_use_entries_v1_admin_skill_admission_use_entries_get: {
+        parameters: {
+            query: {
+                /** @description The content hash */
+                content_hash: string;
+                by?: "system" | "caller" | "run";
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UseEntries"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -79780,6 +81809,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SkillSourceIngestSummary"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    new_version_from_source_v1_admin_skill_sources__source_id__versions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SkillSourceVersionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillSourceVersionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -81053,6 +83117,13 @@ export interface operations {
                     "application/json": components["schemas"]["TenantResponse"];
                 };
             };
+            /** @description `proof_wrong`: the proof is not right, or was used before; or no session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -81061,6 +83132,155 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+            /** @description `fresh_proof_required`: send a proof of now, by one of `methods` */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    look_v1_admin_tenants_current_passkeys_only_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PasskeysOnly"];
+                };
+            };
+        };
+    };
+    switch_on_v1_admin_tenants_current_passkeys_only_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SwitchOn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PasskeysOnly"];
+                };
+            };
+            /** @description `proof_wrong`: the proof is not right, or was used before; or no session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `administrators_without_passkey`, `nothing_changes`, `passkeys_not_here` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description `fresh_proof_required`: send a proof of now, by one of `methods` */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    switch_off_v1_admin_tenants_current_passkeys_only_off_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SwitchOff"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PasskeysOnly"];
+                };
+            };
+            /** @description `proof_wrong`: the proof is not right, or was used before; or no session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `nothing_changes` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description `fresh_proof_required`: send a proof of now, by one of `methods` */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -81373,6 +83593,139 @@ export interface operations {
             };
         };
     };
+    enrol_v1_admin_users_login_2fa_enroll_passkey_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnrollPasskeyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignInResponse"];
+                };
+            };
+            /** @description `passkey_not_right`, or the step ran out */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `origin_not_allowed`: not a page of this console */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `passkeys_not_here`: browsers have no passkeys at this address (`message` says why) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description The account is deactivated */
+            423: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountLockedResponse"];
+                };
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ask_to_enrol_v1_admin_users_login_2fa_enroll_passkey_options_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StepRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserOptions"];
+                };
+            };
+            /** @description `origin_not_allowed`: not a page of this console */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `passkeys_not_here`: browsers have no passkeys at this address (`message` says why) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description The account is deactivated */
+            423: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountLockedResponse"];
+                };
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     enroll_setup_v1_admin_users_login_2fa_enroll_setup_post: {
         parameters: {
             query?: never;
@@ -81471,6 +83824,169 @@ export interface operations {
             };
         };
     };
+    ask_second_step_v1_admin_users_login_2fa_passkey_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StepRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserOptions"];
+                };
+            };
+            /** @description `origin_not_allowed`: not a page of this console */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `no_passkey_here` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `passkeys_not_here`: browsers have no passkeys at this address (`message` says why) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sign_in_v1_admin_users_login_passkey_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SignInPasskeyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignInResponse"];
+                };
+            };
+            /** @description `passkey_sign_in_failed` */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `origin_not_allowed`: not a page of this console */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `passkeys_not_here`: browsers have no passkeys at this address (`message` says why) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ask_anybody_v1_admin_users_login_passkey_options_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserOptions"];
+                };
+            };
+            /** @description `origin_not_allowed`: not a page of this console */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `passkeys_not_here`: browsers have no passkeys at this address (`message` says why) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     logout_v1_admin_users_logout_post: {
         parameters: {
             query?: never;
@@ -81520,7 +84036,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["TotpDisableRequest"];
+                "application/json": components["schemas"]["FreshProof"];
             };
         };
         responses: {
@@ -81533,6 +84049,13 @@ export interface operations {
                     "application/json": unknown;
                 };
             };
+            /** @description `proof_wrong`: the proof is not right, or was used before; or no session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -81541,6 +84064,20 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+            /** @description `fresh_proof_required`: send a proof of now, by one of `methods` */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -81553,7 +84090,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["RecoveryCodesRequest"];
+                "application/json": components["schemas"]["FreshProof"];
             };
         };
         responses: {
@@ -81566,6 +84103,13 @@ export interface operations {
                     "application/json": unknown;
                 };
             };
+            /** @description `proof_wrong`: the proof is not right, or was used before; or no session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -81574,6 +84118,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+            /** @description `fresh_proof_required`: send a proof of now, by one of `methods` */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
             429: {
@@ -81591,7 +84142,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["FreshProof"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -81601,6 +84156,36 @@ export interface operations {
                 content: {
                     "application/json": unknown;
                 };
+            };
+            /** @description `proof_wrong`: the proof is not right, or was used before; or no session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description `fresh_proof_required`: send a proof of now, by one of `methods` */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -81619,7 +84204,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["SecondFactorStatus"];
                 };
             };
         };
@@ -81709,6 +84294,328 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AccountLockedResponse"];
+                };
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_mine_v1_admin_users_me_passkeys_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PasskeyList"];
+                };
+            };
+        };
+    };
+    add_v1_admin_users_me_passkeys_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewPasskeyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AddedPasskey"];
+                };
+            };
+            /** @description `passkey_not_right`; or no session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `origin_not_allowed`: not a page of this console */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `passkeys_not_here`: browsers have no passkeys at this address (`message` says why) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ask_to_add_v1_admin_users_me_passkeys_options_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["FreshProof"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserOptions"];
+                };
+            };
+            /** @description `proof_wrong`: the proof is not right, or was used before; or no session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `origin_not_allowed`: not a page of this console */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `passkeys_not_here`: browsers have no passkeys at this address (`message` says why) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description `fresh_proof_required`: send a proof of now, by one of `methods` */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    rename_v1_admin_users_me_passkeys__passkey_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                passkey_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RenameRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Passkey"];
+                };
+            };
+            /** @description `passkey_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_v1_admin_users_me_passkeys__passkey_id__remove_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                passkey_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FreshProof"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PasskeyList"];
+                };
+            };
+            /** @description `proof_wrong`: the proof is not right, or was used before; or no session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `passkey_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `last_second_factor` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description `fresh_proof_required`: send a proof of now, by one of `methods` */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ask_for_proof_v1_admin_users_me_proof_passkey_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProofRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserOptions"];
+                };
+            };
+            /** @description `origin_not_allowed`: not a page of this console */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `no_passkey_here` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `passkeys_not_here`: browsers have no passkeys at this address (`message` says why) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
             /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
@@ -82208,14 +85115,14 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Without the permission, or the administrator belongs to another tenant */
+            /** @description Without the permission */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            /** @description No such tenant administrator */
+            /** @description No such tenant administrator, or it belongs to another tenant */
             404: {
                 headers: {
                     [name: string]: unknown;

@@ -29,11 +29,12 @@ import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import { UserAvatar } from '../ui/UserAvatar';
 import GenericDeleteConfirmationModal from '../common/GenericDeleteConfirmationModal';
 import { useSlot } from '../../app/slots';
-import { errorKind, errorMessage, failureSentence } from '../../lib/narrow';
+import { errorKind, errorMessage, failureSentence, getString } from '../../lib/narrow';
 import FederationLinksSection from './FederationLinksSection';
 import { federationLinksOf } from './federationLinks';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { PASSWORD_RULE_HINT, passwordMeetsRule } from '../../lib/passwordRule';
+import { RoleButton } from '../common/RoleButton';
 
 // One page of end-users. The table is not virtualised, so there is a cap;
 // paging and the total make it a page boundary rather than a silent
@@ -260,13 +261,13 @@ const EndUsersListTab: React.FC = () => {
                         </p>
                     </div>
                     <div className="flex items-center space-x-2">
-                        <button
+                        <RoleButton needs="enduser:update"
                             onClick={() => { setCreateForm({ username: '', email: '', password: '', display_name: '', role_id: '', group_ids: [], send_welcome_email: true }); setCreateError(''); setCreatePhotoFile(null); setCreatePhotoPreview(null); setShowCreateModal(true); }}
                             className="flex items-center space-x-2 px-4 py-2 text-white bg-green-600 rounded-md hover:bg-green-700"
                         >
                             <Users className="w-4 h-4" />
                             <span>Create User</span>
-                        </button>
+                        </RoleButton>
                         {listActions.map((action) => (
                             <action.Button key={action.id} onOpen={() => setOpenListAction(action.id)} />
                         ))}
@@ -488,7 +489,7 @@ const EndUsersListTab: React.FC = () => {
                                             >
                                                 <Eye className="w-4 h-4" />
                                             </button>
-                                            <button
+                                            <RoleButton needs="enduser:update"
                                                 onClick={asyncHandler(() => toggleUserStatus(user.id, user.is_active), 'click')}
                                                 className={`${
                                                     user.is_active ? 'text-yellow-600 hover:text-yellow-900' : 'text-green-600 hover:text-green-900'
@@ -496,14 +497,14 @@ const EndUsersListTab: React.FC = () => {
                                                 title={user.is_active ? 'Deactivate' : 'Activate'}
                                             >
                                                 {user.is_active ? <Lock className="w-4 h-4" /> : <Unlock className="w-4 h-4" />}
-                                            </button>
-                                            <button
+                                            </RoleButton>
+                                            <RoleButton needs="enduser:delete"
                                                 onClick={asyncHandler(() => handleDeleteUser(user), 'click')}
                                                 className="text-red-600 hover:text-red-900"
                                                 title="Delete User"
                                             >
                                                 <Trash2 className="w-4 h-4" />
-                                            </button>
+                                            </RoleButton>
                                         </div>
                                     </td>
                                 </tr>
@@ -670,6 +671,8 @@ const EndUsersListTab: React.FC = () => {
                                     // exists, the admin can re-upload from
                                     // the user-detail screen.
                                     const newUserId = resp?.user?.id;
+                                    // The account is there; the mail was not sent (`welcome_email_held`).
+                                    const mailHeld = getString(resp, 'welcome_email_held');
                                     if (createPhotoFile && newUserId) {
                                         try {
                                             await gatewayClient?.uploadEndUserPhoto(newUserId, createPhotoFile);
@@ -683,8 +686,12 @@ const EndUsersListTab: React.FC = () => {
                                             return;
                                         }
                                     }
-                                    setShowCreateModal(false);
                                     runBackground(loadEndUsers(), 'end users');
+                                    if (mailHeld) {
+                                        setCreateError(`The user was created, but no welcome mail was sent. ${mailHeld}`);
+                                        return;
+                                    }
+                                    setShowCreateModal(false);
                                 } else {
                                     setCreateError(resp?.detail || 'Failed to create user');
                                 }
@@ -825,13 +832,13 @@ const EndUsersListTab: React.FC = () => {
                                 >
                                     Cancel
                                 </button>
-                                <button
+                                <RoleButton needs="enduser:update"
                                     type="submit"
                                     disabled={createLoading}
                                     className="px-4 py-2 text-white bg-primary-600 rounded-md hover:bg-primary-700 disabled:opacity-50"
                                 >
                                     {createLoading ? 'Creating...' : 'Create User'}
-                                </button>
+                                </RoleButton>
                             </div>
                         </form>
                     </div>

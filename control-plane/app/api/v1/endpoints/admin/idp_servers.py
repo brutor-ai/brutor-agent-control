@@ -17,11 +17,12 @@ from app.api.v1.models.admin.in_use import IN_USE
 from app.core.refusal import Refusal
 from app.core.sync_bridge import block_on
 from app.constants.tenant import TenantResourceTypes
+from app.services.tenant import outgoing
 from app.services.tenant.tenant_service import TenantService
 from app.core.logging_system import BrutorLogger
 from app.database import get_db
 from app.services.outbound_http import OutboundRefused, outbound_async_client
-from app.services.outbound_policy import assert_allowed_url, refusal_message
+from app.services.outbound_policy import as_tenant, as_tenant_of, assert_allowed_answer, assert_allowed_url, refusal_message
 from app.core.admin_user.dependencies import (
     get_audit_logger,
     require_permission,
@@ -71,6 +72,7 @@ from app.services import core_identity_client
 from app.services import spiffe_id
 from app.services import trust_bundle_pem
 from app.middleware.trusted_proxies import client_ip
+from app.services import workload_audience
 from app.services import workload_presets
 from app.services.cache_invalidation import invalidate_proxy_cache
 
@@ -278,6 +280,34 @@ def _with_aws_iam_issuer(row: Dict[str, Any], sent_issuer: Any) -> None:
     row["issuer"] = issuer
 
 
+def _own_audience(
+    db: Session, tenant_id: str, before: Optional[Dict[str, Any]], after: Dict[str, Any]
+) -> Dict[str, Any]:
+    """What of the row was left empty and has one right value, where the
+    tenant's outside identities are made for its own address."""
+    own = workload_audience.own(db, tenant_id)
+    return own.fill(after) if own is not None and workload_audience.judged(before, after) else {}
+
+
+def _refuse_audience(db: Session, tenant_id: str, before: Optional[Dict[str, Any]], after: Dict[str, Any]) -> None:
+    """422 `idp_preset_invalid`: the row would accept what is not made for
+    the tenant (`app/services/workload_audience.py`)."""
+    own = workload_audience.own(db, tenant_id)
+    problem = own.problem(after) if own is not None and workload_audience.judged(before, after) else None
+    if problem is not None:
+        raise _preset_refusal(problem)
+
+
+def _claim_audience(db: Session, tenant_id: str, row: Dict[str, Any]) -> None:
+    """Write the change, and whose the applications are that it names. A
+    refusal ends the request, and with it the change."""
+    db.flush()
+    own = workload_audience.own(db, tenant_id)
+    why = own.claim(workload_audience.claim_of(row)) if own is not None else None
+    if why is not None:
+        raise _preset_refusal(workload_presets.PresetInvalid("workload_audiences", why))
+
+
 def _refuse_preset_taken(db: Session, tenant_id: str, row: Dict[str, Any], own_id: Optional[str]) -> None:
     """One AWS IAM issuer per server id (409 `aws_server_id_exists`) and one
     SPIFFE issuer per trust domain (422 `idp_preset_invalid`) in a tenant."""
@@ -337,17 +367,19 @@ def _published(request: Request, tenant_id: str, idp_id: str, action: str) -> No
     block_on(invalidate_proxy_cache(request, INVALIDATION_IDP_SERVER, tenant_id, idp_id, action))
 
 
-def _assert_idp_urls_allowed(config: Any) -> None:
+def _assert_idp_urls_allowed(config: Any, tenant_id: Optional[str] = None) -> None:
     """The write-time SSRF guard (see outbound_policy), for a request model or a
     stored IdP. Test and discover fetch these URLs from the control plane, so a
     metadata-service address must not get as far as being saved or fetched.
 
     Every IdP field the control plane or the core fetches: the registered
-    protocols say which of theirs hold one (`composition/identity.py`)."""
-    for field in IDENTITY_PROTOCOLS.url_fields():
-        url = getattr(config, field, None)
-        if url:
-            assert_allowed_url(url, field)
+    protocols say which of theirs hold one (`composition/identity.py`).
+    `tenant_id`: whose it will be; of a stored one the row says it."""
+    with as_tenant(tenant_id) if tenant_id else as_tenant_of(config):
+        for field in IDENTITY_PROTOCOLS.url_fields():
+            url = getattr(config, field, None)
+            if url:
+                assert_allowed_url(url, field)
 
 
 def _refuse_unavailable_protocol(idp: IdPServer, action: str) -> None:
@@ -483,7 +515,7 @@ def create_idp_admin_router(logger: Optional[BrutorLogger] = None) -> APIRouter:
 
             logger.debug(f"Listed {len(idps_dict)} IdPs for tenant", context={
                 "tenant_id": tenant_id,
-                "admin_type": admin_type.value,
+                "admin_type": getattr(admin_type, "value", admin_type),
                 "enabled_only": enabled_only,
                 "total": len(idps_dict),
                 "enabled": enabled_count
@@ -559,9 +591,11 @@ def create_idp_admin_router(logger: Optional[BrutorLogger] = None) -> APIRouter:
             if check_reachability and idp.enabled and IDENTITY_PROTOCOLS.get(idp.protocol) is not None:
                 try:
                     _assert_idp_urls_allowed(idp)
-                    test_result = block_on(_test_idp_connectivity(idp, timeout=5))
-                    is_reachable = test_result['connected']
-                    last_test_at = datetime.now(timezone.utc).isoformat()
+                    with outgoing.place() as refused:
+                        if refused is None:
+                            test_result = block_on(_test_idp_connectivity(idp, timeout=5))
+                            is_reachable = test_result['connected']
+                            last_test_at = datetime.now(timezone.utc).isoformat()
                 except Exception as e:
                     logger.warning(f"IdP reachability check failed for {idp_id}", context={
                         "error": str(e)
@@ -570,7 +604,7 @@ def create_idp_admin_router(logger: Optional[BrutorLogger] = None) -> APIRouter:
 
             logger.debug(f"Retrieved IdP details: {idp_id}", context={
                 "tenant_id": tenant_id,
-                "admin_type": admin_type.value,
+                "admin_type": getattr(admin_type, "value", admin_type),
                 "reachability_checked": check_reachability
             })
 
@@ -620,7 +654,7 @@ def create_idp_admin_router(logger: Optional[BrutorLogger] = None) -> APIRouter:
         - Created IdP configuration with metadata
         """
         admin, tenant_id, admin_type = admin_and_tenant
-        _assert_idp_urls_allowed(idp_config)
+        _assert_idp_urls_allowed(idp_config, tenant_id)
 
         # The columns of the new row: the common part and OIDC's are written
         # here, what another registered protocol adds comes from the
@@ -661,11 +695,13 @@ def create_idp_admin_router(logger: Optional[BrutorLogger] = None) -> APIRouter:
             "updated_at": now,
         }
         columns.update(IDENTITY_PROTOCOLS.create_columns(idp_config))
+        columns.update(_own_audience(db, tenant_id, None, columns))
         _with_aws_iam_issuer(columns, idp_config.issuer)
         try:
             workload_presets.check_idp(columns)
         except workload_presets.PresetInvalid as refused:
             raise _preset_refusal(refused)
+        _refuse_audience(db, tenant_id, None, columns)
         # The trust settings of a SPIFFE issuer; a new issuer has no trust
         # bundle sources yet (they are added after it), so its quorum is 1.
         trust_sent = {field: getattr(idp_config, field) for field in TRUST_SETTING_DEFAULTS}
@@ -719,13 +755,13 @@ def create_idp_admin_router(logger: Optional[BrutorLogger] = None) -> APIRouter:
             idp = IdPServer(id=idp_id, **columns)
 
             db.add(idp)
-            db.flush()
+            _claim_audience(db, tenant_id, columns)
             db.refresh(idp)
 
             logger.info(f"Created IdP: {idp.name}", context={
                 "idp_id": idp.id,
                 "tenant_id": tenant_id,
-                "admin_type": admin_type.value,
+                "admin_type": getattr(admin_type, "value", admin_type),
                 "issuer": idp.issuer
             })
 
@@ -822,7 +858,7 @@ def create_idp_admin_router(logger: Optional[BrutorLogger] = None) -> APIRouter:
         - Updated IdP configuration
         """
         admin, tenant_id, admin_type = admin_and_tenant
-        _assert_idp_urls_allowed(idp_update)
+        _assert_idp_urls_allowed(idp_update, tenant_id)
 
         try:
             # Get IdP with tenant filter
@@ -900,6 +936,10 @@ def create_idp_admin_router(logger: Optional[BrutorLogger] = None) -> APIRouter:
             # The workload preset, for the row as the update leaves it; an
             # AWS IAM row's issuer follows its server id.
             after = {**_columns_of(idp), **{k: v for k, v in update_data.items() if k in owned}}
+            before = _columns_of(idp)
+            filled = _own_audience(db, tenant_id, before, after)
+            after.update(filled)
+            update_data.update(filled)
             _with_aws_iam_issuer(after, update_data.get("issuer"))
             # An issuer with trust bundle sources: its own rules first (they
             # name what to do about the sources).
@@ -908,6 +948,7 @@ def create_idp_admin_router(logger: Optional[BrutorLogger] = None) -> APIRouter:
                 workload_presets.check_idp(after)
             except workload_presets.PresetInvalid as refused:
                 raise _preset_refusal(refused)
+            _refuse_audience(db, tenant_id, before, after)
             _refuse_preset_taken(db, tenant_id, after, own_id=idp.id)
             _check_trust_settings(after, update_data, _source_count(db, idp))
             if any(after.get(c) != getattr(idp, c) for c in ("workload_kind", "spiffe_trust_domain", "issuer")):
@@ -938,13 +979,13 @@ def create_idp_admin_router(logger: Optional[BrutorLogger] = None) -> APIRouter:
 
             if changes:
                 idp.updated_at = datetime.now(timezone.utc)
-                db.flush()
+                _claim_audience(db, tenant_id, after)
                 db.refresh(idp)
 
                 logger.info(f"Updated IdP: {idp.name}", context={
                     "idp_id": idp_id,
                     "tenant_id": tenant_id,
-                    "admin_type": admin_type.value,
+                    "admin_type": getattr(admin_type, "value", admin_type),
                     "changes": list(changes.keys())
                 })
 
@@ -1099,7 +1140,7 @@ def create_idp_admin_router(logger: Optional[BrutorLogger] = None) -> APIRouter:
 
             # Delete IdP
             db.delete(idp)
-            db.flush()
+            _claim_audience(db, tenant_id, {})
 
             logger.info(f"Deleted IdP: {idp_name}", context={
                 "idp_id": idp_id,
@@ -1202,17 +1243,18 @@ def create_idp_admin_router(logger: Optional[BrutorLogger] = None) -> APIRouter:
             _assert_idp_urls_allowed(idp)
 
             # Perform connectivity test
-            test_result = block_on(_test_idp_connectivity(idp, timeout=10))
+            with as_tenant_of(idp):
+                test_result = block_on(_test_idp_connectivity(idp, timeout=10))
 
-            # Perform OIDC discovery if available
-            discovery_result = None
-            if idp.well_known_url:
-                discovery_result = block_on(_perform_oidc_discovery(idp, timeout=10))
+                # Perform OIDC discovery if available
+                discovery_result = None
+                if idp.well_known_url:
+                    discovery_result = block_on(_perform_oidc_discovery(idp, timeout=10))
 
             logger.debug(f"Tested IdP: {idp.name}", context={
                 "idp_id": idp_id,
                 "tenant_id": tenant_id,
-                "admin_type": admin_type.value,
+                "admin_type": getattr(admin_type, "value", admin_type),
                 "connected": test_result.get('connected', False)
             })
 
@@ -1372,7 +1414,8 @@ def create_idp_admin_router(logger: Optional[BrutorLogger] = None) -> APIRouter:
             _assert_idp_urls_allowed(idp)
 
             # Perform discovery
-            discovery_result = block_on(_perform_oidc_discovery(idp, timeout=10))
+            with as_tenant_of(idp):
+                discovery_result = block_on(_perform_oidc_discovery(idp, timeout=10))
 
             if discovery_result.get('refused'):
                 raise HTTPException(
@@ -1411,8 +1454,12 @@ def create_idp_admin_router(logger: Optional[BrutorLogger] = None) -> APIRouter:
                     updates_applied['scopes_supported'] = metadata['scopes_supported']
 
                 # What an IdP advertises gets fetched later, so it answers to
-                # the same policy as a URL an admin typed.
+                # the same policy as a URL an admin typed, and leads into no
+                # private network but the provider's own.
                 _assert_idp_urls_allowed(idp)
+                for name in ("authorization_endpoint", "token_endpoint", "userinfo_endpoint", "jwks_uri"):
+                    if name in updates_applied:
+                        assert_allowed_answer(str(updates_applied[name]), idp.well_known_url, name)
 
                 idp.updated_at = datetime.now(timezone.utc)
                 db.flush()
@@ -1441,7 +1488,7 @@ def create_idp_admin_router(logger: Optional[BrutorLogger] = None) -> APIRouter:
             logger.debug(f"Performed discovery for IdP: {idp.name}", context={
                 "idp_id": idp_id,
                 "tenant_id": tenant_id,
-                "admin_type": admin_type.value,
+                "admin_type": getattr(admin_type, "value", admin_type),
                 "update_config": update_config,
                 "updates_count": len(updates_applied)
             })
@@ -2184,7 +2231,7 @@ def create_idp_admin_router(logger: Optional[BrutorLogger] = None) -> APIRouter:
                 result['error'] = refusal_message(url, "Identity provider URL", e.reason)
 
         try:
-            async with outbound_async_client(timeout=timeout) as client:
+            async with outbound_async_client(timeout=timeout, purpose="identity") as client:
                 # Test well-known endpoint
                 if idp.well_known_url:
                     try:
@@ -2251,7 +2298,7 @@ def create_idp_admin_router(logger: Optional[BrutorLogger] = None) -> APIRouter:
             return result
 
         try:
-            async with outbound_async_client(timeout=timeout) as client:
+            async with outbound_async_client(timeout=timeout, purpose="identity") as client:
                 response = await client.get(idp.well_known_url)
 
                 if response.status_code == 200:

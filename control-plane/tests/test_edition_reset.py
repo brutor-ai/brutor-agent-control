@@ -167,7 +167,8 @@ def _used_by_enterprise(engine, second_tenant: bool = True) -> None:
     """A database as the Enterprise Edition leaves it."""
     empty_every_table(engine)
     with engine.begin() as conn:
-        insert_tenant(conn, "default", features=dict(ALL_ON))
+        insert_tenant(conn, "default", features=dict(ALL_ON), plan_features={"portal": "on"},
+                      plan_features_seeded=["mcp_registry"])
         _community_rows(conn, "default")
         _value_rows(conn, "default")
         for table in ALL_TABLES:
@@ -467,9 +468,12 @@ class TestTheReset:
 
         reset_enterprise_data(used, confirm=True, keep_tenant="default")
         with used.connect() as conn:
-            features = conn.execute(Base.metadata.tables["tenants"].select()).one().features
+            tenant = conn.execute(Base.metadata.tables["tenants"].select()).one()
+        features = tenant.features
         assert {k for k, on in features.items() if not on} == set(ENTERPRISE_TENANT_FEATURE_FLAGS)
         assert set(features) == set(TENANT_FEATURE_KEYS)
+        # What a plan gave of them is gone too, not kept for a later Enterprise start.
+        assert tenant.plan_features is None and tenant.plan_features_seeded is None
 
     def test_it_is_recorded_in_the_admin_audit_log(self, used):
         from app.database import Base

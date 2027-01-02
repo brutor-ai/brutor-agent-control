@@ -71,6 +71,7 @@ class AgentSkillActivation(Base):
         ),
         Index("ix_agent_skill_activations_tenant_run", "tenant_id", "root_task_id"),
         Index("ix_agent_skill_activations_tenant_skill", "tenant_id", "skill_id"),
+        Index("ix_agent_skill_activations_tenant_content", "tenant_id", "content_hash", "issued_at"),
     )
 
     def to_dict(self) -> dict:

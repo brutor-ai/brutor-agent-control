@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 import os
 import socket
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -78,6 +79,15 @@ def test_a_docker_kubectl_or_helm_process_is_not_started(program, expected_viola
         with pytest.raises(hermetic.HermeticViolation):
             start()
     assert len(expected_violations) >= 3 and program in expected_violations[-1]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+@pytest.mark.parametrize("scheme", ["https", "http", "ssh", "git"])
+def test_git_reaches_no_other_machine(scheme):
+    """The product clones the repository a request names with the `git`
+    program, which none of the walls in this process can see."""
+    done = subprocess.run(["git", "ls-remote", f"{scheme}://host.invalid/a/b"], capture_output=True, text=True)
+    assert done.returncode != 0 and f"transport '{scheme}' not allowed" in done.stderr
 
 
 def test_a_real_docker_client_is_refused_and_the_dead_socket_is_not(expected_violations):
@@ -304,18 +314,30 @@ def test_listed_code_may_reach_a_loopback_server_and_other_code_may_not(expected
 # Enterprise suite (`enterprise/tests/test_hermetic_deployment_routes.py`),
 # since this tree may be the public one, which has no `enterprise/`.
 ENTERPRISE_LOOPBACK_OPT_IN = {
+    "enterprise/tests/test_deletion_over_plan_pg.py", "enterprise/tests/test_deletion_restored_pg.py",
+    "enterprise/tests/test_deletion_whole_pg.py", "enterprise/tests/test_deletion_and_addresses_pg.py",
+    "enterprise/tests/test_deletion_and_invitations_pg.py",
+    "enterprise/tests/test_log_days_pg.py",
+    "enterprise/tests/test_export_whole_pg.py",
+    "enterprise/tests/test_export_unreadable_pg.py",
+    "enterprise/tests/test_export_jobs_pg.py",
+    "enterprise/tests/test_export_download_pg.py",
     "enterprise/tests/test_deploy_stop.py", "enterprise/tests/test_deployer_rules.py",
-    "enterprise/tests/test_portal_end_user_security.py",
+    "enterprise/tests/test_private_networks_own_calls.py", "enterprise/tests/test_private_networks_own_calls_pg.py",
+    "enterprise/tests/test_private_networks_issuer_pg.py",
+    "enterprise/tests/test_portal_end_user_security.py", "enterprise/tests/test_provisioning_gateways.py",
+    "enterprise/tests/test_shares_window.py",
 }
 
 
 def test_the_code_that_may_reach_a_loopback_server_is_this():
     community = {
-        "tests/live/", "tests/test_outbound_http.py", "tests/test_rate_limit.py", "tests/test_extra_ca.py",
+        "tests/live/", "tests/test_outbound_http.py", "tests/test_allowed_addresses.py", "tests/test_rate_limit.py", "tests/test_extra_ca.py",
         "tests/test_first_party_tls.py", "tests/test_egress_proxy_live.py", "tests/egress_proxy_stub.py",
         "tests/test_cost_rollup_watermark_redis.py",
         "tests/test_integration_abuse_controls.py",
         "tests/test_keyring_providers.py", "tests/test_keyring_providers_emulated.py",
+        "tests/mail_stand_in.py",
     }
     assert set(hermetic.LOOPBACK_OPT_IN) == community | ENTERPRISE_LOOPBACK_OPT_IN
     for entry, reason in hermetic.LOOPBACK_OPT_IN.items():

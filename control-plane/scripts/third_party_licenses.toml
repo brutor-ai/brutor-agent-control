@@ -81,6 +81,11 @@ declared = ["BSD-3-Clause", "BSD License", "UNKNOWN"]
 # LICENSE.md is the three-clause BSD licence, as its metadata says.
 spdx = "BSD-3-Clause"
 
+[overrides.pyasn1_modules]
+declared = ["BSD", "BSD License", "UNKNOWN"]
+# LICENSE.txt is the two-clause BSD licence, as `pyasn1`'s of the same project.
+spdx = "BSD-2-Clause"
+
 [overrides.python-dateutil]
 declared = ["Dual License", "Apache Software License; BSD License", "UNKNOWN"]
 # LICENSE: the contributions since December 2017 (and the relicensed ones)

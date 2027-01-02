@@ -162,6 +162,7 @@ src/
 ├── egress.rs     the egress allow-list and the per-sandbox egress proxy
 ├── metrics.rs    Prometheus counters and histogram
 ├── scan.rs, scan_skillspector.rs  the scan route: installed scanners run in the sandbox
+├── scanner_check.rs     each scanner tried once after the start, over a skill of the runner's own
 ├── quota.rs, diskwatch.rs, memcap.rs, memwatch.rs  workspace quotas and the script memory cap
 ├── logging.rs    log setup (text or JSON)
 └── types.rs      wire types
@@ -189,8 +190,8 @@ scripts/      gvisor-tests.sh, image-smoke.sh, third-party-licenses.sh
 | `POST` | `/v1/runner/run_script` | Bearer JWT | Run one named script in a per-session workspace and return its output. |
 | `POST` | `/v1/runner/execute` | Bearer JWT | Run the scripts a skill's `SKILL.md` references and return the outputs. |
 | `POST` | `/v1/runner/scan` | Bearer JWT (scan audience) | Scan one verified skill version with an installed static scanner, in a sandbox with no network, and return normalised findings. Asked by the Core Gateway's scan worker only. |
-| `GET` | `/health` | none | The sandbox self-test: `200 {"status":"ok","sandbox":{"backend","checks","checked_at"}}` while every check passes, `503 {"status":"unavailable","sandbox":…}` otherwise (no skill runs then). Nothing else: no service name or version, which fingerprint the build. |
-| `GET` | `/metrics` | none | Prometheus text: `skill_runner_executions_total`, `skill_runner_execution_duration_ms`, `skill_runner_script_executions_total`, `skill_runner_sandbox_ready{check}`. |
+| `GET` | `/health` | none | The sandbox self-test: `200 {"status":"ok","sandbox":{"backend","checks","checked_at"}}` while every check passes, `503 {"status":"unavailable","sandbox":…}` otherwise (no skill runs then). `scanners` says of each skill scanner whether it works here (`works`, `broken` with a `reason`, `not_checked`, `not_installed`); it never changes the status, because scripts run without one. Nothing else: no service name or version, which fingerprint the build. |
+| `GET` | `/metrics` | none | Prometheus text: `skill_runner_executions_total`, `skill_runner_execution_duration_ms`, `skill_runner_script_executions_total`, `skill_runner_sandbox_ready{check}`, `skill_runner_scans_total`, `skill_runner_scanner_works{scanner}` (1 or 0; no value until it was tried). |
 
 There are no other routes. The token is HS256, signed by the Core Gateway
 with `BRUTOR_SKILL_RUNNER_JWT_SECRET`; its `exec` claim must equal the request's
@@ -263,6 +264,9 @@ A deployment that drops any of these weakens the sandbox; read
   and the chart) and the runner refuses to start when it is unset or below
   `45 + runs at once x (2 x processes per script + 2)` (`config.rs`,
   `gvisor_host_pids_needed`).
+  The container keeps the runner's seccomp profile: from release 20261123.1 on
+  gVisor holds a container's profile inside its sandbox, and Docker's default
+  and `RuntimeDefault` refuse the `unshare` every sandbox starts with.
   Proof: `scripts/gvisor-tests.sh <image>`, run by CI.
 
 Unsupported: AWS Fargate (it cannot allow the sandbox's user namespaces).

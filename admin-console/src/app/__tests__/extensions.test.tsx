@@ -213,8 +213,11 @@ describe('App.tsx renders from the composition', () => {
     it('provides the composed slots, screens and navigation, and nothing built in directly', () => {
         const app = readFileSync(resolve(__dirname, '../../App.tsx'), 'utf8');
         expect(app).toMatch(/<SlotProvider slots=\{composition\.slots\}>/);
-        expect(app).toMatch(/renderScreen\(composition\.screens, /);
-        expect(app).toMatch(/sections=\{composition\.navSections\}/);
+        // Screens and navigation as the tenant's plan has them (`planView.ts`),
+        // which are the composition's own where there is no plan.
+        expect(app).toMatch(/renderScreenByPlan\(composition\.screens, /);
+        expect(app).toMatch(/navForPlan\(composition\.navSections, composition\.screens, plan\.plan, planNotice\?\.marks\)/);
+        expect(app).toMatch(/sections=\{navSections\}/);
         expect(app).not.toMatch(/BUILTIN_SLOTS|NAV_SECTIONS|\bSCREENS\b/);
     });
 });
@@ -403,6 +406,17 @@ describe('composeAdmin: placed navigation entries', () => {
         expect(sectionIds(navSections, SECTION).slice(0, 7).map((n) => (typeof n === 'string' ? n : n[0]))).toEqual([
             'p-first-a', 'p-first-b', firstItem, 'p-a', 'p-b', 'p-c', secondItem,
         ]);
+    });
+
+    it('a section can follow one that it names, and otherwise comes last', () => {
+        const compose = (after?: string, more: object = {}) => composeAdmin([{ name: 'one', interfaceVersion: V, navigation: [{ ...REPORTS_NAV, ...(after && { after }) }], ...more }]).navSections;
+        const labels = (after?: string) => compose(after).map(({ label }) => label);
+        const at = labels('Administration').indexOf('Ext Reports Section');
+        expect(labels('Administration').slice(at - 1, at + 2)).toEqual(['Administration', 'Ext Reports Section', 'Platform']);
+        expect(labels().slice(-1)).toEqual(['Ext Reports Section']);
+        // Where it goes is no part of the section.
+        expect(compose('Administration')[at]).toEqual(REPORTS_NAV);
+        expect(() => compose('No Such')).toThrow('navigation section Ext Reports Section names an unknown section: No Such');
     });
 
     it('an entry can be placed after, or under, one placed before it, and in a section an extension adds', () => {

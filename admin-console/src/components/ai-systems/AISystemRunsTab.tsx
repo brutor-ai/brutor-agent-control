@@ -1443,7 +1443,7 @@ function RunRow({
                         e.stopPropagation();
                         void (async () => {
                             try {
-                                await navigator.clipboard?.writeText(run.id);
+                                await navigator.clipboard.writeText(run.id);
                                 setCopied(true);
                                 setTimeout(() => setCopied(false), 1500);
                             } catch {

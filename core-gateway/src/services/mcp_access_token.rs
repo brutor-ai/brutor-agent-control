@@ -518,7 +518,7 @@ pub fn verify_with(
 /// A string claim of a token, read without verifying it: only to know which
 /// tenant's keys or which delegation proof to check, before the token itself
 /// is verified.
-fn unverified_claim(token: &str, name: &str) -> Option<String> {
+pub(crate) fn unverified_claim(token: &str, name: &str) -> Option<String> {
     let payload = token.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)

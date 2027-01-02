@@ -121,7 +121,7 @@ const LucideIconPicker: React.FC<LucideIconPickerProps> = ({
                             <span className="text-xs text-muted">{currentEntry?.category || 'Custom'}</span>
                         )}
                         {!value && (
-                            <span className="text-xs text-muted">Uses group type icon</span>
+                            <span className="text-xs text-muted">The usual icon of its type</span>
                         )}
                     </div>
                 </div>

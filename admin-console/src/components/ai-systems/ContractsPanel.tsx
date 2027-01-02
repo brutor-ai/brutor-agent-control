@@ -48,6 +48,7 @@ import {
 
 import { HelpTip } from '../ui/HelpTip';
 import { ContractStatesDiagram } from './ContractLifecycleDiagram';
+import { mintedBy } from '../../lib/lifecycleGates';
 import EnvelopePanel from './EnvelopePanel';
 import RunContinuityPanel from './RunContinuityPanel';
 import OutcomesPanel from './OutcomesPanel';
@@ -78,6 +79,7 @@ import { errorKind } from '../../lib/narrow';
 import RunPoliciesPanel from './RunPoliciesPanel';
 import type { RunPolicyRule } from '../../lib/runPolicies';
 import FactExtractorsPanel from './FactExtractorsPanel';
+import { RoleButton } from '../common/RoleButton';
 
 export type ContractSubTab = 'active' | 'outcomes' | 'envelope' | 'run-continuity' | 'run-policies' | 'evidence';
 
@@ -294,7 +296,7 @@ export function ContractsPanel({ aiSystemId, initialSubTab, selectedPolicyId, on
                     <HelpTip text="A hash-pinned snapshot of every control that applies to this AI System, generated from live configuration. Stamped on every run, so a historical run can be tied to the exact rules that governed it." />
                 </div>
                 <div className="flex items-center gap-2">
-                    <button
+                    <RoleButton needs="resourcegroup:update"
                         type="button"
                         disabled={busy === 'mint' || nothingChanged || unread}
                         onClick={() => void mint()}
@@ -310,8 +312,8 @@ export function ContractsPanel({ aiSystemId, initialSubTab, selectedPolicyId, on
                     >
                         <FileText className="w-4 h-4" />
                         New version from current config
-                    </button>
-                    <button
+                    </RoleButton>
+                    <RoleButton needs="resourcegroup:update"
                         type="button"
                         disabled={busy === 'reattest' || alreadyAttested || unread}
                         onClick={() => void reattest()}
@@ -327,7 +329,7 @@ export function ContractsPanel({ aiSystemId, initialSubTab, selectedPolicyId, on
                     >
                         <Stamp className="w-4 h-4" />
                         Re-attest
-                    </button>
+                    </RoleButton>
                     <button
                         type="button"
                         onClick={() => void load()}
@@ -959,19 +961,6 @@ function ClosureView({
     );
 }
 
-/**
- * Whether the signed-in person minted this draft: separation of duty keeps
- * its approval and promotion for another person (the Control Plane refuses
- * them with `self_approval_refused`). A draft automation minted is anyone's.
- */
-function mintedBy(contract: AISystemContract, admin: string | null | undefined): boolean {
-    return (
-        !!admin &&
-        contract.created_by === admin &&
-        contract.created_by_principal !== 'service_account'
-    );
-}
-
 const MINTED_BY_YOU = 'You minted this draft: another person holding ai_system_contract:approve approves and promotes it.';
 const SELF_APPROVAL =
     'You minted this draft. This installation allows self-approval: your approval is recorded as self-approved, with no second person.';
@@ -1149,7 +1138,7 @@ function ContractRow({
             {contract.status === 'draft' && (
                 <div className="flex flex-wrap gap-2 pt-1">
                     {!contract.is_approved && (
-                        <button
+                        <RoleButton needs="ai_system_contract:approve"
                             type="button"
                             disabled={busy || refused}
                             title={actionTitle}
@@ -1158,9 +1147,9 @@ function ContractRow({
                             data-testid="approve-button"
                         >
                             Approve
-                        </button>
+                        </RoleButton>
                     )}
-                    <button
+                    <RoleButton needs="ai_system_contract:approve"
                         type="button"
                         disabled={busy || refused}
                         title={actionTitle}
@@ -1169,9 +1158,9 @@ function ContractRow({
                         data-testid="promote-button"
                     >
                         Promote to active
-                    </button>
+                    </RoleButton>
                     {!rejecting ? (
-                        <button
+                        <RoleButton needs="ai_system_contract:approve"
                             type="button"
                             disabled={busy}
                             onClick={() => setRejecting(true)}
@@ -1179,7 +1168,7 @@ function ContractRow({
                             data-testid="reject-button"
                         >
                             Reject
-                        </button>
+                        </RoleButton>
                     ) : (
                         <div className="flex items-center gap-2">
                             <input
@@ -1191,7 +1180,7 @@ function ContractRow({
                                 className="px-2 py-1 text-xs border border-strong rounded"
                                 data-testid="reject-reason"
                             />
-                            <button
+                            <RoleButton needs="ai_system_contract:approve"
                                 type="button"
                                 disabled={busy || !reason.trim()}
                                 onClick={() => onReject(reason.trim())}
@@ -1199,7 +1188,7 @@ function ContractRow({
                                 data-testid="reject-confirm"
                             >
                                 Confirm rejection
-                            </button>
+                            </RoleButton>
                         </div>
                     )}
                 </div>

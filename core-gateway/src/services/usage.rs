@@ -53,6 +53,9 @@ pub async fn unbound_group(
 /// platform service key's synthetic subject) is a member of no group: none,
 /// not a database error from casting it, which answered such a caller 503 on
 /// every surface that weighs memberships.
+///
+/// A group that is switched off, or that the tenant's plan holds back
+/// (`services::plan_pause`), is no membership.
 pub async fn user_groups_ordered(
     db: &PgPool,
     tenant_id: &str,
@@ -62,11 +65,13 @@ pub async fn user_groups_ordered(
     let Ok(user_id) = user_id.parse::<i32>() else {
         return Ok(Vec::new());
     };
-    sqlx::query_as(
+    // The text is built from constants only; every value is bound.
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         r#"SELECT rg.*, rg.group_type::text AS group_type
            FROM resource_groups rg
            WHERE rg.tenant_id = $2
              AND rg.is_active = true
+             AND NOT {held}
              AND rg.id IN (
                  SELECT group_id
                  FROM resource_group_memberships
@@ -84,7 +89,8 @@ pub async fn user_groups_ordered(
                                        WHERE eu.id = $1::int AND eu.tenant_id = $2), false) DESC,
                     rg.hierarchy_level DESC NULLS LAST,
                     rg.id"#,
-    )
+        held = crate::services::plan_pause::held_sql("rg.id", Some("$2")),
+    )))
     .bind(user_id)
     .bind(tenant_id)
     .bind(requested)
@@ -191,11 +197,13 @@ pub async fn resolve_target_group_checked(
         return Ok(None);
     }
 
-    sqlx::query_as::<_, ResourceGroup>(
+    // The text is built from constants only; every value is bound.
+    sqlx::query_as::<_, ResourceGroup>(sqlx::AssertSqlSafe(format!(
         r#"SELECT *, group_type::text AS group_type           FROM resource_groups
-           WHERE tenant_id = $1 AND name = $2 AND is_active = true
+           WHERE tenant_id = $1 AND name = $2 AND is_active = true AND NOT {}
            LIMIT 1"#,
-    )
+        crate::services::plan_pause::held_sql("resource_groups.id", Some("$1"))
+    )))
     .bind(tenant_id)
     .bind(crate::constants::groups::DEFAULT_GROUP_NAME)
     .fetch_optional(db)
@@ -4543,7 +4551,9 @@ pub async fn acquire_llm_concurrency(
         // THROUGH the group; the model carries `routed_via_group_id` when it
         // was selected from one.
         if let Some((rg, max)) = routing.filter(|(_, m)| *m > 0) {
-            scopes.push(("routing_group", format!("llm:rg:{rg}"), max as i64));
+            // Two tenants may have a routing group of one id.
+            let key = format!("llm:rg:{}:{rg}", g.tenant_id);
+            scopes.push(("routing_group", key, max as i64));
         }
         dims.extend(scopes.into_iter().map(|(scope, key, max)| LimitDim {
             dim: Dim::slot(format!("brutor:llm_slot:{key}"), max),
@@ -6711,6 +6721,20 @@ pub async fn backfill_llm_shadow_counters(db: &PgPool, usage_state: &UsageState)
     set
 }
 
+/// The id of one record of the usage ledger, for the request `request_id`.
+///
+/// The ledger takes an id once in the whole installation, so that a record
+/// that is written back twice from the spool counts once. A request's id is
+/// the `X-Correlation-ID` its caller sent, if it sent one: two calls of one
+/// caller, or of two tenants, may have the same. As the record's own id it
+/// would leave the second of them out of every cost and quota. So each record
+/// has the request's id and something of its own behind it.
+pub(crate) fn ledger_id(request_id: &str) -> String {
+    // The column holds 255 characters; a ULID has 26.
+    let asked: String = request_id.chars().take(200).collect();
+    format!("{asked}:{}", ulid::Ulid::new())
+}
+
 pub fn write_llm_usage_log(
     usage_state: &Arc<UsageState>,
     writer: &BackgroundWriter,
@@ -6758,7 +6782,7 @@ pub fn write_llm_usage_log(
         currency: Some("USD".to_string()),
         prompt_cost,
         completion_cost,
-        request_id: request_id.to_string(),
+        request_id: ledger_id(request_id),
         status_code: Some(status_code as i32),
         response_time_ms: Some(duration_ms as i32),
         http_method: Some("POST".to_string()),
@@ -6852,7 +6876,7 @@ pub fn write_mcp_usage_log(
         currency: Some("USD".to_string()),
         prompt_cost: None,
         completion_cost: None,
-        request_id: request_id.to_string(),
+        request_id: ledger_id(request_id),
         status_code: Some(status_code as i32),
         response_time_ms: Some(duration_ms as i32),
         http_method: Some(http_method.to_string()),
@@ -6902,7 +6926,7 @@ pub fn write_skill_usage_log(
         currency: Some("USD".to_string()),
         prompt_cost: None,
         completion_cost: None,
-        request_id: request_id.to_string(),
+        request_id: ledger_id(request_id),
         status_code: Some(status_code as i32),
         response_time_ms: Some(duration_ms as i32),
         http_method: Some("POST".to_string()),
@@ -6960,7 +6984,7 @@ pub fn write_embedding_usage_log(
         currency: Some("USD".to_string()),
         prompt_cost,
         completion_cost: None,
-        request_id: request_id.to_string(),
+        request_id: ledger_id(request_id),
         status_code: Some(status_code as i32),
         response_time_ms: Some(duration_ms as i32),
         http_method: Some("POST".to_string()),

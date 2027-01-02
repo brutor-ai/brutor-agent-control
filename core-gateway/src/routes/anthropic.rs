@@ -1316,9 +1316,13 @@ pub(crate) async fn messages(
                     // buffer-and-release redaction, else async-interrupt).
                     let mut stream_guard = crate::services::stream_guard::StreamGuard::new(
                         stream_guardrail_configs.into_vec(),
-                        state_bg.http_client.clone(),
+                        state_bg.http_client(crate::services::tenant_networks::Purpose::Guardrails),
                     )
-                    .for_run(tenant_id_bg.clone(), call_chain_bg.root_task_id.to_string())
+                    .for_run(
+                        &state_bg,
+                        tenant_id_bg.clone(),
+                        call_chain_bg.root_task_id.to_string(),
+                    )
                     .held(held_bg);
                     let mut guardrail_blocked = false;
 
@@ -1347,6 +1351,11 @@ pub(crate) async fn messages(
                     let byte_stream = passed.stream;
                     futures::pin_mut!(byte_stream);
                     'stream: while let Some(chunk_result) = byte_stream.next().await {
+                        // The tenant was stopped while the stream was open.
+                        if stream_guard.ended_with_tenant(&tx).await {
+                            guardrail_blocked = true;
+                            break 'stream;
+                        }
                         match chunk_result {
                             Ok(bytes) => {
                                 total_response_bytes += bytes.len();
@@ -1813,7 +1822,9 @@ pub(crate) async fn messages(
                     auth_ctx.admission_hold.as_deref(),
                 );
                 crate::services::response_cache::with_dispatch_cache(
-                    state.response_cache.dispatch_cache(&headers, &auth_ctx),
+                    state
+                        .response_cache
+                        .dispatch_cache(&state, &headers, &auth_ctx),
                     forward,
                 )
             },

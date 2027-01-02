@@ -406,8 +406,28 @@ def admin_token(control_client: httpx.Client, default_tenant_id: str) -> str:
         )
     body = r.json()
     token = body.get("access_token")
-    assert token, f"tenant login response missing access_token: {body}"
+    if token is None:
+        # Administrators have a second factor: the suite plays the person.
+        person = _person()
+        return person.sign_in(str(control_client.base_url), ADMIN_USERNAME, ADMIN_PASSWORD, ADMIN_AUTHENTICATOR,
+                              tenant_id=default_tenant_id)
     return token
+
+
+#: Where the suite keeps the secret of the administrator's authenticator app.
+ADMIN_AUTHENTICATOR = os.environ.get("BRUTOR_ADMIN_AUTHENTICATOR", os.path.expanduser("~/.brutor-live-authenticator"))
+
+
+def _person():
+    """`deploy/e2e/person.py`: an administrator with an authenticator app."""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[3] / "deploy" / "e2e" / "person.py"
+    spec = importlib.util.spec_from_file_location("e2e_person", path)
+    person = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(person)
+    return person
 
 
 @pytest.fixture(scope="session")

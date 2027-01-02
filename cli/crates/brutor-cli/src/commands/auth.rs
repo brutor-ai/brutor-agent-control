@@ -683,8 +683,17 @@ fn discover_gateway(session: &Session<'_>, base: &str, token: &Secret) -> Option
     let t = session
         .transport(base, Credential::Bearer(token.clone()))
         .ok()?;
-    let root: Value = session.call_json::<(), Value>(&t, &ops::ROOT, None).ok()?;
-    let url = root.get("gateway_base_url")?.as_str()?;
+    // Where every tenant has an address of its own, the console is at the
+    // control plane's `/`, and the address itself says where the gateway is.
+    let (answer, member) = match session.call_json::<(), Value>(&t, &ops::ROOT, None) {
+        Ok(root) => (root, "gateway_base_url"),
+        Err(_) => {
+            let anyone = session.transport(base, Credential::None).ok()?;
+            let address = session.call_json::<(), Value>(&anyone, &ops::ADDRESS, None);
+            (address.ok()?, "gateway")
+        }
+    };
+    let url = answer.get(member)?.as_str()?;
     normalize_url(url, "gateway").ok()
 }
 
@@ -806,7 +815,8 @@ fn password_sign_in(
             }
         };
         let body = types::TwoFactorLoginRequest {
-            code,
+            code: Some(code),
+            passkey: None,
             temp_token: Some(temp),
         };
         session.run(client.post_users_login_2fa(&body))?

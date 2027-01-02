@@ -355,4 +355,29 @@ mod tests {
             "sha256:510e5687803edaf45aa9bf221296b16d316c0ee2e915de111481206d54272494"
         );
     }
+
+    /// The vectors the control plane and the CLI are held to as well.
+    #[test]
+    fn the_shared_vectors() {
+        use base64::Engine as _;
+        let text = include_str!("../../tests/fixtures/skill_bundle_vectors.json");
+        let doc: serde_json::Value = serde_json::from_str(text).unwrap();
+        let vectors = doc["vectors"].as_array().unwrap();
+        assert!(vectors.len() >= 5);
+        for v in vectors {
+            let files: Vec<(&str, Vec<u8>)> = v["files"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(path, b64)| {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(b64.as_str().unwrap())
+                        .unwrap();
+                    (path.as_str(), bytes)
+                })
+                .collect();
+            let digest = bundle_digest(files.iter().map(|(p, b)| (*p, b.as_slice())));
+            assert_eq!(digest, v["digest"], "{}", v["what"]);
+        }
+    }
 }

@@ -218,6 +218,8 @@ async fn no_configuration_means_the_default_with_no_key_and_a_clear_error(pool: 
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn each_tool_reaches_the_configured_provider(pool: PgPool) {
+    // The page that is extracted is on the mock server.
+    brutor_gateway_core::services::outbound_policy::links_reach_for_tests(&["127.0.0.0/8"]);
     let srv = server(&pool).await;
     let m = searxng_answering(json!([
         {"title": "A", "url": "https://a.example/1", "content": "c", "img_src": "https://a.example/i.png"},

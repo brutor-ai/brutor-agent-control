@@ -74,6 +74,7 @@ from app.database.models import admin_device_authorization as device
 from app.database.models.admin_device_authorization import AdminDeviceAuthorization
 from app.middleware import rate_limit
 from app.services import admin_audit
+from app.services.tenant import address, standing
 from app.middleware.trusted_proxies import client_ip
 
 #: The letters of a user code: twenty consonants, no vowel (no word is
@@ -99,7 +100,9 @@ CONSOLE_PATH = "/device"
 
 
 def _sha256(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+    """What is stored of a code. Where tenants have an address each, a code
+    belongs to the one it was made at: at another nobody knows it."""
+    return hashlib.sha256(address.bound(value).encode("utf-8")).hexdigest()
 
 
 def normalise_user_code(raw: str) -> Optional[str]:
@@ -124,10 +127,14 @@ def _aware(moment: datetime) -> datetime:
 
 
 def console_url() -> str:
-    """The Admin Console's base URL: `BRUTOR_ADMIN_CONSOLE_PUBLIC_URL`, else
+    """The Admin Console's base URL: the address the sign-in was started at,
+    where tenants have one each; `BRUTOR_ADMIN_CONSOLE_PUBLIC_URL`, else
     the one origin `BRUTOR_CORS_ORIGINS` lists; 503 when neither says."""
     from app.env_vars import BRUTOR_ADMIN_CONSOLE_PUBLIC_URL, BRUTOR_CORS_ORIGINS
 
+    here = address.current()
+    if here is not None and here.origin:
+        return here.origin
     configured = BRUTOR_ADMIN_CONSOLE_PUBLIC_URL.string()
     if configured:
         return str(configured).rstrip("/")
@@ -499,6 +506,11 @@ def create_device_authorization_router() -> APIRouter:
             refuse_issue("approver_inactive", "The approver can no longer sign in.")
         if not principal.platform_wide and getattr(admin, "tenant_id", None) != row.approver_tenant_id:
             refuse_issue("approver_tenant_changed", "The approver can no longer sign in.")
+        if row.approver_tenant_id:
+            try:
+                standing.require(db, row.approver_tenant_id, standing.SESSION)
+            except Refusal as refusal:
+                refuse_issue(refusal.detail["code"], refusal.detail["message"])
         # Granted again within what the approver holds now: a permission lost
         # since the approval is not handed out.
         try:

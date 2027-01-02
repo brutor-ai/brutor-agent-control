@@ -90,6 +90,7 @@ from app.services.agent_implementation import (
 )
 from app.services.ai_system_judgement_exclusion import evidence_exclusion
 from app.services.drift_resolution import auto_clear
+from app.services.tenant import standing
 
 log = logging.getLogger("brutor.assurance-checks.agent")
 
@@ -799,7 +800,8 @@ def run_agent_checks_all(db: Session) -> Dict[str, int]:
     stop the rest; each tenant commits on its own."""
     totals = {"raised": 0, "resolved": 0, "drift_opened": 0, "drift_resolved": 0,
               "release_events": 0}
-    tenants = [t for (t,) in db.query(AgentIdentity.tenant_id).distinct().all()]
+    tenants = [t for (t,) in standing.working(
+        db.query(AgentIdentity.tenant_id), AgentIdentity.tenant_id, standing.START_WORK).distinct()]
     for tenant_id in sorted(tenants):
         try:
             stats = run_agent_checks(db, tenant_id)

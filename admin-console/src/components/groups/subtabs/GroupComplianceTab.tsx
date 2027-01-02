@@ -44,6 +44,7 @@ import { HelpTip } from '../../ui/HelpTip';
 import { becomesHighRisk } from '../../../lib/identityFloorChange';
 import { useIdentityFloorPreview } from '../../identity/useIdentityFloorPreview';
 import KoreaClassificationField from './KoreaClassificationField';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     group: ResourceGroup;
@@ -373,7 +374,7 @@ const GroupComplianceTab: React.FC<Props> = ({ group, onUpdate }) => {
                         Discard changes
                     </button>
                 )}
-                <button
+                <RoleButton needs="resourcegroup:update"
                     type="button"
                     onClick={asyncHandler(handleSave, 'click')}
                     disabled={!isDirty || saving || floorPreview.busy}
@@ -381,7 +382,7 @@ const GroupComplianceTab: React.FC<Props> = ({ group, onUpdate }) => {
                 >
                     {saving ? <Loader className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
                     Save compliance posture
-                </button>
+                </RoleButton>
             </div>
             {floorPreview.element}
         </div>

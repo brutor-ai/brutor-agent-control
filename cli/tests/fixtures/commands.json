@@ -3067,6 +3067,66 @@
           "subcommands": []
         },
         {
+          "name": "check",
+          "path": "skills check",
+          "about": "Compare the skills on this computer with the approved versions (reads only; exit 9 when one is not approved)",
+          "feature": null,
+          "origin": "community",
+          "external": false,
+          "executable": null,
+          "availability": "available",
+          "runnable": true,
+          "output": "SkillCheck",
+          "exit_codes": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            7,
+            9,
+            11,
+            12,
+            13,
+            130
+          ],
+          "args": [],
+          "flags": [
+            {
+              "name": "tool",
+              "short": null,
+              "help": "Only the directories this tool reads (repeatable; default: every tool's)",
+              "value_type": "enum",
+              "value_name": "TOOL",
+              "values": [
+                "claude-code",
+                "codex",
+                "cursor",
+                "vscode",
+                "gemini",
+                "agents"
+              ],
+              "default": null,
+              "env": null,
+              "required": false,
+              "repeatable": true
+            },
+            {
+              "name": "dir",
+              "short": null,
+              "help": "Look in DIR, a directory of skills or one skill (repeatable; without --tool, only there)",
+              "value_type": "string",
+              "value_name": "DIR",
+              "values": [],
+              "default": null,
+              "env": null,
+              "required": false,
+              "repeatable": true
+            }
+          ],
+          "subcommands": []
+        },
+        {
           "name": "install",
           "path": "skills install",
           "about": "Install a skill into a local tool's skills directory, as the gateway serves it to your runtime key",
@@ -8587,7 +8647,7 @@
     {
       "code": 9,
       "name": "gate_failed",
-      "meaning": "Gate failed: the assurance gate, `lifecycle --check` with missing requirements, evidence that does not verify, a `doctor` check, or a `models probe` of a model that is not healthy"
+      "meaning": "Gate failed: the assurance gate, `lifecycle --check` with missing requirements, evidence that does not verify, a `doctor` check, a `models probe` of a model that is not healthy, or a skill on this computer that is not an approved one (`skills check`)"
     },
     {
       "code": 10,
@@ -8603,6 +8663,11 @@
       "code": 12,
       "name": "not_available",
       "meaning": "Not available here: the feature is not on this server or not licensed, or the server lacks the operation (405, 501)"
+    },
+    {
+      "code": 13,
+      "name": "incomplete",
+      "meaning": "Incomplete: `skills check` could not look at every skill, and found nothing wrong in the rest"
     },
     {
       "code": 130,
@@ -8690,6 +8755,11 @@
       "code": "pending",
       "exit_code": 10,
       "meaning": "Accepted, not complete yet"
+    },
+    {
+      "code": "incomplete",
+      "exit_code": 13,
+      "meaning": "A check could not look at everything"
     },
     {
       "code": "timeout",
@@ -9062,6 +9132,11 @@
       "name": "SkillDistribution",
       "owner": "cli",
       "about": "A skill version's standard distribution: the switch, admission's clearance, and why not (`brutor skills distribution`)"
+    },
+    {
+      "name": "SkillCheck",
+      "owner": "cli",
+      "about": "The skills on this computer, each compared with the approved versions (`brutor skills check`)"
     },
     {
       "name": "AvailableSkillList",

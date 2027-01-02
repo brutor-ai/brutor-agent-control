@@ -84,6 +84,7 @@ from app.database.models.witness import (
     WITNESS_SCOPES,
     Witness,
 )
+from app.database.tenant_rows import of_tenant
 from app.api.v1.models.admin.evidence_documents import (
     BuiltBundle,
     BundleVerificationResult,
@@ -596,10 +597,10 @@ def create_evidence_router(logger: BrutorLogger) -> APIRouter:
             raise HTTPException(status_code=404, detail=f"Record {record_id!r} not found")
         return row
 
-    def _latest_head(db: Session, log_id: str) -> Optional[EvidenceTreeHead]:
+    def _latest_head(db: Session, log: EvidenceLog) -> Optional[EvidenceTreeHead]:
         return (
             db.query(EvidenceTreeHead)
-            .filter(EvidenceTreeHead.log_id == log_id)
+            .filter(EvidenceTreeHead.tenant_id == log.tenant_id, EvidenceTreeHead.log_id == log.log_id)
             .order_by(EvidenceTreeHead.tree_size.desc())
             .first()
         )
@@ -728,7 +729,7 @@ def create_evidence_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         row = _load_record(db, resolved, record_id)
-        log = db.get(EvidenceLog, row.log_id)
+        log = of_tenant(db, EvidenceLog, resolved, row.log_id)
         return RecordDetail(
             **row.to_dict(),
             log=RecordLogRef(
@@ -758,7 +759,7 @@ def create_evidence_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         row = _load_record(db, resolved, record_id)
-        log = db.get(EvidenceLog, row.log_id)
+        log = of_tenant(db, EvidenceLog, resolved, row.log_id)
         current = (log.tree_size or 0) if log else 0
         if current <= 0:
             raise HTTPException(
@@ -874,6 +875,7 @@ def create_evidence_router(logger: BrutorLogger) -> APIRouter:
             unwitnessed = (
                 db.query(func.count(EvidenceTreeHead.id))
                 .filter(
+                    EvidenceTreeHead.tenant_id == log.tenant_id,
                     EvidenceTreeHead.log_id == log.log_id,
                     EvidenceTreeHead.grade == GRADE_STANDALONE,
                 )
@@ -884,7 +886,7 @@ def create_evidence_router(logger: BrutorLogger) -> APIRouter:
                 log_id=log.log_id,
                 tree_size=log.tree_size or 0,
                 root=log.root,
-                last_tree_head=_head_ref(_latest_head(db, log.log_id)),
+                last_tree_head=_head_ref(_latest_head(db, log)),
                 unwitnessed_heads=int(unwitnessed),
             )
 
@@ -924,18 +926,18 @@ def create_evidence_router(logger: BrutorLogger) -> APIRouter:
         for log in logs:
             heads_count = (
                 db.query(func.count(EvidenceTreeHead.id))
-                .filter(EvidenceTreeHead.log_id == log.log_id)
+                .filter(EvidenceTreeHead.tenant_id == log.tenant_id, EvidenceTreeHead.log_id == log.log_id)
                 .scalar()
                 or 0
             )
             receipts_count = (
                 db.query(func.count(EvidenceReceipt.id))
                 .join(EvidenceTreeHead, EvidenceTreeHead.id == EvidenceReceipt.tree_head_id)
-                .filter(EvidenceTreeHead.log_id == log.log_id)
+                .filter(EvidenceTreeHead.tenant_id == log.tenant_id, EvidenceTreeHead.log_id == log.log_id)
                 .scalar()
                 or 0
             )
-            latest = _latest_head(db, log.log_id)
+            latest = _latest_head(db, log)
             items.append(
                 LogListItem(
                     log_id=log.log_id,
@@ -967,10 +969,10 @@ def create_evidence_router(logger: BrutorLogger) -> APIRouter:
     ) -> TreeHeadListResponse:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
-        log = db.get(EvidenceLog, log_id)
-        if log is None or log.tenant_id != resolved:
+        log = of_tenant(db, EvidenceLog, resolved, log_id)
+        if log is None:
             raise HTTPException(status_code=404, detail=f"Log {log_id!r} not found")
-        q = db.query(EvidenceTreeHead).filter(EvidenceTreeHead.log_id == log_id)
+        q = db.query(EvidenceTreeHead).filter(EvidenceTreeHead.tenant_id == resolved, EvidenceTreeHead.log_id == log_id)
         total = q.count()
         heads = q.order_by(EvidenceTreeHead.tree_size.desc()).offset(offset).limit(limit).all()
         receipts = _receipts_for(db, [h.id for h in heads])
@@ -995,8 +997,8 @@ def create_evidence_router(logger: BrutorLogger) -> APIRouter:
     ) -> TreeHeadOut:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
-        head = db.get(EvidenceTreeHead, head_id)
-        if head is None or head.tenant_id != resolved:
+        head = of_tenant(db, EvidenceTreeHead, resolved, head_id)
+        if head is None:
             raise HTTPException(status_code=404, detail=f"Tree head {head_id!r} not found")
         return _head_out(head, _receipts_for(db, [head.id]).get(head.id, []))
 

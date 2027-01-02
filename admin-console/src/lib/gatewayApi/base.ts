@@ -3,10 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { reportRefusedAddress } from '../allowedAddresses';
 import { licenceRefusal, licenceRefusalText, quotaRefusalText, reportLicenceRefusal } from '../licenceRefusal';
 import { isTenantKeyUnavailable, TENANT_KEY_UNAVAILABLE_TEXT } from '../gatewayRefusals';
-import { errorKind, getRecord, getString } from '../narrow';
+import { errorKind, getNumber, getRecord, getString } from '../narrow';
 import { refusalCode, serverRefusal } from '../serverRefusal';
+import { workingFor } from '../workingFor';
+import { HELD_BY_STATE, refusedByState, SUSPENDED_CODE, suspendedByRefusal } from '../tenantState';
 
 /**
  * The base of the Admin Console's API client: the browser
@@ -308,7 +311,7 @@ export class GatewayAPIError extends Error {
  */
 export function withServerDetail(error: unknown): unknown {
     if (error instanceof GatewayAPIError && error.status === 401) {
-        const detail = getString(error.details, 'detail');
+        const detail = getString(error.details, 'detail') ?? getString(getRecord(error.details, 'detail'), 'message');
         if (detail) {
             return new GatewayAPIError(detail, 401, error.code, error.details);
         }
@@ -333,7 +336,15 @@ export interface PasswordSignInAnswer {
     /** The account's password was generated for it and must be changed first (also in `admin`). */
     password_change_required?: boolean;
     requires_2fa?: boolean;
+    /** With `requires_2fa`: what it can be given with here, best first (`passkey`, `totp`, `recovery_code`). */
+    second_factors?: string[];
+    /** With `requires_2fa`: other addresses of the console the person has passkeys at. */
+    passkeys_at?: string[];
+    /** With `requires_2fa`: a code only lets the person add a passkey. */
+    passkeys_only?: boolean;
     requires_2fa_enrollment?: boolean;
+    /** With `requires_2fa_enrollment`: what can be set up, best first (`passkey`, `totp`). */
+    enroll_with?: string[];
 }
 
 /** What a password sign-in gives its caller, for any kind of administrator. */
@@ -353,12 +364,17 @@ export interface PasswordSignIn {
      * issued; every other route refuses it until the change.
      */
     password_change_required?: boolean;
-    /** A code is owed: no session was issued; the second step's token is a cookie the page never sees. */
+    /** A second factor is owed: no session was issued; the second step's token is a cookie the page never sees. */
     requires_2fa?: boolean;
+    second_factors?: string[];
+    passkeys_at?: string[];
+    passkeys_only?: boolean;
+    enroll_with?: string[];
     /**
-     * The tenant's two-factor policy requires 2FA and this admin has
-     * none: no session was issued, and the second-step cookie opens the
-     * enrolment (`startTwoFactorEnrollment`, `completeTwoFactorEnrollment`).
+     * Administrators must have a second factor and this one has none: no
+     * session was issued, and the second-step cookie opens the enrolment
+     * (`askToEnrollPasskey`, `enrollPasskey`; `startTwoFactorEnrollment`,
+     * `completeTwoFactorEnrollment`).
      */
     requires_2fa_enrollment?: boolean;
 }
@@ -472,6 +488,9 @@ export class GatewayApiBase {
                 tenant_id: response.tenant_id,
                 tenant_display_name: response.tenant_display_name,
                 requires_2fa: true,
+                second_factors: response.second_factors ?? [],
+                passkeys_at: response.passkeys_at ?? [],
+                passkeys_only: response.passkeys_only === true,
             };
         }
 
@@ -485,6 +504,7 @@ export class GatewayApiBase {
                 tenant_id: response.tenant_id,
                 tenant_display_name: response.tenant_display_name,
                 requires_2fa_enrollment: true,
+                enroll_with: response.enroll_with ?? [],
             };
         }
 
@@ -562,7 +582,13 @@ export class GatewayApiBase {
         const requestMethod = (fetchOptions.method ?? 'GET').toUpperCase();
         const retriable = idempotent ?? (requestMethod === 'GET' || requestMethod === 'HEAD');
 
-        const url = `${this.baseUrl}${withTenantId(endpoint, ofNoTenant ? null : actingTenantId)}`;
+        // Nothing is sent that the state of the tenant's account refuses.
+        const held = refusedByState(requestMethod, endpoint);
+        if (held !== null) {
+            throw new GatewayAPIError(held, 403, HELD_BY_STATE);
+        }
+
+        const url = `${this.baseUrl}${withTenantId(endpoint, ofNoTenant ? null : actingTenantId ?? workingFor()?.tenantId ?? null)}`;
 
         // Build headers
         const headers: Record<string, string> = {
@@ -703,6 +729,12 @@ export class GatewayApiBase {
                     if (mustChangePassword && typeof window !== 'undefined') {
                         window.dispatchEvent(new CustomEvent(PASSWORD_CHANGE_REQUIRED_EVENT));
                     }
+                    // The account was suspended meanwhile: nothing more is asked.
+                    if (processedResponse.status === 403 && refusalCode(errorDetails) === SUSPENDED_CODE) {
+                        suspendedByRefusal(errorMessage);
+                    }
+                    // A private address was refused: a notice says what to do.
+                    reportRefusedAddress(errorMessage);
                     const error = new GatewayAPIError(
                         errorMessage,
                         processedResponse.status,
@@ -763,6 +795,8 @@ export class GatewayApiBase {
                     }
                     try {
                         const data = JSON.parse(text);
+                        // A connection test answers 200 and says that it failed.
+                        reportRefusedAddress(data);
                         return data;
                     } catch (e) {
                         console.error('Failed to parse JSON response:', errorKind(e));
@@ -853,6 +887,8 @@ export class GatewayApiBase {
     private shouldRetry(error: any): boolean {
         // Retry on network errors, timeouts, and certain HTTP status codes
         if (error instanceof GatewayAPIError) {
+            // Who says how long to wait is not asked again before.
+            if (error.status === 429 && (getNumber(serverRefusal(error)?.context, 'retry_after_seconds') ?? 0) > 3) return false;
             return error.status === 0 || // Network error
                 error.status === 408 || // Timeout
                 error.status === 429 || // Rate limited

@@ -38,6 +38,7 @@ use brutor_gateway_core::services::drift::{
 use brutor_gateway_core::services::liveness;
 
 use super::common;
+use brutor_gateway_core::services::tenant_gate::NoTenantGate;
 
 // ---------------------------------------------------------------------------
 // Seeding
@@ -970,7 +971,7 @@ async fn liveness_shares_ignore_runs_inside_a_declared_window(pool: PgPool) {
         .unwrap();
     }
     let load = || async {
-        liveness::load_candidates(&pool)
+        liveness::load_candidates(&pool, &NoTenantGate)
             .await
             .into_iter()
             .find(|c| c.tenant_id == t)

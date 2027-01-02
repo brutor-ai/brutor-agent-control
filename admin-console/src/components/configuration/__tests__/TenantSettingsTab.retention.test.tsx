@@ -140,6 +140,27 @@ describe('TenantSettingsTab — Data Retention', () => {
         await waitFor(() => expect(lastPatchBody().data_retention).toBeNull());
     });
 
+    it('says for how long the plan keeps logs, where tenants have one, and takes no more', async () => {
+        wireRequests(tenant({ plan: { features: {}, log_days: 30 } }));
+        await openRetention();
+        expect(screen.getByTestId('retention-plan')).toHaveTextContent('Your plan keeps logs, bodies and runs for 30 days.');
+        expect(screen.getByTestId('retention-tab')).not.toHaveTextContent('nothing is ever removed');
+        fireEvent.click(screen.getByTestId('retention-enabled'));
+        for (const days of ['body_days', 'log_days', 'run_days']) {
+            expect(screen.getByTestId(`retention-${days}`)).toHaveAttribute('max', '30');
+        }
+        expect(screen.getAllByText('days · blank = 30, as your plan')).toHaveLength(3);
+    });
+
+    it('says nothing of a plan where tenants have none', async () => {
+        wireRequests(tenant());
+        await openRetention();
+        expect(screen.queryByTestId('retention-plan')).toBeNull();
+        expect(screen.getByTestId('retention-tab')).toHaveTextContent('nothing is ever removed');
+        fireEvent.click(screen.getByTestId('retention-enabled'));
+        expect(screen.getByTestId('retention-log_days')).toHaveAttribute('max', '3650');
+    });
+
     it('flags a body window longer than the log window before save', async () => {
         wireRequests(tenant());
         await openRetention();

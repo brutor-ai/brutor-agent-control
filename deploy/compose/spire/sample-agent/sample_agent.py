@@ -26,10 +26,15 @@ Settings (environment):
   BRUTOR_TENANT_ID          sent as X-Tenant-ID (read by the SDK)
   SPIRE_SAMPLE_MODEL        the model to call; empty: the first one the
                             gateway lists for this agent
+  SPIRE_SAMPLE_IDENTITY_WITHIN  seconds the first JWT-SVID is asked for (30)
   BRUTOR_GATEWAY_MTLS_URL   the gateway's mTLS listener, https://core:8443
                             with the override; unset: no mTLS call
   BRUTOR_GATEWAY_SPIFFE_ID  the SPIFFE ID the gateway's certificate must name
                             (read by the SDK on the mTLS call)
+
+A new registration entry reaches the SPIRE Agent at its next sync with the
+server, within some seconds: until then the Workload API gives this program no
+identity, and it asks again for up to half a minute.
 
 Exit status: 0 every call succeeded; 2 no JWT-SVID, or the exchange refused
 it; 3 no model to call; 4 the gateway refused a call; 5 no mutual TLS with
@@ -57,6 +62,9 @@ TIMEOUT = 60.0
 # can still have none (404), so ending it is tried again for this long.
 END_WITHIN = 10.0
 END_EVERY = 0.5
+# How long the first JWT-SVID is asked for (the SPIRE Agent syncs every 5 s).
+IDENTITY_WITHIN = float(os.environ.get("SPIRE_SAMPLE_IDENTITY_WITHIN", "30"))
+IDENTITY_EVERY = 1.0
 PROMPT = "Reply with one word: ready."
 
 
@@ -240,11 +248,24 @@ def _run_mtls(base: str) -> int:
 
 def _run() -> int:
     svid = WorkloadAuth(audience=AUDIENCE, source="spiffe")
-    try:
-        token = svid.token()
-    except WorkloadTokenError as error:
-        print(f"No JWT-SVID from the SPIRE Agent: {error}", file=sys.stderr)
-        return 2
+    deadline, waiting = time.monotonic() + IDENTITY_WITHIN, False
+    while True:
+        try:
+            token = svid.token()
+            break
+        except WorkloadTokenError as error:
+            if time.monotonic() >= deadline:
+                print(
+                    f"No JWT-SVID from the SPIRE Agent within {IDENTITY_WITHIN:g} s: {error}. Does the SPIRE Server have "
+                    "the entry spiffe://brutor.local/sample-agent for this user id (the start script's --with-spire "
+                    "makes it), and does spire-agent run?",
+                    file=sys.stderr,
+                )
+                return 2
+            if not waiting:
+                print("waiting for the SPIRE Agent to have this workload's registration entry", flush=True)
+                waiting = True
+            time.sleep(IDENTITY_EVERY)
     left = max(0, int(svid.expires_at - time.time()))
     print(f"workload identity: {_subject(token)} (a JWT-SVID, valid for {left} s more)")
     # Every call carries the Brutor token the exchange issues for the SVID;

@@ -149,7 +149,8 @@ in the manifest, or a file whose bytes or length differ from it, gets `422`
 gets `422` `content_manifest_invalid`. `language` is one of
 `PYTHON`, `JAVASCRIPT`, `TYPESCRIPT`, `BASH`; `execution_mode` is `SANDBOX`,
 `TRUSTED` or `DISABLED`. `curl -s http://localhost:8210/metrics` now shows the
-run, and `skill_runner_sandbox_ready{check}` for each check.
+run, `skill_runner_sandbox_ready{check}` for each check, and, some seconds after
+the start, `skill_runner_scanner_works{scanner}` for each skill scanner.
 
 ## 4. Behind a Core Gateway from source
 

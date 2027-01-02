@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { GroupMember } from '../../../lib/groupTypes';
 import { UserAvatar } from '../../ui/UserAvatar';
+import { RoleButton } from '../../common/RoleButton';
 
 interface GroupMembersTableViewProps {
     members: GroupMember[];
@@ -209,7 +210,7 @@ const GroupMembersTableView: React.FC<GroupMembersTableViewProps> = ({
                                             </button>
                                         )}
                                         {isDirect && (
-                                            <button
+                                            <RoleButton needs="resourcegroup:update"
                                                 onClick={() => onRemove(member.user_id, member.username)}
                                                 disabled={isRemoving}
                                                 className="p-1.5 text-red-600 hover:text-red-700 hover:bg-surface-alt rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
@@ -220,7 +221,7 @@ const GroupMembersTableView: React.FC<GroupMembersTableViewProps> = ({
                                                 ) : (
                                                     <UserMinus className="w-4 h-4" />
                                                 )}
-                                            </button>
+                                            </RoleButton>
                                         )}
                                     </div>
                                 </td>

@@ -62,13 +62,18 @@ class ProvisioningContext:
     db: Session
     tenant: Tenant
     result: ProvisioningResult
-    admin_username: str
+    #: None: the tenant is created without an administrator.
+    admin_username: Optional[str]
     admin_password: str
     admin_email: str
     admin_full_name: str = "Tenant Administrator"
     admin_avatar_url: str = ""
     seed_llms: bool = True
     portal_user: Optional[dict] = None
+    #: All of it or nothing: the caller's transaction holds more than the
+    #: tenant. The first step that fails stops the run
+    #: (`ProvisioningIncomplete`), and no step commits.
+    whole: bool = False
 
     @property
     def logger(self) -> BrutorLogger:
@@ -88,10 +93,24 @@ class ProvisioningStep:
     feature: Optional[str] = None
 
 
-def run_provisioning_steps(context: ProvisioningContext, steps: Sequence[ProvisioningStep]) -> None:
-    """Run the steps in order. A step that raises stops the run."""
+class ProvisioningIncomplete(RuntimeError):
+    """A step of a provisioning that is to be whole failed. The transaction
+    may have been rolled back by then; the caller keeps nothing of it."""
+
+    def __init__(self, step: str) -> None:
+        super().__init__(f"tenant provisioning stopped at the step {step!r}")
+        self.step = step
+
+
+def run_provisioning_steps(
+    context: ProvisioningContext, steps: Sequence[ProvisioningStep], *, whole: bool = False
+) -> None:
+    """Run the steps in order. A step that raises stops the run; with `whole`,
+    so does the first that leaves a warning (`ProvisioningIncomplete`)."""
     for step in steps:
         step.run(context)
+        if whole and context.result.warnings:
+            raise ProvisioningIncomplete(step.name)
 
 
 def _roles(ctx: ProvisioningContext) -> None:
@@ -118,6 +137,9 @@ def _tenant_admin(ctx: ProvisioningContext) -> None:
     admin_email = ctx.admin_email
     admin_full_name = ctx.admin_full_name
     admin_avatar_url = ctx.admin_avatar_url
+
+    if admin_username is None:
+        return
 
     # ================================================================
     # 2. Create Default Tenant Admin
@@ -386,6 +408,7 @@ def _llm_models(ctx: ProvisioningContext) -> None:
                     tenant_id=tenant.id,
                     default_group_id=result.default_group_id,
                     logger=logger,
+                    commit=not ctx.whole,
                 )
                 result.llm_count = len(llm_ids)
 

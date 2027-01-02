@@ -67,6 +67,7 @@ import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { ManagedAsCodeBadge } from '../common/ManagedAsCode';
 import { useConfigOwnership } from '../../hooks/useConfigOwnership';
 import { useManagedEditGuard } from '../../hooks/useManagedEditGuard';
+import { RoleButton } from '../common/RoleButton';
 
 type ViewMode = 'list' | 'detail';
 /** Edit dialog target — only ever an existing card. The "Add" path
@@ -372,7 +373,7 @@ const AgentCardsTab: React.FC = () => {
                     >
                         <RefreshCw className={`w-5 h-5 ${refreshing ? 'animate-spin' : ''}`} />
                     </button>
-                    <button
+                    <RoleButton needs="a2a:card:update"
                         onClick={asyncHandler(runBulkHealthCheck, 'click')}
                         disabled={healthChecking || cards.length === 0}
                         className="flex items-center space-x-2 px-4 py-2 text-sm font-medium text-secondary border border-strong rounded-lg hover:bg-surface-alt transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
@@ -384,7 +385,7 @@ const AgentCardsTab: React.FC = () => {
                             <Activity className="w-4 h-4" />
                         )}
                         <span>{healthChecking ? 'Checking…' : 'Health Check'}</span>
-                    </button>
+                    </RoleButton>
                     <button
                         onClick={() => setTenantKeyOpen(true)}
                         className="flex items-center space-x-2 px-4 py-2 text-sm font-medium text-primary-700 bg-primary-50 border border-primary-200 rounded-lg hover:bg-primary-100 transition-colors"
@@ -392,20 +393,20 @@ const AgentCardsTab: React.FC = () => {
                         <KeyRound className="w-4 h-4" />
                         <span>Signing Keys</span>
                     </button>
-                    <button
+                    <RoleButton needs="a2a:card:import"
                         onClick={() => setImportOpen(true)}
                         className="flex items-center space-x-2 px-4 py-2 text-sm font-medium text-secondary border border-strong rounded-lg hover:bg-surface-alt transition-colors"
                     >
                         <Download className="w-4 h-4" />
                         <span>Import</span>
-                    </button>
-                    <button
+                    </RoleButton>
+                    <RoleButton needs="a2a:card:import"
                         onClick={() => setCreating(true)}
                         className="flex items-center space-x-2 px-4 py-2 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors"
                     >
                         <Plus className="w-4 h-4" />
                         <span>New Card</span>
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 
@@ -468,30 +469,30 @@ const AgentCardsTab: React.FC = () => {
                                     <span>Edit</span>
                                 </button>
                                 {activeCard.trust_tier !== 'revoked' && (
-                                    <button
+                                    <RoleButton needs="a2a:card:sign"
                                         onClick={() => managed.guard(ownership.ownerOf(activeCard.id), 'edit', asyncHandler(() => handleSign(activeCard), 'click'))}
                                         className="flex items-center space-x-1.5 px-3 py-1.5 text-sm font-medium text-primary-700 bg-primary-50 border border-primary-200 rounded-lg hover:bg-primary-100 transition-colors"
                                     >
                                         <FileSignature className="w-4 h-4" />
                                         <span>Sign</span>
-                                    </button>
+                                    </RoleButton>
                                 )}
                                 {activeCard.trust_tier !== 'revoked' && (
-                                    <button
+                                    <RoleButton needs="a2a:card:revoke"
                                         onClick={() => managed.guard(ownership.ownerOf(activeCard.id), 'edit', asyncHandler(() => handleRevoke(activeCard), 'click'))}
                                         className="flex items-center space-x-1.5 px-3 py-1.5 text-sm font-medium text-red-600 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 transition-colors"
                                     >
                                         <XCircle className="w-4 h-4" />
                                         <span>Revoke</span>
-                                    </button>
+                                    </RoleButton>
                                 )}
-                                <button
+                                <RoleButton needs="a2a:card:delete"
                                     onClick={() => managed.guard(ownership.ownerOf(activeCard.id), 'delete', asyncHandler(() => handleDelete(activeCard), 'click'))}
                                     className="flex items-center space-x-1.5 px-3 py-1.5 text-sm font-medium text-secondary border border-strong rounded-lg hover:bg-surface-alt transition-colors"
                                 >
                                     <Trash2 className="w-4 h-4" />
                                     <span>Delete</span>
-                                </button>
+                                </RoleButton>
                             </div>
                         )}
                     </div>
@@ -830,7 +831,7 @@ const RowActionMenu: React.FC<RowActionMenuProps> = ({
         onClick: () => void,
         opts?: { destructive?: boolean; disabled?: boolean },
     ) => (
-        <button
+        <RoleButton needs="a2a:card:update"
             type="button"
             disabled={opts?.disabled}
             onClick={() => { setOpen(false); onClick(); }}
@@ -840,7 +841,7 @@ const RowActionMenu: React.FC<RowActionMenuProps> = ({
         >
             <Icon className="w-4 h-4" />
             <span>{label}</span>
-        </button>
+        </RoleButton>
     );
 
     return (

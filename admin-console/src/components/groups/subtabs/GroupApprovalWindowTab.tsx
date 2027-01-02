@@ -30,6 +30,7 @@ import {
     windowProblem,
     windowText,
 } from '../../../lib/approvalWindow';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     group: ResourceGroup;
@@ -194,7 +195,7 @@ const GroupApprovalWindowTab: React.FC<Props> = ({ group, onUpdate }) => {
                     <RotateCcw className="w-4 h-4" />
                     <span>Revert</span>
                 </button>
-                <button
+                <RoleButton needs="resourcegroup:update"
                     type="button"
                     onClick={asyncHandler(save, 'click')}
                     disabled={!dirty || saving || problem != null}
@@ -202,7 +203,7 @@ const GroupApprovalWindowTab: React.FC<Props> = ({ group, onUpdate }) => {
                 >
                     {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
                     <span>Save</span>
-                </button>
+                </RoleButton>
             </div>
         </div>
     );

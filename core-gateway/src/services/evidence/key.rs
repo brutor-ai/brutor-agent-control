@@ -582,7 +582,10 @@ fn document(extra: Vec<serde_json::Value>) -> serde_json::Value {
 pub async fn well_known_document_with_tenants(
     pool: &PgPool,
 ) -> Result<serde_json::Value, sqlx::Error> {
-    let rows = stored_keys(pool).await?;
+    // At a tenant's own address the document names no other tenant's keys.
+    let own = crate::services::address::tenant();
+    let mut rows = stored_keys(pool).await?;
+    rows.retain(|row| own.is_none() || row.tenant_id.is_none() || row.tenant_id == own);
     let log_ids: std::collections::HashMap<String, String> =
         sqlx::query_as::<_, (String, String)>("SELECT tenant_id, log_id FROM evidence_logs")
             .fetch_all(pool)

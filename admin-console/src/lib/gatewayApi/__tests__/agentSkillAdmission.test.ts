@@ -66,14 +66,14 @@ describe('AgentSkillsApi admission', () => {
         expect(request).toHaveBeenLastCalledWith('/v1/admin/skill-admission/policy', { method: 'GET' });
         const policy = {
             origins: {
-                manual: { required_scanners: [], separation_of_duties: false, dependency_pinning: 'off' as const },
-                zip: { required_scanners: [], separation_of_duties: true, dependency_pinning: 'off' as const },
-                git: { required_scanners: [], separation_of_duties: true, dependency_pinning: 'off' as const },
+                manual: { required_scanners: [], separation_of_duties: false, dependency_pinning: 'off' as const, commands_on_load: 'block' as const, preapproved_shells: 'report' as const },
+                zip: { required_scanners: [], separation_of_duties: true, dependency_pinning: 'off' as const, commands_on_load: 'block' as const, preapproved_shells: 'report' as const },
+                git: { required_scanners: [], separation_of_duties: true, dependency_pinning: 'off' as const, commands_on_load: 'block' as const, preapproved_shells: 'report' as const },
             },
             trusted_origins: ['manual' as const],
             block_severity: 'high' as const,
             max_evidence_age_days: 30,
-            max_exception_days: 90,
+            max_exception_days: 90, rescan_days: 7, on_bad_rescan: 'alert' as const,
         };
         await c.putSkillAdmissionPolicy({ expected_version: 2, policy });
         expect(request).toHaveBeenLastCalledWith('/v1/admin/skill-admission/policy', { method: 'PUT', body: JSON.stringify({ expected_version: 2, policy }) });

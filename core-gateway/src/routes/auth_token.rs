@@ -198,11 +198,12 @@ async fn exchange_answer(
     // A DPoP proof is judged completely, its replay write included, before
     // the subject token and the agent's binding.
     let proof = if crate::services::dpop::carries_proof(&parts.headers) {
+        let htu_base = client_ip.pop().htu_base(client_ip.listener());
         let proof_request = crate::services::dpop::ProofRequest {
             tenant_id: &tenant.tenant_id,
             method: parts.method.as_str(),
             path: client_ip.path(),
-            htu_base: client_ip.pop().htu_base(client_ip.listener()),
+            htu_base: htu_base.as_deref(),
             audience: crate::services::dpop_nonce::NonceAudience::Token,
             bound: None,
         };

@@ -278,7 +278,10 @@ elseif ($publicHost.Contains(':')) { $publicHost = "[$publicHost]" }
 # --- Preflight (scripts\preflight.ps1) ---
 # One list of what is missing or must be upgraded; a blocker stops here, before
 # anything is started (not for -RefreshCloudRanges, which starts nothing).
+# With the mTLS override Compose refuses a call without the spire profile.
 if (-not $CloudRangesRefreshOnly) {
+    $PreflightCompose = @()
+    if ($WithMtls) { $PreflightCompose = @('--profile', 'spire') }
     Test-PreflightResources
     Test-PreflightPorts
     Test-PreflightSandbox
@@ -323,6 +326,7 @@ $signIn = @(
     '  Admin Console, tenant administrator:'
     "    User name: $adminUser"
     '    Password:  BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD in .env'
+    '    The first sign-in sets up a second factor: a passkey, or an authenticator app'
 )
 # -UpgradeFrom: the old folder retired, and what was done.
 if ($UpgradeFrom) { Complete-InstallationUpgrade }

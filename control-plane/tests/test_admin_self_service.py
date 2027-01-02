@@ -69,6 +69,8 @@ from tests.app_factory import harness_extras
 
 
 from app.database.models.admin_mfa import AdminMfaReset, AdminRecoveryCode  # noqa: E402
+from app.database.models.admin_passkey import AdminPasskey, UsedPasskeyChallenge  # noqa: E402
+from app.database.models.platform_settings import PlatformSettings  # noqa: E402
 from tests.totp_codes import next_code, totp_steps  # noqa: F401 (totp_steps: an autouse fixture)
 
 
@@ -85,6 +87,9 @@ REQUIRED_TABLES = [
     SystemAdminAuditLog.__table__,
     TenantAdminAuditLog.__table__,
     AdminRecoveryCode.__table__,
+    AdminPasskey.__table__,
+    PlatformSettings.__table__,
+    UsedPasskeyChallenge.__table__,
     AdminMfaReset.__table__,
     IssuerSigningKey.__table__,
 ]
@@ -325,7 +330,7 @@ class TestTotpSecretAtRest:
     def test_setup_never_stores_the_secret_in_clear(self, admin_token, harness):
         token, kind = admin_token
         secret = harness.client.post(
-            "/v1/admin/users/me/2fa/setup", headers=harness.bearer(token)
+            "/v1/admin/users/me/2fa/setup", headers=harness.bearer(token), json={"current_password": "Secret123!"},
         ).json()["secret"]
         s = harness.new_session()
         try:
@@ -336,7 +341,7 @@ class TestTotpSecretAtRest:
     def test_a_clear_secret_is_refused_not_trusted(self, admin_token, harness):
         token, kind = admin_token
         secret = harness.client.post(
-            "/v1/admin/users/me/2fa/setup", headers=harness.bearer(token)
+            "/v1/admin/users/me/2fa/setup", headers=harness.bearer(token), json={"current_password": "Secret123!"},
         ).json()["secret"]
         s = harness.new_session()
         try:
@@ -368,7 +373,7 @@ class TestTwoFactorEnrollment:
 
         # Setup — returns the shared secret + provisioning URI.
         r = harness.client.post(
-            "/v1/admin/users/me/2fa/setup", headers=harness.bearer(token)
+            "/v1/admin/users/me/2fa/setup", headers=harness.bearer(token), json={"current_password": "Secret123!"},
         )
         assert r.status_code == 200, r.text
         secret = r.json()["secret"]
@@ -414,7 +419,7 @@ class TestTwoFactorEnrollment:
 
         # Enroll first.
         secret = harness.client.post(
-            "/v1/admin/users/me/2fa/setup", headers=harness.bearer(token)
+            "/v1/admin/users/me/2fa/setup", headers=harness.bearer(token), json={"current_password": "Secret123!"},
         ).json()["secret"]
         harness.client.post(
             "/v1/admin/users/me/2fa/verify",
@@ -458,7 +463,7 @@ def _enrol_2fa(harness, kind: str) -> str:
     else:
         token = harness.login_tenant()
     secret = harness.client.post(
-        "/v1/admin/users/me/2fa/setup", headers=harness.bearer(token)
+        "/v1/admin/users/me/2fa/setup", headers=harness.bearer(token), json={"current_password": "Secret123!"},
     ).json()["secret"]
     harness.client.post(
         "/v1/admin/users/me/2fa/verify",

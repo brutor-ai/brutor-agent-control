@@ -7,7 +7,8 @@
           "id": "inbox",
           "label": "Inbox",
           "icon": "Inbox",
-          "requiresTenantAdmin": true
+          "requiresTenantAdmin": true,
+          "requiresPermission": "assurance_inbox:read"
         },
         {
           "id": "approvals",
@@ -19,13 +20,15 @@
           "id": "mission-control",
           "label": "Overview",
           "icon": "Network",
-          "requiresTenantAdmin": true
+          "requiresTenantAdmin": true,
+          "requiresPermission": "resourcegroup:read"
         },
         {
           "id": "mission-control-metrics",
           "label": "Analytics",
           "icon": "Gauge",
-          "requiresTenantAdmin": true
+          "requiresTenantAdmin": true,
+          "requiresPermission": "proxy:stats:read"
         }
       ]
     },
@@ -44,6 +47,7 @@
           "label": "Resource Groups",
           "icon": "Boxes",
           "requiresTenantAdmin": true,
+          "requiresPermission": "resourcegroup:read",
           "dynamicChildren": true,
           "children": []
         },
@@ -61,17 +65,26 @@
                 {
                   "id": "llm-providers",
                   "label": "Providers",
-                  "icon": "Globe"
+                  "icon": "Globe",
+                  "requiresPermission": "ai:model:read"
                 },
                 {
                   "id": "llm-models",
                   "label": "Configuration",
-                  "icon": "Settings"
+                  "icon": "Settings",
+                  "requiresPermission": "ai:model:read"
+                },
+                {
+                  "id": "exchange-rates",
+                  "label": "Exchange Rates",
+                  "icon": "ArrowLeftRight",
+                  "requiresPermission": "currency_rate:read"
                 },
                 {
                   "id": "llm-routing",
                   "label": "Routing",
-                  "icon": "Share2"
+                  "icon": "Share2",
+                  "requiresPermission": "llm:router:read"
                 }
               ]
             },
@@ -83,14 +96,16 @@
                 {
                   "id": "mcp-config",
                   "label": "Configuration",
-                  "icon": "Settings"
+                  "icon": "Settings",
+                  "requiresPermission": "mcp:server:read"
                 }
               ]
             },
             {
               "id": "idp",
               "label": "Identity Providers",
-              "icon": "Shield"
+              "icon": "Shield",
+              "requiresPermission": "idp:server:read"
             },
             {
               "id": "agent-skills-section",
@@ -100,12 +115,14 @@
                 {
                   "id": "agent-skills",
                   "label": "Configuration",
-                  "icon": "Settings"
+                  "icon": "Settings",
+                  "requiresPermission": "agent_skill:read"
                 },
                 {
                   "id": "agent-skill-sources",
                   "label": "Sources",
-                  "icon": "GitBranch"
+                  "icon": "GitBranch",
+                  "requiresPermission": "agent_skill:read"
                 }
               ]
             },
@@ -117,27 +134,32 @@
                 {
                   "id": "a2a-agent-cards",
                   "label": "Cards",
-                  "icon": "IdCard"
+                  "icon": "IdCard",
+                  "requiresPermission": "a2a:card:read"
                 },
                 {
                   "id": "a2a-identities",
                   "label": "Identities",
-                  "icon": "Bot"
+                  "icon": "Bot",
+                  "requiresPermission": "agent_identity:read"
                 },
                 {
                   "id": "a2a-tasks",
                   "label": "Tasks",
-                  "icon": "ListChecks"
+                  "icon": "ListChecks",
+                  "requiresPermission": "a2a:task:read"
                 },
                 {
                   "id": "a2a-delegation-graphs",
                   "label": "Delegation Graphs",
-                  "icon": "GitBranch"
+                  "icon": "GitBranch",
+                  "requiresPermission": "a2a:delegation:read"
                 },
                 {
                   "id": "a2a-tenant-key",
                   "label": "Signing Keys",
-                  "icon": "KeyRound"
+                  "icon": "KeyRound",
+                  "requiresPermission": "a2a:tenant_key:read"
                 }
               ]
             }
@@ -164,7 +186,8 @@
             {
               "id": "guardrails",
               "label": "Guardrails",
-              "icon": "ShieldCheck"
+              "icon": "ShieldCheck",
+              "requiresPermission": "guardrail:read"
             },
             {
               "id": "policy-section",
@@ -180,7 +203,8 @@
                 {
                   "id": "argument-policies",
                   "label": "Argument Policies",
-                  "icon": "Braces"
+                  "icon": "Braces",
+                  "requiresPermission": "argument_policy:read"
                 },
                 {
                   "id": "agent-policies",
@@ -193,7 +217,8 @@
             {
               "id": "incident-windows",
               "label": "Incident Windows",
-              "icon": "CalendarX"
+              "icon": "CalendarX",
+              "requiresPermission": "resourcegroup:read"
             }
           ]
         }
@@ -232,7 +257,8 @@
             {
               "id": "compliance-evidence",
               "label": "Evidence Ledger",
-              "icon": "ScrollText"
+              "icon": "ScrollText",
+              "requiresPermission": "evidence:read"
             },
             {
               "id": "compliance-oversight",
@@ -270,7 +296,8 @@
             {
               "id": "video-gen-jobs",
               "label": "Video Gen Jobs",
-              "icon": "Film"
+              "icon": "Film",
+              "requiresPermission": "ai:model:read"
             }
           ]
         },
@@ -283,17 +310,20 @@
             {
               "id": "monitoring-audit-logs",
               "label": "Admin Audit Logs",
-              "icon": "ScrollText"
+              "icon": "ScrollText",
+              "requiresPermission": "admin:audit:read"
             },
             {
               "id": "monitoring-proxy-logs",
               "label": "Proxy Logs",
-              "icon": "ScrollText"
+              "icon": "ScrollText",
+              "requiresPermission": "proxy:logs:read"
             },
             {
               "id": "monitoring-audit-export",
               "label": "Audit Export",
-              "icon": "Download"
+              "icon": "Download",
+              "requiresPermission": "proxy:logs:read"
             }
           ]
         }
@@ -312,13 +342,15 @@
           "id": "config",
           "label": "Settings",
           "icon": "Settings",
-          "requiresTenantAdmin": true
-        },
-        {
-          "id": "exchange-rates",
-          "label": "Exchange rates",
-          "icon": "ArrowLeftRight",
-          "requiresPermission": "currency_rate:read"
+          "requiresTenantAdmin": true,
+          "requiresPermission": [
+            "ai:model:read",
+            "gateway:config:read",
+            "notification:read",
+            "integration_credentials:read",
+            "keyring:read",
+            "allowed_address:read"
+          ]
         },
         {
           "id": "system",
@@ -344,7 +376,8 @@
             {
               "id": "system-chains",
               "label": "Audit Chains",
-              "icon": "ShieldCheck"
+              "icon": "ShieldCheck",
+              "requiresPermission": "evidence:read"
             },
             {
               "id": "system-audit",
@@ -552,7 +585,8 @@
       "name": "groups",
       "ids": [
         "groups",
-        "groups-create"
+        "groups-create",
+        "groups-create-ai-system"
       ],
       "prefixes": [
         "groups:"
@@ -716,7 +750,9 @@
       "ids": [
         "users"
       ],
-      "prefixes": [],
+      "prefixes": [
+        "users:"
+      ],
       "edition": null
     },
     {
@@ -737,6 +773,7 @@
     "a2a-tasks": "a2a-tasks",
     "a2a-tenant-key": "a2a-tenant-key",
     "agent-policies": "agent-policies",
+    "agent-sign-in": null,
     "agent-skill-sources": "agent-skill-sources",
     "agent-skills": "agent-skills",
     "agent-skills-section": null,
@@ -767,6 +804,7 @@
     "governance": null,
     "groups": "groups",
     "groups-create": "groups",
+    "groups-create-ai-system": "groups",
     "groups:target": "groups",
     "guardrails": "guardrails",
     "idp": "idp",
@@ -795,18 +833,24 @@
     "monitoring-audit-logs": "monitoring-audit-logs",
     "monitoring-proxy-logs": "monitoring-proxy-logs",
     "my-profile": null,
+    "plan-usage": null,
+    "plan-usage:ai-systems": null,
     "platform-licence": null,
     "platform-mcp-registry": null,
     "platform-overview": null,
+    "platform-private-addresses": null,
+    "platform-private-addresses:target": null,
     "platform-prompt-cache": null,
     "platform-settings": null,
     "policies": null,
     "policy-section": null,
+    "private-networks": null,
     "prompt-cache": null,
     "resources": null,
     "semantic-cache": null,
     "semantic-policies": "semantic-policies",
     "server-management": null,
+    "support-access": null,
     "system": null,
     "system-admins": null,
     "system-audit": "system",
@@ -824,7 +868,9 @@
     "tenants": null,
     "traffic-import": null,
     "users": "users",
-    "video-gen-jobs": "video-gen-jobs"
+    "users:target": "users",
+    "video-gen-jobs": "video-gen-jobs",
+    "whole-export": null
   },
   "slots": {}
 }

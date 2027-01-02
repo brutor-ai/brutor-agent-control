@@ -51,6 +51,7 @@ import { A2aApi } from './a2a';
 import { SystemOpsApi } from './systemOps';
 import { ToolApprovalsApi } from './toolApprovals';
 import { IdentityApi } from './identity';
+import { AllowedAddressesApi } from './allowedAddresses';
 import { KeyringApi } from './keyring';
 import { IntegrationsApi } from './integrations';
 import { RunPoliciesApi } from './runPolicies';
@@ -100,6 +101,7 @@ export const BUILTIN_API_MODULES = [
     { name: 'toolApprovals', feature: null, mixin: ToolApprovalsApi },
     { name: 'identity', feature: null, mixin: IdentityApi },
     { name: 'keyring', feature: null, mixin: KeyringApi },
+    { name: 'allowedAddresses', feature: null, mixin: AllowedAddressesApi },
     { name: 'integrations', feature: null, mixin: IntegrationsApi },
     { name: 'currencyRates', feature: null, mixin: CurrencyRatesApi },
     { name: 'runPolicies', feature: null, mixin: RunPoliciesApi },

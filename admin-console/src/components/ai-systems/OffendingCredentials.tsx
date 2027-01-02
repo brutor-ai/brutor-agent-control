@@ -32,10 +32,11 @@ export const OffendingCredentials: React.FC<{ requirement: GateRequirement; test
             <ul className="space-y-0.5">
                 {offending.items.map((c) => (
                     <li key={credentialKey(c)} className="flex flex-wrap gap-x-2">
+                        {c.api_key_name && <strong className="font-medium text-default">{c.api_key_name}</strong>}
                         <code className="font-mono break-all text-default">{c.credential_ref ?? 'no reference'}</code>
                         <span>{kindLabel(c.credential_kind)}</span>
                         <span>{c.credential_assurance ? LEVEL_LABELS[c.credential_assurance] : 'no level'}</span>
-                        <span>{c.calls} calls</span>
+                        <span>{c.calls === 1 ? '1 call' : `${c.calls} calls`}</span>
                         {c.last_seen && (
                             <span>
                                 last <time dateTime={c.last_seen}>{ago(c.last_seen)}</time>

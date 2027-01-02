@@ -23,6 +23,7 @@ import { errorMessage } from '../../lib/narrow';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { RoleButton } from '../common/RoleButton';
 
 // Refresh cadence while in-flight rows exist. Matches BatchJobsTab so
 // the two views feel consistent. The Rust proxy ticks the polling
@@ -326,22 +327,22 @@ const VideoGenJobsTab: React.FC = () => {
                                         <td className="px-3 py-2 text-xs text-secondary">{fmtTime(job.created_at)}</td>
                                         <td className="px-3 py-2 text-right" onClick={(e) => e.stopPropagation()}>
                                             {!isTerminal && job.status !== 'cancelling' && (
-                                                <button
+                                                <RoleButton needs="ai:model:update"
                                                     onClick={asyncHandler(() => handleCancel(job.id), 'click')}
                                                     className="text-amber-600 hover:bg-amber-50 px-2 py-1 rounded text-xs inline-flex items-center gap-1"
                                                     title="Cancel job"
                                                 >
                                                     <XCircle className="w-3.5 h-3.5" />Cancel
-                                                </button>
+                                                </RoleButton>
                                             )}
                                             {isTerminal && (
-                                                <button
+                                                <RoleButton needs="ai:model:delete"
                                                     onClick={asyncHandler(() => handleDelete(job.id), 'click')}
                                                     className="text-red-600 hover:bg-red-50 px-2 py-1 rounded text-xs inline-flex items-center gap-1 ml-1"
                                                     title="Delete row"
                                                 >
                                                     <Trash2 className="w-3.5 h-3.5" />Delete
-                                                </button>
+                                                </RoleButton>
                                             )}
                                         </td>
                                     </tr>

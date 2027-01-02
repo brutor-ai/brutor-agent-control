@@ -88,10 +88,12 @@ interface RailDiagramProps {
 function columns(steps: RailStep[], links: RailLink[]): string {
     const out: string[] = [];
     steps.forEach((_, i) => {
-        out.push('minmax(0, 1fr)');
+        // Wide enough for "deprecated" on one line: a state's name never breaks.
+        out.push('minmax(5.5rem, 1fr)');
         const link = links[i];
         if (i === steps.length - 1 || !link) return;
-        if (link.items?.length) out.push('minmax(0, 1.15fr)');
+        // As wide as its longest word at least: no word is broken in the middle.
+        if (link.items?.length) out.push('minmax(min-content, 1.15fr)');
         else if (link.label) out.push('minmax(3.5rem, 0.45fr)');
         else out.push('1.75rem');
     });

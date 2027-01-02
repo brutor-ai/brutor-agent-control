@@ -6,7 +6,8 @@
 import type { ApiResponse, ApiSendableBody } from './api/controlPlaneTypes';
 import type { SkillPricingTable } from './declaredPrices';
 import type { SkillGlobalLimits } from './groupTypes';
-import type { SkillOriginType } from './skillAdmission';
+import type { RescanFinding, SkillOriginType } from './skillAdmission';
+import type { SkillBlockMark } from './skillBlockList';
 import type { SkillVerificationStatus } from './skillProvenance';
 
 /**
@@ -177,6 +178,16 @@ export interface AgentSkillConfig {
     revoked_at?: string | null;
     revoked_by?: string | null;
     revocation_reason?: string | null;
+
+    /** Set while the newest scan of a published version has findings the admission policy blocks. */
+    rescan_finding?: RescanFinding | null;
+
+    /** Set while the block list has a live entry for the version's content or repository. */
+    blocked?: SkillBlockMark | null;
+    /** Whether the repository still holds this version's files: for the newest published version of a synchronised skill. */
+    repository?: SkillRepositoryState | null;
+    /** The one key of the repository the lineage was synchronised from (github.com/owner/repository). */
+    source_repository?: string | null;
 
     // Provenance and identity (`skillProvenance.ts` reads them).
     bundle_digest?: string | null;
@@ -360,8 +371,14 @@ export interface AgentSkillListResponse {
 export type AgentSkillLimits = ApiResponse<'/v1/admin/agent-skills', 'get'>['limits'];
 
 /** What the skill runner can do for skill scripts, as the Control Plane reports it. */
+export type SkillRepositoryState = NonNullable<
+    ApiResponse<'/v1/admin/agent-skills/{skill_id}', 'get'>['skill']['repository']
+>;
+
 export type SkillRunnerStatus = ApiResponse<'/v1/admin/agent-skills/runner-status', 'get'>;
 export type SkillRunnerState = SkillRunnerStatus['state'];
+/** Whether a skill scanner works where the runner is. */
+export type SkillScannerStatus = NonNullable<SkillRunnerStatus['scanners']>[number];
 
 export interface AgentSkillDetailResponse {
     skill: AgentSkillConfig;
@@ -803,6 +820,8 @@ export interface SkillSourceResponse {
     last_sync_credential_ref?: string | null;
     /** Whether the operator lists this repository for the platform token. */
     platform_token_allowed?: boolean;
+    /** The entry of the block list that holds for this repository: it is not synchronised until that is lifted. */
+    blocked?: SkillBlockMark | null;
     created_at?: string | null;
     updated_at?: string | null;
     created_by?: string | null;

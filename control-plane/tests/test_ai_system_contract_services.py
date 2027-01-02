@@ -1057,6 +1057,23 @@ class TestGateEvaluation:
             gate.REQ_LIVENESS_SET,
         }
 
+    def test_an_open_approval_says_that_somebody_else_has_to_give_it(self, db):
+        sys = make_system(db, lifecycle_stage="approved", owner="team", intended_use="x")
+        contracts.mint(db, sys, created_by="alice", minter=person("alice"))
+        db.commit()
+        (approver,) = [r for r in gate.evaluate(db, sys, "active").unmet if r.key == gate.REQ_APPROVER_RECORDED]
+        assert approver.detail == (
+            "Contract v1 has not been approved. alice made it, so somebody else has to approve it"
+        )
+
+    def test_no_suite_is_not_called_a_pass(self, db):
+        sys = make_system(db, lifecycle_stage="approved", owner="team", intended_use="x")
+        contracts.mint(db, sys)
+        db.commit()
+        (replay,) = [r for r in gate.evaluate(db, sys, "active").requirements if r.key == gate.REQ_REPLAY_PASSED]
+        assert replay.satisfied
+        assert replay.label == "No replay suite is bound, so there is nothing to replay"
+
     def test_a_disabled_liveness_expectation_counts_as_a_decision(self, db):
         # What the gate refuses is the *absence* of a decision. A disabled
         # row is the explicit opt-out.

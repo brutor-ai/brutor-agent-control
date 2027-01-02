@@ -29,6 +29,8 @@
 //! `brutor_aws_sts_queued`, `brutor_aws_sts_queue_wait_seconds` and
 //! `brutor_aws_sts_refused_total` say how it goes.
 
+use crate::services::outbound_policy::PolicyClient;
+use crate::services::tenant_limits::{Place, Places};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -506,27 +508,23 @@ impl HttpSts {
 }
 
 /// The STS client: the outbound policy's, no redirects, bounded in time.
-static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static CLIENT: PolicyClient = PolicyClient::new(
+    crate::services::tenant_networks::Purpose::Models,
+    |builder| {
+        builder
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(STS_TIMEOUT)
+    },
+);
 
 /// Build the STS client. The gateway calls this at start, and a client that
 /// cannot be built refuses the start.
 pub fn init_client() -> Result<(), reqwest::Error> {
-    build_client().map(drop)
+    CLIENT.shared().map(drop)
 }
 
-fn build_client() -> Result<&'static reqwest::Client, reqwest::Error> {
-    if let Some(client) = CLIENT.get() {
-        return Ok(client);
-    }
-    let client = crate::services::outbound_policy::client_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(STS_TIMEOUT)
-        .build()?;
-    Ok(CLIENT.get_or_init(|| client))
-}
-
-fn client() -> Result<&'static reqwest::Client, Refusal> {
-    build_client().map_err(|e| {
+fn client() -> Result<reqwest::Client, Refusal> {
+    CLIENT.get().map_err(|e| {
         tracing::error!(error = %e, "the STS client could not be built");
         Refusal::Unavailable
     })
@@ -679,6 +677,25 @@ impl StsQueue {
         self.limits
             .max_in_flight
             .saturating_sub(self.slots.available_permits())
+    }
+}
+
+/// The tenant's place among the calls of this process, where tenants are
+/// strangers to each other: a quarter of what may be in flight, so one
+/// tenant's signed requests, however many, are behind nobody else's.
+pub async fn place_of(
+    state: &crate::services::AppState,
+    tenant_id: &str,
+) -> Result<Option<Place>, Refusal> {
+    static PLACES: OnceLock<Places> = OnceLock::new();
+    if !state.tenant_limits.on() {
+        return Ok(None);
+    }
+    let limits = StsQueue::process().limits;
+    let places = PLACES.get_or_init(|| Places::new(limits.max_in_flight / 4));
+    match places.enter(tenant_id, limits.queue_timeout).await {
+        Some(place) => Ok(Some(place)),
+        None => Err(Refusal::Unavailable),
     }
 }
 

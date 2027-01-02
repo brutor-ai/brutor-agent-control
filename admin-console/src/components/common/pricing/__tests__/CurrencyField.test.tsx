@@ -108,6 +108,6 @@ describe('a save refused for lack of a rate', () => {
     it('names the page when there is nowhere to link', () => {
         render(<RateMissingNotice currency="JPY" />);
         expect(screen.queryByRole('button')).toBeNull();
-        expect(screen.getByRole('alert').textContent).toMatch(/Exchange rates/);
+        expect(screen.getByRole('alert').textContent).toMatch(/Exchange Rates/);
     });
 });

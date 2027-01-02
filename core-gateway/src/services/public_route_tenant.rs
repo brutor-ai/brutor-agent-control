@@ -29,6 +29,10 @@ use sqlx::PgPool;
 
 use crate::services::SharedState;
 use crate::services::mcp_access_token::RouteKind;
+use crate::services::tenant_gate::Asked;
+
+/// Where the metadata of the governed servers is read.
+const PUBLIC_METADATA: &str = "/.well-known/oauth-protected-resource/v1/proxy/";
 
 /// The longest id a server row has (`mcp_servers.id`, `virtual_servers.id`).
 const MAX_ID_CHARS: usize = 255;
@@ -84,13 +88,50 @@ pub async fn tenant_of(
         return Ok(None);
     };
     if state.tenant_gate.gates() {
-        match state.tenant_gate.check(&state.db, &tenant).await {
+        // A stranger's question for the server's metadata, whatever it sent.
+        let asked = Asked {
+            method: "GET",
+            path: PUBLIC_METADATA,
+        };
+        match state
+            .tenant_gate
+            .check(&state.db, &tenant, asked, None)
+            .await
+        {
             Ok(None) => {}
             // Blocked, or a gate that cannot decide: no tenant to answer for.
             Ok(Some(_)) | Err(_) => return Ok(None),
         }
     }
     Ok(Some(tenant))
+}
+
+/// The tenant by whose rules the calls of a request go that comes to a path
+/// which resolves no tenant (`TenantRule::Open`): the one in the path, the one
+/// whose MCP server the path names, or the one that is `named`. For where the
+/// calls may lead (`services::outbound_policy`), never for authorization: a
+/// request cannot reach more by it, only what that tenant's own settings name.
+/// `None`: nobody's, and the calls enter no private network.
+pub async fn whose_settings(
+    state: &SharedState,
+    path: &str,
+    named: Option<String>,
+) -> Option<String> {
+    let first = |rest: &str| rest.split('/').next().map(str::to_string);
+    if let Some(rest) = path.strip_prefix("/a2a/") {
+        return first(rest);
+    }
+    let Some(rest) = path.strip_prefix("/v1/proxy/oauth/") else {
+        return named;
+    };
+    let server = first(rest)?;
+    match lookup(&state.db, RouteKind::Mcp, bindable(&server)).await {
+        Ok(tenant) => tenant,
+        Err(error) => {
+            tracing::error!(%error, "whose an MCP server is could not be read");
+            None
+        }
+    }
 }
 
 async fn lookup(db: &PgPool, kind: RouteKind, id: &str) -> Result<Option<String>, sqlx::Error> {

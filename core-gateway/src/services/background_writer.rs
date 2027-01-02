@@ -1030,6 +1030,7 @@ impl BackgroundWriter {
             }
             i.row_started();
         }
+        crate::services::governed_calls::mark(&mut log);
         // The call's own slot, or a new unit for a row that came without one.
         if !crate::services::audit_admission::take_scope_unit() && !self.custody.charge() {
             // `shed`, past capacity: discarded, and said so.
@@ -3843,7 +3844,8 @@ pub const PROXY_LOG_INSERT_COLUMNS: &str = "
             tool_list_currency, tool_list_price, tool_fx_rate,
             source_network, network_class, network_label,
             outcome_basis, outcome_basis_clear, outcome_basis_conformance,
-            run_policy_decisions
+            run_policy_decisions,
+            plan_count, plan_counted_at
 ";
 
 async fn insert_logs(
@@ -4024,7 +4026,9 @@ async fn insert_logs(
             .push_bind(&log.outcome_basis_clear)
             .push_bind(&log.outcome_basis_conformance)
             // The run-policy decisions on this step (sealed).
-            .push_bind(&log.run_policy_decisions);
+            .push_bind(&log.run_policy_decisions)
+            .push_bind(log.plan_count)
+            .push_bind(log.plan_counted_at);
     });
 
     // The rows and the run history they carry land together or not at all:

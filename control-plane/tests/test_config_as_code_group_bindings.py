@@ -242,6 +242,14 @@ def _pool(stack: str):
 # ── routingGroups ───────────────────────────────────────────────────────────
 
 
+def _virtual(h, pool):
+    """The id of a routing group's virtual model."""
+    from app.services.routing_groups import virtual_model_id
+
+    with h.Factory() as s:
+        return virtual_model_id(s, "t1", pool)
+
+
 class TestRoutingGroups:
     def test_a_bound_routing_group_brings_its_members_as_derived_rows_and_round_trips(self, h):
         stack = _stack()
@@ -346,7 +354,7 @@ class TestRoutingGroups:
         r = h.client.post(base, json={"llm_model_id": member}, headers=h.headers("t1"))
         assert r.status_code in (200, 201), r.text
         assert _rows(h, team)[f"a-{stack}"][0] is None
-        r = h.client.delete(f"{base}/rg-{pool}", headers=h.headers("t1"))
+        r = h.client.delete(f"{base}/{_virtual(h, pool)}", headers=h.headers("t1"))
         assert r.status_code in (200, 204), r.text
         rows = _rows(h, team)
         assert set(rows) == {f"a-{stack}"}
@@ -362,7 +370,7 @@ class TestRoutingGroups:
         own = [_group(team)]
         _ok(_apply(h, own, f"{stack}-g"))
         r = h.client.post(f"/v1/admin/resource-groups/{_group_id(h, team)}/llm-models",
-                          json={"llm_model_id": f"rg-{pool}"}, headers=h.headers("t1"))
+                          json={"llm_model_id": _virtual(h, pool)}, headers=h.headers("t1"))
         assert r.status_code in (200, 201), r.text
         assert _rows(h, team)[f"b-{stack}"][0] == pool
         exported = _export(h, "ResourceGroup", stack=f"{stack}-g")["documents"]

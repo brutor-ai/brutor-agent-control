@@ -22,7 +22,7 @@ export const TENANT_ADMIN = {
     role_id: 'role-tenant-admin',
     role_name: 'Tenant Admin',
     tenant_id: 'acme',
-    permissions: ['resourcegroup:read', 'system:read'],
+    permissions: ['resourcegroup:read', 'assurance_inbox:read', 'system:read'],
     installation_has_system_admin: true,
     is_installation_operator: false,
 };

@@ -33,7 +33,10 @@ vi.mock('../../common/Toast', () => ({
 }));
 // The Workload Identity sub-tab's panel reads its permissions and the IdP list itself.
 vi.mock('../../../hooks/useAuth', () => ({
-    useAuth: () => ({ hasPermission: () => true, gatewayClient: { fetchIdPConfigs: () => Promise.resolve({ idps: {} }) } }),
+    useAuth: () => ({ hasPermission: () => true, gatewayClient: {
+        fetchIdPConfigs: () => Promise.resolve({ idps: {} }),
+        getPasskeysOnly: () => Promise.resolve({ on: false, app_until: null, days: 14, must_first: [], others_without: [] }),
+    } }),
 }));
 vi.mock('../TenantEvidencePanel', () => ({
     TenantEvidencePanel: () => <div>evidence panel</div>,

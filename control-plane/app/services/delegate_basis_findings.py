@@ -43,6 +43,7 @@ from app.constants.outcomes import (
     BASIS_MISSING,
     PROBLEM_RECORD_KEY_UNAVAILABLE,
 )
+from app.services.tenant import standing
 
 log = logging.getLogger("brutor-delegate-basis-findings")
 
@@ -226,7 +227,7 @@ def run_once() -> int:
     db = SessionLocal()
     try:
         tenants = [
-            t for (t,) in db.query(func.distinct(S.tenant_id))
+            t for (t,) in standing.working(db.query(func.distinct(S.tenant_id)), S.tenant_id, standing.START_WORK)
             .filter(S.created_at >= since, *_deviating(S)).all()
         ]
     finally:

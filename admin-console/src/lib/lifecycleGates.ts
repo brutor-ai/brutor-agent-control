@@ -12,7 +12,7 @@
  * Requirement keys are the control plane's (`ai_system_lifecycle_gate.py`).
  */
 
-import type { GateRequirement, TransitionOption } from './aiSystemTypes';
+import type { AISystemContract, GateRequirement, TransitionOption } from './aiSystemTypes';
 import { HIGH_RISK_CLASSIFICATIONS, HIGH_RISK_TIERS } from './aiAssetTypes';
 import { errorStatus, getArray, getBoolean, getRecord, getString, isRecord } from './narrow';
 import { serverRefusal } from './serverRefusal';
@@ -28,7 +28,7 @@ export const REQUIREMENT_SHORT: Record<string, string> = {
     intended_use_set: 'intended use',
     approver_recorded: 'approver recorded',
     liveness_expectation_set: 'liveness set',
-    replay_passed: 'REPLAY PASSED',
+    replay_passed: 'replay',
     successor_named: 'successor named',
     no_recent_runs: 'no recent runs',
     no_unapproved_widening: 'no unapproved widening',
@@ -54,6 +54,7 @@ export const GATE_ACTIONS: Record<string, string> = {
     human_approval: 'Record approver',
     impact_assessment_on_file: 'Attach impact assessment',
     no_unapproved_widening: 'Review the contract',
+    workload_identity_enforced: 'Set up identity',
 };
 
 /** The forward gate leaving the current stage, if the API offers it. */
@@ -142,4 +143,17 @@ export function refusedRequirementsOf(error: unknown): GateRequirement[] {
         // The whole requirement is kept: its offending credentials are read from it where they are shown.
         return [{ ...requirement, key, label: getString(requirement, 'label') ?? key, satisfied: getBoolean(requirement, 'satisfied') ?? false, detail: getString(requirement, 'detail') ?? null }];
     });
+}
+
+/**
+ * Whether the signed-in person minted this draft: separation of duty keeps
+ * its approval and promotion for another person (the Control Plane refuses
+ * them with `self_approval_refused`). A draft automation minted is anyone's.
+ */
+export function mintedBy(contract: AISystemContract, admin: string | null | undefined): boolean {
+    return (
+        !!admin &&
+        contract.created_by === admin &&
+        contract.created_by_principal !== 'service_account'
+    );
 }

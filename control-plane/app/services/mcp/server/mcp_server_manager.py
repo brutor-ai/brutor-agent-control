@@ -7,6 +7,8 @@ Consolidated service for managing MCP servers: testing, discovery, health checks
 Icon management is handled directly in endpoints using IconManager
 """
 
+import asyncio
+import functools
 import socket
 import json
 import httpx
@@ -21,7 +23,8 @@ from mcp.client.streamable_http import streamablehttp_client
 from mcp.shared._httpx_utils import MCP_DEFAULT_SSE_READ_TIMEOUT, MCP_DEFAULT_TIMEOUT
 
 from app.services.outbound_http import OutboundRefused, error_text, find_refusal, outbound_async_client
-from app.services.outbound_policy import ALLOW_SETTING, refusal_message
+from app.services import tenant_networks
+from app.services.outbound_policy import allow_hint, as_tenant_of, refusal_message
 from app.constants.server import ServerStatusType
 from app.constants.system_server import is_system_server
 from app.database.models.mcp_server import MCPServer, SERVICE_TOKEN_AUTH_TYPE
@@ -43,7 +46,18 @@ def policy_mcp_http_client(headers=None, timeout=None, auth=None):
         kwargs["headers"] = headers
     if auth is not None:
         kwargs["auth"] = auth
-    return outbound_async_client(**kwargs)
+    return outbound_async_client(purpose="mcp", **kwargs)
+
+
+def _as_the_servers_tenant(call):
+    """The rules of the tenant whose server it is hold for the call, also when
+    a system administrator asks."""
+    @functools.wraps(call)
+    async def as_tenant(self, server, *args, **kwargs):
+        with as_tenant_of(server):
+            return await call(self, server, *args, **kwargs)
+
+    return as_tenant
 
 
 class MCPServerManager:
@@ -70,6 +84,7 @@ class MCPServerManager:
     # Connection Testing
     # ========================================================================
 
+    @_as_the_servers_tenant
     async def test_connection(
             self,
             server: MCPServer,
@@ -360,7 +375,7 @@ class MCPServerManager:
             return {
                 "status": "error",
                 "connected": False,
-                "error_type": "outbound_policy" if find_refusal(e) is not None else "test_failure",
+                "error_type": self._kind_of_refusal(find_refusal(e)) or "test_failure",
                 "error": said,
                 "message": said,  # UI compatibility
                 "duration_ms": duration_ms,
@@ -369,6 +384,17 @@ class MCPServerManager:
                     f"Error type: {type(e).__name__}"
                 ]
             }
+
+    @staticmethod
+    def _kind_of_refusal(refused: Optional[OutboundRefused]) -> Optional[str]:
+        if refused is None:
+            return None
+        return "private_network" if isinstance(refused.reason, tenant_networks.Reason) else "outbound_policy"
+
+    @staticmethod
+    def _after_a_refusal(refused: OutboundRefused) -> List[str]:
+        # The reason of a private network says itself what to do.
+        return [] if isinstance(refused.reason, tenant_networks.Reason) else [allow_hint()]
 
     async def _test_basic_http_connectivity(self, url: str, timeout: float) -> dict:
         """Test basic HTTP connectivity and capture www-authenticate"""
@@ -385,9 +411,11 @@ class MCPServerManager:
             hostname = parsed.hostname
             port = parsed.port or (443 if parsed.scheme == 'https' else 80)
 
-            # First check DNS resolution
+            # First check DNS resolution. A host of a private network is
+            # known there, and our DNS is not asked for it.
             try:
-                socket.gethostbyname(hostname)
+                if not await asyncio.to_thread(tenant_networks.is_bound, url):
+                    socket.gethostbyname(hostname)
             except socket.gaierror:
                 return {
                     "connected": False,
@@ -402,7 +430,7 @@ class MCPServerManager:
 
             # Test HTTP connectivity (the outbound policy judges the
             # destination where it connects)
-            async with outbound_async_client(timeout=timeout) as client:
+            async with outbound_async_client(timeout=timeout, purpose="mcp") as client:
                 try:
                     response = await client.get(url, follow_redirects=True)
 
@@ -439,11 +467,9 @@ class MCPServerManager:
                 except OutboundRefused as refused:
                     return {
                         "connected": False,
-                        "error_type": "outbound_policy",
+                        "error_type": self._kind_of_refusal(refused),
                         "message": refusal_message(url, "MCP server URL", refused.reason),
-                        "suggestions": [
-                            f"An operator allows an internal MCP server by adding its host to {ALLOW_SETTING}",
-                        ],
+                        "suggestions": self._after_a_refusal(refused),
                     }
                 except httpx.ConnectError:
                     return {
@@ -522,7 +548,7 @@ class MCPServerManager:
             "mcp-method": method,
             **(extra_headers or {}),
         }
-        async with outbound_async_client(timeout=timeout) as client:
+        async with outbound_async_client(timeout=timeout, purpose="mcp") as client:
             resp = await client.post(url, json=payload, headers=headers)
         if resp.status_code != 200:
             return None
@@ -692,13 +718,11 @@ class MCPServerManager:
                 return {
                     "status": "error",
                     "connected": False,
-                    "error_type": "outbound_policy",
+                    "error_type": self._kind_of_refusal(refused),
                     "error": refusal_message(server.mcp_url, "MCP server URL", refused.reason),
                     "duration_ms": duration_ms,
                     "latency": duration_ms,
-                    "suggestions": [
-                        f"An operator allows an internal MCP server by adding its host to {ALLOW_SETTING}",
-                    ],
+                    "suggestions": self._after_a_refusal(refused),
                 }
             error_info = self._categorize_connection_error(str(e), server)
 
@@ -966,6 +990,7 @@ class MCPServerManager:
         if out_review is not None:
             out_review["outcome"] = outcome
 
+    @_as_the_servers_tenant
     async def discover_capabilities(
         self,
         server: MCPServer,
@@ -1473,6 +1498,7 @@ class MCPServerManager:
     # Health Monitoring
     # ========================================================================
 
+    @_as_the_servers_tenant
     async def check_health(
             self,
             server: MCPServer,

@@ -58,7 +58,7 @@ def test_the_mcp_sdk_sessions_use_the_policy_client(monkeypatch):
     """Capability discovery goes through the MCP SDK, which builds its own
     httpx client: it is handed the policy's."""
     from app.services.mcp.server import mcp_server_manager as module
-    from app.services.outbound_http import AsyncPolicyTransport
+    from app.services.outbound_http import AsyncNetworksTransport, AsyncPolicyTransport
 
     seen = {}
 
@@ -70,7 +70,9 @@ def test_the_mcp_sdk_sessions_use_the_policy_client(monkeypatch):
     module.MCPServerManager(BrutorLogger("test-outbound-sites"))._create_session_context(_mcp_server(f"{DEAD}/mcp"))
     factory = seen["httpx_client_factory"]
     client = factory(headers={"a": "b"})
-    assert isinstance(client._transport, AsyncPolicyTransport)
+    assert isinstance(client._transport, AsyncNetworksTransport)
+    assert client._transport.ways.asked.purpose == "mcp"
+    assert isinstance(client._transport.ways.internet, AsyncPolicyTransport)
 
 
 # ── identity providers ──────────────────────────────────────────────────────

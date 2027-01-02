@@ -60,6 +60,13 @@ pub enum StorageError {
     Full(String),
 }
 
+/// One object of [`Storage::list`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListedObject {
+    pub key: String,
+    pub size_bytes: u64,
+}
+
 /// The unified API gateway-core uses to talk to object storage.
 /// Implementations must be `Send + Sync` so they can sit on
 /// `Arc<dyn Storage>` in the shared `AppState`.
@@ -75,6 +82,11 @@ pub trait Storage: Send + Sync {
     /// Fetch the bytes at `key`. Returns [`StorageError::NotFound`]
     /// if absent.
     async fn get(&self, key: &str) -> Result<Bytes, StorageError>;
+
+    /// At most `length` bytes of the object from `offset` on, without
+    /// reading the rest: a large object is copied a piece at a time. Empty
+    /// at or after the end.
+    async fn get_range(&self, key: &str, offset: u64, length: u64) -> Result<Bytes, StorageError>;
 
     /// Return metadata without reading the bytes. Cheap probe
     /// used by the GC sweep before a hard-delete to confirm the
@@ -92,6 +104,33 @@ pub trait Storage: Send + Sync {
     /// as time-bounded only — clients re-fetch through
     /// `GET /v1/proxy/files/{id}/url` instead of caching.
     async fn presigned_get_url(&self, key: &str, ttl: Duration) -> Result<String, StorageError>;
+
+    /// The objects of one tenant, whether a row names them or not, in the
+    /// order of their keys: at most `max`, those after the key `after`. An
+    /// object of a tenant whose id only begins like this one's is never
+    /// among them.
+    async fn list(
+        &self,
+        tenant_id: &str,
+        after: Option<&str>,
+        max: usize,
+    ) -> Result<Vec<ListedObject>, StorageError>;
+
+    /// Remove what is left of a tenant that has no object any more: a store
+    /// that has folders removes the tenant's empty ones, whose names are its
+    /// id. Never removes an object.
+    async fn tidy(&self, _tenant_id: &str) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+/// The prefix of every key of a tenant: its id and the separator, so that
+/// `ten-1` never reaches `ten-10`. A tenant id that is no path segment is
+/// refused: an empty one would be the whole store.
+pub(crate) fn tenant_prefix(tenant_id: &str) -> Result<String, StorageError> {
+    super::path::validate_tenant_id(tenant_id)
+        .map_err(|err| StorageError::Invalid(err.to_string()))?;
+    Ok(format!("{tenant_id}/"))
 }
 
 // ---------------------------------------------------------------------------
@@ -161,6 +200,12 @@ impl Storage for InMemoryStorage {
             .ok_or_else(|| StorageError::NotFound { key: key.into() })
     }
 
+    async fn get_range(&self, key: &str, offset: u64, length: u64) -> Result<Bytes, StorageError> {
+        let whole = self.get(key).await?;
+        let place = |at: u64| usize::try_from(at).map_or(whole.len(), |at| at.min(whole.len()));
+        Ok(whole.slice(place(offset)..place(offset.saturating_add(length))))
+    }
+
     async fn head(&self, key: &str) -> Result<ObjectMetadata, StorageError> {
         let guard = self.inner.lock().expect("InMemoryStorage poisoned");
         guard
@@ -190,6 +235,27 @@ impl Storage for InMemoryStorage {
         }
         Ok(format!("memory://{key}"))
     }
+
+    async fn list(
+        &self,
+        tenant_id: &str,
+        after: Option<&str>,
+        max: usize,
+    ) -> Result<Vec<ListedObject>, StorageError> {
+        let prefix = tenant_prefix(tenant_id)?;
+        let guard = self.inner.lock().expect("InMemoryStorage poisoned");
+        let mut found: Vec<ListedObject> = guard
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix) && after.is_none_or(|a| key.as_str() > a))
+            .map(|(key, object)| ListedObject {
+                key: key.clone(),
+                size_bytes: object.bytes.len() as u64,
+            })
+            .collect();
+        found.sort_by(|a, b| a.key.cmp(&b.key));
+        found.truncate(max);
+        Ok(found)
+    }
 }
 
 #[cfg(test)]
@@ -211,6 +277,28 @@ mod tests {
         let s = InMemoryStorage::new();
         let err = s.get("missing").await.unwrap_err();
         assert!(matches!(err, StorageError::NotFound { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_range_is_a_piece_and_ends_with_the_object() {
+        let s = InMemoryStorage::new();
+        s.put("k", Bytes::from_static(b"0123456789"), "text/plain")
+            .await
+            .unwrap();
+        for (offset, length, piece) in [
+            (0, 4, "0123"),
+            (8, 4, "89"),
+            (10, 4, ""),
+            (99, 4, ""),
+            (3, u64::MAX, "3456789"),
+        ] {
+            let got = s.get_range("k", offset, length).await.unwrap();
+            assert_eq!(got.as_ref(), piece.as_bytes(), "{offset}+{length}");
+        }
+        assert!(matches!(
+            s.get_range("missing", 0, 1).await,
+            Err(StorageError::NotFound { .. })
+        ));
     }
 
     #[tokio::test]

@@ -40,6 +40,7 @@ from app.api.v1.models.admin.mcp_catalog import (
 )
 
 from app.constants.tenant import TenantResourceTypes
+from app.services.tenant import plan as tenant_plan
 from app.services.tenant.tenant_service import TenantService
 from app.composition.features import DEPLOYMENT
 from app.composition.hooks import (
@@ -678,6 +679,11 @@ def create_mcp_catalog_router(logger: BrutorLogger, encryption_service: Any = No
                         ),
                         feature=DEPLOYMENT,
                     )
+                # The plan of the tenant, where tenants have one.
+                tenant_plan.require(
+                    db, tenant_id, DEPLOYMENT, what="deploy_container",
+                    request=request, admin=admin, admin_type=admin_type,
+                )
                 # Refuses (400) on the tenant's policy or when the
                 # installation has no container backend.
                 container_gate(db=db, tenant_id=tenant_id, logger=logger)
@@ -846,7 +852,7 @@ def create_mcp_catalog_router(logger: BrutorLogger, encryption_service: Any = No
                     client_type="public",
                     supports_pkce=True,
                     app_type="webapp",
-                    redirect_uri=_get_portal_callback_url(),
+                    redirect_uri=portal_oauth_callback_url(tenant_id, db),
                     is_active=True,
                 )
                 db.add(oauth_client)
@@ -901,8 +907,12 @@ def create_mcp_catalog_router(logger: BrutorLogger, encryption_service: Any = No
             )
         )
 
+        db.commit()
+
         # ----------------------------------------------------------------
-        # Copy icon from catalog entry URL to MCP server binary icon
+        # Copy icon from catalog entry URL to MCP server binary icon. After
+        # the commit: no transaction waits for somebody else's host, and an
+        # icon that is refused or not there takes nothing of the import back.
         # ----------------------------------------------------------------
         if entry.icon_url:
             try:
@@ -912,13 +922,14 @@ def create_mcp_catalog_router(logger: BrutorLogger, encryption_service: Any = No
                     server_id=mcp_server_id,
                     url=entry.icon_url,
                     db=db,
+                    server=mcp_server,
                 ))
+                db.commit()
             except Exception as e:
+                db.rollback()
                 logger.warning("Failed to copy catalog icon to server (non-fatal)", context={
                     "icon_url": entry.icon_url, "error": str(e),
                 })
-
-        db.commit()
 
         # ----------------------------------------------------------------
         # Deploy the container (the Enterprise hook resolved above; None
@@ -1028,7 +1039,3 @@ def create_mcp_catalog_router(logger: BrutorLogger, encryption_service: Any = No
 
     return router
 
-
-def _get_portal_callback_url() -> str:
-    """Get the OAuth callback URL for the portal."""
-    return portal_oauth_callback_url()

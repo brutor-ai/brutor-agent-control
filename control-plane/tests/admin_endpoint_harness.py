@@ -57,6 +57,7 @@ from app.database.models.admin import TenantRole, TenantRolePermission
 from app.database.models.resource_group import GroupType, ResourceGroup
 from app.database.models.tenant import Tenant
 from tests.app_factory import harness_extras
+from tests.second_step import session_of
 
 PASSWORD = "Secret123!"
 TENANTS = ("t1", "t2")
@@ -85,7 +86,7 @@ class AdminHarness:
                 },
             )
             assert r.status_code == 200, f"tenant login failed: {r.text}"
-            self._tokens[tenant_id] = r.json()["access_token"]
+            self._tokens[tenant_id] = session_of(self.Factory, r)
         return {"Authorization": f"Bearer {self._tokens[tenant_id]}"}
 
     def sys_headers(self) -> Dict[str, str]:
@@ -96,7 +97,7 @@ class AdminHarness:
                 json={"username": "sysadmin", "password": PASSWORD},
             )
             assert r.status_code == 200, f"system login failed: {r.text}"
-            self._tokens["__sys__"] = r.json()["access_token"]
+            self._tokens["__sys__"] = session_of(self.Factory, r)
         return {"Authorization": f"Bearer {self._tokens['__sys__']}"}
 
     def limited_headers(

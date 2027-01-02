@@ -57,9 +57,8 @@ def test_the_models_say_what_the_revision_creates():
 
     column = table.c.bound_via_routing_group_id
     assert column.nullable
-    (fk,) = column.foreign_keys
-    assert (fk.target_fullname, fk.ondelete, fk.name) == ("llm_routing_group.id", "CASCADE",
-                                                         "fk_rg_llm_models_bound_via")
+    # Its key became two triggers with `lnk2_routing_group_key`.
+    assert not column.foreign_keys
     assert "ck_rg_llm_models_derived" in {c.name for c in table.constraints}
     assert "ix_rg_llm_models_bound_via" in {i.name for i in table.indexes}
     indexes = {i.name: i for i in VirtualServer.__table__.indexes}

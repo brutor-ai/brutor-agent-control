@@ -24,6 +24,7 @@ import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import { useReadFailures } from '../../../hooks/useRead';
 import ReadFailureNotice from '../../common/ReadFailureNotice';
 import { withoutRefused } from '../../../lib/refusedSettings';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     isOpen: boolean;
@@ -506,7 +507,7 @@ const MCPToolLimitsDialog: React.FC<Props> = ({
                         >
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             onClick={asyncHandler(handleSave, 'click')}
                             disabled={saving || loading}
                             className="px-4 py-2 text-sm font-medium text-white bg-primary-600 rounded-lg hover:bg-primary-700 transition-colors disabled:opacity-50"
@@ -519,7 +520,7 @@ const MCPToolLimitsDialog: React.FC<Props> = ({
                             ) : (
                                 'Save'
                             )}
-                        </button>
+                        </RoleButton>
                     </div>
                 </div>
             </div>

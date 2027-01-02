@@ -19,6 +19,8 @@ import App from '../App';
 import { debugConfiguration } from '../lib/debugLog';
 import type { AdminExtension } from './extensions';
 import { ErrorBoundary, LoadingScreen } from './MountParts';
+import { NoConsoleHere } from './NoConsoleHere';
+import { askAddress, type AddressOwner } from './ownAddress';
 
 /**
  * Mount the console in the page's `#root`, composed with `extensions`. An entry point calls this once: the Community one with
@@ -39,8 +41,14 @@ export function mountConsole(extensions: readonly AdminExtension[] = []): void {
   // Show loading screen briefly to ensure smooth startup
   root.render(<LoadingScreen />);
 
-  // Small delay to show loading screen, then render main app
-  setTimeout(() => {
+  // Small delay to show loading screen, then render main app: once the
+  // address has said whose it is, where it is asked (`ownAddress.ts`).
+  const asked = askAddress();
+  const start = (owner: AddressOwner) => {
+    if (owner === 'unknown' || owner === 'unreachable') {
+      root.render(<NoConsoleHere why={owner} />);
+      return;
+    }
     root.render(
       <React.StrictMode>
         <ErrorBoundary>
@@ -62,17 +70,25 @@ export function mountConsole(extensions: readonly AdminExtension[] = []): void {
             keeps successes brief and errors longer because
             the user actually needs time to read the failure
             reason.
+
+            In the middle: the buttons of a page's head stand
+            at its right, and a message there took the next click.
+            Where a narrow page has one in the middle, the
+            click goes through a message of success; one of
+            failure stays while the pointer rests on it.
           */}
           <Toaster
-            position="top-right"
+            position="top-center"
             containerStyle={{ zIndex: 10000 }}
             toastOptions={{
               duration: 4000,
+              success: { style: { pointerEvents: 'none' } },
               error: { duration: 6000 },
             }}
           />
         </ErrorBoundary>
       </React.StrictMode>
     );
-  }, 100);
+  };
+  setTimeout(() => void asked.then(start), 100);
 }

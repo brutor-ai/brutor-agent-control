@@ -151,7 +151,7 @@ pub fn check(env: &Env) -> Result<(), EnvError> {
 /// new TLS handshake for every skill execution, against a service that is
 /// almost always the same host on the same network.
 ///
-/// A `OnceLock` rather than `state.http_client` because neither entry point
+/// A `OnceLock` rather than `state.http_client()` because neither entry point
 /// takes `SharedState` — they take a pool — and threading state through both
 /// and their callers to save an allocation would be a worse trade than one
 /// process-wide client. It has no overall timeout of its own: each call sets

@@ -22,7 +22,10 @@
 //! * [`server_config`]: the `rustls::ServerConfig` of each listener, the
 //!   server certificate reload and the swaps.
 //! * [`client_verifier`]: the mTLS handshake's verifier over the union of
-//!   every tenant's authorities.
+//!   every tenant's authorities, or over one tenant's.
+//! * [`by_tenant`]: the mTLS listener of an installation whose tenants have
+//!   an address each: whose a connection is, before a certificate is asked
+//!   for, and what each tenant may hold.
 //! * [`proxy_verifier`]: the proxy handshake's verifier (the proxy CAs and
 //!   the pins).
 //! * [`svid`]: the X.509-SVID profile and the per-tenant verification.
@@ -45,6 +48,7 @@ pub mod authority;
 pub mod bundle_fetch;
 pub mod bundle_signals;
 pub mod bundles;
+pub mod by_tenant;
 pub mod client_verifier;
 pub mod denials;
 pub mod listener;
@@ -62,7 +66,7 @@ use brutor_time::UtcDateTime;
 use rustls::pki_types::CertificateDer;
 use tokio_util::sync::CancellationToken;
 
-pub use authority::{Authority, UnionAnchors};
+pub use authority::{Authority, TenantAnchors, UnionAnchors};
 pub use bundles::{BundleRefusal, BundleState, Generation, TrustBundles};
 pub use svid::{SvidIdentity, SvidProfile};
 
@@ -364,6 +368,25 @@ pub struct ProxyPeer {
 pub struct ConnectionState {
     verified: Mutex<Vec<svid::CachedVerification>>,
     close: CancellationToken,
+    /// The tenants the connection has served, each held open
+    /// (`services::open_work`).
+    serving: Mutex<Vec<Serving>>,
+    /// The host the connection was opened for, where every tenant has an
+    /// address of its own ([`by_tenant`]).
+    host: Option<Arc<str>>,
+}
+
+/// One tenant of a connection. Dropped with it.
+#[derive(Debug)]
+struct Serving {
+    tenant_id: String,
+    ends: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.ends.abort();
+    }
 }
 
 impl ConnectionState {
@@ -375,10 +398,42 @@ impl ConnectionState {
         Self::default()
     }
 
+    /// The state of a connection that was opened for `host`.
+    pub fn opened_for(host: Arc<str>) -> Self {
+        Self {
+            host: Some(host),
+            ..Self::default()
+        }
+    }
+
+    /// The host the connection was opened for; `None` where the handshake
+    /// does not say whose it is.
+    pub fn host(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+
     /// Close the connection once the response being written is sent (an
     /// HTTP/2 connection gets a GOAWAY; streams in flight finish).
     pub fn close_after_response(&self) {
         self.close.cancel();
+    }
+
+    /// The connection has served `tenant_id`: it is closed when the tenant is
+    /// stopped, after the responses in progress.
+    pub fn serves(&self, tenant_id: &str, hold: &crate::services::open_work::Hold) {
+        let mut serving = self.serving.lock().unwrap_or_else(PoisonError::into_inner);
+        serving.retain(|s| !s.ends.is_finished());
+        if serving.iter().any(|s| s.tenant_id == tenant_id) {
+            return;
+        }
+        let (hold, close) = (hold.again(), self.close.clone());
+        serving.push(Serving {
+            tenant_id: tenant_id.to_string(),
+            ends: tokio::spawn(async move {
+                hold.stopped().await;
+                close.cancel();
+            }),
+        });
     }
 
     /// Whether the connection is to be closed after its current response.
@@ -608,10 +663,16 @@ pub trait CertificateTrust: Send + Sync {
     /// the listener rebuilds its configuration when the generation moved.
     fn union(&self) -> Arc<UnionAnchors>;
 
+    /// The anchors of the handshake at `tenant_id`'s own address: the
+    /// authorities of its own providers whose bundles authenticate at `now`,
+    /// and of nobody else's. Read on every such connection; the tenant's
+    /// configuration is made again when they changed.
+    fn anchors_of(&self, tenant_id: &str, now: UtcDateTime) -> TenantAnchors;
+
     /// Rules 12a to 12d, in the order 12a, 12d, 12b, 12c: the tenant's deny
     /// list, then the revocation status of every certificate of the path
     /// under the provider's revocation mode. A status not in the cache is
-    /// fetched (one fetch per URL; concurrent requests wait for it): never
+    /// fetched (one fetch per provider and URL; concurrent requests wait for it): never
     /// in a handshake, which asks only [`Self::denied_at_handshake`].
     fn certificate_status<'a>(
         &'a self,
@@ -624,8 +685,9 @@ pub trait CertificateTrust: Send + Sync {
     fn denied_at_handshake(&self, leaf: &CertificateDer<'_>) -> bool;
 
     /// Rule 12a alone, by thumbprint: whether `tenant_id` denies the leaf of
-    /// `x5t_s256` now. Asked where a certificate is judged again without its
-    /// chain: a virtual MCP server's carried possession at the member
+    /// `x5t_s256` now. Asked in the handshake at the tenant's own address,
+    /// and where a certificate is judged again without its chain: a virtual
+    /// MCP server's carried possession at the member
     /// (`services::carried_possession`).
     fn denies(&self, tenant_id: &str, x5t_s256: &str) -> bool;
 }

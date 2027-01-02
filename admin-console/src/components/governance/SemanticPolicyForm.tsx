@@ -39,6 +39,8 @@ import { errorMessage } from '../../lib/narrow';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import FormSectionButton from '../common/FormSectionButton';
+import { RoleButton } from '../common/RoleButton';
 
 type TabId = 'general' | 'access' | 'surfaces';
 
@@ -189,23 +191,6 @@ const SemanticPolicyForm: React.FC<Props> = ({ policy, onClose }) => {
         }
     };
 
-    const NavItem: React.FC<{ id: TabId; label: string; icon: React.ReactNode }> = ({
-        id, label, icon,
-    }) => (
-        <button
-            type="button"
-            onClick={() => setActiveTab(id)}
-            className={`flex items-center space-x-2.5 w-full px-3 py-2.5 text-sm font-medium rounded-lg transition-colors text-left ${
-                activeTab === id
-                    ? 'bg-primary-50 text-primary-700 border-l-3 border-primary-500'
-                    : 'text-secondary hover:text-default hover:bg-surface-alt'
-            }`}
-        >
-            {icon}
-            <span>{label}</span>
-        </button>
-    );
-
     const inputCls =
         'w-full px-3 py-2 text-sm border border-strong rounded-md focus:outline-none focus:ring-2 focus:ring-primary-500';
 
@@ -234,9 +219,9 @@ const SemanticPolicyForm: React.FC<Props> = ({ policy, onClose }) => {
 
                     {/* Left Sidebar */}
                     <nav className="w-48 flex-shrink-0 border-r border-default bg-surface-alt py-3 px-2 space-y-0.5 overflow-y-auto">
-                        <NavItem id="general"  label="General"        icon={<FileText className="w-4 h-4" />} />
-                        <NavItem id="access"   label="Access Control" icon={<Users className="w-4 h-4" />} />
-                        <NavItem id="surfaces" label="Surfaces"       icon={<Layers className="w-4 h-4" />} />
+                        <FormSectionButton id="general"  label="General"        icon={<FileText className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                        <FormSectionButton id="access"   label="Access Control" icon={<Users className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                        <FormSectionButton id="surfaces" label="Surfaces"       icon={<Layers className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
                     </nav>
 
                     {/* Right Content */}
@@ -490,7 +475,7 @@ const SemanticPolicyForm: React.FC<Props> = ({ policy, onClose }) => {
                     >
                         Cancel
                     </button>
-                    <button
+                    <RoleButton needs="semantic_policy:write"
                         type="submit"
                         onClick={asyncHandler(handleSubmit, 'click')}
                         disabled={saving}
@@ -498,7 +483,7 @@ const SemanticPolicyForm: React.FC<Props> = ({ policy, onClose }) => {
                     >
                         {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
                         <span>{saving ? 'Saving…' : isCreate ? 'Create Policy' : 'Save Changes'}</span>
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
         </div>

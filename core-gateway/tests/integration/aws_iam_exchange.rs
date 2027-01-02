@@ -36,7 +36,7 @@ const BODY: &str = "Action=GetCallerIdentity&Version=2011-06-15";
 
 /// A signed request (the signature is STS's to check) for `server_id`, dated
 /// `skew_s` from now, as the subject token.
-fn signed_request(server_id: &str, skew_s: i64) -> String {
+pub(crate) fn signed_request(server_id: &str, skew_s: i64) -> String {
     let date = (common::db_now() + brutor_time::SignedDuration::from_secs(skew_s))
         .format("%Y%m%dT%H%M%SZ")
         .to_string();

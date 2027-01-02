@@ -13,6 +13,8 @@ A browser never holds an administrator's token where a script can read it.
   answered with the token in the body, as before, and sets no cookie. A browser
   sign-in from an origin that is not listed in `BRUTOR_CORS_ORIGINS` is refused
   (403 `origin_not_allowed`).
+* **Where tenants have an address each** (`app/services/tenant/address.py`),
+  the one listed origin is the address's own, whatever the setting says.
 * **The session cookie** `__Host-brutor_admin_session` holds the session
   token: `HttpOnly` (no script reads it), `Secure`, `SameSite=Strict`,
   `Path=/`, no `Domain` (the `__Host-` prefix makes the browser enforce the
@@ -68,7 +70,8 @@ from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
 from app.core.refusal import Refusal
-from app.env_vars import BRUTOR_CORS_ORIGINS, ENCRYPTION_KEY
+from app.env_vars import ENCRYPTION_KEY
+from app.services.tenant import address
 
 SESSION_COOKIE = "__Host-brutor_admin_session"
 CHALLENGE_COOKIE = "__Host-brutor_admin_challenge"
@@ -153,7 +156,7 @@ def is_browser(request: Request) -> bool:
 
 def origin_is_listed(request: Request) -> bool:
     origin = request.headers.get("origin")
-    return bool(origin) and origin in BRUTOR_CORS_ORIGINS.items()
+    return bool(origin) and origin in address.origins()
 
 
 def require_listed_origin(request: Request) -> None:
@@ -162,7 +165,8 @@ def require_listed_origin(request: Request) -> None:
         raise Refusal(
             403,
             "origin_not_allowed",
-            "This page's origin may not use the admin API: list it in BRUTOR_CORS_ORIGINS.",
+            "This page's origin may not use the admin API: list it in BRUTOR_CORS_ORIGINS."
+            if address.current() is None else "This page is not the one at this address.",
         )
 
 

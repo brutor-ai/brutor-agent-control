@@ -20,6 +20,8 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { secondFactor } from './second_factor.mjs';
+
 const [engine, consoleUrl] = process.argv.slice(2);
 const here = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(path.join(here, '..', '..', 'package.json'));
@@ -39,6 +41,9 @@ try {
     await page.fill('#username', process.env.BRUTOR_SIGN_IN_USERNAME ?? '');
     await page.fill('#password', process.env.BRUTOR_SIGN_IN_PASSWORD ?? '');
     await page.click('button[type=submit]');
+    // An administrator has a second factor: set up the first time, then a code.
+    const keep = process.env.BRUTOR_SIGN_IN_KEEP;
+    if (keep) await secondFactor(page, keep, process.env.BRUTOR_SIGN_IN_CODE);
     // Signed in: the form goes away. Refused: the form shows its error.
     const formError = page.locator('form .text-red-700');
     await Promise.race([

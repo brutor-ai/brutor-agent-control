@@ -65,6 +65,7 @@ const RECORDED_ENTERPRISE: Record<string, string> = {
     knowledgeBase: 'knowledge_base',
     runtimeHooks: 'runtime_hooks',
     acsAttachments: 'runtime_hooks',
+    privateNetworks: 'private_networks',
 };
 
 const methodsOf = (mixin: ApiModuleSpec['mixin']): string[] =>
@@ -79,10 +80,10 @@ describe('the built-in API modules', () => {
     it('have unique names and a known feature or none', () => {
         const names = ALL_MODULES.map((m) => m.name);
         expect(new Set(names).size).toBe(names.length);
-        expect(names.length).toBe(HAS_ENTERPRISE ? 48 : 35);
+        expect(names.length).toBe(HAS_ENTERPRISE ? 50 : 36);
         // The built-in ones are the Community Edition's: the first 35, none of an Enterprise feature.
         expect(ALL_MODULES.slice(0, BUILTIN_API_MODULES.length)).toEqual(BUILTIN_API_MODULES);
-        expect(BUILTIN_API_MODULES.length).toBe(35);
+        expect(BUILTIN_API_MODULES.length).toBe(36);
         expect(BUILTIN_API_MODULES.filter((m) => m.feature !== null)).toEqual([]);
         // `feature` is typed `EnterpriseFeature | null`, so an unknown name
         // does not compile; what is checked here is the names and the count.

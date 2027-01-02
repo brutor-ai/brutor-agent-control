@@ -3,11 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React from 'react';
+import React, { useContext } from 'react';
 import { ServerCog, ShieldAlert } from 'lucide-react';
 
+import { PlanContext } from '../../app/plan';
 import { useAuth } from '../../hooks/useAuth';
 import { TenantScoped } from '../common/TenantScoped';
+import { useInstallationOperator } from './useInstallationOperator';
 import SystemOverviewPane from './SystemOverviewPane';
 import SystemCountersPane from './SystemCountersPane';
 import SystemCachesPane from './SystemCachesPane';
@@ -67,7 +69,14 @@ const TenantSystemConsole: React.FC<SystemConsoleTabProps> = ({
 }) => {
     const { hasPermission } = useAuth();
 
-    const section = SUB_SECTION_BY_ROUTE[activeTab] ?? SUB_SECTIONS[0];
+    // The tabs of the whole installation are for who operates it. The address
+    // of one still opens a page that says whose it is, except for a tenant
+    // that has a plan: somebody else runs its installation.
+    const { plan } = useContext(PlanContext);
+    const operatesInstallation = useInstallationOperator() && plan === null;
+    const sections = SUB_SECTIONS.filter((one) => operatesInstallation || !one.ofInstallation);
+    const asked = SUB_SECTION_BY_ROUTE[activeTab];
+    const section = asked && (plan === null || sections.includes(asked)) ? asked : sections[0];
 
     // Permission gate. The parent's `requiresPermission` on the nav
     // item already hides the section for non-auditors, but defence-in-
@@ -102,7 +111,7 @@ const TenantSystemConsole: React.FC<SystemConsoleTabProps> = ({
 
             {/* Sub-Tab Navigation */}
             <div className="flex border-b border-default bg-surface px-6 overflow-x-auto">
-                {SUB_SECTIONS.map(({ id, routeId, label, icon: Icon }) => {
+                {sections.map(({ id, routeId, label, icon: Icon }) => {
                     const isActive = section.id === id;
                     return (
                         <button

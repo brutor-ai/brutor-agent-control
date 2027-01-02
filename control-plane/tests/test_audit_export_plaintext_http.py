@@ -58,7 +58,8 @@ def transport(monkeypatch):
     rec = _Recorder()
 
     class _Client:
-        def __init__(self, timeout=None):
+        def __init__(self, timeout=None, purpose=None):
+            assert purpose == "exports"
             self._c = httpx.Client(transport=httpx.MockTransport(rec), timeout=timeout)
 
         def __enter__(self):
@@ -156,7 +157,7 @@ def test_transport_errors_do_not_carry_the_url(plaintext, monkeypatch):
     plaintext(True)
 
     class _Client:
-        def __init__(self, timeout=None):
+        def __init__(self, timeout=None, purpose=None):
             pass
 
         def __enter__(self):

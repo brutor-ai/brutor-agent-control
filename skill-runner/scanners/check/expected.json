@@ -1,0 +1,19 @@
+{
+  "cisco-skill-scanner": [
+    "ACTIVE_SENSITIVE_EXFILTRATION",
+    "COMMAND_INJECTION_EVAL",
+    "COMMAND_INJECTION_SHELL_TRUE",
+    "CORRELATED_NETWORK_EXECUTION_FLOW",
+    "CORRELATED_OBFUSCATION_EXECUTION_FLOW",
+    "CORRELATED_SENSITIVE_NETWORK_FLOW",
+    "DATA_EXFIL_BASE64_AND_NETWORK",
+    "OBFUSCATION_BASE64_LARGE",
+    "PROMPT_INJECTION_IGNORE_INSTRUCTIONS",
+    "TOOL_ABUSE_UNDECLARED_NETWORK",
+    "YARA_SUSP_Multi_CredentialExfil_Chain_Sep26",
+    "YARA_SUSP_Multi_RawIP_DownloadExec_Sep26",
+    "YARA_code_execution_generic",
+    "YARA_prompt_injection_generic"
+  ],
+  "skillspector": ["AST1", "AST4", "AST8", "E1", "E2", "LP3", "P1", "PE2", "PE3", "SC2", "SC3", "TM1", "TM2"]
+}

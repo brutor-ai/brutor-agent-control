@@ -120,6 +120,10 @@ def check_no_proxy(raw: str) -> Optional[str]:
     BRUTOR_OUTBOUND_ALLOW_HOSTS; a port, a scheme or a bare `*` is refused."""
     for entry in raw.split(","):
         if entry.strip() and _parse_no_proxy_entry(entry) is None:
+            from app.services.outbound_policy import carries_ipv4
+
+            if carries_ipv4(entry):
+                return "comma-separated entries, an IPv4 range written as IPv4 and not as IPv6"
             return (
                 "comma-separated host names, *.domain, IP addresses and CIDR ranges "
                 "(no port, scheme, path or bare *)"

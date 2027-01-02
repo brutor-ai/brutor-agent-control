@@ -232,10 +232,18 @@ from tests import refusal_guard as _refusals  # noqa: E402
 
 _refusals.install()
 
+# Every query of the product on a tenant's table names a tenant
+# (`tests/tenant_query_guard.py`). A test whose product code ran one that does
+# not fails.
+from tests import tenant_query_guard as _queries  # noqa: E402
+
+_queries.install()
+
 
 def pytest_runtest_setup(item):
     _kept.EVENTS.clear()
     _refusals.MALFORMED.clear()
+    _queries.EVENTS.clear()
 
 
 # A run with BRUTOR_PG_TESTS=1 says Postgres is there. A test that skips there
@@ -292,6 +300,15 @@ def pytest_runtest_call(item):
                 + "\n".join(f"  {line}" for line in malformed)
             )
         )
+        return
+    unheld = list({(e.place, e.tables): e for e in _queries.EVENTS}.values())
+    _queries.EVENTS.clear()
+    if unheld and _queries.reported(item.nodeid, unheld) is False and outcome.excinfo is None:
+        outcome.force_exception(AssertionError(
+            "a query of the product reaches rows of any tenant:\n" + "\n".join(f"  {e}" for e in unheld)
+            + "\nWrite the tenant into it. If it reaches every tenant on purpose, its place and the reason "
+              "belong in tests/tenant_query_places.py."
+        ))
         return
     events = list(dict.fromkeys(_kept.EVENTS))
     _kept.EVENTS.clear()

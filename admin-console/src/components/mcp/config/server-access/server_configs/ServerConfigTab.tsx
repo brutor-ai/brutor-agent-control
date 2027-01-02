@@ -27,6 +27,7 @@ import { ServerConfig } from '../../../../../lib/types.ts';
 import { GroupHierarchyTree } from '../../../../../lib/groupTypes.ts';
 import { errorKind, errorMessage } from '../../../../../lib/narrow';
 import { asyncHandler, runBackground } from '../../../../../lib/asyncSafe';
+import { RoleButton } from '../../../../common/RoleButton';
 
 const ServerConfigTab: React.FC = () => {
     const {
@@ -259,13 +260,13 @@ const ServerConfigTab: React.FC = () => {
                             <RefreshCw className="w-4 h-4" />
                             <span>Refresh</span>
                         </button>
-                        <button
+                        <RoleButton needs="server:config:create"
                             onClick={handleCreate}
                             className="px-4 py-2 bg-primary-500 hover:bg-primary-600 text-white rounded-md transition-colors flex items-center space-x-2"
                         >
                             <Plus className="w-4 h-4" />
                             <span>Create Server Config</span>
-                        </button>
+                        </RoleButton>
                     </div>
                 </div>
 

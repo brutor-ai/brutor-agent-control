@@ -27,7 +27,7 @@ import path from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { apiContractUnderTest, vendoredRoutes } from '../../test/apiContract';
+import { apiContractUnderTest, vendoredRoutes, unlistedRoutes } from '../../test/apiContract';
 import { PENDING_REQUEST_OPERATIONS, PENDING_ROUTES } from '../api/pendingControlPlane';
 import { NOT_SOURCE_DIRS, REPO_ROOT, scanRoots } from '../../test/sourceRoots';
 
@@ -44,7 +44,9 @@ function sourceFiles(dir: string): string[] {
 const CONTRACT_ROUTES = vendoredRoutes(apiContractUnderTest());
 // A route the next Control Plane serves and the contract does not list yet
 // (`lib/api/pendingControlPlane.ts`): its body is typed with `PendingRouteBody`.
-const ROUTES = [...CONTRACT_ROUTES, ...PENDING_ROUTES];
+// A route in no document: its body is typed with `CloudRouteBody`.
+const UNLISTED_ROUTES = unlistedRoutes(apiContractUnderTest());
+const ROUTES = [...CONTRACT_ROUTES, ...PENDING_ROUTES, ...UNLISTED_ROUTES];
 const isPendingRoute = (method: string, route: string): boolean => PENDING_ROUTES.includes(`${method} ${route}`);
 // An update that sends a field the contract does not name yet, or with a
 // wider type than it gives it yet: its body is typed with `PendingRequestBody`.
@@ -187,6 +189,7 @@ function untypedOf(sites: UpdateSite[]): string[] {
         const typed =
             text.includes(`ApiBodyExactly${operation}`) ||
             text.includes(`satisfies ApiRequestBody${operation}>`) ||
+            (UNLISTED_ROUTES.includes(`${site.method} ${route}`) && text.includes(`satisfies CloudRouteBody${operation}>`)) ||
             (isPendingRoute(site.method, route) && text.includes(`satisfies PendingRouteBody${operation}>`)) ||
             (isPendingOperation(site.method, route) && text.includes(`satisfies PendingRequestBody${operation}>`));
         return typed ? [] : [`${site.where}: ${site.method} ${route}`];

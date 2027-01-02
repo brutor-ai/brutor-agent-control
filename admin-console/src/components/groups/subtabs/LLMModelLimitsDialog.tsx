@@ -21,6 +21,7 @@ import { useToast } from '../../common/Toast';
 import LLMLimitsForm from './LLMLimitsForm';
 import { errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
+import { RoleButton } from '../../common/RoleButton';
 
 interface LLModelInfo {
     id: string;
@@ -151,13 +152,13 @@ const LLMModelLimitsDialog: React.FC<Props> = ({
 
                 {/* Footer */}
                 <div className="flex items-center justify-between p-6 border-t border-default bg-surface-alt">
-                    <button
+                    <RoleButton needs="resourcegroup:update"
                         onClick={asyncHandler(handleClear, 'click')}
                         disabled={saving || loading}
                         className="text-sm text-muted hover:text-red-600 transition-colors disabled:opacity-50"
                     >
                         Clear all per-model limits
-                    </button>
+                    </RoleButton>
                     <div className="flex items-center space-x-3">
                         <button
                             onClick={onClose}
@@ -166,7 +167,7 @@ const LLMModelLimitsDialog: React.FC<Props> = ({
                         >
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             onClick={asyncHandler(handleSave, 'click')}
                             disabled={saving || loading}
                             className="px-4 py-2 text-sm font-medium text-white bg-primary-600 rounded-lg hover:bg-primary-700 transition-colors disabled:opacity-50"
@@ -179,7 +180,7 @@ const LLMModelLimitsDialog: React.FC<Props> = ({
                             ) : (
                                 'Save'
                             )}
-                        </button>
+                        </RoleButton>
                     </div>
                 </div>
             </div>

@@ -18,6 +18,7 @@ import {
 import { useGateway } from '../../../../../hooks/useGateway';
 import { ServerConfig } from '../../../../../lib/types';
 import GroupTreeDisplay from '../../../../common/GroupTreeDisplay';
+import { RoleButton } from '../../../../common/RoleButton';
 
 interface ServerConfigRowProps {
     config: ServerConfig;
@@ -159,13 +160,13 @@ const ServerConfigRow: React.FC<ServerConfigRowProps> = ({
                             >
                                 <Edit className="w-4 h-4" />
                             </button>
-                            <button
+                            <RoleButton needs="server:config:delete"
                                 onClick={() => onDelete(config.id, config.name)}
                                 className="p-2 text-red-600 hover:text-red-700 hover:bg-red-50 rounded transition-colors"
                                 title="Delete"
                             >
                                 <Trash2 className="w-4 h-4" />
-                            </button>
+                            </RoleButton>
                         </div>
                     </div>
                 </div>

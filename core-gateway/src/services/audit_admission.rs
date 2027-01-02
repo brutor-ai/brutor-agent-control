@@ -70,6 +70,7 @@ use tower::{Layer, Service};
 
 use crate::services::SharedState;
 use crate::services::audit_wal::{Intent, IntentLog};
+use crate::services::tenant_limits::{self, NotNow, Place, Places, Taken};
 
 /// What the writer does when it cannot keep a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -262,6 +263,8 @@ impl Custody {
                     custody: self.clone(),
                     unit: AtomicBool::new(true),
                     intent: std::sync::OnceLock::new(),
+                    open: std::sync::OnceLock::new(),
+                    call: Default::default(),
                 }));
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -308,9 +311,29 @@ pub struct AuditSlot {
     unit: AtomicBool,
     /// The call's durable intent, once written.
     intent: std::sync::OnceLock<Arc<IntentHandle>>,
+    /// The open call it is of its tenant's.
+    open: std::sync::OnceLock<OpenCall>,
+    /// The governed call it is for the tenant's plan.
+    call: crate::services::governed_calls::CallOfRequest,
 }
 
 impl AuditSlot {
+    /// The slot of a call that takes no unit (`shed`): its rows are charged
+    /// one by one, and it holds what else belongs to the call.
+    fn without_unit(custody: Arc<Custody>) -> Arc<Self> {
+        Arc::new(Self {
+            custody,
+            unit: AtomicBool::new(false),
+            intent: std::sync::OnceLock::new(),
+            open: std::sync::OnceLock::new(),
+            call: Default::default(),
+        })
+    }
+
+    pub fn call(&self) -> &crate::services::governed_calls::CallOfRequest {
+        &self.call
+    }
+
     /// Move the unit to a row. `false` when it already moved.
     pub fn take_unit(&self) -> bool {
         self.unit.swap(false, Ordering::AcqRel)
@@ -404,6 +427,11 @@ pub fn current_intent() -> Option<Arc<IntentHandle>> {
     AUDIT_SLOT.try_with(|s| s.intent().cloned()).ok().flatten()
 }
 
+/// The slot of the call being handled.
+pub fn current_call() -> Option<Arc<AuditSlot>> {
+    AUDIT_SLOT.try_with(Arc::clone).ok()
+}
+
 /// `tokio::spawn`, as part of the current call: the task's rows carry the
 /// call's intent and the call is not over until the task is. In a file that
 /// writes audit rows a task is spawned with this
@@ -413,6 +441,11 @@ where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    // Under the outbound policy of the call's tenant, as the call is.
+    let fut = crate::services::outbound_policy::under(
+        crate::services::outbound_policy::of_this_work(),
+        fut,
+    );
     match AUDIT_SLOT.try_with(|s| s.clone()) {
         Ok(slot) => tokio::spawn(AUDIT_SLOT.scope(slot, fut)),
         Err(_) => tokio::spawn(fut),
@@ -592,11 +625,17 @@ pub fn refusal_response(why: Refusal) -> Response {
 #[derive(Clone)]
 pub struct AuditAdmissionLayer {
     state: SharedState,
+    arriving: Arc<Places>,
 }
 
 impl AuditAdmissionLayer {
     pub fn new(state: SharedState) -> Self {
-        Self { state }
+        // A quarter of the places of this process.
+        let capacity = state.background_writer.custody().capacity();
+        Self {
+            state,
+            arriving: Arc::new(Places::new(capacity / 4)),
+        }
     }
 }
 
@@ -606,6 +645,7 @@ impl<S> Layer<S> for AuditAdmissionLayer {
         AuditAdmission {
             inner,
             state: self.state.clone(),
+            arriving: self.arriving.clone(),
         }
     }
 }
@@ -614,6 +654,7 @@ impl<S> Layer<S> for AuditAdmissionLayer {
 pub struct AuditAdmission<S> {
     inner: S,
     state: SharedState,
+    arriving: Arc<Places>,
 }
 
 impl<S> Service<Request<Body>> for AuditAdmission<S>
@@ -637,6 +678,7 @@ where
         let usage_gate = self.state.background_writer.usage_gate().clone();
         let wait = self.state.config.audit_admission_wait;
         let state = self.state.clone();
+        let arriving = self.arriving.clone();
         Box::pin(async move {
             if !is_governed(req.method(), req.uri().path()) {
                 return inner.call(req).await;
@@ -651,8 +693,20 @@ where
                 );
                 return Ok(crate::services::usage_spool::refusal_response());
             }
+            let open = match OpenCall::arrives(&state, &arriving).await {
+                Ok(open) => open,
+                // Its body is not read for an id: there is too much of it.
+                Err(over) => {
+                    let answer = over.answer(req.uri().path(), serde_json::Value::Null);
+                    // The tenant layer answers it, and knows of the refusal.
+                    crate::services::tenant_gate::refuse(over.block());
+                    return Ok(answer);
+                }
+            };
             if custody.policy() == LossPolicy::Shed {
-                return inner.call(req).await;
+                let slot = AuditSlot::without_unit(custody);
+                slot.of(open);
+                return serve_in(slot, inner.call(req)).await;
             }
             let refuse = |why: Refusal, req: &Request<Body>| {
                 metrics::counter!("brutor_audit_admission_refused_total", "reason" => why.as_str())
@@ -669,6 +723,7 @@ where
                 Ok(slot) => slot,
                 Err(why) => return Ok(refuse(why, &req)),
             };
+            slot.of(open);
             // The call's intent, on the device before anything of the call
             // runs: who called, with what, on which route.
             if let Some(log) = custody.intent_log() {
@@ -708,19 +763,113 @@ where
                     }
                 }
             }
-            let resp = scope(slot.clone(), inner.call(req)).await?;
-            // The slot lives as long as the body: a streamed response keeps
-            // its place until it ends.
-            let (parts, body) = resp.into_parts();
-            Ok(Response::from_parts(
-                parts,
-                Body::new(SlotBody {
-                    body: Some(body),
-                    slot,
-                }),
-            ))
+            serve_in(slot, inner.call(req)).await
         })
     }
+}
+
+/// Serve a call that holds `slot`. The slot lives as long as the body: a
+/// streamed response keeps its place until it ends.
+async fn serve_in<E>(
+    slot: Arc<AuditSlot>,
+    call: impl std::future::Future<Output = Result<Response, E>>,
+) -> Result<Response, E> {
+    let resp = scope(slot.clone(), call).await?;
+    let (parts, body) = resp.into_parts();
+    Ok(Response::from_parts(
+        parts,
+        Body::new(SlotBody {
+            body: Some(body),
+            slot,
+        }),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// The tenant's share of open calls
+// ---------------------------------------------------------------------------
+
+/// A call at a tenant's address, which is one of its open calls
+/// (`services::tenant_limits`) from the moment authentication lets it pass
+/// ([`take_share`]) until it is over. A call of this gateway to itself is part
+/// of the call it serves; one of the installation's own services or staff is
+/// nobody's.
+///
+/// Until then it is only arriving: its body may still be on its way, and
+/// nobody knows who sends it. Of those each tenant has a part of this
+/// process's places, so that slow senders do not take everybody's.
+struct OpenCall {
+    state: SharedState,
+    tenant_id: String,
+    arriving: std::sync::Mutex<Option<Place>>,
+    share: tokio::sync::OnceCell<Taken>,
+}
+
+impl OpenCall {
+    async fn arrives(
+        state: &SharedState,
+        places: &Places,
+    ) -> Result<Option<Self>, tenant_limits::Over> {
+        use crate::services::address;
+        let tenant = address::tenant().filter(|_| address::is_public());
+        let Some(tenant_id) = tenant.filter(|_| state.tenant_limits.on()) else {
+            return Ok(None);
+        };
+        let Some(place) = places.enter(&tenant_id, Duration::ZERO).await else {
+            return Err(tenant_limits::Over::arriving());
+        };
+        Ok(Some(Self {
+            state: state.clone(),
+            tenant_id,
+            arriving: std::sync::Mutex::new(Some(place)),
+            share: tokio::sync::OnceCell::new(),
+        }))
+    }
+
+    async fn take(&self) -> Result<Taken, NotNow> {
+        let take = || {
+            tenant_limits::take(
+                self.state.tenant_limits.as_ref(),
+                &self.state.db,
+                &self.state.usage_state,
+                &self.tenant_id,
+                tenant_limits::Share::OPEN_CALLS,
+            )
+        };
+        match take().await {
+            // A call that has just been answered gives its slot back a moment
+            // later: a client that calls one by one is not over its share.
+            Err(NotNow::Over(_)) => {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                take().await
+            }
+            taken => taken,
+        }
+    }
+}
+
+impl AuditSlot {
+    fn of(&self, open: Option<OpenCall>) {
+        if let Some(open) = open {
+            let _ = self.open.set(open);
+        }
+    }
+}
+
+/// The call being handled takes its part of its tenant's share, once. Asked by
+/// authentication when nothing else refuses the caller
+/// (`tenant_gate::judge_caller`).
+pub async fn take_share() -> Result<(), NotNow> {
+    let slot = current_call();
+    let Some(open) = slot.as_ref().and_then(|slot| slot.open.get()) else {
+        return Ok(());
+    };
+    open.share.get_or_try_init(|| open.take()).await?;
+    open.arriving
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    Ok(())
 }
 
 /// A response body that holds its call's slot until it is dropped, and is

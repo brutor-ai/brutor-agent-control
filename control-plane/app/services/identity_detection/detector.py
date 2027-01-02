@@ -55,6 +55,7 @@ from sqlalchemy.orm import Session
 
 from app.services.identity_detection import findings, rescan
 from app.services.identity_detection.source_network import SIGHTED_KINDS, sighting_key_sql
+from app.services.tenant import standing
 
 log = logging.getLogger("brutor.identity-detection")
 
@@ -705,7 +706,8 @@ def run_once() -> Dict[str, int]:
         db.rollback()
         log.exception("identity detection: dead sightings writers could not be expanded")
     try:
-        tenant_ids = [t for (t,) in db.query(Tenant.id).order_by(Tenant.id).all()]
+        tenant_ids = [t for (t,) in standing.working(
+            db.query(Tenant.id), Tenant.id, standing.START_WORK).order_by(Tenant.id)]
     finally:
         db.close()
     for tenant_id in tenant_ids:

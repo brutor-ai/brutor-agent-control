@@ -1,0 +1,70 @@
+{
+  "about": "The portable bundle digest of a skill's files. Read by the control plane (tests/test_skill_bundle_vectors.py), the core gateway (services/skill_bundle.rs) and the CLI (skill_files.rs): the three have to give the same digests. A vector with `our_form` is a skill as it came; the import writes its frontmatter anew, and the vector it names is what the version then holds.",
+  "vectors": [
+    {
+      "what": "the control plane's golden version",
+      "files": {
+        "scripts/run.py": "cHJpbnQoMSkK",
+        "SKILL.md": "LS0tCm5hbWU6ICJnb2xkZW4tc2tpbGwiCmRlc2NyaXB0aW9uOiAiU2F5cyBoZWxsby4iCi0tLQojIEhlbGxvCg==",
+        "assets/logo.png": "iVBORw0KGgoAAAANSUhEUg=="
+      },
+      "digest": "sha256:510e5687803edaf45aa9bf221296b16d316c0ee2e915de111481206d54272494"
+    },
+    {
+      "what": "one byte changed",
+      "files": {
+        "scripts/run.py": "cHJpbnQoMikK",
+        "SKILL.md": "LS0tCm5hbWU6ICJnb2xkZW4tc2tpbGwiCmRlc2NyaXB0aW9uOiAiU2F5cyBoZWxsby4iCi0tLQojIEhlbGxvCg==",
+        "assets/logo.png": "iVBORw0KGgoAAAANSUhEUg=="
+      },
+      "digest": "sha256:fcfe6b90a8e3573879b8be7e98e8c4b81fc5840ff4ae1c1bf43d5666ca590e50"
+    },
+    {
+      "what": "paths sorted by their bytes, not by folder or case",
+      "files": {
+        "SKILL.md": "LS0tCm5hbWU6ICJnb2xkZW4tc2tpbGwiCmRlc2NyaXB0aW9uOiAiU2F5cyBoZWxsby4iCi0tLQojIEhlbGxvCg==",
+        "a/b.txt": "MQ==",
+        "a-b.txt": "Mg==",
+        "a.txt": "Mw==",
+        "B.txt": "NA==",
+        "é.txt": "NQ==",
+        "z/with space.md": "Ng=="
+      },
+      "digest": "sha256:49ed85716d3b12da63bdbc9f9a7f8f1911496b2f7e663baf69d4cd0824f4bbe2"
+    },
+    {
+      "what": "Windows line endings are other bytes",
+      "files": {
+        "SKILL.md": "LS0tDQpuYW1lOiAiZ29sZGVuLXNraWxsIg0KZGVzY3JpcHRpb246ICJTYXlzIGhlbGxvLiINCi0tLQ0KIyBIZWxsbw0K"
+      },
+      "digest": "sha256:e9aa7ecd89696457c9b01e37a24bfead746b125da2c404d4be5edb83fb1b4e2a"
+    },
+    {
+      "what": "an empty file counts",
+      "files": {
+        "SKILL.md": "LS0tCm5hbWU6ICJnb2xkZW4tc2tpbGwiCmRlc2NyaXB0aW9uOiAiU2F5cyBoZWxsby4iCi0tLQojIEhlbGxvCg==",
+        "scripts/__init__.py": ""
+      },
+      "digest": "sha256:21fa673c65dca521ea99984b51918ddc791dce6a68bf16871845693045d63fa8"
+    },
+    {
+      "what": "a skill as its repository holds it",
+      "files": {
+        "SKILL.md": "LS0tCiMgTWFpbnRhaW5lZCBieSB0aGUgZG9jcyB0ZWFtLgpuYW1lOiBwZGYtZm9ybXMKZGVzY3JpcHRpb246ID4tCiAgRmlsbCBQREYgZm9ybXMuCiAgVXNlIGl0IHdoZW4gYSBmb3JtIGhhcyBmaWVsZHMuCm1ldGFkYXRhOiB7dmVyc2lvbjogIjEuMiIsIGF1dGhvcjogJ2RvY3MnfQpsaWNlbnNlOiBBcGFjaGUtMi4wCi0tLQoKIyBQREYgZm9ybXMKClJ1biBgc2NyaXB0cy9maWxsLnB5YC4K",
+        "scripts/fill.py": "cHJpbnQoJ2ZpbGwnKQo=",
+        "assets/form.pdf": "JVBERi0xLjcA/wo="
+      },
+      "digest": "sha256:9e8e0943d8f6d72c9acdca414a2c68b8acad8a1042715ddefe25556789c60e33",
+      "our_form": "the same skill in our form"
+    },
+    {
+      "what": "the same skill in our form",
+      "files": {
+        "SKILL.md": "LS0tCm5hbWU6ICJwZGYtZm9ybXMiCmRlc2NyaXB0aW9uOiAiRmlsbCBQREYgZm9ybXMuIFVzZSBpdCB3aGVuIGEgZm9ybSBoYXMgZmllbGRzLiIKbGljZW5zZTogIkFwYWNoZS0yLjAiCm1ldGFkYXRhOgogICJhdXRob3IiOiAiZG9jcyIKICAidmVyc2lvbiI6ICIxLjIiCi0tLQoKIyBQREYgZm9ybXMKClJ1biBgc2NyaXB0cy9maWxsLnB5YC4K",
+        "scripts/fill.py": "cHJpbnQoJ2ZpbGwnKQo=",
+        "assets/form.pdf": "JVBERi0xLjcA/wo="
+      },
+      "digest": "sha256:0c667386e8ce5e8164f8437adff4ab4a1100ba2a67d9ec5985bbe3859bfeac06"
+    }
+  ]
+}

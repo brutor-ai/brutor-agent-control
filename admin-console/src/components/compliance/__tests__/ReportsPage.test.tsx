@@ -25,6 +25,7 @@ const gateway = {
     fetchAISystems,
 };
 
+vi.mock('../../../hooks/useAuth', async () => (await import('../../../test/auth/everyPermission')).everyPermissionModule());
 vi.mock('../../../hooks/useGateway', () => ({
     useGateway: () => gateway,
 }));

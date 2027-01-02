@@ -372,6 +372,18 @@ describe('EndUsersListTab actions', () => {
             expect(request).toHaveBeenCalledTimes(1);
         });
 
+        it('says that the person was made and got no mail', async () => {
+            request.mockResolvedValue({
+                success: true, user: { id: 9 }, welcome_email_sent: false,
+                welcome_email_held: 'Your company can send at most 20 mails an hour. You can send mails again from 27 December 2031, 14:05 UTC.',
+            });
+            const box = await openCreate();
+            fillRequired();
+            submit(box);
+            expect(await within(box).findByText(
+                /^The user was created, but no welcome mail was sent\. Your company can send at most 20 mails an hour\. .*14:05 UTC\.$/)).toBeInTheDocument();
+        });
+
         it('sends the welcome-email choice when it is unticked', async () => {
             request.mockResolvedValue({ success: true, user: { id: 9 } });
             const box = await openCreate();

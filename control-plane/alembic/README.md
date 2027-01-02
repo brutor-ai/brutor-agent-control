@@ -85,6 +85,11 @@ by a revision.
 database with the revisions and one with `create_all()` and requires the same
 schema: a revision and its model change land together.
 
+A foreign key to another row of a tenant includes the tenant
+(`FOREIGN KEY (tenant_id, group_id) REFERENCES resource_groups (tenant_id, id)`),
+although the model says `ForeignKey("resource_groups.id")`: see
+`app/database/tenant_links.py`.
+
 ## Operational notes
 
 - **Concurrent workers**: startup uses a PostgreSQL advisory lock so only one Gunicorn worker runs migrations at a time.

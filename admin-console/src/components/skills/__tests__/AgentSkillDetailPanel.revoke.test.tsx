@@ -25,6 +25,9 @@ const client = {
     getSkillVersions: vi.fn(),
     getAgentSkillDependencyInventory: vi.fn(),
     getAgentSkillAdmission: vi.fn(),
+    previewSkillBlock: vi.fn(),
+    getSkillUse: vi.fn(),
+    listSkillUse: vi.fn(),
 };
 vi.mock('../../../hooks/useGateway', () => ({ useGateway: () => ({ gatewayClient: client }) }));
 vi.mock('../../../hooks/useAuth', () => ({ useAuth: () => ({ hasPermission: () => true }) }));
@@ -64,6 +67,39 @@ function open(s: AgentSkillConfig, props: { canRevoke?: boolean; tab?: 'overview
 afterEach(() => {
     cleanup();
     vi.clearAllMocks();
+});
+
+describe('Block and Used by', () => {
+    const blocked = { id: 'skb-1', kind: 'content_hash' as const, matched_by: 'content_hash' as const, value: 'a'.repeat(64), reason: 'steals keys', created_by: 'rosie', created_at: '2026-12-29T10:00:00Z' };
+
+    it('offers Block for a version with a content hash or a repository, and opens it with the version', () => {
+        client.previewSkillBlock.mockReturnValue(new Promise(() => undefined));
+        open(skill('published'));
+        fireEvent.click(screen.getByTestId('skill-block-open'));
+        expect(screen.getByTestId('skill-block')).toHaveTextContent('refund-check v1.0.0');
+        expect(client.previewSkillBlock).toHaveBeenCalledWith({ kind: 'content_hash', content_hash: 'a'.repeat(64) });
+        cleanup();
+        open(skill('draft', { source_repository: 'github.com/acme/skills' }));
+        expect(screen.getByTestId('skill-block-open')).toBeInTheDocument();
+        cleanup();
+        open(skill('draft'));
+        expect(screen.queryByTestId('skill-block-open')).toBeNull();
+    });
+
+    it('marks a blocked version and offers no second block', () => {
+        open(skill('published', { blocked }));
+        expect(screen.getByTestId('skill-blocked')).toHaveTextContent('steals keys');
+        expect(screen.queryByTestId('skill-block-open')).toBeNull();
+    });
+
+    it('has a Used by tab', async () => {
+        client.getSkillUse.mockResolvedValue({ content_hash: null, records: { log_days: null } });
+        client.listSkillUse.mockResolvedValue({ by: 'system', entries: [], total: 0, limit: 20, offset: 0 });
+        open(skill('published'));
+        fireEvent.click(screen.getByText('Used by'));
+        expect(await screen.findByTestId('skill-use')).toBeInTheDocument();
+        expect(client.getSkillUse).toHaveBeenCalledWith('skill-1');
+    });
 });
 
 describe('Revoke', () => {

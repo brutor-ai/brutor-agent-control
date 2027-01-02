@@ -65,6 +65,24 @@ const BARE_CLIENT_ALLOWED: &[&str] = &[
     "enterprise/src/knowledge_base.rs",
 ];
 
+/// The files that build a client with the process-wide policy alone
+/// (`outbound_policy::client_builder()`), each with its reason. Every other
+/// client goes where some tenant's setting says and is a
+/// `outbound_policy::PolicyClient` (one for each tenant policy, so that no
+/// connection made for one tenant carries another's request) or, for one use,
+/// comes from `one_use_builder()`. This list may only shrink.
+const PROCESS_POLICY_ALLOWED: &[&str] = &[
+    // Hands its client to the state's `PolicyClient`.
+    "src/builder.rs",
+    // The same, for the trust bundles.
+    "src/mtls/bundle_fetch.rs",
+    // The published address ranges of clouds: the operator's setting.
+    "src/services/source_network/fetch.rs",
+    // A rig of the tests.
+    "src/services/cache/invalidation_rig.rs",
+    "src/services/outbound_policy.rs",
+];
+
 const BARE_CLIENT: &[&str] = &["Client::builder()", "Client::new()", "ClientBuilder::new()"];
 
 /// A client in place of one that could not be built, as code spells it once
@@ -397,6 +415,15 @@ fn violations(path: &str, src: &str) -> Vec<String> {
             ));
         }
     }
+    if !PROCESS_POLICY_ALLOWED.contains(&path)
+        && !is_test_module_file(path)
+        && code.contains("outbound_policy::client_builder()")
+    {
+        found.push(format!(
+            "{path}: `outbound_policy::client_builder()` knows no tenant's policy: keep a \
+             `PolicyClient`, or take `one_use_builder()` for one use"
+        ));
+    }
     for (at, _) in code.match_indices("public_fetch_client()") {
         if !PUBLIC_FETCH_ALLOWED.contains(&path) {
             found.push(format!(
@@ -656,7 +683,7 @@ fn the_tls_verifier_guard_catches_what_it_guards() {
 #[test]
 fn the_guard_catches_what_it_guards() {
     let regressed = r#"
-        let c = services::outbound_policy::client_builder()
+        let c = services::outbound_policy::one_use_builder()
             .timeout(t)
             .redirect(reqwest::redirect::Policy::limited(5))
             .build()?;
@@ -690,10 +717,7 @@ fn the_guard_catches_what_it_guards() {
     assert!(violations("src/services/cimd.rs", none).is_empty());
 
     let fallback = "static C: OnceLock<Client> = OnceLock::new();\nfn c() -> &'static Client {\n    C.get_or_init(|| {\n        outbound_policy::client_builder()\n            .timeout(t)\n            .build()\n            .unwrap_or_default()\n    })\n}";
-    assert_eq!(
-        violations("src/services/workload_identity.rs", fallback).len(),
-        1
-    );
+    assert_eq!(violations("src/mtls/bundle_fetch.rs", fallback).len(), 1);
     let new_on_error = "reqwest::Client::builder()\n    .connect_timeout(t)\n    .build()\n    .unwrap_or_else(|e| {\n        tracing::error!(error = %e, \"x\");\n        reqwest::Client::new()\n    })";
     assert_eq!(
         violations("src/services/skill_runner_client.rs", new_on_error).len(),
@@ -701,15 +725,22 @@ fn the_guard_catches_what_it_guards() {
         "the fallback and the default client, in a bare-client file too"
     );
     let refused = "let c = outbound_policy::client_builder().timeout(t).build()?;";
-    assert!(violations("src/services/workload_identity.rs", refused).is_empty());
-
-    let own_proxy = "let c = outbound_policy::client_builder()\n    .proxy(reqwest::Proxy::https(p)?)\n    .build()?;";
+    assert!(violations("src/mtls/bundle_fetch.rs", refused).is_empty());
     assert_eq!(
-        violations("src/services/cimd.rs", own_proxy).len(),
+        violations("src/services/workload_identity.rs", refused).len(),
+        1,
+        "a client all tenants would share"
+    );
+    let of_tenants = "static C: PolicyClient = PolicyClient::new(|b| b.timeout(t));";
+    assert!(violations("src/services/workload_identity.rs", of_tenants).is_empty());
+
+    let own_proxy = "let c = outbound_policy::one_use_builder()\n    .proxy(reqwest::Proxy::https(p)?)\n    .build()?;";
+    assert_eq!(
+        violations("src/mtls/bundle_fetch.rs", own_proxy).len(),
         2,
         "a client's own proxy: past the egress relay"
     );
-    let direct = "let c = outbound_policy::client_builder().no_proxy().build()?;";
+    let direct = "let c = outbound_policy::one_use_builder().no_proxy().build()?;";
     assert_eq!(violations("src/routes/mcp.rs", direct).len(), 1);
     assert!(violations("src/services/egress_proxy.rs", own_proxy).is_empty());
     let test_module = "fn t() { let c = client_builder().proxy(reqwest::Proxy::all(a).unwrap()); }";

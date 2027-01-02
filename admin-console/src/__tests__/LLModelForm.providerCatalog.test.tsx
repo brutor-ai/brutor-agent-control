@@ -21,7 +21,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import LLModelForm from '../components/llm/config/LLModelForm';
 import { buildLLModelConfig } from '../test/llm/llmModelConfig';
 
@@ -32,7 +32,8 @@ vi.mock('react-hot-toast', () => ({
 }));
 
 // Configured providers (per-tenant). Deliberately a SMALL subset so we can
-// prove the dropdown isn't sourced from here.
+// prove the dropdown isn't sourced from here alone; and two the administrator
+// made, one of them switched off.
 vi.mock('../hooks/useLlmProviders', () => ({
     useLlmProviders: () => ({
         providers: [
@@ -44,6 +45,11 @@ vi.mock('../hooks/useLlmProviders', () => ({
                 has_icon: true,
                 enabled: true,
             },
+            {
+                id: 'p-own', key: 'team-vllm', display_name: 'Team vLLM server', category: 'self_hosted', enabled: true,
+                default_api_url: 'https://vllm.example.test/v1', default_auth_type: 'none',
+            },
+            { id: 'p-off', key: 'old-server', display_name: 'Old server', category: 'self_hosted', enabled: false },
         ],
         loading: false,
     }),
@@ -131,5 +137,55 @@ describe('LLModelForm — provider dropdown sources the catalog', () => {
         expect(
             screen.queryByText(/imported automatically when the model is saved/i),
         ).toBeNull();
+    });
+
+    it('keeps the sections at the left in place when a field is left, so that the click on one arrives', async () => {
+        renderForm(null);
+        await screen.findByRole('option', { name: 'Voyage AI' });
+        const model = screen.getByPlaceholderText('e.g., gpt-5.2');
+        fireEvent.focus(model);
+        fireEvent.change(model, { target: { value: 'my-model' } });
+        const section = screen.getByRole('button', { name: 'API' });
+        fireEvent.mouseDown(section);
+        // The field is left now, and the form says whether it is filled in well.
+        fireEvent.blur(model);
+        expect(screen.getByRole('button', { name: 'API' })).toBe(section);
+    });
+
+    it('offers a provider the administrator made, and starts with its address and sign-in', async () => {
+        const onSave = vi.fn(async (_model: Record<string, unknown>) => undefined);
+        render(<LLModelForm model={null} onSave={onSave as never} onClose={vi.fn()} />);
+        const own = await screen.findByRole('option', { name: 'Team vLLM server' });
+        expect(own.closest('optgroup')).toHaveAttribute('label', 'Your own providers');
+        // Switched off: none of its models would be served.
+        expect(screen.queryByRole('option', { name: 'Old server' })).toBeNull();
+
+        const select = own.closest('select') as HTMLSelectElement;
+        fireEvent.change(select, { target: { value: 'team-vllm' } });
+        fireEvent.change(document.getElementById('name') as HTMLInputElement, { target: { value: 'team-model' } });
+        fireEvent.change(screen.getByPlaceholderText('e.g., gpt-5.2'), { target: { value: 'llama-4' } });
+        fireEvent.submit(select.closest('form') as HTMLFormElement);
+        await waitFor(() => expect(onSave).toHaveBeenCalled());
+        expect(onSave.mock.calls[0][0]).toMatchObject({
+            provider: 'team-vllm', model_name: 'llama-4', api_url: 'https://vllm.example.test/v1', api_url_auto_discovered: false, auth_type: 'none',
+        });
+    });
+
+    it('takes the address of such a provider away again when another is chosen', async () => {
+        renderForm(null);
+        await screen.findByRole('option', { name: 'Team vLLM server' });
+        const choose = (value: string) => {
+            fireEvent.change(screen.getByRole('option', { name: 'OpenAI' }).closest('select') as HTMLSelectElement, { target: { value } });
+        };
+        const address = () => screen.queryByRole<HTMLInputElement>('textbox', { name: /API URL/ });
+        choose('team-vllm');
+        fireEvent.click(screen.getByRole('button', { name: 'API' }));
+        expect(address()?.value).toBe('https://vllm.example.test/v1');
+        expect(screen.getByLabelText<HTMLSelectElement>('Authentication Type').value).toBe('none');
+        fireEvent.click(screen.getByRole('button', { name: 'General' }));
+        choose('anthropic');
+        fireEvent.click(screen.getByRole('button', { name: 'API' }));
+        expect(address()).toBeNull();
+        expect(screen.getByLabelText<HTMLSelectElement>('Authentication Type').value).toBe('api_key');
     });
 });

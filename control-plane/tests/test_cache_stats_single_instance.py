@@ -189,7 +189,7 @@ def _rows(monkeypatch, aggregate: CacheStatsAggregate) -> dict:
     monkeypatch.setattr(collector, "collect_cache_stats", fake_collect)
     monkeypatch.setattr(caches, "_semantic_stats", lambda db, tenant_id: {"hit_count": 0, "miss_count": 0})
     monkeypatch.setattr(caches, "_last_flush_per_layer", lambda db, tenant_id: {})
-    rows = asyncio.run(caches.list_cache_stats(db=None, tenant_id="t1"))
+    rows = asyncio.run(caches.list_cache_stats(db=None, tenant_id="t1", installation=True))
     return {row["layer"]: row for row in rows}
 
 

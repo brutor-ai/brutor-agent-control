@@ -40,6 +40,7 @@ import { refusalMessage, serverRefusal } from '../../lib/serverRefusal';
 import { unavailableProtocol, unavailableProtocolReason } from './protocolAvailability';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { WORKLOAD_PRESETS, workloadKindOf } from '../../lib/workloadPresets';
+import { RoleButton } from '../common/RoleButton';
 
 /** Why a provider has no "Verify a token", or null when it has one. */
 const whyNoVerify = (idp: IdPConfig): string | null =>
@@ -329,13 +330,13 @@ const IdPServersTab: React.FC = () => {
                             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
                             <span>Refresh</span>
                         </button>
-                        <button
+                        <RoleButton needs="idp:server:create"
                             onClick={() => setShowCreateModal(true)}
                             className="px-4 py-2 text-sm font-medium text-white bg-primary-600 border border-transparent rounded-md hover:bg-primary-700 flex items-center space-x-2"
                         >
                             <Plus className="w-4 h-4" />
                             <span>Add Identity Provider</span>
-                        </button>
+                        </RoleButton>
                     </div>
                 </div>
 
@@ -406,13 +407,13 @@ const IdPServersTab: React.FC = () => {
                                 : 'Try adjusting your search or filter criteria.'}
                         </p>
                         {idps.length === 0 && (
-                            <button
+                            <RoleButton needs="idp:server:create"
                                 onClick={() => setShowCreateModal(true)}
                                 className="px-4 py-2 bg-primary-600 hover:bg-primary-700 text-white rounded-md transition-colors flex items-center space-x-2 mx-auto"
                             >
                                 <Plus className="w-4 h-4" />
                                 <span>Add First Identity Provider</span>
-                            </button>
+                            </RoleButton>
                         )}
                     </div>
                 ) : (
@@ -591,22 +592,22 @@ const IdPServersTab: React.FC = () => {
                                     {/* Actions Column */}
                                     <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
                                         <div className="flex items-center justify-end space-x-2">
-                                            <button
+                                            <RoleButton needs="idp:server:test"
                                                 onClick={asyncHandler(() => handleTestConnection(idp.id), 'click')}
                                                 disabled={testingConnection || !!noTest}
                                                 className={`p-2 text-secondary hover:text-primary-600 hover:bg-surface-raised rounded-md transition-colors disabled:opacity-50${noTest ? ' disabled:cursor-not-allowed' : ''}`}
                                                 title={noTest ? `Test Connection is not available. ${noTest}` : 'Test Connection'}
                                             >
                                                 <TestTube className="w-4 h-4" />
-                                            </button>
-                                            <button
+                                            </RoleButton>
+                                            <RoleButton needs="idp:server:test"
                                                 onClick={() => setVerifying(idp)}
                                                 disabled={!!noVerify}
                                                 className="p-2 text-secondary hover:text-primary-600 hover:bg-surface-raised rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                                                 title={noVerify ? `Verify a token is not available. ${noVerify}` : 'Verify a token'}
                                             >
                                                 <ShieldCheck className="w-4 h-4" />
-                                            </button>
+                                            </RoleButton>
                                             <button
                                                 onClick={() => setTrustOf(idp)}
                                                 disabled={!!noTrust}
@@ -615,14 +616,14 @@ const IdPServersTab: React.FC = () => {
                                             >
                                                 <Fingerprint className="w-4 h-4" />
                                             </button>
-                                            <button
+                                            <RoleButton needs="idp:server:test"
                                                 onClick={() => setVerifyingCertificate(idp)}
                                                 disabled={!!noTrust}
                                                 className="p-2 text-secondary hover:text-primary-600 hover:bg-surface-raised rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                                                 title={noTrust ? `Verify a certificate is not available. ${noTrust}` : 'Verify a certificate'}
                                             >
                                                 <FileBadge className="w-4 h-4" />
-                                            </button>
+                                            </RoleButton>
                                             <button
                                                 onClick={() => setDcrOf(idp)}
                                                 disabled={!!unavailable}
@@ -647,14 +648,14 @@ const IdPServersTab: React.FC = () => {
                                             >
                                                 <Edit className="w-4 h-4" />
                                             </button>
-                                            <button
+                                            <RoleButton needs="idp:server:delete"
                                                 onClick={asyncHandler(() => handleDeleteIdP(idp.id), 'click')}
                                                 disabled={!!unavailable}
                                                 className={`p-2 text-red-600 hover:bg-red-50 rounded-md transition-colors${unavailable ? ' disabled:opacity-50 disabled:cursor-not-allowed' : ''}`}
                                                 title={unavailable ? `Delete is not available. ${unavailable}` : 'Delete'}
                                             >
                                                 <Trash2 className="w-4 h-4" />
-                                            </button>
+                                            </RoleButton>
                                         </div>
                                     </td>
                                 </tr>
@@ -785,7 +786,7 @@ const IdPServersTab: React.FC = () => {
                                 </p>
                             )}
                             <div className="flex items-center justify-between pt-4 border-t">
-                                <button
+                                <RoleButton needs="idp:server:update"
                                     onClick={asyncHandler(() => handleDiscover(selectedIdP.id), 'click')}
                                     disabled={discovering || !!whyUnavailable(selectedIdP) || selectedIdP.protocol === 'aws_iam'}
                                     className="px-4 py-2 text-sm font-medium text-primary-700 bg-primary-50 border border-primary-200 rounded-md hover:bg-primary-100 flex items-center space-x-2 disabled:opacity-50 disabled:cursor-not-allowed"
@@ -801,7 +802,7 @@ const IdPServersTab: React.FC = () => {
                                             <span>Discover Endpoints</span>
                                         </>
                                     )}
-                                </button>
+                                </RoleButton>
                                 <button
                                     onClick={() => {
                                         setShowIdPDetails(false);

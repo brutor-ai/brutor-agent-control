@@ -57,7 +57,7 @@ from app.database.models.assurance_inbox import (
 from app.database.models.idp_server import IdPServer
 from app.database.models.integration_credential import IntegrationCredential
 from app.database.models.integration_source import IntegrationSource
-from app.services import spiffe_id, workload_presets
+from app.services import spiffe_id, workload_audience, workload_presets
 from app.services.integrations import clock, oidc_auth, source_policy
 from app.services.integrations.principal import SECRET_PREFIX, SYSTEM_ACTOR, sha256_hex
 
@@ -158,6 +158,24 @@ class Issued:
     source_created: bool
 
 
+def _partner_audience(db: Session, tenant_id: str, idp: IdPServer, given: Optional[str]) -> str:
+    """What the partner's token has to be made for: as given, or the tenant's
+    own. Where tenants have an address each, nothing but the tenant's own."""
+    own = workload_audience.own(db, tenant_id)
+    if own is None:
+        return given or default_audience(tenant_id)
+    entra = idp.workload_kind == workload_presets.ENTRA
+    audience = given or (None if entra else own.partner_default())
+    if audience is None:
+        raise _method_refusal("oidc_audience", "Name the application the partner's token is made for.")
+    # An application is claimed first: from then on it is the tenant's or nobody's.
+    why = own.claim([audience]) if entra else None
+    why = why or own.partner_problem(idp.workload_kind, [audience])
+    if why:
+        raise _method_refusal("oidc_audience", f"oidc_audience: {why}")
+    return audience
+
+
 def new_secret() -> str:
     return SECRET_PREFIX + secrets.token_urlsafe(32)
 
@@ -203,7 +221,7 @@ def create(db: Session, tenant_id: str, body: Dict[str, Any], *, actor: str) -> 
         values = {
             "oidc_idp_server_id": idp.id,
             "oidc_subject": subject,
-            "oidc_audience": _text(body, "oidc_audience", AUDIENCE_MAX) or default_audience(tenant_id),
+            "oidc_audience": _partner_audience(db, tenant_id, idp, _text(body, "oidc_audience", AUDIENCE_MAX)),
         }
     elif method == AUTH_METHOD_MTLS:
         idp = _tenant_idp(db, tenant_id, body.get("mtls_idp_server_id"))
@@ -384,6 +402,9 @@ def revoke(db: Session, credential: IntegrationCredential, *, actor: str) -> Non
     credential.revoked_at = clock.now()
     credential.revoked_by = actor
     db.flush()
+    own = workload_audience.own(db, credential.tenant_id)
+    if own is not None:
+        own.claim([])
     resolve_items(db, credential, ("expiring", "suspended"), note="The credential was revoked.")
 
 

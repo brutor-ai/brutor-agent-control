@@ -656,3 +656,106 @@ async fn a_fallback_lacking_the_groups_required_capability_is_skipped(pool: PgPo
     );
     assert_eq!(hits(&blind).await, 0);
 }
+
+/// The customer types a routing group's id, so two can have the same one.
+/// Each reaches its own members, and the calls of one are not counted against
+/// the other's limits: per minute, nor at the same time.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn two_tenants_with_a_routing_group_of_one_id_each_have_their_own(pool: PgPool) {
+    let run = ulid::Ulid::new().to_string().to_lowercase();
+    let shared = format!("support-{run}");
+    let mut tenants = Vec::new();
+    for side in ["a", "b"] {
+        let tenant = format!("t-{side}-{run}");
+        let (provider, member) = (format!("p-{side}-{run}"), format!("m-{side}-{run}"));
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(wm_path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(chat_fixture(&format!("from {side}")))
+                    .set_delay(std::time::Duration::from_millis(400)),
+            )
+            .mount(&server)
+            .await;
+        common::seed_tenant(&pool, &tenant).await;
+        let rg = format!("rg-{side}-{run}");
+        common::seed_resource_group(&pool, &rg, &tenant).await;
+        common::seed_llm_provider(&pool, &provider, &tenant, "openai").await;
+        common::seed_llm_model_with_api_url(
+            &pool,
+            &member,
+            &tenant,
+            &provider,
+            &format!("{member}-name"),
+            &server.uri(),
+        )
+        .await;
+        // The virtual model's id is one across all tenants.
+        sqlx::query(
+            "INSERT INTO llm_routing_group (id, tenant_id, name, mode, enabled, rpm_limit, max_parallel_requests, num_retries) \
+             VALUES ($1, $2, $1, 'chat', true, 2, 1, 0)",
+        )
+        .bind(&shared)
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("the id is free at the second tenant");
+        let virtual_id = format!("v-{side}-{run}");
+        sqlx::query(
+            "INSERT INTO llm_model (id, tenant_id, name, provider_id, model_name, mode, routing_group_id, \
+              api_url_auto_discovered, thinking_enabled, enabled, health_status) \
+             VALUES ($1, $2, $3, $4, $3, 'routing', $3, false, false, true, 'healthy')",
+        )
+        .bind(&virtual_id)
+        .bind(&tenant)
+        .bind(&shared)
+        .bind(&provider)
+        .execute(&pool)
+        .await
+        .expect("virtual model");
+        sqlx::query("UPDATE llm_model SET routing_group_id = $1 WHERE id = $2")
+            .bind(&shared)
+            .bind(&member)
+            .execute(&pool)
+            .await
+            .expect("member");
+        common::bind_llm_model_to_rg(&pool, &virtual_id, &rg).await;
+        common::bind_llm_model_to_rg(&pool, &member, &rg).await;
+        let key = common::seed_api_key(&pool, &tenant, &rg, None, &format!("k-{side}-{run}")).await;
+        tenants.push((tenant, key, server, format!("from {side}")));
+    }
+    let state = common::build_test_state_with_redis(pool.clone()).await;
+    let ask = |i: usize| {
+        let (tenant, key, _, _) = &tenants[i];
+        let req = common::build_post_request(
+            "/v1/proxy/llm/chat/completions",
+            // A question of its own each time: the Enterprise gateway answers
+            // the same one from its cache.
+            json!({"model": shared, "messages": [{"role": "user", "content": ulid::Ulid::new().to_string()}]}),
+            Some(key),
+            Some(tenant),
+        );
+        let app = common::build_llm_app(state.clone());
+        async move {
+            let resp = app.oneshot(req).await.expect("router call");
+            let status = resp.status();
+            (status, body_to_json(resp.into_body()).await)
+        }
+    };
+    // At the same time, each at its cap of one call in flight.
+    let (first, second) = tokio::join!(ask(0), ask(1));
+    for ((status, body), (_, _, _, text)) in [first, second].iter().zip(&tenants) {
+        assert_eq!(*status, StatusCode::OK, "{body}");
+        assert_eq!(body["choices"][0]["message"]["content"], text.as_str());
+    }
+    // The first spends its two calls a minute; the second still has one.
+    assert_eq!(ask(0).await.0, StatusCode::OK);
+    assert_eq!(ask(0).await.0, StatusCode::TOO_MANY_REQUESTS);
+    let (status, body) = ask(1).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (hits(&tenants[0].2).await, hits(&tenants[1].2).await),
+        (2, 2)
+    );
+}

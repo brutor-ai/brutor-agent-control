@@ -35,6 +35,7 @@ import { useAuth } from '../../hooks/useAuth';
 import DeleteAgentIdentityDialog from './DeleteAgentIdentityDialog';
 import { useToast } from '../common/Toast';
 import InfoBanner from '../common/InfoBanner';
+import { TabLink } from '../ui/TabLink';
 import HierarchicalGroupSelector from '../common/HierarchicalGroupSelector';
 import { useConfigOwnership } from '../../hooks/useConfigOwnership';
 import { ManagedAsCodeBadge } from '../common/ManagedAsCode';
@@ -65,6 +66,7 @@ import ReadFailureNotice from '../common/ReadFailureNotice';
 import { bindingOf, bindingRefusalSentence, mtlsUnavailable, type CredentialBinding } from '../../lib/credentialBinding';
 import CredentialBindingField from './CredentialBindingField';
 import CertificateDenialsSection from './CertificateDenialsSection';
+import { RoleButton } from '../common/RoleButton';
 
 const SOURCES: AgentSource[] = ['manual', 'idp', 'discovered'];
 
@@ -93,9 +95,14 @@ export interface AgentIdentitiesResourceTabProps {
     initialAgentId?: string;
     /** `implementation` scrolls the dialog to the Implementation section. */
     initialSection?: string;
+    setActiveTab?: (tab: string) => void;
 }
 
-const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({ initialAgentId, initialSection }) => {
+const toPolicies = (setActiveTab?: (tab: string) => void) => (
+    <TabLink tab="agent-policies" setActiveTab={setActiveTab}>Governance → Agent Policies</TabLink>
+);
+
+const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({ initialAgentId, initialSection, setActiveTab }) => {
     const { gatewayClient, fetchGroupHierarchyTree, fetchIdPConfigs } = useGateway();
     const ownership = useConfigOwnership('AgentIdentity', gatewayClient);
     const managed = useManagedEditGuard();
@@ -183,7 +190,7 @@ const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({
                         <Bot className="w-5 h-5 text-primary-600" /> Agent Identities
                     </h1>
                     <p className="text-sm text-muted">
-                        Define agents as governable principals. Their per-action grants live under <strong>Governance → Agent Policies</strong>.
+                        Define agents as governable principals. Their per-action grants live under {toPolicies(setActiveTab)}.
                     </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -194,9 +201,9 @@ const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({
                     <button onClick={asyncHandler(load, 'click')} className="flex items-center gap-1.5 px-3 py-2 text-sm text-secondary bg-surface border border-default rounded-lg hover:bg-surface-alt">
                         <RefreshCw className="w-4 h-4" /> Refresh
                     </button>
-                    <button onClick={() => openFor({ agent: null })} className="flex items-center gap-1.5 px-3 py-2 text-sm text-white bg-primary-500 hover:bg-primary-600 rounded-lg">
+                    <RoleButton needs="agent_identity:write" onClick={() => openFor({ agent: null })} className="flex items-center gap-1.5 px-3 py-2 text-sm text-white bg-primary-500 hover:bg-primary-600 rounded-lg">
                         <Plus className="w-4 h-4" /> New Agent
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 
@@ -207,7 +214,7 @@ const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({
                         <strong>Agent Card</strong> (the A2A capability advertisement other agents discover and call). The
                         card says <em>"here's what I expose"</em>; the identity says <em>"here's who this agent is and what it
                         may do"</em>. Issuance stays with your IdP; Brutor decides, enforces, and proves against the identity.
-                        Configure each identity's allowed actions in <strong>Governance → Agent Policies</strong>.
+                        Configure each identity's allowed actions in {toPolicies(setActiveTab)}.
                     </p>
                 </InfoBanner>
 
@@ -258,14 +265,14 @@ const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({
                                     </span>
                                 </div>
                                 <div className="w-24">
-                                    <button
+                                    <RoleButton needs="agent_identity:write"
                                         disabled={tombstone}
                                         onClick={asyncHandler(() => toggleEnforcement(a), 'click')}
                                         title="Click to toggle enforce/dry-run"
                                         className={`text-xs px-2 py-0.5 rounded font-semibold ${a.enforcement_mode === 'dry_run' ? 'bg-yellow-100 text-yellow-700' : 'bg-red-100 text-red-700'}`}
                                     >
                                         {a.enforcement_mode === 'dry_run' ? 'dry-run' : 'enforce'}
-                                    </button>
+                                    </RoleButton>
                                 </div>
                                 <div className="w-24">
                                     <span
@@ -295,9 +302,9 @@ const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({
                                                 <Pencil className="w-3.5 h-3.5" /> Edit
                                             </button>
                                             {a.enabled && a.status === 'active' && (
-                                                <button onClick={asyncHandler(() => revoke(a), 'click')} title="Revoke" className="px-2 py-1 text-xs border border-strong rounded text-red-600 hover:bg-red-50 flex items-center gap-1">
+                                                <RoleButton needs="agent_identity:write" onClick={asyncHandler(() => revoke(a), 'click')} title="Revoke" className="px-2 py-1 text-xs border border-strong rounded text-red-600 hover:bg-red-50 flex items-center gap-1">
                                                     <ShieldOff className="w-3 h-3" /> Revoke
-                                                </button>
+                                                </RoleButton>
                                             )}
                                             {canDelete && (
                                                 <button
@@ -335,6 +342,7 @@ const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({
                 <AgentEditDialog
                     key={openDialog.agent?.id ?? 'new'}
                     agent={openDialog.agent}
+                    setActiveTab={setActiveTab}
                     focusImplementation={openDialog.focusImplementation}
                     groupTree={groupTree}
                     groupsFailure={readFailure('groups')}
@@ -363,7 +371,8 @@ const AgentEditDialog: React.FC<{
     onRetryIssuers: () => void;
     onClose: () => void;
     onSaved: () => void;
-}> = ({ agent, focusImplementation, groupTree, groupsFailure, onRetryGroups, issuers, issuersFailure, onRetryIssuers, onClose, onSaved }) => {
+    setActiveTab?: (tab: string) => void;
+}> = ({ setActiveTab, agent, focusImplementation, groupTree, groupsFailure, onRetryGroups, issuers, issuersFailure, onRetryIssuers, onClose, onSaved }) => {
     const [readFailure, reads] = useReadFailures<'memberships'>();
     const [membershipsAsked, setMembershipsAsked] = useState(0);
     const { gatewayClient } = useGateway();
@@ -684,17 +693,17 @@ const AgentEditDialog: React.FC<{
                     {/* Grants pointer */}
                     <div className="bg-surface-alt border border-default rounded-lg p-3 text-xs text-muted flex items-center gap-2">
                         <ArrowRight className="w-3.5 h-3.5 flex-shrink-0" />
-                        Configure this agent's allowed actions (grants) under <strong className="mx-1">Governance → Agent Policies</strong>.
+                        <span>Save the agent, then give it its allowed actions (grants) under {isEdit ? toPolicies(setActiveTab) : <strong>Governance → Agent Policies</strong>}.</span>
                     </div>
                 </div>
 
                 {/* Footer */}
                 <div className="flex items-center justify-end gap-2 px-6 py-4 border-t border-default flex-shrink-0">
                     <button onClick={onClose} disabled={saving} className="px-4 py-2 text-sm border border-strong rounded-lg text-secondary disabled:opacity-50">Cancel</button>
-                    <button onClick={asyncHandler(save, 'click')} disabled={saving || !name.trim() || !implValid || claimsRefused} className="flex items-center gap-2 px-4 py-2 text-sm text-white bg-primary-500 hover:bg-primary-600 rounded-lg disabled:opacity-50">
+                    <RoleButton needs="agent_identity:write" onClick={asyncHandler(save, 'click')} disabled={saving || !name.trim() || !implValid || claimsRefused} className="flex items-center gap-2 px-4 py-2 text-sm text-white bg-primary-500 hover:bg-primary-600 rounded-lg disabled:opacity-50">
                         {saving && <Loader2 className="w-4 h-4 animate-spin" />}
                         {saving ? 'Saving…' : isEdit ? 'Save Changes' : 'Create'}
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
         </div>

@@ -87,7 +87,7 @@ def _model(h, mid, **body):
 
 def _stored(h):
     with h.Factory() as s:
-        return s.get(LLMRoutingGroup, "rg-chat").required_capabilities
+        return s.query(LLMRoutingGroup).filter_by(id="rg-chat").one().required_capabilities
 
 
 def test_the_vocabulary_is_the_three_flags():

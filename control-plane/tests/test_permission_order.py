@@ -41,8 +41,8 @@ def _expected(values):
 
 
 def test_the_recording_is_whole():
-    assert len(RECORDED["order"]) == 184 and len(set(RECORDED["order"])) == 184
-    assert len(ENTERPRISE) == 43 and ENTERPRISE < set(RECORDED["order"])
+    assert len(RECORDED["order"]) == 189 and len(set(RECORDED["order"])) == 189
+    assert len(ENTERPRISE) == 46 and ENTERPRISE < set(RECORDED["order"])
 
 
 def test_registry_order_is_the_recorded_order():

@@ -216,6 +216,8 @@ impl UsageState {
                 kind,
                 measure: d.measure,
                 cooldown_on_refuse: d.cooldown_on_refuse.clone(),
+                // Its base is known, or it was refused above.
+                founded: false,
             });
         }
         // The same admission (its hold, its shape), each dimension its share.
@@ -368,6 +370,8 @@ impl UsageState {
                     observe(i, *v + reserved);
                 }
             }
+            // A counter that was not there: nothing was seen.
+            Verdict::Refused { current, .. } if *current < 0.0 => {}
             Verdict::Refused { dim, current, .. } if *dim < adm.dims.len() => {
                 observe(*dim, *current)
             }

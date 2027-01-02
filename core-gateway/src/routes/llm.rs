@@ -942,20 +942,34 @@ pub(crate) async fn chat_completions(
                 group_id = target_group.as_ref().map(|g| g.id.as_str()),
                 "{unavailable}; refusing the request"
             );
+            let scope = RefusalScope {
+                auth_ctx: &auth_ctx,
+                headers: &headers,
+                correlation_id: &correlation_id,
+                endpoint: "/chat/completions",
+                started: Some(start),
+                model: Some((&model, request.model.clone())),
+                group_id: target_group.as_ref().map(|g| g.id.clone()),
+                run: Some(&run_attr),
+                request_body: None,
+            };
+            if let Some(block) = enrichment.refused() {
+                crate::services::tenant_gate::note_refusal(block.code);
+                return llm_refusal::refuse(
+                    &state,
+                    &scope,
+                    Refusal::new(
+                        crate::constants::proxy_subtype::ACCESS_DENIED,
+                        block.message.as_str(),
+                    )
+                    .error_type(block.code),
+                    block.answer("/v1/proxy/llm/chat/completions", serde_json::Value::Null),
+                );
+            }
             let message = format!("knowledge_base_unavailable: {unavailable}");
             return llm_refusal::refuse(
                 &state,
-                &RefusalScope {
-                    auth_ctx: &auth_ctx,
-                    headers: &headers,
-                    correlation_id: &correlation_id,
-                    endpoint: "/chat/completions",
-                    started: Some(start),
-                    model: Some((&model, request.model.clone())),
-                    group_id: target_group.as_ref().map(|g| g.id.clone()),
-                    run: Some(&run_attr),
-                    request_body: None,
-                },
+                &scope,
                 Refusal::new(
                     crate::constants::proxy_subtype::ENGINE_FAILURE,
                     message.as_str(),
@@ -1315,9 +1329,10 @@ pub(crate) async fn chat_completions(
                         // through it so the policy lives in one place.
                         let mut stream_guard = crate::services::stream_guard::StreamGuard::new(
                             stream_guardrail_configs.into_vec(),
-                            state_bg.http_client.clone(),
+                            state_bg
+                                .http_client(crate::services::tenant_networks::Purpose::Guardrails),
                         )
-                        .for_run(tenant_id_bg.clone(), run_id_for_abort.clone())
+                        .for_run(&state, tenant_id_bg.clone(), run_id_for_abort.clone())
                         .held(held_bg);
                         // `guardrail_blocked` guards the check from re-emitting
                         // the error event if banned content keeps streaming
@@ -1392,6 +1407,11 @@ pub(crate) async fn chat_completions(
                         // appeared to hang with no logs. Break immediately on
                         // send failure and surface it in tracing.
                         'stream: while let Some(chunk_result) = byte_stream.next().await {
+                            // The tenant was stopped while the stream was open.
+                            if stream_guard.ended_with_tenant(&tx).await {
+                                guardrail_blocked = true;
+                                break 'stream;
+                            }
                             match chunk_result {
                                 Ok(bytes) => {
                                     total_response_bytes += bytes.len();
@@ -2276,7 +2296,9 @@ pub(crate) async fn chat_completions(
                                     if kb_grounded {
                                         None
                                     } else {
-                                        state.response_cache.dispatch_cache(&headers, &auth_ctx)
+                                        state
+                                            .response_cache
+                                            .dispatch_cache(&state, &headers, &auth_ctx)
                                     },
                                     forward,
                                 )
@@ -4764,9 +4786,9 @@ async fn responses_streaming(
             // Output-guardrail state machine for this Responses stream.
             let mut stream_guard = crate::services::stream_guard::StreamGuard::new(
                 stream_guardrail_configs.into_vec(),
-                state_bg.http_client.clone(),
+                state_bg.http_client(crate::services::tenant_networks::Purpose::Guardrails),
             )
-            .for_run(tenant_id_bg.clone(), abort_run_id)
+            .for_run(&state_bg, tenant_id_bg.clone(), abort_run_id)
             .held(held_bg);
             let mut guardrail_blocked = false;
             // Final upstream `response` object harvested from
@@ -4788,6 +4810,11 @@ async fn responses_streaming(
             let byte_stream = passed.stream;
             futures::pin_mut!(byte_stream);
             'outer: while let Some(chunk_result) = byte_stream.next().await {
+                // The tenant was stopped while the stream was open.
+                if stream_guard.ended_with_tenant(&tx).await {
+                    guardrail_blocked = true;
+                    break 'outer;
+                }
                 match chunk_result {
                     Ok(bytes) => {
                         total_response_bytes += bytes.len();

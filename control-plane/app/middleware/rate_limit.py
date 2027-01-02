@@ -109,6 +109,14 @@ POLICIES: Dict[str, Policy] = {
             Limit(IP, 20, 5 * MINUTE),
         ),
         _policy(
+            "admin_password_forgotten",
+            "Asking for a link for a new password without being signed in (Cloud), per address and per "
+            "tenant. Of its own, so that asking costs nobody a sign-in. How many mails an account gets is "
+            "decided when the mail goes, where whoever asks does not see it.",
+            Limit(IP, 10, 15 * MINUTE),
+            Limit(TENANT, 200, 15 * MINUTE),
+        ),
+        _policy(
             "admin_second_step",
             "The second step of a sign-in (code, recovery code, enrolment), per address and per "
             "account: the caller has the password. Every wrong code also counts toward the "
@@ -118,11 +126,25 @@ POLICIES: Dict[str, Policy] = {
             Limit(ACCOUNT, 20, 24 * HOUR),
         ),
         _policy(
+            "admin_passkey_question",
+            "Asking what a browser is to be asked for a passkey, per address. The answer says nothing of "
+            "anybody and writes nothing; an open sign-in page asks again every few minutes.",
+            Limit(IP, 120, 5 * MINUTE),
+        ),
+        _policy(
             "admin_reauthentication",
             "A signed-in administrator proving a secret again (current password, current code), "
             "per account and per address.",
             Limit(ACCOUNT, 10, 15 * MINUTE),
             Limit(IP, 30, 5 * MINUTE),
+        ),
+        _policy(
+            "address_test",
+            "Asking what the outbound policy says of an address, per account: a name is looked up and "
+            "nothing is connected to. Enough for a person who sets something up, and no way to go "
+            "through a network.",
+            Limit(ACCOUNT, 10, MINUTE),
+            Limit(ACCOUNT, 60, HOUR),
         ),
         _policy(
             "device_authorization",

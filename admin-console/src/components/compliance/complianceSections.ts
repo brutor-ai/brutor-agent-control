@@ -44,6 +44,8 @@ export interface ComplianceSectionMeta {
     routeId: string;
     label: string;
     icon: React.FC<{ className?: string }>;
+    /** What its first read asks for, beside the `compliance:read` that the whole console asks for. */
+    permission?: string;
     /** One paragraph: what the page shows. */
     description: string;
 }
@@ -86,6 +88,7 @@ export const COMPLIANCE_SECTIONS: ComplianceSectionMeta[] = [
         routeId: 'compliance-evidence',
         label: 'Evidence Ledger',
         icon: ScrollText,
+        permission: 'evidence:read',
         description:
             'Record explorer: sealed records by system, verdict, kind, surface, window and run; the tenant log with its heads and receipts; proof and recomputation for any record; disclosure records.',
     },

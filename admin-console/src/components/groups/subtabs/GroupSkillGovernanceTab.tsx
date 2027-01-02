@@ -23,6 +23,7 @@ import SkillGovernanceForm from './SkillGovernanceForm';
 import { errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import { governanceApprovalTimeoutProblem } from '../../../lib/approvalTimeout';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     group: ResourceGroup;
@@ -140,7 +141,7 @@ const GroupSkillGovernanceTab: React.FC<Props> = ({ group, onUpdate }) => {
                             <X className="w-4 h-4" />
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             onClick={asyncHandler(handleSave, 'click')}
                             disabled={saving || relaxations.length > 0 || timeoutProblem !== null}
                             title={
@@ -161,7 +162,7 @@ const GroupSkillGovernanceTab: React.FC<Props> = ({ group, onUpdate }) => {
                                     Save Changes
                                 </>
                             )}
-                        </button>
+                        </RoleButton>
                     </div>
                 )}
             </div>

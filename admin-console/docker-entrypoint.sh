@@ -107,14 +107,21 @@ origin() {
 
 CONTROL_PLANE_URL="${BRUTOR_CONTROL_PLANE_PUBLIC_URL:-http://localhost:5050}"
 case "$(printf '%s' "$CONTROL_PLANE_URL" | tr '[:upper:]' '[:lower:]')" in
-    http://?*|https://?*) ;;
-    *) echo "  BRUTOR_CONTROL_PLANE_PUBLIC_URL is not valid: it must be an http:// or https:// URL" >&2; exit 1 ;;
+    http://?*|https://?*|/) ;;
+    *) echo "  BRUTOR_CONTROL_PLANE_PUBLIC_URL is not valid: it must be an http:// or https:// URL, or /" >&2; exit 1 ;;
 esac
 REPORT_ONLY=$(switch BRUTOR_CSP_REPORT_ONLY_ENABLED "${BRUTOR_CSP_REPORT_ONLY_ENABLED:-false}")
 HSTS_PRELOAD=$(switch BRUTOR_HSTS_PRELOAD_ENABLED "${BRUTOR_HSTS_PRELOAD_ENABLED:-false}")
 
 CONTROL_PLANE_ORIGIN=$(origin "$CONTROL_PLANE_URL")
 CONTROL_PLANE_WS_ORIGIN=$(printf '%s' "$CONTROL_PLANE_ORIGIN" | sed -E 's#^http#ws#')
+REPORT_URI="$CONTROL_PLANE_ORIGIN/v1/csp-reports"
+if [ "$CONTROL_PLANE_URL" = / ]; then
+    # The console's own address, whichever that is for this visitor.
+    CONTROL_PLANE_ORIGIN="'self'"
+    CONTROL_PLANE_WS_ORIGIN="'self'"
+    REPORT_URI=/v1/csp-reports
+fi
 CSP_HEADER=Content-Security-Policy
 [ "$REPORT_ONLY" = true ] && CSP_HEADER=Content-Security-Policy-Report-Only
 PRELOAD=
@@ -125,11 +132,11 @@ sed \
     -e 's|@NONCE@|$request_id|g' \
     -e "s|@CONTROL_PLANE_ORIGIN@|$CONTROL_PLANE_ORIGIN|g" \
     -e "s|@CONTROL_PLANE_WS_ORIGIN@|$CONTROL_PLANE_WS_ORIGIN|g" \
-    -e "s|@REPORT_URI@|$CONTROL_PLANE_ORIGIN/v1/csp-reports|g" \
+    -e "s|@REPORT_URI@|$REPORT_URI|g" \
     -e "s|@HSTS_PRELOAD@|$PRELOAD|g" \
     "$NGINX_DIR/security-headers.conf.template" > "$NGINX_DIR/conf.d/security-headers.conf"
 
-say "  Content-Security-Policy: $([ "$REPORT_ONLY" = true ] && echo 'report-only (BRUTOR_CSP_REPORT_ONLY_ENABLED)' || echo enforced), reports to $CONTROL_PLANE_ORIGIN/v1/csp-reports"
+say "  Content-Security-Policy: $([ "$REPORT_ONLY" = true ] && echo 'report-only (BRUTOR_CSP_REPORT_ONLY_ENABLED)' || echo enforced), reports to $REPORT_URI"
 
 # -----------------------------------------------------------------------------
 # 3. nginx's logging

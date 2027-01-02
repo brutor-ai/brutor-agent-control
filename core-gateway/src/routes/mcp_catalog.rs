@@ -227,10 +227,11 @@ pub(crate) async fn list_servers(
         Err(e) => return crate::services::db_errors::unavailable("the MCP server list", &e),
     };
     let total = servers.len() as i64;
+    let public_url = crate::services::address::gateway_url(&state.config.public_url);
     let entries: Vec<McpServerEntry> = bounds
         .slice(servers)
         .into_iter()
-        .map(|s| entry(s, &state.config.public_url))
+        .map(|s| entry(s, &public_url))
         .collect();
     let body = McpServerList {
         servers: entries,

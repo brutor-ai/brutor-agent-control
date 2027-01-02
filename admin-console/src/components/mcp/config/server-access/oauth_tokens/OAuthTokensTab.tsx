@@ -36,6 +36,7 @@ import { TABLE_TH_TYPE, TABLE_THEAD } from '../../../../ui/tableStyles';
 import { errorMessage, groupedReasons } from '../../../../../lib/narrow';
 import { Pagination } from '../../../../ui/Pagination';
 import { asyncHandler, runBackground } from '../../../../../lib/asyncSafe';
+import { RoleButton } from '../../../../common/RoleButton';
 
 /** Tokens per page; the server pages the list (`limit` + `offset` against `total`). */
 const PAGE_SIZE = 50;
@@ -431,7 +432,7 @@ const OAuthTokensTab: React.FC = () => {
                         "accidentally revoke everything" footgun when
                         the table is empty due to a narrow filter. */}
                     {bulkTargetCount > 0 && (
-                        <button
+                        <RoleButton needs="oauth:token"
                             onClick={asyncHandler(handleBulkRevoke, 'click')}
                             disabled={bulkBusy || loading || refreshing}
                             className="inline-flex items-center gap-2 px-3 py-2 text-sm text-white bg-red-600 hover:bg-red-700 rounded-md disabled:opacity-50 transition-colors"
@@ -441,7 +442,7 @@ const OAuthTokensTab: React.FC = () => {
                             {bulkBusy
                                 ? 'Revoking…'
                                 : `Revoke ${bulkTargetCount}`}
-                        </button>
+                        </RoleButton>
                     )}
                     <button
                         onClick={asyncHandler(() => load(true), 'click')}
@@ -609,7 +610,7 @@ const OAuthTokensTab: React.FC = () => {
                                                 // "un-revoke" this one.
                                                 <span className="text-xs text-muted italic">revoked</span>
                                             ) : (
-                                                <button
+                                                <RoleButton needs="oauth:token"
                                                     onClick={asyncHandler(() => handleRevokeOne(t), 'click')}
                                                     disabled={revokingIds.has(t.id) || bulkBusy}
                                                     className="inline-flex items-center gap-1 px-2 py-1 text-xs text-red-700 bg-red-50 hover:bg-red-100 rounded-md disabled:opacity-50 transition-colors"
@@ -621,7 +622,7 @@ const OAuthTokensTab: React.FC = () => {
                                                         <ShieldOff className="w-3 h-3" />
                                                     )}
                                                     Revoke
-                                                </button>
+                                                </RoleButton>
                                             )}
                                         </td>
                                     </tr>

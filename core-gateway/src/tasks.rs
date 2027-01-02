@@ -412,7 +412,7 @@ fn oauth_token_cleanup(ctx: &TaskContext<'_>) {
 // video_generation_jobs rows pending → submitted → terminal
 // by submitting + polling provider queue APIs and persisting
 // the output bytes via the Files API. Runs in-process — the
-// workload is tiny per tick (≤ 25 rows × 2 phases) and the
+// workload is tiny per tick (≤ 25 rows of a tenant and phase) and the
 // trial bundle doesn't ship a dedicated worker.
 fn video_pipeline(ctx: &TaskContext<'_>) {
     let state = ctx.state;
@@ -423,6 +423,7 @@ fn video_pipeline(ctx: &TaskContext<'_>) {
     services::video_pipeline::spawn_loop(
         video_pipeline_db,
         state.tenant_gate.clone(),
+        services::tenant_limits::Shares::of(state),
         video_pipeline_storage,
         video_pipeline_http,
         video_pipeline_enc,
@@ -735,6 +736,7 @@ fn admission_lease_renewal(ctx: &TaskContext<'_>) {
 // Re-register tree heads that lack a verified witness receipt.
 fn evidence_witness_retry(ctx: &TaskContext<'_>) {
     let state = ctx.state;
+    services::evidence::witness::of_tenants(state.tenant_limits.clone());
     tokio::spawn(services::evidence::witness::retry_loop(state.db.clone()));
 }
 
@@ -801,6 +803,7 @@ fn skill_scan_worker(ctx: &TaskContext<'_>) {
         services::skill_scan_worker::ScanRunner::of_process(),
     )
     .gated_by(ctx.state.tenant_gate.clone())
+    .sharing(services::tenant_limits::Shares::of(ctx.state))
     .spawn(ctx.state.shutdown_token.clone());
     tracing::info!("Skill scan worker started");
 }
@@ -857,9 +860,10 @@ fn run_ledger_sweeper(ctx: &TaskContext<'_>) {
 fn ai_system_liveness(ctx: &TaskContext<'_>) {
     let state = ctx.state;
     let liveness_db = state.db.clone();
+    let gate = state.tenant_gate.clone();
     let liveness_shutdown = state.shutdown_token.clone();
     tokio::spawn(async move {
-        services::liveness::run_liveness_loop(liveness_db, 60, liveness_shutdown).await;
+        services::liveness::run_liveness_loop(liveness_db, gate, 60, liveness_shutdown).await;
     });
 }
 
@@ -870,9 +874,10 @@ fn ai_system_liveness(ctx: &TaskContext<'_>) {
 fn behavioural_drift(ctx: &TaskContext<'_>) {
     let state = ctx.state;
     let drift_db = state.db.clone();
+    let gate = state.tenant_gate.clone();
     let drift_shutdown = state.shutdown_token.clone();
     tokio::spawn(async move {
-        services::drift::sweeper::run_drift_loop(drift_db, 900, drift_shutdown).await;
+        services::drift::sweeper::run_drift_loop(drift_db, gate, 900, drift_shutdown).await;
     });
 }
 
@@ -882,11 +887,13 @@ fn behavioural_drift(ctx: &TaskContext<'_>) {
 fn replay_runner(ctx: &TaskContext<'_>) {
     let state = ctx.state;
     let replay_db = state.db.clone();
+    let gate = state.tenant_gate.clone();
     let replay_keyring = state.encryption.clone();
     let replay_shutdown = state.shutdown_token.clone();
     tokio::spawn(async move {
         services::replay::runner::run_replay_loop(
             replay_db,
+            gate,
             replay_keyring,
             services::replay::runner::SWEEP_INTERVAL_SECONDS,
             replay_shutdown,

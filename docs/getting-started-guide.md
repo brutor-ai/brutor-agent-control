@@ -10,7 +10,7 @@ known limits.
 ## Start
 
 ```bash
-./docker-start.sh          # macOS, Linux; .\docker-start.ps1 (or docker-start.bat) on Windows
+./docker-start.sh          # macOS, Linux; .\docker-start.bat on Windows
 ```
 
 The package's `.env` already holds the secrets and the administrator's
@@ -55,7 +55,7 @@ docker compose logs core | grep Edition
 {"level":"INFO","fields":{"message":"Edition check passed: community edition"}, ...}
 ```
 
-`./docker-start.sh` (macOS, Linux) and `.\docker-start.ps1` (Windows) run
+`./docker-start.sh` (macOS, Linux) and `.\docker-start.bat` (Windows) run
 `docker compose up`, then wait until the stack is healthy and print the
 addresses (the skill runner is not waited for: the end says whether Agent
 Skill scripts run). They ask no questions. From a clone of the source
@@ -98,10 +98,17 @@ password. Both values are read once, when the database is created. To change
 the password afterwards, change it in the Admin Console. This administrator is
 the only account the installation starts with.
 
+At the first sign-in the console asks you for a second factor, once: a passkey
+(your fingerprint, your face or the PIN of your computer), or an authenticator
+app if you prefer one. Then it shows ten recovery codes: keep them. Browsers have
+passkeys at https:// addresses and at `localhost`, so open the console at
+http://localhost:3002, not at a numeric address. Administrators can switch the
+second factor off under Settings, Tenant, Security; we advise against it.
+
 Wrong passwords never lock the account: after a few in a row the sign-in
 waits, and then asks the console for a second or two of proof of work. An
 administrator can clear an account's failed sign-ins in the Admin Console. If
-the only administrator loses the second factor and its recovery codes, the
+the only administrator loses the second factor and the recovery codes, the
 operator's break glass `python main.py admin-2fa-reset USERNAME --reason TEXT --witness NAME`,
 run where the Control Plane runs, removes it: see
 [Administrator sign-in protection](https://docs.brutor.ai/installation/administrator-sign-in-lock/).
@@ -115,16 +122,14 @@ Agents, scripts and command-line tools call the Core Gateway with a Brutor API
 key. A key belongs to a resource group, and the group's model access,
 guardrails and limits come with it.
 
-Run these from the package folder: the first line reads the administrator's
-password from `.env`, so it is never typed or printed.
+Run these from the package folder. The first command has the Control Plane issue
+a token for fifteen minutes, as the service account `first-steps`, which you see
+in the Admin Console under Service Accounts.
 
 ```bash
-# sign in as the tenant administrator
-PW=$(sed -n 's/^BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD=//p' .env)
-TOKEN=$(curl -s -X POST localhost:5050/v1/admin/users/tenant/login \
-  -H 'Content-Type: application/json' \
-  -d "{\"username\":\"admin\",\"password\":\"$PW\",\"tenant_id\":\"default\"}" \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+# a token for these commands: administrators sign in with a second factor, and a script has none
+TOKEN=$(docker compose exec -T control-plane python main.py automation-token first-steps \
+  --reason "the getting-started guide" | grep '^bsa_')
 
 # a resource group, and an API key for it
 GID=$(curl -s -X POST localhost:5050/v1/admin/resource-groups -H "Authorization: Bearer $TOKEN" \
@@ -137,8 +142,7 @@ KEY=$(curl -s -X POST localhost:5050/v1/admin/resource-groups/$GID/api-keys -H "
   | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("key_value") or d.get("full_key") or d.get("key"))')
 ```
 
-The sign-in answers `200` with an `access_token`; a wrong password answers
-`401`. The group and the key each answer `201`. The key starts with
+The group and the key each answer `201`. The key starts with
 `sk_brutor_api_` and its full value is returned this once only.
 
 Now call the Core Gateway, first without the key and then with it:
@@ -171,9 +175,10 @@ address from inside the `core` container, where `localhost` is the container
 itself, not your machine. This package has no Ollama service. For a model
 server on your own machine, Docker Desktop (macOS, Windows) gives containers
 the name `host.docker.internal`: an Ollama on its default port is
-`http://host.docker.internal:11434`, once `host.docker.internal` is added to
-`BRUTOR_OUTBOUND_ALLOW_HOSTS` in `.env` (the gateway refuses a private address
-that is not listed). On Linux this compose file does not map
+`http://host.docker.internal:11434`, once `host.docker.internal` is allowed (the
+gateway refuses a private address that is not): in the Admin Console, under
+Settings > Private addresses, with no restart, or in `BRUTOR_OUTBOUND_ALLOW_HOSTS`
+in `.env`. On Linux this compose file does not map
 that name; use an address of your machine that containers can reach.
 
 ## Run a governed agent end to end

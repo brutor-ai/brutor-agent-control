@@ -33,6 +33,7 @@ import GenericDeleteConfirmationModal from '../../common/GenericDeleteConfirmati
 import { errorKind, errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import { Pagination } from '../../ui/Pagination';
+import { RoleButton } from '../../common/RoleButton';
 
 /** Entries per page: the route's default (`limit` 100, at most 500). */
 const PAGE_SIZE = 100;
@@ -274,14 +275,14 @@ const MCPCatalogTab: React.FC = () => {
                         <BookOpen className="w-4 h-4" />
                         <span>Browse & Import</span>
                     </button>
-                    <button
+                    <RoleButton needs="mcp:catalog:create"
                         onClick={() => { setEditingEntry(null); setShowForm(true); }}
                         className="px-4 py-2 bg-primary-500 hover:bg-primary-600 text-white rounded-md transition-colors flex items-center space-x-2"
                         disabled={loading}
                     >
                         <Plus className="w-4 h-4" />
                         <span>Add Entry</span>
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 
@@ -346,13 +347,13 @@ const MCPCatalogTab: React.FC = () => {
                                 : 'Try adjusting your search or filter criteria.'}
                         </p>
                         {total === 0 && (
-                            <button
+                            <RoleButton needs="mcp:catalog:create"
                                 onClick={() => { setEditingEntry(null); setShowForm(true); }}
                                 className="px-4 py-2 bg-primary-500 hover:bg-primary-600 text-white rounded-md transition-colors flex items-center space-x-2 mx-auto"
                             >
                                 <Plus className="w-4 h-4" />
                                 <span>Add First Entry</span>
-                            </button>
+                            </RoleButton>
                         )}
                     </div>
                 ) : (
@@ -424,13 +425,13 @@ const MCPCatalogTab: React.FC = () => {
                                         </td>
                                         <td className="px-6 py-4 text-right">
                                             <div className="flex items-center justify-end space-x-2">
-                                                <button
+                                                <RoleButton needs="mcp:catalog:import"
                                                     onClick={asyncHandler(() => handleImportFromList(entry.id), 'click')}
                                                     className="p-1.5 text-secondary hover:text-primary-600 hover:bg-primary-50 rounded transition-colors"
                                                     title="Import as MCP Server"
                                                 >
                                                     <Download className="w-4 h-4" />
-                                                </button>
+                                                </RoleButton>
                                                 <button
                                                     onClick={asyncHandler(() => handleEdit(entry.id), 'click')}
                                                     className="p-1.5 text-secondary hover:text-default hover:bg-surface-alt rounded transition-colors"
@@ -438,13 +439,13 @@ const MCPCatalogTab: React.FC = () => {
                                                 >
                                                     <Edit className="w-4 h-4" />
                                                 </button>
-                                                <button
+                                                <RoleButton needs="mcp:catalog:delete"
                                                     onClick={() => handleDelete(entry)}
                                                     className="p-1.5 text-secondary hover:text-red-600 hover:bg-red-50 rounded transition-colors"
                                                     title="Delete entry"
                                                 >
                                                     <Trash2 className="w-4 h-4" />
-                                                </button>
+                                                </RoleButton>
                                             </div>
                                         </td>
                                     </tr>

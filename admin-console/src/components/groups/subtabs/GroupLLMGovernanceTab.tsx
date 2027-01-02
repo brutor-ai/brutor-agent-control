@@ -23,6 +23,7 @@ import LLMGovernanceForm from './LLMGovernanceForm';
 import { errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import { withoutRefused } from '../../../lib/refusedSettings';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     group: ResourceGroup;
@@ -137,7 +138,7 @@ const GroupLLMGovernanceTab: React.FC<Props> = ({ group, onUpdate }) => {
                             <X className="w-4 h-4" />
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             onClick={asyncHandler(handleSave, 'click')}
                             disabled={saving || relaxations.length > 0}
                             title={
@@ -159,7 +160,7 @@ const GroupLLMGovernanceTab: React.FC<Props> = ({ group, onUpdate }) => {
                                     Save Changes
                                 </>
                             )}
-                        </button>
+                        </RoleButton>
                     </div>
                 )}
             </div>

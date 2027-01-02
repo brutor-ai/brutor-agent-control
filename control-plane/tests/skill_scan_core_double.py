@@ -64,6 +64,8 @@ class CoreDouble:
         #: Per scanner, when a test wants them to differ.
         self.outcomes: Dict[str, Outcome] = {}
         self.settled: List[Dict[str, Any]] = []
+        #: When a scan is finished: a test about old evidence sets it back.
+        self.clock = lambda: datetime.now(timezone.utc)
 
     def requests(self, skill_id: str, statuses=("queued", "running")) -> List[Dict[str, Any]]:
         with self.engine.begin() as c:
@@ -89,7 +91,7 @@ class CoreDouble:
                        attempt: Optional[int] = None) -> bool:
         """The worker's settlement of a request it holds: one evidence row
         and the terminal status, together, or neither (the lease lost)."""
-        now = datetime.now(timezone.utc)
+        now = self.clock()
         with self.engine.begin() as c:
             req = c.execute(text("SELECT * FROM agent_skill_scan_requests WHERE id = :id FOR UPDATE"),
                             {"id": request_id}).mappings().first()

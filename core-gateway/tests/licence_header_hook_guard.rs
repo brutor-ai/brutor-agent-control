@@ -170,8 +170,26 @@ fn enterprise_only_components(editions: &str) -> Vec<String> {
     panic!("editions.yaml has no services.enterprise list")
 }
 
+/// The directories the Community repository never gets: the Enterprise-only
+/// components, and the `private` paths of the export's layout (`tests/`, the
+/// live tests of the whole platform).
+fn never_exported(root: &Path) -> Vec<String> {
+    let read =
+        |path: &str| fs::read_to_string(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let layout: serde_json::Value =
+        serde_json::from_str(&read("release/export/layout.json")).expect("layout.json");
+    let private = layout["private"].as_array().expect("layout.json: private");
+    let mut out = enterprise_only_components(&read("editions.yaml"));
+    out.extend(
+        private
+            .iter()
+            .filter_map(|p| p.as_str().map(str::to_string)),
+    );
+    out
+}
+
 /// Whether `path` (relative to the repository root) is an Enterprise path:
-/// in an Enterprise-only component, or in a component's `enterprise/`.
+/// in a directory that is never exported, or in a component's `enterprise/`.
 fn is_enterprise(path: &str, enterprise_only: &[String]) -> bool {
     let mut parts = path.split('/');
     let component = parts.next().unwrap_or_default();
@@ -197,14 +215,7 @@ fn each_edition_gets_its_own_header_and_no_header_is_fought() {
     if both_editions_repository(&root) {
         // The repository of both editions: its configuration inserts each
         // edition's header into that edition's files.
-        let editions = fs::read_to_string(root.join("editions.yaml")).expect("editions.yaml");
-        hold(
-            &root,
-            CONFIG,
-            &config,
-            &files,
-            Some(&enterprise_only_components(&editions)),
-        );
+        hold(&root, CONFIG, &config, &files, Some(&never_exported(&root)));
     } else {
         // A Community tree (the public repository): one header, everywhere.
         hold(&root, CONFIG, &config, &files, None);
@@ -224,8 +235,7 @@ fn the_configuration_the_community_repository_ships_inserts_the_community_header
     }
     let path = format!("{COMMUNITY_ROOT}/{CONFIG}");
     let config = read_config(&root.join(&path));
-    let editions = fs::read_to_string(root.join("editions.yaml")).expect("editions.yaml");
-    let enterprise_only = enterprise_only_components(&editions);
+    let enterprise_only = never_exported(&root);
     let community: Vec<String> = tracked_rust_files(&root)
         .into_iter()
         .filter(|f| !is_enterprise(f, &enterprise_only))

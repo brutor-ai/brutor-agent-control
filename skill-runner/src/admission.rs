@@ -30,6 +30,8 @@ pub struct Admission {
     max_per_tenant: usize,
     running: Mutex<Running>,
     freed: Notify,
+    /// Told when a request finds every slot taken.
+    wanted: Notify,
 }
 
 #[derive(Debug, Default)]
@@ -74,6 +76,7 @@ impl Admission {
             max_per_tenant: max_per_tenant.clamp(1, max_total.max(1)),
             running: Mutex::new(Running::default()),
             freed: Notify::new(),
+            wanted: Notify::new(),
         }
     }
 
@@ -117,6 +120,24 @@ impl Admission {
         }
     }
 
+    /// A slot for work of the runner's own that can wait (a scanner's
+    /// check): only one that is free now, with none waiting for it.
+    pub fn idle_slot(self: &Arc<Self>) -> Option<Slot> {
+        self.try_take_for_self_test()
+    }
+
+    /// A request waits for what an idle slot's holder has.
+    pub fn want(&self) {
+        self.wanted.notify_waiters();
+    }
+
+    /// Ends at the next [`Admission::want`] after the first poll, also when
+    /// a request finds every slot taken: whoever holds an idle slot gives it
+    /// back then.
+    pub async fn wanted(&self) {
+        self.wanted.notified().await;
+    }
+
     /// A slot for `tenant`, waiting at most `wait`; `None` when none freed
     /// up in time.
     pub async fn slot(self: &Arc<Self>, tenant: &str, wait: Duration) -> Option<Slot> {
@@ -128,6 +149,9 @@ impl Admission {
             freed.as_mut().enable();
             if let Some(slot) = self.try_take(tenant) {
                 return Some(slot);
+            }
+            if self.running() >= self.max_total {
+                self.want();
             }
             if tokio::time::timeout_at(deadline, freed).await.is_err() {
                 return None;
@@ -144,6 +168,40 @@ impl Admission {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether `f` is still pending after a poll.
+    async fn pending(f: &mut (impl std::future::Future + Unpin)) -> bool {
+        tokio::time::timeout(Duration::from_millis(1), f)
+            .await
+            .is_err()
+    }
+
+    /// Work of the runner's own takes only a free slot, and is told as soon
+    /// as a request waits for one.
+    #[tokio::test]
+    async fn an_idle_slot_is_given_back_to_a_request_that_waits() {
+        let a = Arc::new(Admission::new(1, 1));
+        let idle = a.idle_slot().expect("a free slot");
+        assert!(a.idle_slot().is_none());
+        let holder = {
+            let a = a.clone();
+            tokio::spawn(async move {
+                a.wanted().await;
+                drop(idle);
+            })
+        };
+        tokio::task::yield_now().await;
+        let got = a.slot("t", Duration::from_secs(5)).await;
+        assert!(got.is_some(), "the request ran");
+        holder.await.unwrap();
+        // A tenant at its own limit, with a slot free, wants none.
+        let a = Arc::new(Admission::new(2, 1));
+        let _mine = a.slot("t", Duration::ZERO).await.unwrap();
+        let mut wanted = Box::pin(a.wanted());
+        assert!(pending(&mut wanted).await);
+        assert!(a.slot("t", Duration::from_millis(5)).await.is_none());
+        assert!(pending(&mut wanted).await);
+    }
 
     #[tokio::test]
     async fn one_tenant_cannot_take_every_slot() {

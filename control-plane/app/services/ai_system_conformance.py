@@ -318,7 +318,7 @@ def own_rows(db: Session, tenant_id: str, ai_system_id: str, *columns):
     return q
 
 
-def _granted_name_by_model_name(db: Session, granted_models: Sequence[Dict[str, Any]]) -> Dict[str, str]:
+def _granted_name_by_model_name(db: Session, tenant_id: str, granted_models: Sequence[Dict[str, Any]]) -> Dict[str, str]:
     """`llm_model.model_name` → the display name a grant carries, for the
     models granted in the closure."""
     from app.database.models.llm_model import LLModel
@@ -326,7 +326,8 @@ def _granted_name_by_model_name(db: Session, granted_models: Sequence[Dict[str, 
     by_id = {m.get("id"): (m.get("name") or m.get("id")) for m in granted_models if m.get("id")}
     if not by_id:
         return {}
-    rows = db.query(LLModel.id, LLModel.model_name).filter(LLModel.id.in_(list(by_id))).all()
+    rows = db.query(LLModel.id, LLModel.model_name).filter(
+        LLModel.tenant_id == tenant_id, LLModel.id.in_(list(by_id))).all()
     return {model_name: by_id[mid] for mid, model_name in rows if model_name}
 
 
@@ -900,7 +901,7 @@ def for_system(
         # A grant is named by its display name, a step by the model string it
         # sent (`llm_model.model_name`): translate the step's string to the
         # grant it used, or every model in use reads "granted but never used".
-        used = sorted({_granted_name_by_model_name(db, granted_models).get(u, u) for u in used})
+        used = sorted({_granted_name_by_model_name(db, system.tenant_id, granted_models).get(u, u) for u in used})
 
     return evaluate(
         declared_clients=system.intended_client_labels,

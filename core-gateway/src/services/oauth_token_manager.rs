@@ -87,17 +87,21 @@ pub struct OAuthTokenManager {
     encryption: EncryptionService,
     /// The tenants' token signing keys, for the facade's MCP tokens.
     mcp_token_keys: McpTokenKeys,
-    http_client: reqwest::Client,
+    http: Arc<crate::services::outbound_policy::PolicyClient>,
     /// Per-token refresh locks to prevent concurrent refreshes.
     refresh_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl OAuthTokenManager {
-    pub fn new(encryption: EncryptionService, db: PgPool, http_client: reqwest::Client) -> Self {
+    pub fn new(
+        encryption: EncryptionService,
+        db: PgPool,
+        http: Arc<crate::services::outbound_policy::PolicyClient>,
+    ) -> Self {
         Self {
             mcp_token_keys: McpTokenKeys::new(db, encryption.clone()),
             encryption,
-            http_client,
+            http,
             refresh_locks: Mutex::new(HashMap::new()),
         }
     }
@@ -143,13 +147,19 @@ impl OAuthTokenManager {
         }
 
         let resp = self
-            .http_client
+            .http
+            .now_for(crate::services::tenant_networks::Purpose::Identity)
             .post(token_endpoint)
             .form(&form)
             .timeout(std::time::Duration::from_secs(30))
             .send()
             .await
-            .map_err(|e| OAuthError::ExchangeFailed(format!("HTTP error: {e}")))?;
+            .map_err(|e| {
+                OAuthError::ExchangeFailed(format!(
+                    "HTTP error: {}",
+                    crate::services::outbound_policy::told(e)
+                ))
+            })?;
 
         let status = resp.status();
         let body_text = resp
@@ -189,13 +199,19 @@ impl OAuthTokenManager {
         }
 
         let resp = self
-            .http_client
+            .http
+            .now_for(crate::services::tenant_networks::Purpose::Identity)
             .post(token_endpoint)
             .form(&form)
             .timeout(std::time::Duration::from_secs(30))
             .send()
             .await
-            .map_err(|e| OAuthError::RefreshFailed(format!("HTTP error: {e}")))?;
+            .map_err(|e| {
+                OAuthError::RefreshFailed(format!(
+                    "HTTP error: {}",
+                    crate::services::outbound_policy::told(e)
+                ))
+            })?;
 
         let status = resp.status();
         if status.as_u16() == 401 {
@@ -827,7 +843,8 @@ impl OAuthTokenManager {
             .map_err(|d| OAuthError::UserInfoFailed(d.to_string()))?;
 
         let mut req = self
-            .http_client
+            .http
+            .now_for(crate::services::tenant_networks::Purpose::Identity)
             .get(&url)
             .header("User-Agent", "BrutorAI-Proxy/1.0")
             .header("Accept", "application/json");

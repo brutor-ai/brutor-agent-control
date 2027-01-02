@@ -123,6 +123,19 @@ class AgentSkillExecution(Base):
         comment="Username at execution time (denormalized for history)"
     )
 
+    principal_ref = Column(
+        String(512),
+        nullable=True,
+        comment="The caller (run_identity::principal_ref): agent:<id>, api_key:<id>, session:<kind>:<user>. "
+                "NULL when the credential names none",
+    )
+
+    root_task_id = Column(
+        String(255),
+        nullable=True,
+        comment="The run the execution belongs to",
+    )
+
     # =========================================================================
     # CORRELATION
     # =========================================================================
@@ -343,6 +356,10 @@ class AgentSkillExecution(Base):
         # Time-series queries: "Get executions for a skill in the last 24 hours"
         Index('ix_skill_exec_tenant_skill_started',
               'tenant_id', 'skill_id', 'started_at'),
+
+        # Who ran this content, whichever row it was in
+        Index('ix_skill_exec_tenant_content_started',
+              'tenant_id', 'skill_content_hash', 'started_at'),
 
         # User activity: "Get all executions by a user"
         Index('ix_skill_exec_tenant_user_started',

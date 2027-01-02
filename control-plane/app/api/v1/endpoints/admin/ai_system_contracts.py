@@ -166,6 +166,8 @@ class OffendingCredential(BrutorModel):
     credential_assurance: Optional[str] = None
     calls: int
     last_seen: Optional[str] = None
+    #: The name of the API key, when the credential is one.
+    api_key_name: Optional[str] = None
 
 
 class CredentialFormView(BrutorModel):
@@ -1591,7 +1593,7 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         if system.successor_system_id:
             successor_name = (
                 db.query(ResourceGroup.name)
-                .filter(ResourceGroup.id == system.successor_system_id)
+                .filter(ResourceGroup.id == system.successor_system_id, ResourceGroup.tenant_id == system.tenant_id)
                 .scalar()
             )
 

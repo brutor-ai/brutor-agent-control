@@ -15,7 +15,9 @@ Headers: `X-Brutor-Bundle-Digest` (`sha256:<hex>`, the portable bundle
 digest, `app/services/agent_skill_identity.py`) and, for a version that is
 not a draft, `X-Brutor-Content-Hash` (its content hash). A fixed version
 whose files do not give its stored bundle digest is refused (409
-`skill_bundle_mismatch`).
+`skill_bundle_mismatch`). One on the block list is refused too (409
+`skill_blocked`). A successful export is in the audit trail
+(`agent_skill_export`).
 
 SKILL.md has the specification's six fields and nothing else (no tenant, no
 row id, no export time, no product key), so the bundle validates with the
@@ -29,7 +31,7 @@ from __future__ import annotations
 
 import io
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import and_
 from sqlalchemy.orm import Session
@@ -46,7 +48,8 @@ from app.core.refusal import Refusal
 from app.database import get_db
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.database.models.agent_skill import AgentSkill
-from app.services import agent_skill_paths
+from app.services import admin_audit, agent_skill_block_list, agent_skill_paths
+from app.services.agent_skill_use import EXPORT_ACTION
 from app.services.agent_skill_format import bundle
 
 
@@ -56,9 +59,10 @@ def create_agent_skills_export_router(logger: BrutorLogger) -> APIRouter:
         tags=["Agent Skills Admin"],
     )
 
-    # Safe to repeat (`app/api/v1/idempotency.py`): the export reads and
-    # writes nothing, and the same version exports to the same bytes. A
-    # client that the export limit (`admin_export`) answers with 429 waits
+    # Safe to repeat (`app/api/v1/idempotency.py`): the export changes
+    # nothing of the skill, and the same version exports to the same bytes.
+    # Each successful one leaves a record in the audit trail, a repeated one
+    # too: each is a copy that left. A client that the export limit (`admin_export`) answers with 429 waits
     # for `Retry-After` and asks again, as it does for a `GET` export.
     @router.post(
         "/{skill_id}/export",
@@ -74,6 +78,7 @@ def create_agent_skills_export_router(logger: BrutorLogger) -> APIRouter:
     )
     def export_skill(
         skill_id: str,
+        request: Request,
         db: Session = Depends(get_db),
         admin_and_tenant: tuple = Depends(
             require_tenant_resource_access(TenantResourceTypes.AGENT_SKILLS)
@@ -82,7 +87,7 @@ def create_agent_skills_export_router(logger: BrutorLogger) -> APIRouter:
             require_permission(Permission.AGENT_SKILL_READ)
         ),
     ):
-        admin_row, tenant_id, _ = admin_and_tenant
+        admin_row, tenant_id, admin_type = admin_and_tenant
         skill = (
             db.query(AgentSkill)
             .filter(
@@ -93,6 +98,7 @@ def create_agent_skills_export_router(logger: BrutorLogger) -> APIRouter:
         if not skill:
             raise HTTPException(status_code=404, detail="agent skill not found")
 
+        agent_skill_block_list.refuse_if_blocked(db, skill, "exported")
         files = [(path, content, encoding) for path, content, encoding, _size in
                  agent_skill_paths.skill_files(db, skill_id)]
         try:
@@ -102,6 +108,11 @@ def create_agent_skills_export_router(logger: BrutorLogger) -> APIRouter:
         bundle_digest = bundle.entries_bundle_digest(entries)
         zip_bytes = bundle.build_zip(entries)
 
+        admin_audit.record(
+            request, db, admin_row, admin_type, action=EXPORT_ACTION,
+            resource_type=TenantResourceTypes.AGENT_SKILLS.value, resource_id=skill.id, tenant_id=tenant_id,
+            details={"skill_name": skill.name, "version": skill.version, "status": skill.status.value,
+                     "content_hash": skill.content_hash, "bundle_digest": bundle_digest})
         logger.info(
             "agent_skill exported",
             context={

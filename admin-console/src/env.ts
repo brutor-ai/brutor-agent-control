@@ -26,6 +26,10 @@
  * then the default of the registry. A name the registry does not define is
  * not read here or anywhere.
  *
+ * Two values are not addresses themselves but say where one is, for an image
+ * that serves many (`addressOf`): `/`, the address the console is served at,
+ * and `{name}` in an address, the first label of that address's host.
+ *
  * Nothing else names `import.meta.env` or `window._env_`
  * (`src/__tests__/envRegistry.test.ts`). The build tools' environment is
  * read by `scripts/tool-env.mjs`.
@@ -91,9 +95,16 @@ const read = (name: SettingName): { value: string; source: EnvSource } => readSe
 /** A switch, in the one spelling every variable accepts; anything else is off. */
 const isOn = (value: string): boolean => ['true', '1', 'yes', 'on'].includes(value.trim().toLowerCase());
 
+/** The address a setting means: itself, or one that follows from where the console is served. */
+const addressOf = (value: string): string =>
+    value === '/' ? window.location.origin : value.replace('{name}', () => window.location.hostname.split('.')[0]);
+
+/** Whether the console and its Control Plane are served at one address. */
+export const servedWithControlPlane: boolean = read('BRUTOR_CONTROL_PLANE_PUBLIC_URL').value === '/';
+
 export const env: EnvConfig = {
-    BRUTOR_CONTROL_PLANE_PUBLIC_URL: read('BRUTOR_CONTROL_PLANE_PUBLIC_URL').value,
-    BRUTOR_GATEWAY_PUBLIC_URL: read('BRUTOR_GATEWAY_PUBLIC_URL').value,
+    BRUTOR_CONTROL_PLANE_PUBLIC_URL: addressOf(read('BRUTOR_CONTROL_PLANE_PUBLIC_URL').value),
+    BRUTOR_GATEWAY_PUBLIC_URL: addressOf(read('BRUTOR_GATEWAY_PUBLIC_URL').value),
     BRUTOR_DEBUG_ENABLED: isOn(read('BRUTOR_DEBUG_ENABLED').value),
 };
 

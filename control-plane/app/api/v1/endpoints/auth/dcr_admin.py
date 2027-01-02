@@ -33,6 +33,7 @@ from app.database import get_db
 from app.database.models.dcr import DCR_MODES, DcrInitialAccessToken
 from app.database.models.idp_server import IdPServer
 from app.services import admin_audit
+from app.services.tenant import address
 
 DcrMode = Literal["disabled", "initial_access_token", "open"]
 assert set(DcrMode.__args__) == set(DCR_MODES)  # type: ignore[attr-defined]
@@ -104,7 +105,10 @@ def create_dcr_admin_router() -> APIRouter:
     def settings(request: Request, db: Session, idp: IdPServer) -> DcrSettings:
         """The provider's mode and endpoint; its tokens are their own paged
         list (`GET .../initial-access-tokens`)."""
-        endpoint = str(request.base_url).rstrip("/") + f"/v1/auth/dcr/{idp.tenant_id}/{idp.id}/register"
+        own = address.public_url(idp.tenant_id, address.CONSOLE, db)
+        base = f"{own}/v1/auth/dcr/{address.SELF}" if own else (
+            str(request.base_url).rstrip("/") + f"/v1/auth/dcr/{idp.tenant_id}")
+        endpoint = f"{base}/{idp.id}/register"
         return DcrSettings(idp_id=idp.id, dcr_mode=idp.dcr_mode, registration_endpoint=endpoint)
 
     @router.get("", response_model=DcrSettings, summary="Dynamic client registration of an identity provider")

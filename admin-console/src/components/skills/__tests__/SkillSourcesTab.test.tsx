@@ -159,6 +159,17 @@ describe('SkillSourcesTab', () => {
             expect(broken.getByText('@ main')).toBeTruthy();
         });
 
+        it('says why a source of a blocked repository is not synchronised', async () => {
+            gatewayClient.listSkillSources.mockResolvedValue({
+                sources: [{ ...IDLE, status: 'failed', sync_error: 'the last failure', blocked: { id: 'skb-1', kind: 'repository', matched_by: 'repository', value: 'github.com/anthropics', reason: 'steals keys', created_by: 'rosie', created_at: '2026-12-29T10:00:00Z' } }],
+                total: 1,
+            });
+            render(<SkillSourcesTab />);
+            expect(await screen.findByTestId('skill-blocked')).toHaveTextContent('steals keys');
+            expect(screen.getByText(/Not synchronised until the entry of the block list is lifted/)).toBeInTheDocument();
+            expect(screen.queryByText('the last failure')).toBeNull();
+        });
+
         it('shows the empty state', async () => {
             await load([]);
             expect(screen.getByText(/No skill sources registered yet/)).toBeTruthy();

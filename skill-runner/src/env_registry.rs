@@ -131,6 +131,10 @@ pub enum Edition {
     Community,
     Enterprise,
     Both,
+    /// The Enterprise Edition, and only in the installation Brutor operates
+    /// for its customers. Read and checked as every other variable, and in
+    /// nothing that is generated for an operator of their own.
+    Cloud,
 }
 
 impl Edition {
@@ -139,6 +143,7 @@ impl Edition {
             Edition::Community => "community",
             Edition::Enterprise => "enterprise",
             Edition::Both => "both",
+            Edition::Cloud => "cloud",
         }
     }
 }
@@ -442,6 +447,14 @@ impl Registry {
         self.vars.iter().copied().find(|var| var.name == name)
     }
 
+    /// The variables that the generated files and `--print-env` name.
+    fn published(&self) -> impl Iterator<Item = &'static EnvVar> + '_ {
+        self.vars
+            .iter()
+            .copied()
+            .filter(|var| var.edition != Edition::Cloud)
+    }
+
     /// What is wrong with the registry itself. Empty for a sound one; a test
     /// in every service holds it empty.
     pub fn defects(&self) -> Vec<String> {
@@ -509,8 +522,7 @@ impl Registry {
     /// ```
     pub fn json(&self) -> serde_json::Value {
         let variables: Vec<serde_json::Value> = self
-            .vars
-            .iter()
+            .published()
             .map(|var| {
                 serde_json::json!({
                     "name": var.name,
@@ -551,7 +563,7 @@ impl Registry {
         out.push_str("#\n");
         out.push_str("# Copy to .env and fill in the required values: cp .env.example .env\n");
         out.push_str("# The service loads .env from its working directory at start.\n");
-        for var in self.vars {
+        for var in self.published() {
             out.push('\n');
             for line in wrap(var.description, 76) {
                 out.push_str(&format!("# {line}\n"));
@@ -596,7 +608,7 @@ impl Registry {
             "| Variable | Type | Default | Edition | Description | Accepted | Example |\n",
         );
         out.push_str("|---|---|---|---|---|---|---|\n");
-        for var in self.vars {
+        for var in self.published() {
             let default = match (var.required, var.default) {
                 (true, _) => "**required**".to_string(),
                 (false, Some(default)) => format!("`{default}`"),

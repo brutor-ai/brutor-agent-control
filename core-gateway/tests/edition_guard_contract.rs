@@ -103,7 +103,7 @@ fn the_direct_checks_are_the_contracts_in_order() {
             ticked(&cells[6]),
         ));
     }
-    assert_eq!(rows.len(), 62, "the contract lists 62 checks");
+    assert_eq!(rows.len(), 78, "the contract lists 78 checks");
     let code: Vec<_> = direct_checks()
         .into_iter()
         .enumerate()

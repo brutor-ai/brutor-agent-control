@@ -85,6 +85,7 @@ import { countsByKindText, formatChargedUsd, priceKindLabel } from '../../lib/de
 import { ceilingClaimClass, ceilingClaimLabel, readToolSpendSection } from '../../lib/toolSpend';
 import { TABLE_CONTAINER, TABLE_TBODY, TABLE_TH, TABLE_THEAD } from '../ui/tableStyles';
 import { delegateBasisSignalText, readDelegateBasisSignal, readDelegateOutcomeBasis } from '../../lib/runOutcomes';
+import { RoleButton } from '../common/RoleButton';
 
 /**
  * A term's status chip. A cost term met by the measured spend only (calls in
@@ -493,7 +494,7 @@ export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab, onOpen
                     <HelpTip text="One page answering the four guarantees with evidence — and stating what the platform did not observe." />
                 </div>
                 <div className="flex items-center gap-2">
-                    <button
+                    <RoleButton needs="resourcegroup:update"
                         type="button"
                         disabled={busy === 'capture'}
                         onClick={() => void capture()}
@@ -502,7 +503,7 @@ export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab, onOpen
                     >
                         <Camera className="w-4 h-4" />
                         Capture snapshot
-                    </button>
+                    </RoleButton>
                     <button
                         type="button"
                         disabled={!report}

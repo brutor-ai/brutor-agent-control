@@ -82,6 +82,7 @@ def _listen_addr(raw: str) -> Optional[str]:
 
 DATABASE_URL = EnvVar(
     name="DATABASE_URL",
+    own_service=True,
     kind=URL,
     required=True,
     secret=True,
@@ -99,6 +100,7 @@ DATABASE_URL = EnvVar(
 
 REDIS_URL = EnvVar(
     name="REDIS_URL",
+    own_service=True,
     kind=URL,
     secret=True,
     description=(
@@ -457,6 +459,7 @@ BRUTOR_KEYRING_AWS_KMS_REGION = EnvVar(
 
 BRUTOR_KEYRING_AWS_KMS_ENDPOINT = EnvVar(
     name="BRUTOR_KEYRING_AWS_KMS_ENDPOINT",
+    own_service=True,
     kind=URL,
     description=(
         "Advanced. The AWS KMS endpoint (a VPC endpoint, a FIPS endpoint). Unset: the region's public "
@@ -493,6 +496,7 @@ BRUTOR_KEYRING_GCP_KMS_KEY = EnvVar(
 
 BRUTOR_KEYRING_GCP_KMS_ENDPOINT = EnvVar(
     name="BRUTOR_KEYRING_GCP_KMS_ENDPOINT",
+    own_service=True,
     kind=URL,
     default="https://cloudkms.googleapis.com",
     description=(
@@ -527,6 +531,7 @@ BRUTOR_KEYRING_GCP_KMS_PREVIOUS_KEYS = EnvVar(
 
 BRUTOR_KEYRING_AZURE_KEY_ID = EnvVar(
     name="BRUTOR_KEYRING_AZURE_KEY_ID",
+    own_service=True,
     kind=URL,
     description=(
         "The Azure Key Vault or Managed HSM key that wraps the keyring's roots: "
@@ -597,6 +602,7 @@ BRUTOR_KEYRING_AZURE_FEDERATED_TOKEN_FILE = EnvVar(
 
 BRUTOR_KEYRING_AZURE_AUTHORITY_HOST = EnvVar(
     name="BRUTOR_KEYRING_AZURE_AUTHORITY_HOST",
+    own_service=True,
     kind=URL,
     default="https://login.microsoftonline.com",
     description=(
@@ -620,6 +626,7 @@ BRUTOR_KEYRING_AZURE_PREVIOUS_KEYS = EnvVar(
 
 IDENTITY_ENDPOINT = EnvVar(
     name="IDENTITY_ENDPOINT",
+    own_service=True,
     kind=URL,
     description=(
         "Set by Azure App Service and Container Apps: their managed identity's token endpoint, which the "
@@ -644,6 +651,7 @@ IDENTITY_HEADER = EnvVar(
 
 BRUTOR_KEYRING_VAULT_ADDR = EnvVar(
     name="BRUTOR_KEYRING_VAULT_ADDR",
+    own_service=True,
     kind=URL,
     description=(
         "The HashiCorp Vault (or OpenBao) server of the vault-transit backend."
@@ -832,6 +840,7 @@ BRUTOR_KEYRING_PKCS11_PREVIOUS_KEYS = EnvVar(
 
 BRUTOR_GATEWAY_INTERNAL_URL = EnvVar(
     name="BRUTOR_GATEWAY_INTERNAL_URL",
+    own_service=True,
     kind=URL,
     default="http://127.0.0.1:8100",
     description=(
@@ -1017,6 +1026,7 @@ BRUTOR_SHARED_MCP_SERVERS = EnvVar(
 
 BRUTOR_LOCAL_WITNESS_URL = EnvVar(
     name="BRUTOR_LOCAL_WITNESS_URL",
+    own_service=True,
     kind=URL,
     empty_unsets=True,
     description=(
@@ -1077,6 +1087,64 @@ BRUTOR_OUTBOUND_ALLOW_HOSTS = EnvVar(
         "path)"
     ),
 )
+
+def _check_outbound_own_services(raw: str):
+    from app.services.outbound_policy import check_allow_list
+
+    return check_allow_list(raw)
+
+
+BRUTOR_OUTBOUND_LIST_LOCK_ENABLED = EnvVar(
+    name="BRUTOR_OUTBOUND_LIST_LOCK_ENABLED",
+    kind=BOOLEAN,
+    default="false",
+    description=(
+        "Outbound policy. true: nobody adds or changes an entry of Allowed addresses in the Admin Console "
+        "or through the admin API; the list can only be read. Entries that are in it go on holding. false: "
+        "the administrator of the installation (Enterprise Edition: the system administrator) allows a "
+        "private address there while the installation runs, with no restart."
+    ),
+    example="true",
+    accepted="true or false",
+)
+
+BRUTOR_OUTBOUND_LIST_LIMITS = EnvVar(
+    name="BRUTOR_OUTBOUND_LIST_LIMITS",
+    kind=LIST,
+    check=_check_outbound_own_services,
+    description=(
+        "Outbound policy. The outer limits of Allowed addresses in the Admin Console: an entry there holds "
+        "only inside one of these. An address or network inside a network named here, a host name or "
+        "*.domain inside a name named here. Unset: no outer limit. It does not limit "
+        "BRUTOR_OUTBOUND_ALLOW_HOSTS. Set the same value on the Control Plane, the Core Gateway, KB "
+        "Connector Sync and the MCP Registry: each applies it itself."
+    ),
+    example="10.20.0.0/16,*.corp.example",
+    accepted=(
+        "comma-separated host names, *.domain, IP addresses and CIDR ranges (no port, scheme or "
+        "path)"
+    ),
+)
+
+BRUTOR_OUTBOUND_OWN_SERVICES = EnvVar(
+    name="BRUTOR_OUTBOUND_OWN_SERVICES",
+    kind=LIST,
+    check=_check_outbound_own_services,
+    description=(
+        "Outbound policy. The installation's own services (database, Redis, object store, Qdrant, internal "
+        "services) and networks, which no entry of Allowed addresses in the Admin Console ever opens. Each "
+        "service knows the ones its own settings name; list here the others: those that only another service "
+        "connects to, replicas, and the node and pod networks of a cluster. The download packages and the "
+        "chart fill it in. Set the same value on the Control Plane, the Core Gateway, KB Connector Sync and "
+        "the MCP Registry."
+    ),
+    example="postgres,redis,minio,10.244.0.0/16",
+    accepted=(
+        "comma-separated host names, *.domain, IP addresses and CIDR ranges (no port, scheme or "
+        "path)"
+    ),
+)
+
 
 # --- skills ------------------------------------------------------------------------------------------
 
@@ -1283,14 +1351,48 @@ BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED = EnvVar(
 
 # --- email ---------------------------------------------------------------------------------------------
 
+MAIL_SENDERS = ("resend", "ses")
+_MAIL_ADDRESS = re.compile(r"[^\s@<>\",;:]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
+_AWS_REGION = re.compile(r"[a-z]{2}(-[a-z]+)+-[0-9]{1,2}")
+_CONFIGURATION_SET = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _bare_mail_address(raw: str) -> Optional[str]:
+    return None if _MAIL_ADDRESS.fullmatch(raw.strip()) else "one email address, without a name (noreply@example.com)"
+
+
+def _aws_region(raw: str) -> Optional[str]:
+    return None if _AWS_REGION.fullmatch(raw.strip()) else "an AWS region name, for example eu-west-1"
+
+
+def _configuration_set(raw: str) -> Optional[str]:
+    return None if _CONFIGURATION_SET.fullmatch(raw.strip()) else "letters, digits, - and _, at most 64"
+
+
+BRUTOR_MAIL_SENDER = EnvVar(
+    name="BRUTOR_MAIL_SENDER",
+    kind=STRING,
+    choices=MAIL_SENDERS,
+    normalize=str.lower,
+    description=(
+        "The mail service the Control Plane sends its email with (the welcome message of a new "
+        "user, notices about a second factor and, in the Enterprise Edition, Portal sign-ups and "
+        "the invitations of a customer's administrators): resend, with BRUTOR_RESEND_API_KEY, or "
+        "ses (Amazon SES), with BRUTOR_SES_REGION and BRUTOR_SES_FROM_EMAIL. One service sends: "
+        "the start is refused when a setting of the other is there too, and when one it needs is "
+        "missing. Unset: resend when BRUTOR_RESEND_API_KEY is set, otherwise no email is sent."
+    ),
+    example="ses",
+    accepted="resend or ses",
+)
+
 BRUTOR_RESEND_API_KEY = EnvVar(
     name="BRUTOR_RESEND_API_KEY",
     kind=STRING,
     secret=True,
     description=(
-        "API key of the Resend account the Control Plane sends email with (the welcome message "
-        "of a new user, the notice that two-factor sign-in was switched on). Unset: no email is "
-        "sent."
+        "API key of the Resend account the Control Plane sends email with. Unset: no email is "
+        "sent, unless BRUTOR_MAIL_SENDER is ses."
     ),
     example="<a Resend API key>",
     accepted="a Resend API key",
@@ -1303,6 +1405,97 @@ BRUTOR_RESEND_FROM_EMAIL = EnvVar(
     description="Sender address of the email the Control Plane sends. A domain verified with Resend.",
     example="noreply@example.com",
     accepted="an email address",
+)
+
+BRUTOR_SES_REGION = EnvVar(
+    name="BRUTOR_SES_REGION",
+    kind=STRING,
+    check=_aws_region,
+    description=(
+        "The AWS region the Control Plane sends with, when BRUTOR_MAIL_SENDER is ses: the one the "
+        "sending domain is verified in. The addresses of Amazon SES and of AWS STS follow from it "
+        "(email.<region>.amazonaws.com, sts.<region>.amazonaws.com, port 443). The calls are signed "
+        "with the role the hosting gives the process (IRSA, EKS Pod Identity or an ECS task role); "
+        "a long-lived access key is never used, and without a role the start is refused."
+    ),
+    example="eu-west-1",
+    accepted="an AWS region name",
+)
+
+BRUTOR_SES_FROM_EMAIL = EnvVar(
+    name="BRUTOR_SES_FROM_EMAIL",
+    kind=STRING,
+    check=_bare_mail_address,
+    description=(
+        "Sender address of the email the Control Plane sends with Amazon SES, at a domain that is "
+        "verified in BRUTOR_SES_REGION. The name shown with it is Brutor AI."
+    ),
+    example="noreply@example.com",
+    accepted="an email address without a name",
+)
+
+BRUTOR_SES_CONFIGURATION_SET = EnvVar(
+    name="BRUTOR_SES_CONFIGURATION_SET",
+    kind=STRING,
+    check=_configuration_set,
+    description=(
+        "The Amazon SES configuration set the email is sent with: it decides whether TLS is required "
+        "and where bounces and complaints are reported. Unset: the default of the sending domain, "
+        "if it has one."
+    ),
+    example="agent-control",
+    accepted="the name of a configuration set",
+)
+
+# --- the AWS role of this process, as the hosting hands it over (app/services/aws_role.py) ----------------
+
+AWS_ROLE_ARN = EnvVar(
+    name="AWS_ROLE_ARN",
+    kind=STRING,
+    description=(
+        "Set by the platform, not by hand (IRSA on EKS): the role this process takes with the token "
+        "of AWS_WEB_IDENTITY_TOKEN_FILE. Read for Amazon SES; the AWS SDK reads it itself."
+    ),
+    example="arn:aws:iam::111122223333:role/agent-control",
+    accepted="the ARN of an IAM role",
+)
+
+AWS_WEB_IDENTITY_TOKEN_FILE = EnvVar(
+    name="AWS_WEB_IDENTITY_TOKEN_FILE",
+    kind=PATH,
+    description="Set by the platform, not by hand (IRSA on EKS): the file of the token AWS_ROLE_ARN is taken with.",
+    example="/var/run/secrets/eks.amazonaws.com/serviceaccount/token",
+    accepted="a path to a file",
+)
+
+AWS_CONTAINER_CREDENTIALS_FULL_URI = EnvVar(
+    name="AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    kind=STRING,
+    description=(
+        "Set by the platform, not by hand (EKS Pod Identity): where the pod gets the keys of its role. "
+        "Read for Amazon SES, which accepts the agent's own address only; the AWS SDK reads it itself."
+    ),
+    example="http://169.254.170.23/v1/credentials",
+    accepted="the address of the EKS Pod Identity agent",
+)
+
+AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE = EnvVar(
+    name="AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    kind=PATH,
+    description="Set by the platform, not by hand (EKS Pod Identity): the file of the token the pod shows its agent.",
+    example="/var/run/secrets/pods.eks.amazonaws.com/serviceaccount/eks-pod-identity-token",
+    accepted="a path to a file",
+)
+
+AWS_CONTAINER_CREDENTIALS_RELATIVE_URI = EnvVar(
+    name="AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    kind=STRING,
+    description=(
+        "Set by the platform, not by hand (Amazon ECS): the path at 169.254.170.2 where a task gets the "
+        "keys of its role. Read for Amazon SES; the AWS SDK reads it itself."
+    ),
+    example="/v2/credentials/00000000-0000-0000-0000-000000000000",
+    accepted="a path",
 )
 
 # --- Gunicorn (read by gunicorn.conf.py) ----------------------------------------------------------------
@@ -1402,6 +1595,9 @@ VARIABLES = (
     BRUTOR_LOCAL_WITNESS_PINNED_KEY,
     BRUTOR_LOCAL_WITNESS_OPERATOR,
     BRUTOR_OUTBOUND_ALLOW_HOSTS,
+    BRUTOR_OUTBOUND_LIST_LOCK_ENABLED,
+    BRUTOR_OUTBOUND_LIST_LIMITS,
+    BRUTOR_OUTBOUND_OWN_SERVICES,
     BRUTOR_OUTBOUND_PROXY,
     BRUTOR_OUTBOUND_PROXY_CREDENTIALS_FILE,
     BRUTOR_OUTBOUND_NO_PROXY,
@@ -1418,8 +1614,17 @@ VARIABLES = (
     BRUTOR_SKILL_SOURCE_PLATFORM_REPOS,
     BRUTOR_SKILL_RUNNER_EGRESS_PRIVATE_NETWORKS,
     BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED,
+    BRUTOR_MAIL_SENDER,
     BRUTOR_RESEND_API_KEY,
     BRUTOR_RESEND_FROM_EMAIL,
+    BRUTOR_SES_REGION,
+    BRUTOR_SES_FROM_EMAIL,
+    BRUTOR_SES_CONFIGURATION_SET,
+    AWS_ROLE_ARN,
+    AWS_WEB_IDENTITY_TOKEN_FILE,
+    AWS_CONTAINER_CREDENTIALS_FULL_URI,
+    AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE,
+    AWS_CONTAINER_CREDENTIALS_RELATIVE_URI,
     GUNICORN_WORKERS,
 )
 

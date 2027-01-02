@@ -252,7 +252,7 @@ class TestNothingSeedsAnArgumentPolicy:
         for path in sorted(root.rglob("*")):
             if not path.is_file() or path.suffix not in {".py", ".json", ".yaml", ".yml", ".sql"}:
                 continue
-            if "models" in path.relative_to(root).parts:
+            if "models" in path.relative_to(root).parts or path.name == "tenant_links.py":  # names each table's links
                 continue
             text = path.read_text(encoding="utf-8", errors="ignore")
             if "argument_polic" in text or "ArgumentPolicy" in text:

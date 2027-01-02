@@ -9,6 +9,7 @@ import AdminUserManagement from './AdminUserManagement';
 import RoleManagement from './RoleManagement';
 import TenantAdminSessions from './TenantAdminSessions';
 import ServiceAccounts, { SERVICE_ACCOUNT_READ } from './ServiceAccounts';
+import { ADMIN_USER_READ, ROLES_READ } from './administrationRead';
 import { useAuth } from '../../hooks/useAuth';
 
 interface AdminUserAndRoleManagementProps {
@@ -29,9 +30,14 @@ interface AdminUserAndRoleManagementProps {
  * for a viewer who holds `service_account:read`.
  */
 const AdminUserAndRoleManagement: React.FC<AdminUserAndRoleManagementProps> = ({ currentUser }) => {
-    const [activeSubTab, setActiveSubTab] = useState<'users' | 'roles' | 'sessions' | 'service-accounts'>('users');
     const { hasPermission } = useAuth();
+    const canSeeAdministrators = hasPermission(ADMIN_USER_READ);
+    const canSeeRoles = hasPermission(ROLES_READ);
     const canSeeServiceAccounts = hasPermission(SERVICE_ACCOUNT_READ);
+    // The first that the viewer may read is open.
+    const [activeSubTab, setActiveSubTab] = useState<'users' | 'roles' | 'sessions' | 'service-accounts'>(
+        canSeeAdministrators ? 'users' : canSeeRoles ? 'roles' : 'service-accounts',
+    );
 
     const tabButtonCls = (active: boolean) =>
         `flex items-center space-x-2 px-4 py-3 border-b-2 transition-colors ${
@@ -44,27 +50,33 @@ const AdminUserAndRoleManagement: React.FC<AdminUserAndRoleManagementProps> = ({
         <div className="h-full app-column">
             {/* Sub-tabs Navigation */}
             <div className="flex border-b border-default bg-surface px-6">
-                <button
-                    onClick={() => setActiveSubTab('users')}
-                    className={tabButtonCls(activeSubTab === 'users')}
-                >
-                    <Users className="w-4 h-4" />
-                    <span className="font-medium">Admin Users</span>
-                </button>
-                <button
-                    onClick={() => setActiveSubTab('roles')}
-                    className={tabButtonCls(activeSubTab === 'roles')}
-                >
-                    <Shield className="w-4 h-4" />
-                    <span className="font-medium">Roles & Permissions</span>
-                </button>
-                <button
-                    onClick={() => setActiveSubTab('sessions')}
-                    className={tabButtonCls(activeSubTab === 'sessions')}
-                >
-                    <Activity className="w-4 h-4" />
-                    <span className="font-medium">Tenant Admin Sessions</span>
-                </button>
+                {canSeeAdministrators && (
+                    <button
+                        onClick={() => setActiveSubTab('users')}
+                        className={tabButtonCls(activeSubTab === 'users')}
+                    >
+                        <Users className="w-4 h-4" />
+                        <span className="font-medium">Admin Users</span>
+                    </button>
+                )}
+                {canSeeRoles && (
+                    <button
+                        onClick={() => setActiveSubTab('roles')}
+                        className={tabButtonCls(activeSubTab === 'roles')}
+                    >
+                        <Shield className="w-4 h-4" />
+                        <span className="font-medium">Roles & Permissions</span>
+                    </button>
+                )}
+                {canSeeAdministrators && (
+                    <button
+                        onClick={() => setActiveSubTab('sessions')}
+                        className={tabButtonCls(activeSubTab === 'sessions')}
+                    >
+                        <Activity className="w-4 h-4" />
+                        <span className="font-medium">Tenant Admin Sessions</span>
+                    </button>
+                )}
                 {canSeeServiceAccounts && (
                     <button
                         onClick={() => setActiveSubTab('service-accounts')}

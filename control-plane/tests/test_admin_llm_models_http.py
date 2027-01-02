@@ -21,6 +21,7 @@ import pytest
 from tests.admin_endpoint_harness import build_admin_harness
 
 from app.api.v1.endpoints.admin.llm_models import create_llm_models_router
+from app.api.v1.endpoints.admin.llm_providers import create_llm_providers_router
 from app.core.logging_system import BrutorLogger
 from app.database.models.llm_provider import LlmProvider
 from app.services.llm.model.llm_models_manager import LLModelsManager
@@ -31,7 +32,7 @@ def h():
     log = BrutorLogger("test-llm-models")
     manager = LLModelsManager(logger=log, encryption_service=None)
     harness = build_admin_harness(
-        [create_llm_models_router(manager, log, encryption_service=None)],
+        [create_llm_models_router(manager, log, encryption_service=None), create_llm_providers_router(log)],
         logger_name="test-llm-models",
     )
 
@@ -72,6 +73,43 @@ def _create(h, tenant="t1", name="gpt-test", **over):
     assert r.status_code in (200, 201), r.text
     body = r.json()
     return body.get("model", body)
+
+
+class TestAModelOfAProviderTheAdministratorMade:
+    """`POST /v1/admin/providers`, then a model of it, as the console sends the two."""
+
+    OWN = {"key": "team-vllm", "display_name": "Team vLLM server", "category": "self_hosted",
+           "default_api_url": "http://vllm.internal:8000/v1", "default_auth_type": "none"}
+
+    def _provider(self, h, tenant="t1"):
+        r = h.client.post("/v1/admin/providers", json=self.OWN, headers=h.headers(tenant))
+        assert r.status_code == 201, r.text
+        return r.json()
+
+    def _model(self, h):
+        body = _mk("own", provider="team-vllm", api_url="http://vllm.internal:8000/v1", auth_type="none")
+        del body["provider_id"]
+        return h.client.post("/v1/admin/llms", json=body, headers=h.headers())
+
+    def test_the_model_belongs_to_that_provider(self, h):
+        made = self._provider(h)
+        # Another tenant's of the same key is another one.
+        self._provider(h, "t2")
+        r = self._model(h)
+        assert r.status_code in (200, 201), r.text
+        listed = h.client.get("/v1/admin/providers?include_model_count=true", headers=h.headers()).json()["providers"]
+        assert [(p["id"], p["model_count"]) for p in listed if p["key"] == "team-vllm"] == [(made["id"], 1)]
+        others = h.client.get("/v1/admin/providers?include_model_count=true", headers=h.headers("t2")).json()["providers"]
+        assert [p["model_count"] for p in others if p["key"] == "team-vllm"] == [0]
+
+    def test_it_needs_an_address_of_its_own(self, h):
+        self._provider(h)
+        r = h.client.post(
+            "/v1/admin/llms",
+            json={"name": "own", "provider": "team-vllm", "model_name": "m", "mode": "chat", "enabled": True},
+            headers=h.headers(),
+        )
+        assert r.status_code == 422 and "api_url is required" in r.text, r.text
 
 
 class TestCrud:
@@ -308,3 +346,44 @@ class TestCircuitBreakerSettings:
         r = h.client.patch(f"/v1/admin/llms/{mid}", json=body, headers=h.headers())
         assert r.status_code == 422, r.text
         assert self._stored(h, mid) == (2, 30)
+
+
+class TestTheTenantsOwnControls:
+    LIMITS = {"budget": {"monthly_limit_usd": 500.0}}
+    POLICY = {"temperature": {"max": 0.7}}
+
+    def test_every_answer_shows_the_limits_and_the_policy_that_are_stored(self, h):
+        stored = (self.LIMITS, self.POLICY)
+        created = _create(h, tenant_limits=self.LIMITS, tenant_governance=self.POLICY)
+        one = f"/v1/admin/llms/{created['id']}"
+        read = h.client.get(one, headers=h.headers()).json()["model"]
+        listed = h.client.get("/v1/admin/llms", headers=h.headers()).json()["models"][created["id"]]
+        patched = h.client.patch(one, json={"description": "another"}, headers=h.headers()).json()["model"]
+        for name, model in {"POST": created, "GET": read, "list": listed, "PATCH": patched}.items():
+            assert (model["tenant_limits"], model["tenant_governance"]) == stored, name
+
+    def test_saving_what_was_read_keeps_them(self, h):
+        """As the console's form does: it sends back what it was shown."""
+        created = _create(h, tenant_limits=self.LIMITS, tenant_governance=self.POLICY)
+        one = f"/v1/admin/llms/{created['id']}"
+        shown = h.client.get(one, headers=h.headers()).json()["model"]
+        r = h.client.patch(one, headers=h.headers(), json={
+            "name": "renamed", "tenant_limits": shown["tenant_limits"] or {}, "tenant_governance": shown["tenant_governance"] or {},
+        })
+        assert r.status_code == 200, r.text
+        after = h.client.get(one, headers=h.headers()).json()["model"]
+        assert (after["name"], after["tenant_limits"], after["tenant_governance"]) == ("renamed", self.LIMITS, self.POLICY)
+
+    def test_the_answer_is_built_with_every_column_it_declares(self, h):
+        """The builder names its fields one by one, and one it forgets is answered as null."""
+        from app.api.v1.models.admin.llm_model import LLModelResponse
+        from app.database.models.llm_model import LLModel
+
+        _create(h)
+        s = h.Factory()
+        try:
+            manager = LLModelsManager(logger=BrutorLogger("test-llm-models"), encryption_service=None)
+            built = manager.to_response(s.query(LLModel).one())
+        finally:
+            s.close()
+        assert (set(LLModelResponse.model_fields) & set(LLModel.__table__.c.keys())) - set(built) == set()

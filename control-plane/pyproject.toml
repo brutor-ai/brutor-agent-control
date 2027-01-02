@@ -1,6 +1,6 @@
 [project]
 name = "brutor-agent-control-plane"
-version = "0.11.37"
+version = "0.11.38"
 description = "Brutor Agent Control: the control plane (Community Edition)"
 license = "Apache-2.0"
 readme = "README.md"
@@ -43,6 +43,8 @@ dependencies = [
     # The server process: `gunicorn app.app:create_app --config gunicorn.conf.py`.
     "gunicorn>=23.0.0",
     "httpx>=0.24.0",
+    # The one reading of a URL's host (app/services/url_reading.py). httpx brings it already.
+    "idna>=3.7",
     # The outbound policy's transport (app/services/outbound_http.py).
     "httpcore>=1.0",
     "click>=8.2.1",
@@ -98,6 +100,11 @@ dependencies = [
     # hand-rolled HTTP).
     "bcrypt >= 4.0.0, < 5.0.0",
     "pyotp>=2.9.0",  # TOTP 2FA
+    # Passkeys (WebAuthn): reads and checks what a browser answers
+    # (app/services/mfa/webauthn_answers.py). BSD-3. Pinned exactly, as in the
+    # operator's console: it decides who signs in, so an upgrade is read first. It
+    # brings cbor2 (MIT), pyOpenSSL (Apache-2.0), pyasn1 and pyasn1-modules (BSD-2).
+    "webauthn==3.1.0",
     "qrcode[pil]>=7.4",  # QR code generation
     # Database and ORM
     "sqlalchemy>=2.0.0,<2.1",  # 2.1 swaps the default PG driver to psycopg v3 and is untested here (0.11.12 outage)

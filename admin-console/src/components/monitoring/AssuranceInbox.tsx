@@ -91,6 +91,7 @@ import {
 } from '../../lib/assuranceInboxTypes';
 import { EVIDENCE_INBOX_KINDS, evidenceInboxLinks, isEvidenceInboxKind } from './evidenceInboxKinds';
 import { TABLE_CONTAINER, TABLE_TBODY, TABLE_TH, TABLE_THEAD } from '../ui/tableStyles';
+import { RoleButton } from '../common/RoleButton';
 
 /** A network finding's networks (or clients) as a table, and "always on"
  *  for a network-bound production key. Nothing for another identity item. */
@@ -723,13 +724,13 @@ export const AssuranceInbox: React.FC<AssuranceInboxProps> = ({
             </label>
           )}
           {picked.size > 0 && (
-            <button
+            <RoleButton needs="assurance_inbox:manage"
               disabled={busy}
               onClick={() => void acknowledgePicked()}
               className="px-3 py-1 border border-strong text-secondary rounded-md text-sm hover:bg-surface-alt disabled:opacity-50"
             >
               Acknowledge selected ({picked.size})
-            </button>
+            </RoleButton>
           )}
           {bulkResult && (
             <span className="text-xs text-secondary" data-testid="inbox-bulk-result">{bulkResult}</span>
@@ -1018,7 +1019,7 @@ export const AssuranceInbox: React.FC<AssuranceInboxProps> = ({
                         <option key={name} value={name} />
                       ))}
                     </datalist>
-                    <button
+                    <RoleButton needs="assurance_inbox:manage"
                       disabled={busy || !assignTo.trim()}
                       onClick={() =>
                         gatewayClient &&
@@ -1030,7 +1031,7 @@ export const AssuranceInbox: React.FC<AssuranceInboxProps> = ({
                       className="px-3 py-1 border border-strong text-secondary rounded-md text-sm hover:bg-surface-alt disabled:opacity-50"
                     >
                       Assign
-                    </button>
+                    </RoleButton>
                   </div>
                   {assigneesFailure && (
                     <p className="text-xs text-muted" data-testid="inbox-assignee-list-failure">
@@ -1078,7 +1079,7 @@ export const AssuranceInbox: React.FC<AssuranceInboxProps> = ({
                     placeholder="What did you conclude, and why?"
                   />
                   <div className="flex gap-2">
-                    <button
+                    <RoleButton needs="assurance_inbox:manage"
                       disabled={busy || !note.trim()}
                       onClick={() =>
                         gatewayClient &&
@@ -1095,7 +1096,7 @@ export const AssuranceInbox: React.FC<AssuranceInboxProps> = ({
                       className="px-3 py-1.5 bg-primary-500 text-white rounded-md text-sm disabled:opacity-50"
                     >
                       Record disposition
-                    </button>
+                    </RoleButton>
                     <button
                       onClick={() => setResolving(false)}
                       className="px-3 py-1.5 border border-strong text-secondary rounded-md text-sm"
@@ -1110,7 +1111,7 @@ export const AssuranceInbox: React.FC<AssuranceInboxProps> = ({
             {/* Actions */}
             <div className="px-6 py-3 border-t flex items-center gap-2">
               {selected.state === 'open' && (
-                <button
+                <RoleButton needs="assurance_inbox:manage"
                   disabled={busy}
                   onClick={() =>
                     gatewayClient &&
@@ -1122,19 +1123,19 @@ export const AssuranceInbox: React.FC<AssuranceInboxProps> = ({
                   className="px-3 py-1.5 border border-strong text-secondary rounded-md text-sm hover:bg-surface-alt disabled:opacity-50"
                 >
                   Acknowledge
-                </button>
+                </RoleButton>
               )}
               {selected.state !== 'resolved' && !resolving && (
-                <button
+                <RoleButton needs="assurance_inbox:manage"
                   disabled={busy}
                   onClick={() => setResolving(true)}
                   className="px-3 py-1.5 bg-primary-500 text-white rounded-md text-sm hover:bg-primary-600 disabled:opacity-50"
                 >
                   Resolve…
-                </button>
+                </RoleButton>
               )}
               {selected.state === 'resolved' && (
-                <button
+                <RoleButton needs="assurance_inbox:manage"
                   disabled={busy}
                   onClick={() => {
                     const reason = window.prompt('Reason for reopening?');
@@ -1152,7 +1153,7 @@ export const AssuranceInbox: React.FC<AssuranceInboxProps> = ({
                   className="px-3 py-1.5 border border-strong text-secondary rounded-md text-sm hover:bg-surface-alt disabled:opacity-50 flex items-center gap-1"
                 >
                   <RotateCcw className="w-3.5 h-3.5" /> Reopen
-                </button>
+                </RoleButton>
               )}
               {selected.severity === 'critical' && selected.state !== 'resolved' && !selected.health_exempt && (
                 <span className="ml-auto text-xs text-red-700 flex items-center gap-1">

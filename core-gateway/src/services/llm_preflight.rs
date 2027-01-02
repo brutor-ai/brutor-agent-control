@@ -2343,7 +2343,13 @@ pub async fn apply_guardrails_with_redaction<W: FnOnce(&str) -> bool>(
         return Ok(None);
     }
 
-    match guardrails::check_input(input_text, &guardrail_configs, surface, &state.http_client).await
+    match guardrails::check_input(
+        input_text,
+        &guardrail_configs,
+        surface,
+        &state.http_client(crate::services::tenant_networks::Purpose::Guardrails),
+    )
+    .await
     {
         guardrails::CheckOutcome::Block(violation) => {
             tracing::warn!(
@@ -2851,8 +2857,13 @@ pub async fn apply_output_guardrails(
         return Ok(OutputCheckResult::Pass);
     }
 
-    match guardrails::check_output(output_text, &guardrail_configs, surface, &state.http_client)
-        .await
+    match guardrails::check_output(
+        output_text,
+        &guardrail_configs,
+        surface,
+        &state.http_client(crate::services::tenant_networks::Purpose::Guardrails),
+    )
+    .await
     {
         guardrails::CheckOutcome::Pass => Ok(OutputCheckResult::Pass),
         guardrails::CheckOutcome::Warn { warnings } => {
@@ -2945,7 +2956,7 @@ pub async fn apply_tool_argument_guardrails(
     }
     let checker = crate::services::stream_guard::OutputChecker::new(
         configs.into_vec(),
-        state.http_client.clone(),
+        state.http_client(crate::services::tenant_networks::Purpose::Guardrails),
     )
     .on_surface(surface);
     match checker.guard_answer_tool_inputs(body).await {
@@ -4796,14 +4807,13 @@ fn run_refusal_response(
         | crate::services::run_controls::RunRefusal::SkillActivation(_)
         | crate::services::run_controls::RunRefusal::PrincipalHeld
         | crate::services::run_controls::RunRefusal::ToolPriceRequired(_)
-        | crate::services::run_controls::RunRefusal::ToolPriceAboveLimit(_)) => {
-            llm_refusal::refuse(
-                state,
-                scope,
-                row,
-                error_fn(refusal.status(), &refusal.message()),
-            )
-        }
+        | crate::services::run_controls::RunRefusal::ToolPriceAboveLimit(_)
+        | crate::services::run_controls::RunRefusal::PlanCalls(_)) => llm_refusal::refuse(
+            state,
+            scope,
+            row,
+            error_fn(refusal.status(), &refusal.message()),
+        ),
     }
 }
 

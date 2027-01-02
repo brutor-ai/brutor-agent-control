@@ -3,16 +3,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useEffect, useState } from 'react';
-import { AlertCircle, Eye, EyeOff, Loader } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { AlertCircle, Eye, EyeOff, KeyRound, Loader } from 'lucide-react';
 import { BrutorLogo } from './BrutorLogo';
 import { useAuth } from '../hooks/useAuth';
+import { addressIs } from '../app/ownAddress';
 import { useSlot, type SignInSlotItem } from '../app/slots';
 import { signInRefusalMessage } from '../lib/accountLock';
 import { onProofOfWork } from '../lib/proofOfWork';
-import { errorKind, errorMessage, getString } from '../lib/narrow';
+import { errorKind, errorMessage, getArray, getString, isRecord } from '../lib/narrow';
 import { asyncHandler } from '../lib/asyncSafe';
+import { whyNoPasskeysHere } from '../lib/passkey';
+import { usePasskeySignIn } from '../hooks/usePasskeySignIn';
+import type { TwoFactorLoginSession } from '../lib/gatewayApi/auth';
+import SecondStep, { type Owed } from './SecondStep';
 import TwoFactorEnrollmentStep from './TwoFactorEnrollmentStep';
+import { HelpTip } from './ui/HelpTip';
 import { productName } from '../app/productName';
 import { consoleBasePath } from '../env';
 
@@ -24,17 +30,29 @@ function openAt(address: string): boolean {
     return window.location.pathname.replace(/\/+$/, '') === `${consoleBasePath}/${address}`;
 }
 
+/** The words of a list a sign-in answered under `key`. */
+const words = (value: unknown, key: string): string[] =>
+    (getArray(value, key) ?? []).filter((one): one is string => typeof one === 'string');
+
 const LoginForm: React.FC = () => {
     // Who signs in here. A contributed principal (slot `app.principals`)
     // signs in at its own address, and the form there is its own; everywhere
     // else the form is the tenant administrator's and offers no other.
     const principals = useSlot('app.principals');
-    const principal = principals.find((p) => openAt(p.signInForm.address));
+    // Where every tenant has an address of its own (`app/ownAddress.ts`), it
+    // is the address that says who: a tenant's is for its administrators only,
+    // and the staff's for the contributed principal only.
+    const address = addressIs();
+    const principal = address === 'staff'
+        ? principals[0]
+        : address === 'tenant' ? undefined : principals.find((p) => openAt(p.signInForm.address));
     const adminType: AdminType = principal?.id ?? 'tenant';
     // Which tenant to sign in to is asked only where something contributes
     // the question (slot `app.sign-in`): the console's own form has no
-    // tenant field and signs in without naming one.
-    const tenantSignIn: SignInSlotItem | undefined = useSlot('app.sign-in')[0];
+    // tenant field and signs in without naming one. So does every console at
+    // a tenant's own address.
+    const contributedSignIn: SignInSlotItem | undefined = useSlot('app.sign-in')[0];
+    const tenantSignIn = address === 'tenant' ? undefined : contributedSignIn;
     const initialTenant = tenantSignIn?.tenant.initial ?? '';
     const [credentials, setCredentials] = useState({
         username: '',
@@ -52,17 +70,15 @@ const LoginForm: React.FC = () => {
     useEffect(() => onProofOfWork(setChecking), []);
     const [showPassword, setShowPassword] = useState(false);
 
-    // 2FA challenge state — populated when password verifies but the
-    // admin has TOTP enabled. We swap the form over to a code entry
-    // input and POST the code to /login/2fa; the second step's token is
-    // the cookie the password step set, which the page never sees.
-    const [needs2FA, setNeeds2FA] = useState(false);
-    const [totpCode, setTotpCode] = useState('');
+    // A second factor is owed: the password was right, and this person has a
+    // passkey, an app or recovery codes. The second step's token is the
+    // cookie the password step set, which the page never sees.
+    const [owed, setOwed] = useState<Owed | null>(null);
 
-    // Enrolment owed — the password verified, the tenant's two-factor
-    // policy requires 2FA and this admin has none. No session was issued;
-    // the second-step cookie opens the enrolment step, which ends in one.
-    const [enrollment, setEnrollment] = useState<{ tenantName?: string } | null>(null);
+    // Setting one up is owed: administrators must have a second factor and
+    // this one has none. No session was issued; the second-step cookie opens
+    // the set-up, which ends in one.
+    const [enrollment, setEnrollment] = useState<{ tenantName?: string; enrollWith: string[] } | null>(null);
 
     // Use the AuthProvider's login method
     const { login, complete2FALogin, gatewayClient } = useAuth();
@@ -82,52 +98,49 @@ const LoginForm: React.FC = () => {
                 adminType,
                 tenantId
             );
-        } catch (err: any) {
-            // useAuth.login throws Error('2FA_REQUIRED') when the admin
-            // has TOTP enabled. Switch the form into code-entry mode
-            // instead of surfacing a login error.
+        } catch (err) {
+            // useAuth.login throws Error('2FA_REQUIRED') when a second
+            // factor is owed. Go on to it instead of surfacing a login error.
             if (errorMessage(err, '') === '2FA_REQUIRED') {
-                setNeeds2FA(true);
-                setTotpCode('');
+                setOwed({
+                    secondFactors: words(err, 'second_factors'),
+                    passkeysAt: words(err, 'passkeys_at'),
+                    passkeysOnly: isRecord(err) && err.passkeys_only === true,
+                });
                 setError('');
             } else if (errorMessage(err, '') === '2FA_ENROLLMENT_REQUIRED') {
                 setEnrollment({
                     tenantName: getString(err, 'tenant_display_name'),
+                    enrollWith: words(err, 'enroll_with'),
                 });
                 setError('');
             } else {
                 console.error('Login error:', errorKind(err));
-                setError(signInRefusalMessage(err) ?? (err.message || 'Login failed'));
+                setError(signInRefusalMessage(err) ?? errorMessage(err, 'Login failed'));
             }
         } finally {
             setLoading(false);
         }
     };
 
-    const handle2FASubmit = async (e: React.FormEvent) => {
-        e.preventDefault();
+    const passkeyAttempt = useCallback(async (signIn: () => Promise<TwoFactorLoginSession>) => {
         setLoading(true);
         setError('');
-
         try {
-            const resp = await gatewayClient?.completeTwoFactorLogin(totpCode);
-            if (typeof resp?.csrf_token === 'string') {
-                // complete2FALogin sets the state the password-only flow
-                // sets, so the session is usable immediately.
-                complete2FALogin(
-                    resp,
-                    adminType,
-                    tenantOf(adminType),
-                );
-            } else {
-                setError('2FA verification failed');
-            }
+            // Sets the state the password-only flow sets, so the session is usable immediately.
+            complete2FALogin(await signIn(), adminType);
         } catch (err) {
-            setError(signInRefusalMessage(err) ?? errorMessage(err, 'Invalid 2FA code'));
+            setError(signInRefusalMessage(err) ?? errorMessage(err, 'You were not signed in. Try again.'));
         } finally {
             setLoading(false);
         }
-    };
+    // complete2FALogin is made anew at every render and does the same each time.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [adminType]);
+    const passkeysHere = whyNoPasskeysHere() === null;
+    const signInWithPasskey = usePasskeySignIn(
+        gatewayClient, adminType, loading || owed !== null || enrollment !== null || !passkeysHere, passkeyAttempt,
+    );
 
     const handleInputChange = (field: 'username' | 'password' | 'tenant_id', value: string) => {
         setCredentials(prev => ({ ...prev, [field]: value }));
@@ -144,8 +157,9 @@ const LoginForm: React.FC = () => {
                     </div>
                     <TwoFactorEnrollmentStep
                         tenantName={enrollment.tenantName}
+                        enrollWith={enrollment.enrollWith}
                         backLabel="Back to sign in"
-                        onSignedIn={(session) => complete2FALogin(session, 'tenant', tenantOf('tenant'))}
+                        onSignedIn={(session) => complete2FALogin(session, adminType, tenantOf(adminType))}
                         onBack={() => { setEnrollment(null); setError(''); }}
                     />
                 </div>
@@ -154,63 +168,30 @@ const LoginForm: React.FC = () => {
     }
 
     // --- 2FA challenge view ---
-    // After password verifies, if the admin has TOTP enabled the backend
-    // returns requires_2fa (and sets the second-step cookie). Render a minimal code-entry
-    // form instead of the password form; resetting to idle re-shows the
-    // password form.
-    if (needs2FA) {
+    // After the password, if the administrator has a second factor. Going
+    // back re-shows the password form.
+    if (owed) {
         return (
             <div className="min-h-screen flex items-center justify-center bg-gradient-to-br bg-surface-alt">
                 <div className="max-w-md w-full space-y-6 p-8 rounded-xl shadow-lg bg-surface-raised">
-                    <div className="text-center">
-                        <div className="flex justify-center mb-6">
-                            <BrutorLogo size="large" variant="auto" />
-                        </div>
-                        <h2 className="text-2xl font-bold text-secondary">Two-Factor Authentication</h2>
-                        <p className="mt-2 text-sm text-secondary">
-                            Enter the 6-digit code from your authenticator app, or a recovery code.
-                        </p>
+                    <div className="flex justify-center">
+                        <BrutorLogo size="large" variant="auto" />
                     </div>
-                    <form onSubmit={asyncHandler(handle2FASubmit, 'submit')} className="space-y-4">
-                        <input
-                            type="text"
-                            value={totpCode}
-                            onChange={(e) => setTotpCode(e.target.value.replace(/\s/g, '').slice(0, 20))}
-                            className="w-full px-3 py-2 border border-strong rounded-md text-center text-lg tracking-widest font-mono bg-surface text-default focus:ring-2 focus:ring-primary-500 focus:border-primary-500"
-                            placeholder="000000"
-                            autoFocus
-                            disabled={loading}
-                            autoComplete="one-time-code"
-                            inputMode="text"
-                        />
-                        {error && (
-                            <div className="flex items-center space-x-2 p-3 bg-red-50 border border-red-200 rounded-md">
-                                <AlertCircle className="h-4 w-4 text-red-600 flex-shrink-0" />
-                                <span className="text-sm text-red-700">{error}</span>
-                            </div>
-                        )}
-                        <button
-                            type="submit"
-                            disabled={loading || totpCode.length < 6}
-                            className="w-full flex justify-center py-2 px-4 bg-primary-500 hover:bg-primary-600 text-white rounded-md transition-colors disabled:opacity-50"
-                        >
-                            {loading ? (
-                                <div className="flex items-center space-x-2">
-                                    <Loader className="h-4 w-4 animate-spin" />
-                                    <span>Verifying...</span>
-                                </div>
-                            ) : (
-                                <span>Verify and sign in</span>
-                            )}
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => { setNeeds2FA(false); setTotpCode(''); setError(''); }}
-                            className="w-full text-sm text-muted hover:text-secondary"
-                        >
-                            Back to sign in
-                        </button>
-                    </form>
+                    <SecondStep
+                        owed={owed}
+                        onAnswer={(answer) => {
+                            if (answer.requires_2fa_enrollment === true) {
+                                setEnrollment({ tenantName: getString(answer, 'tenant_display_name'), enrollWith: words(answer, 'enroll_with') });
+                                setOwed(null);
+                            } else if (typeof answer.csrf_token !== 'string') {
+                                throw new Error('2FA verification failed');
+                            } else {
+                                // Sets the state the password-only flow sets, so the session is usable immediately.
+                                complete2FALogin(answer, adminType, tenantOf(adminType));
+                            }
+                        }}
+                        onBack={() => { setOwed(null); setError(''); }}
+                    />
                 </div>
             </div>
         );
@@ -243,6 +224,29 @@ const LoginForm: React.FC = () => {
                     </div>
                 )}
 
+                {/* A passkey signs in with nothing typed */}
+                {passkeysHere && (
+                    <div className="space-y-4">
+                        <div className="flex items-center gap-2">
+                            <button
+                                type="button"
+                                onClick={asyncHandler(signInWithPasskey, 'sign in with a passkey')}
+                                disabled={loading}
+                                className="flex-1 flex items-center justify-center gap-2 py-2 px-4 bg-primary-600 hover:bg-primary-700 text-white rounded-md transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-primary-500 disabled:opacity-50"
+                            >
+                                <KeyRound className="h-4 w-4" aria-hidden="true" /> Sign in with a passkey
+                            </button>
+                            <HelpTip
+                                ariaLabel="Help: sign in with a passkey"
+                                text="With your fingerprint, your face or the PIN of your device, and nothing to type. If you have no passkey yet, sign in with your password: you can add one then."
+                            />
+                        </div>
+                        <p className="flex items-center gap-3 text-xs text-muted" aria-hidden="true">
+                            <span className="flex-1 border-t border-default" /> or with your password <span className="flex-1 border-t border-default" />
+                        </p>
+                    </div>
+                )}
+
                 {/* Login Form */}
                 <div className="mt-8 space-y-6">
                     <form onSubmit={asyncHandler(handleLogin, 'submit')} className="space-y-4">
@@ -272,7 +276,7 @@ const LoginForm: React.FC = () => {
                                 placeholder="Enter your username"
                                 disabled={loading}
                                 required
-                                autoComplete="username"
+                                autoComplete={passkeysHere ? 'username webauthn' : 'username'}
                             />
                         </div>
 
@@ -307,11 +311,13 @@ const LoginForm: React.FC = () => {
                                     )}
                                 </button>
                             </div>
+                            {/* What somebody does who forgot it, where a way is contributed */}
+                            {address === 'tenant' && contributedSignIn?.Forgotten && <contributedSignIn.Forgotten />}
                         </div>
 
                         {/* Error Message */}
                         {error && (
-                            <div className="flex items-center space-x-2 p-3 bg-red-50 border border-red-200 rounded-md">
+                            <div role="alert" className="flex items-center space-x-2 p-3 bg-red-50 border border-red-200 rounded-md">
                                 <AlertCircle className="h-4 w-4 text-red-600 flex-shrink-0" />
                                 <span className="text-sm text-red-700">{error}</span>
                             </div>
@@ -335,7 +341,7 @@ const LoginForm: React.FC = () => {
                                 </div>
                             ) : (
                                 <span>
-                                    {principal ? principal.signInForm.submit : 'Sign in as Tenant Admin'}
+                                    {principal ? principal.signInForm.submit : address === 'tenant' ? 'Sign in' : 'Sign in as Tenant Admin'}
                                     {adminType === 'tenant' && tenantSignIn && credentials.tenant_id && (
                                         <span className="ml-1 text-primary-100">({credentials.tenant_id})</span>
                                     )}

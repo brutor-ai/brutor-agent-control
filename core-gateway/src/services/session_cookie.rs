@@ -395,20 +395,21 @@ impl SessionCookie {
         self.token_type
     }
 
-    /// The installation's listed origins (`BRUTOR_CORS_ORIGINS`).
-    pub fn origins(&self) -> &[String] {
-        &self.origins
+    /// The installation's listed origins (`BRUTOR_CORS_ORIGINS`), or the
+    /// ones of the tenant whose address this is (`services::address`).
+    pub fn origins(&self) -> std::borrow::Cow<'_, [String]> {
+        crate::services::address::origins(&self.origins)
     }
 
     /// The form a request with `headers` is answered and read with
     /// ([`CookieKind::of`] over the listed origins).
     pub fn kind_of(&self, headers: &HeaderMap) -> CookieKind {
-        CookieKind::of(&self.origins, headers)
+        CookieKind::of(&self.origins(), headers)
     }
 
     /// The cookie of the request ([`HostCookie::presented`]).
     pub fn presented<'a>(&self, headers: &'a HeaderMap) -> Found<'a> {
-        self.cookie.presented(headers, &self.origins)
+        self.cookie.presented(headers, &self.origins())
     }
 
     /// The `Set-Cookie` value that issues the cookie of `kind` with the
@@ -437,7 +438,7 @@ impl SessionCookie {
         let origin_listed = headers
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|origin| self.origins.iter().any(|listed| listed == origin));
+            .is_some_and(|origin| self.origins().iter().any(|listed| listed == origin));
         let sent = headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok());
         match (origin_listed, sent, jti) {
             (true, Some(sent), Some(jti)) => {

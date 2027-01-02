@@ -33,6 +33,7 @@ import { useGateway } from '../../../hooks/useGateway';
 import { errorKind, errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import { useIdentityFloorPreview } from '../../identity/useIdentityFloorPreview';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     group: ResourceGroup;
@@ -373,14 +374,14 @@ const MoveGroupModal: React.FC<Props> = ({ group, onMove, onClose }) => {
                         >
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             onClick={asyncHandler(handleMove, 'click')}
                             disabled={moving || isCurrentParent || floorPreview.busy}
                             className="px-4 py-2 text-white bg-primary-600 rounded-lg hover:bg-primary-700 transition-colors disabled:opacity-50 flex items-center space-x-2"
                         >
                             <FolderSymlink className="w-4 h-4" />
                             <span>{moving ? 'Moving...' : 'Move Group'}</span>
-                        </button>
+                        </RoleButton>
                     </div>
                 </div>
             </div>

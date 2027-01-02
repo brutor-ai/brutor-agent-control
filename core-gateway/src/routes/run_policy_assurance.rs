@@ -43,6 +43,7 @@ use crate::services::run_policy::backtest::{
     JobSpec, JobStore, SAMPLES_PAGE_DEFAULT, SAMPLES_PAGE_MAX, StartRefused, codes,
 };
 use crate::services::run_policy::propose::{self, ProposeError};
+use crate::services::tenant_limits::{self, Shares};
 use crate::services::url_params::{Path, Query};
 
 pub fn router() -> Router<SharedState> {
@@ -163,7 +164,7 @@ async fn start(
         keys,
         encryption: state.encryption.clone(),
     };
-    match backtest::start_job(&store, &state.db, spec).await {
+    match backtest::start_job(&store, &state.db, spec, Shares::of(&state)).await {
         Ok(job) => (StatusCode::ACCEPTED, Json(job)).into_response(),
         Err(StartRefused::Busy) => busy(),
         Err(StartRefused::Redis(e)) => unavailable(codes::UNAVAILABLE, "the job store", &e),
@@ -343,6 +344,10 @@ async fn propose_route(
             }
         };
     }
+    let _share = match tenant_limits::backtest_share(&state, &tenant_id).await {
+        Ok(share) => share,
+        Err(answer) => return answer.into(),
+    };
     // The proposer backtests on the backtests' own slots.
     let Ok(_slot) = backtest::slots().runs.clone().try_acquire_owned() else {
         return busy();

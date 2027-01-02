@@ -182,6 +182,39 @@ class TestACliDecisionNeedsAFreshCode:
         assert h.client.get("/v1/admin/session", headers=headers).status_code == 200
 
 
+class TestWhoHasAPasskeyAndNoApp:
+    """A terminal has no passkey and this person has no code: the decision is
+    made in the console. Never "has no code, so needs none"."""
+
+    def test_the_decision_is_sent_to_the_console(self, h, core, clock):
+        from app.database.models.admin import TenantAdmin
+        from app.database.models.admin_passkey import AdminPasskey
+
+        calls, _ = core
+        headers = cli_headers(h)
+
+        def passkey(s):
+            admin = s.query(TenantAdmin).filter(TenantAdmin.username == "admin_t1").one()
+            s.add(AdminPasskey(id="p", principal="tenant", admin_id=admin.id, tenant_id="t1", rp_id="admin.example", credential_id=b"c",
+                               public_key=b"k", sign_count=0, backup_eligible=False, backed_up=False, transports=[], name="Mac"))
+        h.seed(passkey)
+        for more in ({}, {"X-Brutor-Step-Up": "totp=123456"}):
+            r = _decide(h, "a-1", "approve", {**headers, **more})
+            assert r.status_code == 403 and code_of(r) == "step_up_in_console"
+        assert calls == []
+
+    def test_so_it_is_where_administrators_use_passkeys_only(self, h, core, clock):
+        from app.database.models.tenant import Tenant
+
+        calls, _ = core
+        secret = enable_totp(h)
+        headers = {**cli_headers_2fa(h, secret, clock), **step_up(secret, clock)}
+        h.seed(lambda s: s.query(Tenant).filter(Tenant.id == "t1").update(
+            {"passkeys_only_app_until": datetime.now(timezone.utc) + timedelta(days=1)}))
+        r = _decide(h, "a-1", "approve", headers)
+        assert r.status_code == 403 and code_of(r) == "step_up_in_console" and calls == []
+
+
 class TestACodeIsAcceptedOnce:
     def test_the_same_code_never_decides_twice(self, h, core, clock):
         calls, _ = core

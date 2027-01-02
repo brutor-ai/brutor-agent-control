@@ -16,6 +16,7 @@ import {
     Server
 } from 'lucide-react';
 import { OAuthAppClient } from '../../../../../lib/types.ts';
+import { RoleButton } from '../../../../common/RoleButton';
 
 interface OAuthAppClientRowProps {
     client: OAuthAppClient;
@@ -67,13 +68,13 @@ const OAuthAppClientRow: React.FC<OAuthAppClientRowProps> = ({ client, idpName, 
                     >
                         <Edit className="w-4 h-4" />
                     </button>
-                    <button
+                    <RoleButton needs="oauth:client:delete"
                         onClick={() => onDelete(client.id, client.name)}
                         className="p-1 text-red-600 hover:text-red-700 rounded"
                         title="Delete"
                     >
                         <Trash2 className="w-4 h-4" />
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 

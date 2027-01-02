@@ -22,6 +22,7 @@ import toast from 'react-hot-toast';
 import AuditInfoTab from '../../common/AuditInfoTab';
 import { useGateway } from '../../../hooks/useGateway';
 import { ResourceGroup } from '../../../lib/groupTypes';
+import { RoleButton } from '../../common/RoleButton';
 
 interface GroupAuditTabProps {
     group: ResourceGroup;
@@ -71,7 +72,7 @@ export function GroupAuditTab({ group, onUpdate, embedded = false }: GroupAuditT
                 disabled={saving}
             />
 
-            <button
+            <RoleButton needs="resourcegroup:update"
                 type="button"
                 disabled={!dirty || saving}
                 onClick={() => void save()}
@@ -80,7 +81,7 @@ export function GroupAuditTab({ group, onUpdate, embedded = false }: GroupAuditT
             >
                 <Save className="w-4 h-4" />
                 {saving ? 'Saving…' : 'Save version'}
-            </button>
+            </RoleButton>
         </div>
     );
 }

@@ -7,7 +7,7 @@
  * The console as one kind of administrator sees it, from the sign-in form on.
  *
  * What belongs to the installation (the process's log, the audit chains, the
- * restart and VACUUM, recycling a pool, the schedulers) is shown to who
+ * restart and VACUUM, the connection pools, the schedulers) is shown to who
  * operates it, and the session says who that is. A test that writes the
  * signed-in administrator by hand proves the page and not the session: every
  * such test passed while no sign-in answer said it. Here the whole `<App />`
@@ -60,7 +60,7 @@ export interface Administrator {
     /** Whether the Control Plane lets it operate the installation. Written here, not read from the answers. */
     operates: boolean;
     /** The address of its sign-in form. */
-    address: '/' | '/system';
+    address: `/${string}`;
     extensions: readonly AdminExtension[];
     /** What its extensions' routes answer, by path. */
     routes?: Readonly<Record<string, unknown>>;
@@ -77,7 +77,7 @@ const pool = (kind: string) => ({
 });
 
 /** The routes only the operator of the installation is answered on (403 for anyone else). */
-const OPERATORS = /^\/v1\/admin\/(system\/logs|system\/connections\/recycle|audit\/chains)/;
+const OPERATORS = /^\/v1\/admin\/(system\/logs|system\/connections|system\/tasks|audit\/chains)/;
 
 const ANSWERS: Readonly<Record<string, unknown>> = {
     '/v1/admin/system/logs/levels': { items: [] },
@@ -116,7 +116,7 @@ function answer(who: Administrator, url: URL): [number, unknown] {
     };
     if (/^\/v1\/admin\/users\/(tenant|system)\/login$/.test(route)) {
         if (server.way === 'a second factor') return [200, answers.challenge];
-        if (server.way === 'an enrolment') return [200, { requires_2fa_enrollment: true, admin_type: 'tenant', tenant_id: 't2', tenant_display_name: 'T2', admin: answers.challenge.admin }];
+        if (server.way === 'an enrolment') return [200, { requires_2fa_enrollment: true, enroll_with: ['passkey', 'totp'], admin_type: 'tenant', tenant_id: 't2', tenant_display_name: 'T2', admin: answers.challenge.admin }];
         return issued(answers.sign_in);
     }
     if (route === '/v1/admin/users/login/2fa') return issued(answers.second_factor);
@@ -203,7 +203,7 @@ export async function signIn(who: Administrator, way: Way = 'a password'): Promi
         fireEvent.click(screen.getByRole('button', { name: 'Verify and sign in' }));
     }
     if (way === 'an enrolment') {
-        await screen.findByAltText('2FA QR Code');
+        await screen.findByAltText('QR code for your authenticator app. The key below says the same.');
         type('000000', '123456');
         fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
         fireEvent.click(await screen.findByRole('button', { name: 'Continue to the console' }));
@@ -237,18 +237,24 @@ export async function openSystem(): Promise<void> {
  * Each page of the System console with something of the installation on it:
  * what the operator gets there, and what tells anyone else whose it is
  * (null: the element is absent, and the page says so in its introduction).
+ * A page that is the installation's as a whole (`whole`) has no tab for anyone else.
  */
-export const SYSTEM_PAGES: ReadonlyArray<{ page: string; tab: string; operators: readonly string[]; explains: string | null }> = [
-    { page: 'Logs', tab: 'logs', operators: ['system-logs-levels', 'system-logs-tail'], explains: 'system-logs-operator-only' },
+export const SYSTEM_PAGES: ReadonlyArray<{ page: string; tab: string; operators: readonly string[]; explains: string | null; whole?: true }> = [
+    { page: 'Logs', tab: 'logs', operators: ['system-logs-levels', 'system-logs-tail'], explains: 'system-logs-operator-only', whole: true },
     { page: 'Audit Chains', tab: 'chains', operators: ['system-chains-pane', 'chain-chain-1'], explains: 'system-chains-operator-only' },
     { page: 'Maintenance', tab: 'maintenance', operators: ['system-maintenance-restart-card', 'system-maintenance-vacuum-card'], explains: 'system-maintenance-operator-only' },
-    { page: 'Connections', tab: 'connections', operators: ['system-connections-recycle-postgres', 'system-connections-recycle-redis'], explains: null },
-    { page: 'Background Tasks', tab: 'tasks', operators: [], explains: 'system-tasks-operator-note' },
+    { page: 'Connections', tab: 'connections', operators: ['system-connections-recycle-postgres', 'system-connections-recycle-redis'], explains: 'system-connections-operator-only', whole: true },
+    { page: 'Background Tasks', tab: 'tasks', operators: ['system-tasks-table'], explains: 'system-tasks-operator-only', whole: true },
     { page: 'Usage Dead Letters', tab: 'usage-dead-letters', operators: ['udl-unattributed'], explains: null },
 ];
 
 /** Open one page of the System console and hold it to what `operates` says. */
-async function holds({ tab, operators, explains }: (typeof SYSTEM_PAGES)[number], operates: boolean): Promise<void> {
+async function holds({ page, tab, operators, explains, whole }: (typeof SYSTEM_PAGES)[number], operates: boolean): Promise<void> {
+    if (whole) {
+        expect(screen.queryAllByTestId(`system-tab-${tab}`)).toHaveLength(operates ? 1 : 0);
+        expect(sidebar().queryAllByRole('button', { name: page })).toHaveLength(operates ? 1 : 0);
+        if (!operates) return;
+    }
     fireEvent.click(screen.getByTestId(`system-tab-${tab}`));
     await settled();
     const all = explains ? [...operators, explains] : operators;

@@ -24,6 +24,7 @@ import {
     SkillStatus
 } from '../../../lib/agentSkillTypes';
 import { resolveGroupIcon } from '../../../lib/lucideIconMap';
+import { RoleButton } from '../../common/RoleButton';
 
 interface GroupAgentSkillsTableViewProps {
     skills: AgentSkillInfo[];
@@ -312,7 +313,7 @@ const GroupAgentSkillsTableView: React.FC<GroupAgentSkillsTableViewProps> = ({
                                             )}
                                         </button>
                                         {isDirect && (
-                                            <button
+                                            <RoleButton needs="resourcegroup:update"
                                                 onClick={() => onRemove(skill.id, skill.name)}
                                                 disabled={isRemoving}
                                                 className="p-1.5 text-red-600 hover:text-red-700 hover:bg-surface-alt rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
@@ -323,7 +324,7 @@ const GroupAgentSkillsTableView: React.FC<GroupAgentSkillsTableViewProps> = ({
                                                 ) : (
                                                     <Trash2 className="w-4 h-4" />
                                                 )}
-                                            </button>
+                                            </RoleButton>
                                         )}
                                     </div>
                                 </td>

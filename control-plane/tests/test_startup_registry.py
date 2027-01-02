@@ -27,7 +27,7 @@ from unittest import mock
 import pytest
 
 from app.composition import startup
-from app.composition.features import DEPLOYMENT, ENTERPRISE_FEATURES, PORTAL, RUNTIME_HOOKS, TRAFFIC_IMPORT
+from app.composition.features import DEPLOYMENT, ENTERPRISE_FEATURES, MULTI_TENANT, PORTAL, RUNTIME_HOOKS, TRAFFIC_IMPORT
 from app.composition.startup import SHUTDOWN, STARTUP, LifecycleStep, StartupContext, run_steps
 from tests.app_factory import edition_under_test
 
@@ -43,12 +43,15 @@ APP_DIR = Path(__file__).resolve().parent.parent / "app"
 # ones. They used to be entries of the built-in list: `k8s_readiness` after `secret_preflight`,
 # `usage_import_scheduler` after `assurance_digest_scheduler`.
 ENTERPRISE_STEPS = [
+    ("cloud_mode", MULTI_TENANT),
     ("k8s_readiness", DEPLOYMENT),
     ("usage_import_scheduler", TRAFFIC_IMPORT),
     ("portal_signup_mail", PORTAL),
     ("runtime_hooks_critical_holds", RUNTIME_HOOKS),
+    ("cloud_provisioning", MULTI_TENANT),
 ]
 ENTERPRISE_CALLS = [
+    "refuse_without_cloud_mode",
     "check_k8s_deployment_readiness", "start_usage_import_scheduler", "start_signup_mail", "start",
 ]
 ENTERPRISE = edition_under_test() == "enterprise"
@@ -82,6 +85,7 @@ def test_startup_steps_are_these_in_this_order():
         ("skill_source_sync_scheduler", None),
         # Standard distribution: forgotten clearances decided again.
         ("skill_clearance_sweep", None),
+        ("skill_rescan_sweep", None),
         ("cache_invalidation_publisher", None),
     ]
 

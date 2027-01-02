@@ -31,6 +31,7 @@ import {
 import { refusalMessage, serverRefusal } from '../../../lib/serverRefusal';
 import { asyncHandler } from '../../../lib/asyncSafe';
 import { errorKind } from '../../../lib/narrow';
+import { RoleButton } from '../../common/RoleButton';
 
 interface MCPCatalogImportModalProps {
     isOpen: boolean;
@@ -760,7 +761,7 @@ const MCPCatalogImportModal: React.FC<MCPCatalogImportModalProps> = ({ isOpen, o
                     </button>
 
                     {isLastStep ? (
-                        <button
+                        <RoleButton needs="mcp:catalog:import"
                             onClick={asyncHandler(handleImport, 'click')}
                             disabled={importing}
                             className="flex items-center space-x-2 px-4 py-2 text-sm bg-primary-500 hover:bg-primary-600 text-white rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
@@ -776,7 +777,7 @@ const MCPCatalogImportModal: React.FC<MCPCatalogImportModalProps> = ({ isOpen, o
                                     <span>Import Server</span>
                                 </>
                             )}
-                        </button>
+                        </RoleButton>
                     ) : (
                         <button
                             onClick={goNext}

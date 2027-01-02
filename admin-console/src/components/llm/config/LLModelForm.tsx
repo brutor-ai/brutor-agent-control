@@ -30,6 +30,7 @@ import {
     FileClock,
 } from 'lucide-react';
 import InfoBanner from '../../common/InfoBanner';
+import AddressReach from '../../common/AddressReach';
 import { useConfirm } from '../../common/ConfirmationDialog';
 import type { LLModelConfig, LLModelUpdateRequest } from '../../../lib/llmTypes';
 import toast from 'react-hot-toast';
@@ -37,7 +38,7 @@ import { useGateway } from '../../../hooks/useGateway';
 import { useLlmProviders } from '../../../hooks/useLlmProviders';
 import { notServedReasons, notServedText } from '../../../lib/modelServed';
 import type { GatewayApiClient } from '../../../lib/gatewayApiClient';
-import type { LlmProviderCatalogEntry } from '../../../lib/llmProviderTypes';
+import type { LlmProviderCatalogEntry, LlmProviderResponse } from '../../../lib/llmProviderTypes';
 import ProviderIcon from './ProviderIcon';
 import { ProviderLogo } from './providerLogos';
 import LLModelFormHelp from './LLModelFormHelp';
@@ -99,6 +100,8 @@ import { failureSentence, errorKind, getRecord } from '../../../lib/narrow';
 import { useReadFailures } from '../../../hooks/useRead';
 import ReadFailureNotice from '../../common/ReadFailureNotice';
 import { withoutRefused } from '../../../lib/refusedSettings';
+import FormSectionButton from '../../common/FormSectionButton';
+import { RoleButton } from '../../common/RoleButton';
 
 /**
  * What the form hands to `onSave`: the fields of the Control Plane's model
@@ -471,6 +474,10 @@ const ServiceAccountKeyField: React.FC<{
 const GOOGLE_KEY_DELETE_WARNING =
     'The stored service account key will be deleted when you save this model with another way to sign in. It cannot be recovered; to use a service account again, paste the key again.';
 
+/** How a new model of a provider the administrator made signs in at first, of the ways the form offers. */
+const authTypeOf = (own: LlmProviderResponse | undefined): string =>
+    own?.default_auth_type === 'none' ? 'none' : own?.default_auth_type === 'oauth2' ? 'oauth' : 'api_key';
+
 const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, variant = 'instance' }) => {
     const confirm = useConfirm();
     const isCatalog = variant === 'catalog';
@@ -485,9 +492,11 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
     // The provider dropdown OPTIONS source the GLOBAL provider catalog
     // (`/v1/admin/provider-catalog`) so any provider is pickable even when
     // not yet configured on this tenant — the backend auto-imports the
-    // chosen provider into `llm_providers` on model create. (The configured
-    // `fetchedProviders` list above is still used to resolve a real
-    // `llm_providers` id for the edit-flow icon upload control.)
+    // chosen provider into `llm_providers` on model create. A provider the
+    // administrator made ("New Provider") is in no catalog: `ownProviders`
+    // adds it from the configured `fetchedProviders` list above. That list
+    // also resolves a real `llm_providers` id for the edit-flow icon upload
+    // control.
     const [readFailure, reads] = useReadFailures<'providers' | 'suggestions' | 'routingGroups' | 'models'>();
     const [asked, setAsked] = useState(0);
     const askAgain = () => setAsked((n) => n + 1);
@@ -518,6 +527,13 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
             cancelled = true;
         };
     }, [gateway.gatewayClient, asked, reads]);
+
+    // The providers the administrator made and has switched on. None before
+    // the catalog is read: which ones are not of it is not known. A catalog
+    // entry belongs to no tenant, so its form offers the catalog alone.
+    const ownProviders = isCatalog || providerCatalog.length === 0
+        ? []
+        : fetchedProviders.filter((p) => p.enabled && !providerCatalog.some((c) => c.key === p.key));
 
     const [activeTab, setActiveTab] = useState<TabId>('basic');
     const [isSubmitting, setIsSubmitting] = useState(false);
@@ -799,7 +815,7 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
     // If the user switches to a mode that hides the currently-active tab
     // (e.g. on Tools tab while editing a chat model, then switches mode
     // to embedding), snap back to the always-visible General tab so the
-    // right pane never shows blank because of a hidden NavItem.
+    // right pane never shows blank because of a hidden section.
     // In catalog mode only a lean set of tabs is shown: General, Cost,
     // Media (mode-gated), Retirement. Everything instance-specific is hidden.
     const CATALOG_TABS: ReadonlyArray<TabId> = ['basic', 'audit', 'cost', 'media', 'retirement'];
@@ -1172,10 +1188,21 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
     };
 
     const handleProviderChange = (newProvider: string) => {
+        const left = ownProviders.find((p) => p.key === provider);
+        const chosen = ownProviders.find((p) => p.key === newProvider);
         setProvider(newProvider);
-        if (!model && apiUrlAutoDiscovered) {
+        if (model) return;
+        // What the form filled in for the provider before, not what somebody typed.
+        const urlIsOurs = apiUrlAutoDiscovered || (left !== undefined && apiUrl === (left.default_api_url ?? ''));
+        if (chosen) {
+            // The gateway knows no address of such a provider: the model has its own, and starts with the provider's.
+            setApiUrlAutoDiscovered(false);
+            if (urlIsOurs) setApiUrl(chosen.default_api_url ?? '');
+        } else if (urlIsOurs) {
+            setApiUrlAutoDiscovered(true);
             setApiUrl(getDefaultApiUrl(newProvider));
         }
+        if (chosen || left) setAuthType(authTypeOf(chosen));
     };
 
     const handleSubmit = async (e: React.FormEvent) => {
@@ -1468,21 +1495,6 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
         setShowHelp(true);
     };
 
-    const NavItem: React.FC<{ id: TabId; label: string; icon: React.ReactNode }> = ({ id, label, icon }) => (
-        <button
-            type="button"
-            onClick={() => setActiveTab(id)}
-            className={`flex items-center space-x-2.5 w-full px-3 py-2.5 text-sm font-medium rounded-lg transition-colors text-left ${
-                activeTab === id
-                    ? 'bg-primary-50 text-primary-700 border-l-3 border-primary-500'
-                    : 'text-secondary hover:text-default hover:bg-surface-alt'
-            }`}
-        >
-            {icon}
-            <span>{label}</span>
-        </button>
-    );
-
     return (
         <>
             <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
@@ -1522,72 +1534,72 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                             model isn't faced with empty Generation / Tuning / Tools panes. */}
                         <nav className="w-48 flex-shrink-0 border-r border-default bg-surface-alt py-3 px-2 space-y-0.5 overflow-y-auto">
                             {/* Always-shown core tabs. */}
-                            <NavItem id="basic" label="General" icon={<Brain className="w-4 h-4" />} />
-                            <NavItem id="audit" label="Audit Info" icon={<FileClock className="w-4 h-4" />} />
-                            <NavItem id="cost" label="Cost" icon={<DollarSign className="w-4 h-4" />} />
+                            <FormSectionButton id="basic" label="General" icon={<Brain className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                            <FormSectionButton id="audit" label="Audit Info" icon={<FileClock className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                            <FormSectionButton id="cost" label="Cost" icon={<DollarSign className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
                             {/* Access Control is instance-only — catalog entries have
                                 no group bindings. */}
                             {!isCatalog && (
-                                <NavItem id="access" label="Access Control" icon={<Users className="w-4 h-4" />} />
+                                <FormSectionButton id="access" label="Access Control" icon={<Users className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
                             )}
                             {/* Media tab — only for image / audio / video. */}
                             {MEDIA_MODES.includes(mode) && (
-                                <NavItem id="media" label="Media" icon={<FileCode className="w-4 h-4" />} />
+                                <FormSectionButton id="media" label="Media" icon={<FileCode className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
                             )}
                             {/* API / generation / tuning / output / tools / param-control /
                                 routing / sys-prompt are all instance-only — hidden for
                                 catalog entries (they carry import defaults, not a live
                                 connection). */}
                             {!isCatalog && (
-                                <NavItem id="api" label="API" icon={<Globe className="w-4 h-4" />} />
+                                <FormSectionButton id="api" label="API" icon={<Globe className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
                             )}
                             {/* Chat-style generation parameters — only meaningful for
                                 chat / completion / responses. Hidden for embedding /
                                 rerank / image / audio / video / moderation / routing. */}
                             {!isCatalog && isChatLike && (
                                 <>
-                                    <NavItem id="generation" label="Generation" icon={<Zap className="w-4 h-4" />} />
-                                    <NavItem id="tuning" label="Tuning" icon={<Sliders className="w-4 h-4" />} />
-                                    <NavItem id="output" label="Output" icon={<FileCode className="w-4 h-4" />} />
+                                    <FormSectionButton id="generation" label="Generation" icon={<Zap className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                                    <FormSectionButton id="tuning" label="Tuning" icon={<Sliders className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
+                                    <FormSectionButton id="output" label="Output" icon={<FileCode className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
                                 </>
                             )}
                             {/* Tools / function calling — only chat & responses. */}
                             {!isCatalog && isToolCapable && (
-                                <NavItem id="tools" label="Tools" icon={<Settings className="w-4 h-4" />} />
+                                <FormSectionButton id="tools" label="Tools" icon={<Settings className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
                             )}
                             {/* Param Control — drop_params & friends, chat-style only. */}
                             {!isCatalog && isChatLike && (
-                                <NavItem id="params" label="Param Control" icon={<List className="w-4 h-4" />} />
+                                <FormSectionButton id="params" label="Param Control" icon={<List className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
                             )}
                             {/* Fallbacks — model→model failover chain. Applies to ANY
                                 mode (chat, embedding, image, audio…): a model fails over
                                 to other models of the same mode. Keep visible for all
                                 instance modes, like Routing. */}
                             {!isCatalog && (
-                                <NavItem id="fallbacks" label="Fallbacks" icon={<ShieldCheck className="w-4 h-4" />} />
+                                <FormSectionButton id="fallbacks" label="Fallbacks" icon={<ShieldCheck className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
                             )}
                             {/* Routing applies to any model that participates in load
                                 balancing — keep visible for all instance modes. */}
                             {!isCatalog && (
-                                <NavItem id="routing" label="Routing" icon={<Activity className="w-4 h-4" />} />
+                                <FormSectionButton id="routing" label="Routing" icon={<Activity className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
                             )}
                             {/* System prompt — chat-style only. */}
                             {!isCatalog && isChatLike && (
-                                <NavItem id="prompt" label="Sys Prompt" icon={<MessageSquare className="w-4 h-4" />} />
+                                <FormSectionButton id="prompt" label="Sys Prompt" icon={<MessageSquare className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
                             )}
                             {/* Tenant-wide default Limits / Policies for this
                                 model (min-wins with each Resource Group). Not
                                 shown for the global catalog. */}
                             {!isCatalog && (
-                                <NavItem id="limits" label="Limits" icon={<Gauge className="w-4 h-4" />} />
+                                <FormSectionButton id="limits" label="Limits" icon={<Gauge className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
                             )}
                             {!isCatalog && (
-                                <NavItem id="policies" label="Policies" icon={<ShieldCheck className="w-4 h-4" />} />
+                                <FormSectionButton id="policies" label="Policies" icon={<ShieldCheck className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
                             )}
                             {/* Retirement metadata — always visible. Most models
                                 have no retirement set; the tab renders an empty
                                 state with a clear call-to-action when so. */}
-                            <NavItem id="retirement" label="Retirement" icon={<Calendar className="w-4 h-4" />} />
+                            <FormSectionButton id="retirement" label="Retirement" icon={<Calendar className="w-4 h-4" />} active={activeTab} onSelect={setActiveTab} />
                         </nav>
 
                         {/* Right Content Area */}
@@ -1751,11 +1763,18 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                                                         // Guard: if the catalog hasn't loaded yet (or the
                                                         // current provider isn't in it), still render the
                                                         // selected value so the form never loses it.
-                                                        const known = providerCatalog.some(p => p.key === provider);
+                                                        const known = [...providerCatalog, ...ownProviders].some(p => p.key === provider);
                                                         return (
                                                             <>
                                                                 {!known && provider && (
                                                                     <option value={provider}>{provider}</option>
+                                                                )}
+                                                                {ownProviders.length > 0 && (
+                                                                    <optgroup label="Your own providers">
+                                                                        {ownProviders.map(p => (
+                                                                            <option key={p.id} value={p.key}>{p.display_name}</option>
+                                                                        ))}
+                                                                    </optgroup>
                                                                 )}
                                                                 {orderedTiers.map(tier => (
                                                                     <optgroup key={tier} label={tier}>
@@ -1801,9 +1820,11 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                                                     return (
                                                         <div className="mt-2 flex items-center gap-2 text-xs text-secondary">
                                                             <ProviderLogo provider={provider} size="lg" />
-                                                            <span className="text-muted">
-                                                                Brand icon imported automatically when the model is saved.
-                                                            </span>
+                                                            {!ownProviders.some(p => p.key === provider) && (
+                                                                <span className="text-muted">
+                                                                    Brand icon imported automatically when the model is saved.
+                                                                </span>
+                                                            )}
                                                         </div>
                                                     );
                                                 })()}
@@ -2721,6 +2742,7 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                                                 {apiUrlLocalHint && (
                                                     <p data-testid="local-address-hint" className="mt-1 text-xs text-amber-700">{apiUrlLocalHint}</p>
                                                 )}
+                                                <AddressReach className="mt-3" urls={[apiUrl]} />
                                             </div>
                                         )}
 
@@ -4255,7 +4277,7 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                             >
                                 Cancel
                             </button>
-                            <button
+                            <RoleButton needs={isCatalog ? 'platform:catalog:manage' : model ? 'ai:model:update' : 'ai:model:create'}
                                 onClick={asyncHandler(handleSubmit, 'click')}
                                 disabled={isSubmitting}
                                 className="px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 disabled:opacity-50 flex items-center space-x-2"
@@ -4271,7 +4293,7 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                                         <span>Save Model</span>
                                     </>
                                 )}
-                            </button>
+                            </RoleButton>
                         </div>
                     </div>
                 </div>

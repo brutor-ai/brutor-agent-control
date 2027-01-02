@@ -116,6 +116,9 @@ pub fn target(
     let refused = |reason: &'static str| Denied {
         host: host_of(base_url),
         reason,
+        of_a_tenant: false,
+        of_a_link: false,
+        network: None,
     };
     let base = reqwest::Url::parse(base_url.trim()).map_err(|_| refused(REASON_BASE))?;
     if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {

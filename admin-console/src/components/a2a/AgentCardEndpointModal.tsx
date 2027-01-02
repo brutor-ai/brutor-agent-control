@@ -21,6 +21,7 @@
 
 import React, { useState } from 'react';
 import { CheckCircle, Copy, X } from 'lucide-react';
+import { addressIs } from '../../app/ownAddress';
 import InfoBanner from '../common/InfoBanner';
 import { asyncHandler } from '../../lib/asyncSafe';
 
@@ -50,7 +51,8 @@ const AgentCardEndpointModal: React.FC<Props> = ({
 }) => {
     const base = gatewayBaseUrl.replace(/\/$/, '');
     const enc = (s: string) => encodeURIComponent(s);
-    const cardPath = `${enc(tenantId)}/${enc(cardName)}`;
+    // At a tenant's own address the host says whose the card is.
+    const cardPath = `${addressIs() === 'tenant' ? 'self' : enc(tenantId)}/${enc(cardName)}`;
 
     const discoveryUrl = `${base}/.well-known/agent-card/${cardPath}.json`;
 

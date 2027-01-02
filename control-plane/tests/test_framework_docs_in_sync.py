@@ -17,6 +17,7 @@ test is skipped (`tests/siblings.py`, `absent`).
 from __future__ import annotations
 
 import importlib.util
+import re
 from pathlib import Path
 
 from tests import siblings
@@ -39,6 +40,29 @@ def test_framework_docs_match_catalogs(capsys):
         "docs out of date with the catalogs — run "
         "`.venv-test/bin/python scripts/gen_framework_docs.py`:\n" + out
     )
+
+
+def test_generated_links_do_not_go_through_a_redirect():
+    """A link a generated page carries goes to the page itself. The docs
+    site redirects a moved page's old address, so an old link still opens,
+    but it costs a redirect and hides that the page moved: the generator
+    follows the move."""
+    config = DOCS / "astro.config.mjs"
+    if not config.is_file():
+        siblings.absent(f"the docs site has no astro.config.mjs at {DOCS} (set BRUTOR_DOCS_REPO)")
+    redirected = set(re.findall(r"^\s*'(/[^']*)':\s*'/", config.read_text(encoding="utf-8"), re.M))
+    assert redirected, "no redirects found in astro.config.mjs: the pattern needs updating"
+    spec = importlib.util.spec_from_file_location("gen_framework_docs", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    bad = []
+    for path, body in module.expected_files(DOCS).items():
+        for target in re.findall(r"\]\((/[^)\s]*)\)", body):
+            address = target.split("#", 1)[0].rstrip("/")
+            if address in redirected:
+                bad.append(f"{path.name}: {target}")
+    assert not bad, "generated links through a redirect (link the new address): " + "; ".join(sorted(set(bad)))
 
 
 def test_licensed_text_is_never_quoted():

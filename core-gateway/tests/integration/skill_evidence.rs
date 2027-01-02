@@ -303,6 +303,50 @@ async fn a_skill_row_carries_the_version_digest_and_event(pool: PgPool) {
 
 // -- BEH-03: the contract check ----------------------------------------------
 
+/// Whichever read of the caller's group fails, the call is refused. Read as
+/// "no group", the lookup before the contract skipped it, and the tool served
+/// what the contract refuses.
+#[sqlx::test]
+async fn a_group_that_cannot_be_read_never_skips_the_contract(pool: PgPool) {
+    let key = topology(&pool).await;
+    contract(
+        &pool,
+        "ctr-skevi-lookup",
+        json!([{"id": SKILL, "name": SKILL_NAME, "version": "1.0.0",
+                "content_hash": "0".repeat(64)}]),
+        true,
+    )
+    .await;
+    for tool in [
+        ask::TOOL_READ_RESOURCE,
+        ask::TOOL_RUN_SCRIPT,
+        ask::TOOL_LOAD,
+    ] {
+        let mut lookup_failed = false;
+        for works in 0..12 {
+            common::break_the_reads_of_a_keys_group(&pool, works).await;
+            let state = common::build_test_state(pool.clone());
+            let req = match tool {
+                ask::TOOL_READ_RESOURCE => read(&key),
+                ask::TOOL_RUN_SCRIPT => run(&key),
+                _ => call(tool, json!({"skill_name": SKILL_NAME}), &key),
+            };
+            let body = send(&state, req).await;
+            lookup_failed |= body.contains("The skills store could not be read; retry");
+            assert!(
+                // Refused by the read that failed, in the words of its gate,
+                // or by the contract.
+                body.contains("could not be read")
+                    || body.contains("cannot be read right now")
+                    || body.contains("not declared"),
+                "{tool}, {works} reads work: {body}"
+            );
+            assert!(!body.contains(PLANT), "{tool}: content served: {body}");
+        }
+        assert!(lookup_failed, "{tool}: the lookup itself never failed");
+    }
+}
+
 #[sqlx::test]
 async fn a_declared_version_is_served_and_says_so(pool: PgPool) {
     let key = topology(&pool).await;

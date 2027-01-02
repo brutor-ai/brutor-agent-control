@@ -57,6 +57,17 @@ class ScanStatus(str, Enum):
     INCOMPLETE = "incomplete"
 
 
+#: A result that says nothing about the content: the scan did not run, or
+#: not to its end.
+FAILED_SCAN_STATUSES = (ScanStatus.ERROR.value, ScanStatus.TIMEOUT.value, ScanStatus.NOT_RUN.value,
+                        ScanStatus.INCOMPLETE.value)
+
+
+#: The error code of a scan whose scanner does not work on the machine the
+#: skill runner is on: the runner tried it on a test skill of its own, and it
+#: failed in the same way (skill-runner src/scanner_check.rs).
+SCANNER_BROKEN = "scanner_broken"
+
 #: What a version's scan state reads as for one scanner, besides a stored
 #: status: no evidence for its exact content hash, or evidence too old or
 #: made by another scanner version; or a scan of exactly this content hash
@@ -110,29 +121,67 @@ PENDING_SCAN_STATUSES = (ScanRequestStatus.QUEUED.value, ScanRequestStatus.RUNNI
 #: gateway that is not running never leaves a version "scanning" forever).
 SCAN_REQUEST_DEADLINE_SECONDS = 15 * 60
 
+#: The same for a scheduled scan, which nobody waits for and which lets a
+#: person's scan go first.
+SCHEDULED_SCAN_DEADLINE_SECONDS = 2 * 60 * 60
+
 
 class ScanTrigger(str, Enum):
-    """Why a scan ran: asked for (`manual`, a rescan included) or by a
-    skill source's automatic publication (`sync`)."""
+    """Why a scan ran: asked for (`manual`, a rescan included), by a skill
+    source's automatic publication (`sync`), or because the newest evidence
+    of a published version is old (`scheduled`,
+    `app/services/agent_skill_rescan_sweep.py`)."""
 
     MANUAL = "manual"
     SYNC = "sync"
+    SCHEDULED = "scheduled"
+
+
+class RescanOutcome(str, Enum):
+    """What one evidence row of a published version meant when it was judged
+    (`agent_skill_rescan_results.outcome`).
+
+    PASSED: a complete result the policy admits, with an exception or
+    without. FINDINGS: the version would not be admitted now, because of
+    them. FAILED: no complete result. NOT_REQUIRED: the policy does not
+    require the scanner for the version's origin. SUPERSEDED: a newer
+    result of the scanner was there already.
+    """
+
+    PASSED = "passed"
+    FINDINGS = "findings"
+    FAILED = "failed"
+    NOT_REQUIRED = "not_required"
+    SUPERSEDED = "superseded"
+
+
+class RescanAction(str, Enum):
+    """What was done about it."""
+
+    NONE = "none"
+    ALERTED = "alerted"
+    SWITCHED_OFF = "switched_off"
 
 
 class ExceptionKind(str, Enum):
-    """What an admission exception waives, for one scanner and one content
-    hash, until it expires.
+    """What an admission exception waives, for one scanner (or the content
+    check) and one content hash, until it expires.
 
     FINDINGS: findings at or above the policy's threshold are accepted.
     SCANNER_FAILURE: the scanner's error, timeout, partial analysis or not
     running is accepted (the version has no clean result).
 
-    No exception waives separation of duties, the trusted origins, or any
-    runtime rule.
+    COMMANDS_ON_LOAD and PREAPPROVED_SHELLS: what the content check
+    (`CONTENT_CHECK`) found is accepted; each is waived on its own.
+
+    No exception waives separation of duties, the trusted origins, content
+    the content check cannot read, or any runtime rule.
     """
 
     FINDINGS = "findings"
     SCANNER_FAILURE = "scanner_failure"
+    COMMANDS_ON_LOAD = "commands_on_load"
+    PREAPPROVED_SHELLS = "preapproved_shells"
 
 
 #: The first scanner adapter (the runner's `scan.rs`): the Cisco AI Defense
@@ -147,3 +196,19 @@ SKILLSPECTOR = "skillspector"
 #: Each scanner's id and the version the images pin: evidence of another
 #: version is stale.
 SCANNER_VERSIONS = {CISCO_SKILL_SCANNER: "2.3.2", SKILLSPECTOR: "2.13.7"}
+
+#: Brutor's own check of a version's files
+#: (`app/services/agent_skill_admission/content_check.py`): no scanner, it
+#: runs in the Control Plane when a decision is made. An exception to it
+#: names it as its `scanner_id`.
+CONTENT_CHECK = "brutor-content-check"
+#: Raised when the check finds something it did not find before: a
+#: distribution clearance decided with another one is decided again.
+CONTENT_CHECK_VERSION = "1"
+
+#: The exception kinds of the content check; the others are a scanner's.
+CONTENT_CHECK_KINDS = frozenset({ExceptionKind.COMMANDS_ON_LOAD, ExceptionKind.PREAPPROVED_SHELLS})
+
+#: What a distribution clearance is decided with, besides the policy: the
+#: scanner versions and the content check's.
+DECISION_PINS = {**SCANNER_VERSIONS, CONTENT_CHECK: CONTENT_CHECK_VERSION}

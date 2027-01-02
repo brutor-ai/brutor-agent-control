@@ -62,7 +62,8 @@ async fn health_answers_503_until_the_self_test_passed() {
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["status"], "unavailable");
     // The pin: the status, the instance tokens must name (random at every
-    // start) and the sandbox's checks, which say why it is not ready;
+    // start), the sandbox's checks, which say why it is not ready, and
+    // whether each scanner works (no scanner's version either);
     // nothing that fingerprints the build (no service name, no version).
     let mut keys: Vec<&str> = body
         .as_object()
@@ -71,7 +72,11 @@ async fn health_answers_503_until_the_self_test_passed() {
         .map(String::as_str)
         .collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["instance", "sandbox", "status"], "{body}");
+    assert_eq!(
+        keys,
+        ["instance", "sandbox", "scanners", "status"],
+        "{body}"
+    );
     assert!(
         !body.to_string().contains(env!("CARGO_PKG_VERSION")),
         "{body}"
@@ -93,7 +98,7 @@ async fn health_answers_503_until_the_self_test_passed() {
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["status"], "ok");
     assert_eq!(body["sandbox"]["checked_at"], "2026-11-23T00:00:00Z");
-    assert_eq!(body.as_object().unwrap().len(), 3, "{body}");
+    assert_eq!(body.as_object().unwrap().len(), 4, "{body}");
 }
 
 #[tokio::test]

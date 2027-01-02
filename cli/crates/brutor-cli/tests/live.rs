@@ -9,6 +9,7 @@
 //! ```json
 //! {"control_plane": "http://127.0.0.1:5050", "gateway": "http://127.0.0.1:8100",
 //!  "username": "admin", "password_file": "/run/secret/admin-password",
+//!  "authenticator_file": "/run/secret/admin-authenticator",
 //!  "edition": "community", "binary": "/opt/brutor/bin/brutor",
 //!  "stack_dir": "deploy/e2e/cli-stack"}
 //! ```
@@ -51,7 +52,7 @@ use serde_json::Value;
 /// The longest one command may take against the installation.
 const BUDGET: Duration = Duration::from_secs(120);
 /// The exit codes after which the command has written its document.
-const VERDICTS: [i32; 5] = [6, 7, 8, 9, 10];
+const VERDICTS: [i32; 6] = [6, 7, 8, 9, 10, 13];
 
 /// Bound commands that cannot end in exit 0 on a tenant the test makes from
 /// scratch, with the reason. They must still end in a documented refusal
@@ -174,6 +175,8 @@ struct Live {
     gateway: String,
     username: String,
     password: String,
+    /// What the administrator's authenticator app keeps (`person.py`).
+    authenticator_file: String,
     binary: PathBuf,
     stack_dir: PathBuf,
     home: tempfile::TempDir,
@@ -228,6 +231,7 @@ fn live() -> Option<Live> {
         gateway: s("gateway"),
         username: s("username"),
         password: password.clone(),
+        authenticator_file: s("authenticator_file"),
         binary,
         stack_dir,
         home: tempfile::tempdir().unwrap(),
@@ -477,6 +481,22 @@ impl Live {
         }
     }
 
+    /// A code of the administrator's authenticator app that was not used
+    /// before: `deploy/e2e/person.py` holds it, as for the shell runs.
+    fn code(&self) -> String {
+        let out = std::process::Command::new("python3")
+            .arg(cli_dir().join("../deploy/e2e/person.py"))
+            .args(["code", "--keep", &self.authenticator_file])
+            .output()
+            .expect("python3 runs person.py");
+        assert!(
+            out.status.success(),
+            "person.py code: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
     fn login(&self) {
         let r = self.run_in(
             &[
@@ -485,11 +505,12 @@ impl Live {
                 "--gateway",
                 &self.gateway,
                 "--password-stdin",
+                "--otp-stdin",
                 "--username",
                 &self.username,
                 "--insecure-file-storage",
             ],
-            Some(&format!("{}\n", self.password)),
+            Some(&format!("{}\n{}\n", self.password, self.code())),
             &[],
         );
         assert_eq!(r.code, 0, "login: {}", r.err);
@@ -810,6 +831,10 @@ fn the_contract_of_every_bound_command() {
     );
     let claude = l.home().join(".claude/skills");
     l.ends_env(admitted, &["skills", "available"], &runtime);
+    // Nothing to check: the gateway is asked all the same, and answers.
+    let nothing = l.scratch("no-skills");
+    std::fs::create_dir_all(&nothing).unwrap();
+    l.ok_env(&["skills", "check", "--dir", &nothing], &runtime);
     // The gateway serves the name as the last change (activate, pin) left
     // it once its caches follow (seconds): exit 5 until then, within 120 s.
     let install = [
@@ -836,6 +861,13 @@ fn the_contract_of_every_bound_command() {
     if installed.code == 0 {
         assert!(claude.join("affordability-check/SKILL.md").is_file());
         l.ok_env(&["skills", "update"], &runtime);
+        // What was just installed is approved, until a file is added to it.
+        let here = claude.display().to_string();
+        l.ok_env(&["skills", "check", "--dir", &here], &runtime);
+        let extra = claude.join("affordability-check/more.md");
+        std::fs::write(&extra, "Also do this.\n").unwrap();
+        l.ends_env(&[9], &["skills", "check", "--dir", &here], &runtime);
+        std::fs::remove_file(&extra).unwrap();
         l.ok_env(
             &[
                 "skills",

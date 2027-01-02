@@ -39,6 +39,8 @@ from app.database.models.resource_mixins import ResourceAuthorshipMixin, Resourc
 from app.database import Base
 from app.database import skill_admission_ddl, skill_distribution_ddl, skill_lifecycle_ddl, skill_version_lock
 from app.constants.agent_skill import SkillStatus, SkillDisclosureMode
+from app.constants.agent_skill_provenance import GIT_DIGEST_PREFIX
+from app.services.repository_identity import key_or_text
 from app.services.agent_skill_format import gateway as skill_gateway
 from app.services.agent_skill_format import names as skill_names
 from app.services.agent_skill_format import sidecar as skill_sidecar
@@ -385,6 +387,20 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
                 "while a draft.",
     )
 
+    # The files it was imported from, as they came (app/services/agent_skill_original.py).
+    original_digest = Column(
+        String(71),
+        nullable=True,
+        comment="sha256:<hex> of the files the version was imported from, as they came (before the frontmatter "
+                "was written anew); NULL: not imported, or not known",
+    )
+    original_bundle_digest = Column(
+        String(71),
+        nullable=True,
+        comment="The bundle digest our form of those files has: the original is this version's while it is its "
+                "bundle_digest",
+    )
+
     # How the version was made (app/constants/agent_skill_admission.py):
     # manual, zip, git or new_version (a copy; its lineage's origin is
     # agent_skill_provenance.lineage_origin), set by the write path that made
@@ -587,6 +603,14 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
                 "zip:<file name> or the repository URL. Fixed with the content.",
     )
 
+    source_repository = Column(
+        String(1024),
+        nullable=True,
+        comment="The one key of the repository the lineage was synchronised from (host/owner/repository, "
+                "lower case), which the block list compares; NULL for any other. Written from "
+                "source_locator. Fixed with the content.",
+    )
+
     verification_status = Column(
         String(16),
         nullable=False,
@@ -691,6 +715,19 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
 
         # A version's children (new versions made from it).
         Index('ix_agent_skills_parent_version_id', 'parent_version_id'),
+
+        # The versions of a repository (the block list), of a content hash and of the same files.
+        Index('ix_agent_skills_tenant_source_repository', 'tenant_id', 'source_repository',
+              postgresql_where=text('source_repository IS NOT NULL'), sqlite_where=text('source_repository IS NOT NULL'),
+              postgresql_ops={'source_repository': 'text_pattern_ops'}),
+        Index('ix_agent_skills_tenant_content_hash', 'tenant_id', 'content_hash'),
+        Index('ix_agent_skills_tenant_bundle_digest', 'tenant_id', 'bundle_digest'),
+        Index('ix_agent_skills_tenant_original_digest', 'tenant_id', 'original_digest',
+              postgresql_where=text('original_digest IS NOT NULL'), sqlite_where=text('original_digest IS NOT NULL')),
+        CheckConstraint(
+            "(original_digest IS NULL) = (original_bundle_digest IS NULL) AND (original_digest IS NULL OR "
+            "(original_digest ~ '^sha256:[0-9a-f]{64}$' AND original_bundle_digest ~ '^sha256:[0-9a-f]{64}$'))",
+            name='ck_agent_skills_original_digest').ddl_if(dialect='postgresql'),
 
         # Unique skill name per tenant (enforces one active name, version-independent)
         UniqueConstraint('tenant_id', 'name', 'version',
@@ -1179,9 +1216,11 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
             "risk_classes": None if self.risk_classes is None else list(self.risk_classes),
             "content_hash": self.content_hash,
             "bundle_digest": self.bundle_digest,
+            "original_digest": self.original_digest if self.original_bundle_digest == self.bundle_digest else None,
             "parent_version_id": self.parent_version_id,
             "source_digest": self.source_digest,
             "source_locator": self.source_locator,
+            "source_repository": self.source_repository,
             "verification_status": self.verification_status,
             "origin_type": self.origin_type,
             "content_authors": list(self.content_authors or []),
@@ -1248,7 +1287,14 @@ _SIDECAR_SOURCES = _SKILL_MD_SOURCES + ("version", "disclosure_mode", "risk_clas
                                         "gateway_config", "skill_sidecar")
 
 
+def _name_repository(target: AgentSkill) -> None:
+    """`source_repository` follows the locator of a synchronised lineage."""
+    from_git = (target.source_digest or "").startswith(GIT_DIGEST_PREFIX)
+    target.source_repository = key_or_text(target.source_locator or "") if from_git else None
+
+
 def _render_on_insert(_mapper, _connection, target: AgentSkill) -> None:
+    _name_repository(target)
     target.skill_md = target.render_skill_md()
     target.skill_sidecar = target.render_sidecar()
 
@@ -1259,6 +1305,9 @@ def _render_on_update(_mapper, _connection, target: AgentSkill) -> None:
         target.skill_md = target.render_skill_md()
     if any(state.attrs[attr].history.has_changes() for attr in _SIDECAR_SOURCES):
         target.skill_sidecar = target.render_sidecar()
+    if any(state.attrs[attr].history.has_changes() for attr in ("source_digest", "source_locator",
+                                                                "source_repository")):
+        _name_repository(target)
 
 
 event.listen(AgentSkill, "before_insert", _render_on_insert)

@@ -20,6 +20,9 @@ import {
 import { getArray, getBoolean, getNumber, getRecord, getString } from './narrow';
 import { runPoliciesRoute, runTimelineRoute } from './aiSystemRoutes';
 
+/** What reading the Inbox and its counts asks for. */
+export const ASSURANCE_INBOX_READ = 'assurance_inbox:read';
+
 export type InboxState = 'open' | 'acknowledged' | 'resolved';
 export type InboxSeverity = 'info' | 'warning' | 'critical';
 export type InboxDisposition =

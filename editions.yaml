@@ -41,6 +41,7 @@ enterprise_features:
   discovery:         Shadow-AI discovery and collector ingest
   clustering:        Scaling, clustering and resilience - running more than one core or control-plane instance, high availability, and running on Kubernetes (the Helm chart, deploy/helm, is the Enterprise package's only). The Community Edition runs on Docker Compose only, as one installation. Core gateway paths are listed (core_gateway.clustering); control-plane and Admin Console paths are not listed yet
   runtime_hooks:     "Agent runtime hooks: the decision API for in-process agent actions (Agent Hooks), host surfaces, runtime hook modes, coverage, ACS import and export, and the runtime hooks SDKs"
+  private_networks:  Private networks and the Network Bridge
 
 # The licence flags that grant an Enterprise feature (any one of them). A
 # feature not listed has no flag in the licence: any valid licence grants it.
@@ -80,6 +81,7 @@ community_clarifications:
   - Run continuity (run handles, POST /v1/runs, principal-keyed runs, principal run ceilings, holding a principal after an abort), run policies, fact extractors and run history (not Policy-as-Code)
   - Encrypted run handles on the keyring's run_handle purpose, the audited support decode (POST /v1/admin/runs/handles/inspect) and the sealed run-opening row (proxy_type run, proxy_subtype run_open)
   - OTel ingest records steps the gateway did not see as reported evidence; verdicts on in-process actions are Enterprise (runtime_hooks)
+  - "Allowed addresses (/v1/admin/allowed-addresses, the page Private addresses): private destinations the administrator allows while the installation runs, one list for the installation, read by the core, the KB Connector Sync and the MCP Registry too. With a system administrator (Enterprise) it is theirs alone. Cloud mode has none: each tenant has its own (tenants.outbound_hosts)"
   - "Configuration as code: the Declarative Configuration API (/v1/admin/config: kinds, schema, plan, apply, export, stacks), ai.brutor/config/v1 documents, stacks (the stored Stack kind, config_stacks) and resource ownership (config_ownership), saved plans, secret fingerprints on the keyring's config_as_code purpose, and the CLI's validate, diff, apply and export. Policy-as-Code (policy_as_code) stays Enterprise for what makes a bundle a bundle: named and versioned bundles, scope inheritance and the effective policy, templates, rollback, on the same ai.brutor/config/v1 format"
   - "Every Agent Skills capability (format, import and export, identity, lifecycle, admission and scanning, the runner, approvals, activation, evidence) and standard distribution: the per-version distribution switch (agent_skills.distribution_enabled), admission's distribution clearance, the one bundle renderer (core services::skill_distribution) and the MCP Skills extension on the Agent Skills server (Beta, tenants.skills_mcp_extension). Only the Portal's local-install UI (/v1/portal/skills, portal_skills.rs) is Enterprise (portal)"
 
@@ -122,6 +124,7 @@ control_plane:
     portal:         [/v1/public, /v1/admin/user-notifications, /v1/admin/portal]
     discovery:      [/v1/admin/discovery, /v1/discovery]
     runtime_hooks:  [/v1/admin/runtime-hooks]    # an AI System's runtime-hook settings and its ACS policy attachments
+    private_networks: [/v1/admin/private-networks]
   # 244 operations sit under the prefixes above (check_editions.py prints the count and the total).
 
   # The licence flag every route under a prefix needs: the
@@ -130,7 +133,7 @@ control_plane:
   # (enterprise/brutor_enterprise/licence/features.py GATED_ROUTE_PREFIXES;
   # check_editions.py holds the two equal, and that every prefix of a flagged
   # feature is here). The features with no flag (response_cache, prompt_cache,
-  # batch_jobs, multi_tenant, portal, discovery, runtime_hooks) are granted by any valid
+  # batch_jobs, multi_tenant, portal, discovery, runtime_hooks, private_networks) are granted by any valid
   # licence.
   licence_gated_route_prefixes:
     mcp_server_deployment: [/v1/admin/deployments]
@@ -145,7 +148,7 @@ control_plane:
     # holds the routers' tags, that the Community operations are exactly
     # `community_operations`, and that the unsplit module is gone.
     - prefix: /v1/admin/tenants
-      community: "the installation's own tenant, router tenant_settings: GET /current, PATCH /current (display fields, the two-factor policy mfa_policy, data residency, retention, KMS key, assurance capture interval, default approval window, gate policy, default models, network_bound_keys_in_production; its model forbids every other field), GET /current/theme and GET /current/theme-variants (the console reads the theme it draws itself in)"
+      community: "the installation's own tenant, router tenant_settings: GET /current, PATCH /current (display fields, the two-factor policy mfa_policy, data residency, retention, KMS key, assurance capture interval, default approval window, gate policy, default models, network_bound_keys_in_production; its model forbids every other field), GET, PUT /current/passkeys-only and POST /current/passkeys-only/off, GET /current/theme and GET /current/theme-variants (the console reads the theme it draws itself in)"
       enterprise: "router tenant_management (multi_tenant, system administrator only): list, get, create, PATCH /{id} (every field, any tenant), suspend, unsuspend, delete, statistics, platform summary, and theme editing (reads by id, writes, preview). Also under the prefix: the public theme (portal); kb-stats and re-embed-kb (knowledge_base, a router of their own: tenant_knowledge_base.py)."
       community_router: tenant_settings
       community_module: app/api/v1/endpoints/admin/tenant_settings.py
@@ -156,6 +159,9 @@ control_plane:
         - PATCH /v1/admin/tenants/current
         - GET /v1/admin/tenants/current/theme
         - GET /v1/admin/tenants/current/theme-variants
+        - GET /v1/admin/tenants/current/passkeys-only
+        - PUT /v1/admin/tenants/current/passkeys-only
+        - POST /v1/admin/tenants/current/passkeys-only/off
     - prefix: /v1/admin/llm-router
       community: routing groups and rules
       enterprise: router cache configuration (response_cache)
@@ -177,7 +183,7 @@ control_plane:
       community: all governance
       enterprise: "effective-kb endpoints (knowledge_base); cache bindings (response_cache, prompt_cache); portal_visible (portal)"
     - prefix: /v1/admin/users
-      community: "admins of the default tenant; sign-in, the 2FA code step and the 2FA enrolment at sign-in the tenant's two-factor policy can require (POST /login/2fa/enroll/setup, POST /login/2fa/enroll/verify)"
+      community: "admins of the default tenant; sign-in, the 2FA code step and the 2FA enrolment at sign-in the tenant's two-factor policy can require (POST /login/2fa/enroll/setup, POST /login/2fa/enroll/verify); passkeys: signing in (POST /login/passkey, /login/2fa/passkey, /login/2fa/enroll/passkey) and a person's own (/me/passkeys, /me/proof/passkey)"
       enterprise: system admins (multi_tenant)
 
   enterprise_modules:
@@ -261,6 +267,8 @@ control_plane:
       #   app/api/v1/endpoints/admin/notifications.py -> endpoints/notifications.py   (the portal inbox's send / sent)
     runtime_hooks:
       - enterprise/brutor_enterprise/runtime_hooks/   # the feature's package: the runtime hook settings and decisions, coverage, and the ACS policy attachments and export (new in Enterprise, nothing moved)
+    private_networks:
+      - enterprise/brutor_enterprise/private_networks/   # networks, addresses, one-time tokens, the way of the control plane's own calls into them, and the issuer of bridges' certificates, a process of its own (new in Enterprise, nothing moved)
     discovery:
       - enterprise/brutor_enterprise/discovery/   # the feature's package. Before the move:
       #   app/api/v1/endpoints/admin/discovery.py -> endpoints/discovery.py
@@ -274,6 +282,7 @@ control_plane:
   enterprise_seed_steps:
     install:
       licence: multi_tenant    # no valid licence, no install; then every tenant inside the licence
+      tenant_plans: multi_tenant    # a database used with tenants' plans in force starts in no other way
       system_admin: multi_tenant
       # The read-only administrator of the default tenant is seeded by the
       # Enterprise extension; Community seeds one account, the administrator.
@@ -293,6 +302,7 @@ control_plane:
   # each under its feature. The Community registry declares none.
   enterprise_inbox_categories:
     runtime_hooks: [runtime_hooks, runtime_coverage]
+    private_networks: [private_networks]
 
   # The configuration kinds the Enterprise extension registers (Extension.config_kinds,
   # app/composition/config_kinds.py), each under its feature. The Community kinds are the
@@ -334,7 +344,7 @@ control_plane:
       "llm:runner:model:stop": []
       "llm:runner:model:delete": []
     knowledge_base:
-      "knowledge_base:read": []
+      "knowledge_base:read": [Tenant Read-Only]
       "knowledge_base:create": []
       "knowledge_base:update": []
       "knowledge_base:delete": []
@@ -359,6 +369,10 @@ control_plane:
       "runtime_hooks:read": [Tenant Read-Only]
       "runtime_hooks:manage": []
       "acs:manage": []
+    private_networks:
+      "private_network:read": [Tenant Read-Only]
+      "private_network:manage": []
+      "private_network:enrol": []
     portal:
       "enduser:mfa:reset": []    # request or approve the reset of a Portal end user's two-factor authentication (dual control)
 
@@ -374,10 +388,11 @@ control_plane:
     knowledge_base: [kb_collections, kb_documents, kb_chunks, kb_connectors, resource_group_kb_collections, resource_group_kb_connectors, kb_connector_identity_mappings, kb_embedding_spaces, kb_reembed_items, kb_change_events, kb_acl_resync_requests, kb_oauth_states, kb_source_memberships]
     policy_as_code: [policy_bundles, policy_bundle_versions, policy_templates]
     batch_jobs:     [batch_jobs, batch_requests]
-    multi_tenant:   [system_admins, system_admin_sessions, system_admin_audit_logs, platform_settings]
+    multi_tenant:   [system_admins, system_admin_sessions, system_admin_audit_logs, platform_settings, cloud_tenants, tenant_addresses, cloud_jobs, cloud_token_uses, cloud_idempotency_keys, cloud_usage_days, tenant_call_counts, admin_invitations, support_grants, cloud_entra_applications, whole_exports]
     discovery:      [collector_keys, discovered_assets, discovery_evidence, discovery_events, observed_agent_events]
     portal:         [portal_signup_tokens, portal_email_outbox, end_user_mfa_resets]
     runtime_hooks:  [ai_system_runtime_hooks, hook_decisions, hook_run_coverage, acs_policy_attachments]
+    private_networks: [private_networks, private_network_addresses, network_bridges, network_bridge_enrolments, network_bridge_root_changes]
 
   # The Community modules that may read or delete
   # rows of the Enterprise-only tables above, each with its reason. Nothing
@@ -405,6 +420,21 @@ control_plane:
     community:  [mcp_servers, virtual_mcp_servers, models, model_routing, agent_skills, a2a, guardrails, compliance]
     split:
       policies: "today gates Policy-as-Code and the Community argument and semantic policies; split into two flags"
+
+  # What gates each Enterprise feature for one tenant, beside the flags above,
+  # where an installation's tenants have plans: `tenants.plan_features`, an
+  # object keyed by the ids of `enterprise_features`. NULL, as the Community
+  # Edition leaves it, is never read there. The Enterprise package puts the
+  # gate on every route of its routers, by the feature each router names; the
+  # table, a file of that package, lists what else asks. check_editions.py
+  # holds its keys equal to `enterprise_features` and that everything it names
+  # exists; `hook` is the one point (app/composition/hooks.py) at which
+  # Community code asks.
+  tenant_plan_features:
+    column: tenants.plan_features
+    table: enterprise/brutor_enterprise/multi_tenant/plan_features.yaml
+    hook: tenant.plan
+    community_module: app/services/tenant/plan.py
 
   # The Community Edition does not start on a
   # database the Enterprise Edition has used. The check and the reset command
@@ -470,6 +500,7 @@ control_plane:
 core_gateway:
   enterprise_route_prefixes:
     batch_jobs: [/v1/proxy/batch]
+    multi_tenant: [/v1/internal/tenant-data]    # what the control plane asks for when it deletes a tenant: its files and its batch jobs' objects at the providers (platform service key)
     runtime_hooks: [/v1/runtime-hooks, /v1/internal/runtime-hooks]
     prompt_cache: [/v1/internal/prompt-cache]    # the control plane's check of volatile patterns, compiled by the gateway's own engine
     portal:
@@ -509,7 +540,7 @@ core_gateway:
     batch_jobs:     [enterprise/src/batch/routes.rs, enterprise/src/batch/]    # in the Enterprise workspace
     portal:         [enterprise/src/portal.rs, enterprise/src/routes.rs, enterprise/src/routes/portal_common.rs, enterprise/src/portal_session.rs, enterprise/src/routes/portal_auth.rs, enterprise/src/routes/portal_registration.rs, enterprise/src/end_user_names.rs, enterprise/src/routes/portal_alerts.rs, enterprise/src/routes/portal_notifications.rs, enterprise/src/routes/portal_models.rs, enterprise/src/routes/portal_mcps.rs, enterprise/src/routes/portal_mcp_apps.rs, enterprise/src/routes/portal_mcp_app_views.rs, enterprise/src/routes/portal_skills.rs, enterprise/src/routes/portal_evidence.rs, enterprise/src/routes/public_tenant_theme.rs]
     licence:        [enterprise/src/licence.rs, "brutor-license dependency"]    # in the Enterprise workspace; the dependency is enterprise/Cargo.toml's only
-    multi_tenant:   [enterprise/src/system_admin.rs, enterprise/src/trial.rs]    # the session check of admin tokens with admin_type system; the trial gate (a tenant whose trial is over is refused)
+    multi_tenant:   [enterprise/src/system_admin.rs, enterprise/src/trial.rs, enterprise/src/cloud/, enterprise/src/routes/tenant_data_internal.rs]    # the session check of admin tokens with admin_type system; the trial gate (a tenant whose trial is over is refused); the state gate, in its place where every tenant is a customer with a document; what the control plane asks for when it deletes a tenant
     runtime_hooks:  [enterprise/src/runtime_hooks/, enterprise/src/routes/runtime_hooks.rs]    # the Decision API, the settings, run admission, the coverage task, and the ACS evaluation seam (new in Enterprise, nothing moved)
     clustering:     [enterprise/src/clustering.rs]    # allows more than one instance; owns the cache-statistics fan-out (the reply that carries replica_id)
 
@@ -617,7 +648,7 @@ core_gateway:
     PromptCachePolicy: prompt_cache
     ContextEnricher:   knowledge_base
     CredentialVerifier: portal    # portal JWT; Community verifies API keys, workload identity, OAuth
-    TenantGate:        multi_tenant    # a reason other than suspension to refuse a tenant; Community has none, Enterprise installs the trial gate
+    TenantGate:        multi_tenant    # a reason other than suspension to refuse a tenant; Community has none, Enterprise installs the trial gate or the state gate
     RunAdmission:      runtime_hooks    # refuses a governed call by who opened its run; Community admits every run
 
   # Hooks that exist in the code. The checker verifies each: the
@@ -659,7 +690,7 @@ core_gateway:
       module: src/services/tenant_gate.rs              # Community: TenantGate (asked by the tenant layer after its own suspension check, and by the A2A protocol routes), TenantBlock (wire code and message)
       default: NoTenantGate                            # gates nothing and is not asked: only tenants.suspended blocks a tenant; no trial column is read and no "contact sales" message exists in Community code (tests/community_source_guard.rs)
       enterprise_impl: enterprise/src/trial.rs
-      enterprise_type: TrialGate                       # installed by the multi_tenant extension; reads tenants.is_trial and tenants.trial_ends_at, wire error trial_expired
+      enterprise_type: TrialGate                       # installed by the multi_tenant extension; reads tenants.is_trial and tenants.trial_ends_at, wire error trial_expired. In the installation Brutor operates it installs StateGate (enterprise/src/cloud/state.rs) in its place
       matrix: tests/integration/tenant_resolution_matrix.rs    # every route x every way to name a tenant; a suspension is tenant_suspended in both editions, a trial that is over blocks only where the gate is composed
       still_in_community_files: "nothing: the tenant layer selects suspended and suspension_reason only"
 
@@ -755,6 +786,7 @@ admin_console:
       portal: portal
       discovery: discovery
       runtime_hooks: runtime_hooks
+      private_networks: private_networks
       policy_as_code: policy_as_code
       knowledge_base: knowledge_base
       response_cache: cache      # the two caches share files (the group cache tab, the Caching tab), so they share a directory
@@ -801,12 +833,13 @@ admin_console:
     traffic_import: [traffic-import]
     response_cache: [cache, semantic-cache]
     prompt_cache:   [prompt-cache, platform-prompt-cache]   # platform-prompt-cache: the system administrator's entry (Platform), the same screen for a named tenant
-    mcp_registry:   [mcp-registry-instance, platform-mcp-registry]   # platform-mcp-registry: the system administrator's entry (Platform), the same screen
+    mcp_registry:   [mcp-registry-instance, platform-mcp-registry]   # the same screen: a tenant's own registry; platform-mcp-registry: the installation's catalogue, the system administrator's (Platform)
     knowledge_base: [knowledge-base, kb-collections, kb-connectors]
     policy_as_code: [policies]
     batch_jobs:     [batch-jobs]
     portal:         [messages]
-    multi_tenant:   [tenant-licence]   # Administration → License: what the licence gives the tenant administrator's tenant and how much is used (GET /v1/admin/licence)
+    private_networks: [private-networks]   # Administration → Private networks; only where the installation has a relay (GET /v1/admin/private-networks, set_up)
+    multi_tenant:   [tenant-licence, plan-usage, support-access, whole-export, agent-sign-in]   # tenant-licence, Administration → License: what the licence gives the tenant administrator's tenant and how much is used (GET /v1/admin/licence). plan-usage: what the tenant's plan has and how much of it is used, and agent-sign-in: how an agent proves who it is at the tenant's own addresses; only where tenants have plans (/v1/admin/plan/usage, /v1/admin/workload-audience). plan-usage:ai-systems, a part of that page: which AI Systems stay on when the tenant's plan holds fewer. plan-usage, support-access and whole-export are a section of their own in the menu, there only where tenants have plans. support-access: where a tenant lets the operator's staff in, only where tenants have plans (/v1/admin/support-access). whole-export: everything a tenant has, in one archive, only where tenants have plans (/v1/admin/whole-exports).
 
   # Leaves the Admin Console entirely and is rebuilt in the new Enterprise
   # Tenant Console (a separate app).
@@ -856,6 +889,8 @@ admin_console:
       - {item: Discovery Integrations, feature: discovery, id: discovery-integrations}
     asset-register.coverage:
       - {item: Coverage scorecard and the Discovered Ungoverned (shadow-AI) table, feature: discovery, id: discovery}
+    argument-policies.surfaces:   # whose a surface is, on Governance → Argument Policies; draws nothing of its own
+      - {item: "Host tool input (its policies are looked at and not changed while the plan holds the feature)", feature: runtime_hooks, id: host_tool_input}
     end-users.actions:   # the action bar of Users → End Users
       - {item: Send Message (to the Portal inbox), feature: portal, id: send-message}
     end-users.notices:   # above the list of Users → End Users
@@ -872,10 +907,27 @@ admin_console:
       - {item: Portal notice text, feature: portal}
     app.nav-gates:   # what a sidebar entry can require of the deployment
       - {item: Registry instance gate (the MCP Registry entry shows when the registry answers), feature: mcp_registry, id: registry-instance}
+      - {item: "Private addresses gate (the system administrator's entry shows where the installation has a list of allowed addresses, which Cloud mode has not)", feature: multi_tenant, id: allowed-addresses}
+      - {item: "Private networks gate (the entry shows where the installation has a relay)", feature: private_networks, id: private-networks}
+    app.visitor-pages:   # pages at a path of the console for somebody without an account
+      - {item: "The invitation of a customer's administrator, at the customer's own address", feature: multi_tenant, id: invitation}
+      - {item: "A new password for an administrator who got a link, at the customer's own address", feature: multi_tenant, id: new-password}
+      - {item: "Forgot your password?: asking for such a link at the sign-in, at the customer's own address", feature: multi_tenant, id: forgot-password}
     app.banners:
       - {item: Trial banner and trial analytics, feature: multi_tenant, id: trial}
+      - {item: "The state of the tenant's account, where tenants have a plan: read-only, closing, suspended", feature: multi_tenant, id: tenant-state}
+      - {item: "A new administrator was asked for: what happens when, and Stop it", feature: multi_tenant, id: administrator-recovery}
+      - {item: "For which customer a member of the operator's staff works, and what that customer allows", feature: multi_tenant, id: working-for}
+    admin-users.invitations:   # on the Admin Users page, in place of the button that makes an administrator with a password: only at a customer's own address
+      - {item: "Invite a colleague, the open invitations with Send again and Withdraw, and a link for a new password on the row of a colleague", feature: multi_tenant, id: colleagues}
+    address.reach:   # beside the address of a service in a form (MCP server, model, agent, identity provider, webhook, export, knowledge source, registry, search): which way it is reached
+      - {item: "Reach it through: the internet or a private network", feature: private_networks, id: private-networks}
+    idp-form.own-audience:   # on the identity provider form, at a customer's own address only
+      - {item: "The audience to configure, ready to copy, with the steps for each kind of issuer", feature: multi_tenant, id: own-audience}
     feature-disabled.reason:   # on the page shown in place of a screen whose feature is off for the tenant: why (GET /v1/admin/licence, tenant.feature_states); without it the page says only that the feature is not enabled
       - {item: "Why a feature is off for the tenant (not in the licence, or switched off for this tenant)", feature: multi_tenant, id: license}
+    plan.notice:   # in place of a screen or tab whose feature the tenant's plan has off, and around one it can only read (plan of GET /v1/admin/tenants/current); no tenant has a plan where none is answered
+      - {item: What a feature does that the tenant's plan does not have, feature: multi_tenant, id: plan}
     app.sign-in:   # what a console of more than one tenant adds to the sign-in; Community asks for a user name and a password
       - {item: "Tenant sign-in (the tenant id field and the Multi-Tenant Edition line of the sign-in form, and the hosted tenant's form for ?saas, ?tenant= and any host but the local machine)", feature: multi_tenant, id: tenant}
     app.links:   # pages that Community pages link to when they are there; unanswered, the Community page shows no link
@@ -898,6 +950,7 @@ admin_console:
     mcp_registry:   [mcpRegistry]
     deployment:     [deployment]
     traffic_import: [trafficImport]
+    private_networks: [privateNetworks]
     batch_jobs:     [batchJobs]
     policy_as_code: [policyAsCode]
     prompt_cache:   [promptCache]   # incl. the prompt-cache statistics the Caching tab reads
@@ -923,7 +976,7 @@ admin_console:
 # ---------------------------------------------------------------------------
 services:
   community:  [control-plane, core-gateway, admin-console, skill-runner, witness, postgres, redis]
-  enterprise: [kb-uploader, kb-connectors, user-portal, tenant-console, mcp-registry, qdrant, minio]
+  enterprise: [network-bridge, kb-uploader, kb-connectors, user-portal, tenant-console, mcp-registry, qdrant, minio]
   removed_from_community_deploy: [ollama compute-plane profile, localstack, vault]
 
 # ---------------------------------------------------------------------------

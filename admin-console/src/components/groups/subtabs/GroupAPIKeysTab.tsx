@@ -34,7 +34,8 @@ import RotateKeyModal from './RotateKeyModal';
 import SecretShownOnceModal from '../../common/SecretShownOnceModal';
 import { useConfirm } from '../../common/ConfirmationDialog';
 import { errorKind, errorMessage } from '../../../lib/narrow';
-import { asyncHandler, runBackground, runUserAction } from '../../../lib/asyncSafe';
+import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
+import { useCopy } from '../../../hooks/useCopy';
 import { useReadFailures } from '../../../hooks/useRead';
 import ReadFailureNotice from '../../common/ReadFailureNotice';
 import { useAuth } from '../../../hooks/useAuth';
@@ -52,6 +53,7 @@ import {
     type IdentityPolicyResponse,
     type KeyStanding,
 } from '../../../lib/identityPolicy';
+import { RoleButton } from '../../common/RoleButton';
 
 /** What the gateway does with a usable key under the group's identity policy, when it is not simply accepted. */
 function standingText(standing: KeyStanding, governed: boolean): string | null {
@@ -98,7 +100,9 @@ const GroupAPIKeysTab: React.FC<Props> = ({ group, onOpenIdentity }) => {
     const [error, setError] = useState('');
     const [searchTerm, setSearchTerm] = useState('');
     const [showCreateModal, setShowCreateModal] = useState(false);
-    const [copiedKey, setCopiedKey] = useState<string | null>(null);
+    const copyPrefix = useCopy();
+    const [prefixOf, setPrefixOf] = useState<string | null>(null);
+    const copiedKey = copyPrefix.said === 'copied' ? prefixOf : null;
     const [actioningKey, setActioningKey] = useState<string | null>(null);
     const [newlyCreatedKey, setNewlyCreatedKey] = useState<any | null>(null);
     const [showNewKeyModal, setShowNewKeyModal] = useState(false);
@@ -206,9 +210,8 @@ const GroupAPIKeysTab: React.FC<Props> = ({ group, onOpenIdentity }) => {
     };
 
     const copyToClipboard = (keyId: string, text: string) => {
-        runUserAction(navigator.clipboard.writeText(text), 'write text');
-        setCopiedKey(keyId);
-        setTimeout(() => setCopiedKey(null), 2000);
+        setPrefixOf(keyId);
+        copyPrefix.copy(text);
     };
 
     // Filter keys by search
@@ -259,13 +262,13 @@ const GroupAPIKeysTab: React.FC<Props> = ({ group, onOpenIdentity }) => {
                     >
                         <RefreshCw className={`w-4 h-4 text-secondary ${loading ? 'animate-spin' : ''}`} />
                     </button>
-                    <button
+                    <RoleButton needs="resourcegroup:update"
                         onClick={() => setShowCreateModal(true)}
                         className="px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 transition-colors flex items-center space-x-2"
                     >
                         <Plus className="w-4 h-4" />
                         <span>Create Key</span>
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 
@@ -549,23 +552,23 @@ const GroupAPIKeysTab: React.FC<Props> = ({ group, onOpenIdentity }) => {
                                             <div className="flex items-center justify-end space-x-2">
                                                 {!key.revoked && (
                                                     <>
-                                                        <button
+                                                        <RoleButton needs="resourcegroup:update"
                                                             onClick={() => setNetworksEdit({ key, text: (network.allowed_cidrs ?? []).join('\n'), error: null, saving: false })}
                                                             className="p-2 text-secondary hover:text-default hover:bg-surface-raised rounded-lg transition-colors"
                                                             title="Edit allowed networks"
                                                         >
                                                             <Network className="w-4 h-4" />
-                                                        </button>
+                                                        </RoleButton>
                                                         {rotatable && (
-                                                            <button
+                                                            <RoleButton needs="resourcegroup:update"
                                                                 onClick={() => setRotatingKey(key)}
                                                                 className="p-2 text-secondary hover:text-default hover:bg-surface-raised rounded-lg transition-colors"
                                                                 title="Rotate key"
                                                             >
                                                                 <RotateCw className="w-4 h-4" />
-                                                            </button>
+                                                            </RoleButton>
                                                         )}
-                                                        <button
+                                                        <RoleButton needs="resourcegroup:update"
                                                             onClick={asyncHandler(() => handleToggleEnabled(key), 'click')}
                                                             disabled={actioningKey === key.id}
                                                             className="p-2 text-secondary hover:text-default hover:bg-surface-raised rounded-lg transition-colors disabled:opacity-50"
@@ -578,15 +581,15 @@ const GroupAPIKeysTab: React.FC<Props> = ({ group, onOpenIdentity }) => {
                                                             ) : (
                                                                 <Eye className="w-4 h-4" />
                                                             )}
-                                                        </button>
-                                                        <button
+                                                        </RoleButton>
+                                                        <RoleButton needs="resourcegroup:update"
                                                             onClick={asyncHandler(() => handleRevoke(key.id, key.name), 'click')}
                                                             disabled={actioningKey === key.id}
                                                             className="p-2 text-red-600 hover:text-red-900 hover:bg-surface-alt rounded-lg transition-colors disabled:opacity-50"
                                                             title="Revoke key"
                                                         >
                                                             <Ban className="w-4 h-4" />
-                                                        </button>
+                                                        </RoleButton>
                                                     </>
                                                 )}
                                             </div>

@@ -151,7 +151,11 @@ const BRAVE_ORIGIN: &str = "https://api.search.brave.com";
 const GOOGLE_ORIGIN: &str = "https://www.googleapis.com";
 
 fn check_destination(url: &str) -> SearchRes<()> {
-    crate::services::outbound_policy::check_url(url).map_err(|denied| {
+    judged(crate::services::outbound_policy::check_url(url))
+}
+
+fn judged(verdict: Result<(), crate::services::outbound_policy::Denied>) -> SearchRes<()> {
+    verdict.map_err(|denied| {
         tracing::warn!(host = %denied.host, reason = denied.reason, "search fetch refused by outbound policy");
         SearchError(denied.to_string())
     })
@@ -642,11 +646,12 @@ pub async fn searxng_image_search(
 // =============================================================================
 
 /// Fetches with [`outbound_policy::public_fetch_client`]: the URL is any web
-/// page, which may redirect across origins, and no credential is sent.
+/// page that a user or a model names, so a public address and no other. It may
+/// redirect across origins, and no credential is sent.
 ///
 /// [`outbound_policy::public_fetch_client`]: crate::services::outbound_policy::public_fetch_client
 pub async fn extract_content(url: &str, params: &ExtractParams) -> SearchRes<ExtractResult> {
-    check_destination(url)?;
+    judged(crate::services::outbound_policy::check_link(url))?;
     let resp = crate::services::outbound_policy::public_fetch_client()
         .get(url)
         .header("User-Agent", "Mozilla/5.0 (compatible; BrutorBot/1.0)")
@@ -1297,6 +1302,7 @@ mod tests {
 
     #[tokio::test]
     async fn extract_reads_html_and_plain_text() {
+        crate::services::outbound_policy::links_reach_for_tests(&["127.0.0.0/8"]);
         let mock = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/page"))
@@ -1350,6 +1356,7 @@ mod tests {
     /// character must not panic the request.
     #[tokio::test]
     async fn truncation_lands_on_a_character_boundary() {
+        crate::services::outbound_policy::links_reach_for_tests(&["127.0.0.0/8"]);
         let mock = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_raw("ééééé", "text/plain"))
@@ -1367,6 +1374,32 @@ mod tests {
             extract_content(&mock.uri(), &p).await.unwrap().text,
             "ééééé"
         );
+    }
+
+    /// The model, or whoever wrote its prompt, chooses this address: what the
+    /// operator allowed for an MCP server, or for one tenant, is not opened to
+    /// everybody who may use the search tool. (The tests' process allows
+    /// loopback, as an operator allows a private address.)
+    #[tokio::test]
+    async fn a_page_at_an_address_allowed_for_something_else_is_not_read() {
+        use crate::services::outbound_policy::{self, OutboundPolicy};
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw("inside", "text/plain"))
+            .expect(0)
+            .mount(&mock)
+            .await;
+        let listed = OutboundPolicy::with_allowed(&["127.0.0.0/8", "localhost"]).unwrap();
+        let by_name = mock.uri().replace("127.0.0.1", "localhost");
+        for policy in [None, Some(std::sync::Arc::new(listed))] {
+            for url in [mock.uri(), by_name.clone()] {
+                let params = ExtractParams::default();
+                let read = extract_content(&url, &params);
+                let refused = outbound_policy::under(policy.clone(), read).await;
+                let why = refused.expect_err(&url).0;
+                assert!(!why.contains("BRUTOR_"), "{why}");
+            }
+        }
     }
 
     /// Text whose lowercase form has a different byte length must not shift

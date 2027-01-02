@@ -11,6 +11,7 @@ MCP Server Management Endpoints
 Multi-Tenant with Audit Logging
 """
 
+import time
 from datetime import datetime, timezone
 from typing import Any, Optional, List
 
@@ -23,7 +24,8 @@ from sqlalchemy.orm import Session
 from app.constants.tenant import TenantResourceTypes
 from app.database import get_db
 from app.services.outbound_http import error_text
-from app.services.outbound_policy import assert_allowed_url
+from app.services.outbound_policy import as_tenant, assert_allowed_url, check_url, refusal_message
+from app.services.tenant_networks import Reason
 from app.database.models.mcp_server import MCPServer, SERVICE_TOKEN_AUTH_TYPE
 from app.services.mcp.server.service_client import SERVICE_TOKEN_NOT_HERE
 
@@ -52,6 +54,7 @@ from app.services.mcp.server.icon_manager import IconManager, icon_url_failure
 from app.services import mcp_servers
 from app.services.cache_invalidation import invalidate_proxy_cache
 from app.services import fact_source_trust
+from app.services.tenant import address, outgoing
 from app.api.v1.models.admin.run_policy import ToolFactTrust, ToolFactTrustBody, ToolFactTrustResponse
 from app.api.v1.models.admin.in_use import IN_USE_RESPONSE
 from app.core.logging_system import BrutorLogger
@@ -113,7 +116,14 @@ def create_mcp_server_router(
         })
 
         try:
-            assert_allowed_url(test_request.url, "MCP server URL")
+            with as_tenant(tenant_id):
+                reason = check_url(test_request.url)
+                if isinstance(reason, Reason):
+                    # An address of a private network that cannot be called as it is: a result, with why.
+                    return ConnectionTestResponse(
+                        status="error", connected=False, error_type="private_network", duration_ms=0.0, suggestions=[],
+                        error=refusal_message(test_request.url, "MCP server URL", reason))
+                assert_allowed_url(test_request.url, "MCP server URL")
             # Create temporary server object for testing
             temp_server = MCPServer(
                 id="test-connection",
@@ -142,6 +152,9 @@ def create_mcp_server_router(
 
             return result
 
+        except HTTPException:
+            # A refusal says itself what is wrong with the request.
+            raise
         except Exception as e:
             logger.warning("Server connection test failed", context={
                 "admin_id": admin_id,
@@ -192,7 +205,7 @@ def create_mcp_server_router(
                 IdPServer.name.label('idp_name')
             ).outerjoin(
                 IdPServer,
-                MCPServer.idp_id == IdPServer.id
+                (MCPServer.idp_id == IdPServer.id) & (IdPServer.tenant_id == MCPServer.tenant_id)
             )
 
             # Tenant admins only see their tenant's servers; system admins
@@ -275,7 +288,7 @@ def create_mcp_server_router(
                 IdPServer.name.label('idp_name')
             ).outerjoin(
                 IdPServer,
-                MCPServer.idp_id == IdPServer.id
+                (MCPServer.idp_id == IdPServer.id) & (IdPServer.tenant_id == MCPServer.tenant_id)
             ).filter(
                 MCPServer.id == server_id,
                 MCPServer.tenant_id == tenant_id
@@ -351,7 +364,16 @@ def create_mcp_server_router(
             poison_findings: list = []
             review_out: dict = {}
 
+            not_read: list = []
+
             def _discover(server: MCPServer) -> bool:
+                with outgoing.place() as refused:
+                    if refused is not None:
+                        not_read.append(refused)
+                        return False
+                    return _read_tools(server)
+
+            def _read_tools(server: MCPServer) -> bool:
                 # Only useful for non-OAuth servers; a catalog that breaks the
                 # tool-metadata baseline, with no review covering it, refuses the create.
                 try:
@@ -396,6 +418,8 @@ def create_mcp_server_router(
                 for h in poison_findings
             ]
             msg = "Server created successfully"
+            if not_read:
+                msg = f"Server created. Its tools were not read yet. {not_read[0]}"
             if poison_payload:
                 msg = (
                     f"Server created — {len(poison_payload)} tool metadata field(s) "
@@ -1041,12 +1065,29 @@ def create_mcp_server_router(
                 "tenant_id": tenant_id
             })
 
+            outgoing.more(len(servers))
             # Shared ``BulkRunner``. Cap is derived from
             # ``BRUTOR_GATEWAY_DB_POOL_SIZE`` exactly like the LLM bulk
             # health check, so both endpoints scale uniformly with
             # the proxy's pool ceiling and we don't accumulate
             # divergent per-endpoint hardcodes.
             from app.services.concurrency import BulkRunner
+
+            began = time.monotonic()
+
+            def failed(server: MCPServer, error: Optional[BaseException]) -> dict:
+                """The entry of a check that broke: every field of a check that did not."""
+                return {
+                    "server_id": server.id,
+                    "server_name": server.name,
+                    "server_url": server.mcp_url,
+                    "status": "error",
+                    "connected": False,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "health_status": server.health_status or "unknown",
+                    "check_duration_ms": (time.monotonic() - began) * 1000,
+                    "error": error_text(error, server.mcp_url, "MCP server URL") if error else "The check gave no result",
+                }
 
             async def check_one_server(server):
                 try:
@@ -1056,12 +1097,11 @@ def create_mcp_server_router(
                         db=db,
                     )
                 except Exception as e:
-                    return {
+                    logger.error("MCP health check failed unexpectedly", context={
                         "server_id": server.id,
-                        "server_name": server.name,
-                        "status": "error",
-                        "error": str(e),
-                    }
+                        "error_type": type(e).__name__,
+                    }, exc_info=True)
+                    return failed(server, e)
 
             run = block_on(BulkRunner(
                 coroutine_factory=check_one_server,
@@ -1069,28 +1109,13 @@ def create_mcp_server_router(
                 op_kind="mcp_health_check",
                 logger=logger,
             ).run())
-            # As with LLM bulk health, per-item exceptions are
-            # absorbed inside ``check_one_server`` so ``errors[i]``
-            # should be None throughout. Coerce any leftover
-            # BulkRunner-level exception into the same error-shape
-            # downstream readers expect.
-            results = []
-            for server, r, err in zip(run.inputs, run.results, run.errors):
-                if r is not None:
-                    results.append(r)
-                else:
-                    logger.error(
-                        f"MCP health check raised past per-item handler for "
-                        f"{getattr(server, 'id', '?')}: {err}"
-                    )
-                    results.append(
-                        {
-                            "server_id": getattr(server, "id", "?"),
-                            "server_name": getattr(server, "name", "?"),
-                            "status": "error",
-                            "error": f"Bulk runner error: {err}",
-                        }
-                    )
+            # As with LLM bulk health, per-item exceptions are absorbed inside
+            # ``check_one_server``; what the runner itself reports gets the
+            # same entry.
+            results = [
+                r if r is not None else failed(server, err)
+                for server, r, err in zip(run.inputs, run.results, run.errors)
+            ]
 
             # Count results
             healthy_count = sum(1 for r in results if r.get("status") == "healthy")
@@ -1113,6 +1138,8 @@ def create_mcp_server_router(
                 "results": results
             }
 
+        except HTTPException:
+            raise
         except Exception as e:
             logger.warning("Bulk health check failed", context={
                 "admin_id": admin.id,
@@ -1137,7 +1164,7 @@ def create_mcp_server_router(
         # Query server directly by ID (no tenant filter needed)
         server = db.query(MCPServer).filter(MCPServer.id == server_id).first()
 
-        if not server or not server.icon_data:
+        if not server or not server.icon_data or not address.shows(server.tenant_id):
             raise HTTPException(status_code=404, detail="Icon not found")
 
         return Response(
@@ -1268,7 +1295,8 @@ def create_mcp_server_router(
                     server_id=server_id,
                     url=icon_url,
                     db=db,
-                    optimize=True
+                    optimize=True,
+                    server=server,
                 ))
 
             logger.info("Icon uploaded successfully", context={

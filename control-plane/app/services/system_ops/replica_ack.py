@@ -123,6 +123,28 @@ class AckResult:
         }
 
 
+def without_names(summary: Dict[str, Any]) -> Dict[str, Any]:
+    """An acknowledgement (`AckResult.summary`) for who does not operate the
+    installation: how many replicas there were and what each did, as
+    `instance-1`, `instance-2`. Their names, and what one says of its failure
+    (which can name a host), are the operator's."""
+    missing, failed, answers = (list(summary.get(member) or ()) for member in ("missing", "failed", "replica_answers"))
+    numbers: Dict[str, str] = {}
+    for name in (*missing, *failed, *(answer.get("instance_id") for answer in answers)):
+        numbers.setdefault(name, f"instance-{len(numbers) + 1}")
+    return {
+        **summary,
+        "missing": [numbers[name] for name in missing],
+        "failed": [numbers[name] for name in failed],
+        "replica_answers": sorted((
+            {**answer, "instance_id": numbers[answer.get("instance_id")], "recycle": None,
+             "shared": {**answer["shared"], "error": None} if answer.get("shared") else None,
+             "error": "not carried out" if answer.get("error") else None}
+            for answer in answers
+        ), key=lambda answer: int(answer["instance_id"].rsplit("-", 1)[1])),
+    }
+
+
 def new_correlation_id() -> str:
     return secrets.token_hex(8)
 

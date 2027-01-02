@@ -89,11 +89,11 @@ class TestReadAdmin:
         assert (body["id"], body["tenant_id"]) == (target, "t1")
         assert "password_hash" not in body
 
-    def test_another_tenants_admin_is_refused(self, h):
+    def test_another_tenants_admin_looks_absent(self, h):
         target = _new_admin(h, "t2", "read_target_t2")
         r = h.client.get(f"{BASE}/tenant/{target}", headers=h.headers("t1"))
-        assert r.status_code == 403
-        assert "t2" not in r.text and "read_target_t2" not in r.text
+        absent = h.client.get(f"{BASE}/tenant/nope", headers=h.headers("t1"))
+        assert (r.status_code, r.text) == (404, absent.text.replace("nope", target))
 
 
     def test_unknown_is_404(self, h):
@@ -160,7 +160,7 @@ class TestUpdateAdmin:
         r = h.client.patch(
             f"{BASE}/tenant/{target}", json={"is_active": False}, headers=h.headers("t1")
         )
-        assert r.status_code == 403
+        assert r.status_code == 404
         assert _admin_row(h, "upd_cross").is_active is True
 
     def test_setting_another_admins_password_lets_them_log_in_with_it(self, h):
@@ -234,7 +234,7 @@ class TestDeleteAdmin:
     def test_another_tenants_admin_cannot_be_deleted(self, h):
         target = _new_admin(h, "t2", "del_cross")
         r = h.client.delete(f"{BASE}/tenant/{target}", headers=h.headers("t1"))
-        assert r.status_code == 403
+        assert r.status_code == 404
         assert _admin_row(h, "del_cross").is_active is True
 
     def test_unknown_is_404(self, h):

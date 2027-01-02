@@ -35,6 +35,7 @@ NAME = "service_account"
 #: what (administrators, roles, second factors, service accounts) stays with
 #: people, and so does deciding a tool approval or an AI System's contract:
 #: the decision is the human oversight it asks for, recorded as a person's.
+#: Opening a private address takes a fresh proof, which only a person has.
 NOT_GRANTABLE = frozenset({
     "system:admin",
     "admin:user:create",
@@ -50,6 +51,10 @@ NOT_GRANTABLE = frozenset({
     "platform:catalog:manage",
     "tool_approval:manage",
     "ai_system_contract:approve",
+    # Where a company's calls go, and what is let into its network.
+    "private_network:manage",
+    "private_network:enrol",
+    "allowed_address:manage",
 })
 
 #: How often a token's last use is written (a request does not write a row each time).

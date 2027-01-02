@@ -21,6 +21,7 @@ import {
 import { ServerConfig } from '../../../../../lib/types.ts';
 import { useGateway } from '../../../../../hooks/useGateway.ts';
 import GroupTreeDisplay from '../../../../common/GroupTreeDisplay.tsx';
+import { RoleButton } from '../../../../common/RoleButton';
 
 // Server Icon Component
 interface ServerIconProps {
@@ -351,13 +352,13 @@ const ServerConfigListView: React.FC<ServerConfigListViewProps> = ({
                                         >
                                             <Edit className="w-4 h-4" />
                                         </button>
-                                        <button
+                                        <RoleButton needs="server:config:delete"
                                             onClick={() => onDelete(config.id, config.name)}
                                             className="p-1.5 text-red-600 hover:text-red-700 hover:bg-red-50 rounded transition-colors"
                                             title="Delete"
                                         >
                                             <Trash2 className="w-4 h-4" />
-                                        </button>
+                                        </RoleButton>
                                     </div>
                                 </td>
                             </tr>

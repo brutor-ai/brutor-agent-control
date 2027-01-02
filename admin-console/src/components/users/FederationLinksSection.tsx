@@ -17,6 +17,7 @@ import { useGateway } from '../../hooks/useGateway';
 import { errorKind, errorMessage, getRecord, getString } from '../../lib/narrow';
 import type { FederationLink } from './federationLinks';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
+import { RoleButton } from '../common/RoleButton';
 
 interface ProviderOption {
     id: string;
@@ -119,13 +120,13 @@ const FederationLinksSection: React.FC<{
             <div className="flex items-center justify-between mb-2">
                 <h4 className="text-md font-semibold text-default">MCP client sign-ins</h4>
                 {!adding && (
-                    <button
+                    <RoleButton needs="enduser:update"
                         type="button"
                         onClick={() => { setAdding(true); setError(null); }}
                         className="px-3 py-1.5 text-sm border border-strong rounded-md hover:bg-surface-alt"
                     >
                         Add link
-                    </button>
+                    </RoleButton>
                 )}
             </div>
             <p className="text-sm text-secondary mb-3">
@@ -160,7 +161,7 @@ const FederationLinksSection: React.FC<{
                                     </>
                                 )}
                             </dl>
-                            <button
+                            <RoleButton needs="enduser:update"
                                 type="button"
                                 onClick={asyncHandler(() => remove(link.id), 'click')}
                                 disabled={busy}
@@ -168,7 +169,7 @@ const FederationLinksSection: React.FC<{
                                 className="px-3 py-1.5 text-sm text-red-600 border border-strong rounded-md hover:bg-surface-alt disabled:opacity-50"
                             >
                                 Remove
-                            </button>
+                            </RoleButton>
                         </li>
                     ))}
                 </ul>

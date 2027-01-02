@@ -36,6 +36,7 @@ from app.database import get_db
 from app.database.models.agent_skill import AgentSkill
 from app.database.models.resource_mixins import actor_name
 from app.services import agent_skill_admin as skill_admin
+from app.services import agent_skill_block_list
 from app.services import agent_skill_distribution as distribution
 from app.services.cache_invalidation import invalidate_proxy_cache
 
@@ -88,6 +89,8 @@ def create_agent_skills_distribution_router(logger: BrutorLogger) -> APIRouter:
     access = require_tenant_resource_access(TenantResourceTypes.AGENT_SKILLS)
 
     def _skill(db: Session, tenant_id: str, skill_id: str, *, lock: bool = False) -> AgentSkill:
+        if lock:  # before the row's (`agent_skill_block_list.lock`)
+            agent_skill_block_list.lock(db, tenant_id)
         q = db.query(AgentSkill).filter(AgentSkill.id == skill_id, AgentSkill.tenant_id == tenant_id)
         skill = (q.with_for_update() if lock else q).first()
         if skill is None:

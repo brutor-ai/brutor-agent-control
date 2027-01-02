@@ -31,6 +31,7 @@ import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import { useReadFailures } from '../../../hooks/useRead';
 import ReadFailureNotice from '../../common/ReadFailureNotice';
 import { useEndUserGroupSearch, type EndUserGroupQuery } from '../../../hooks/useEndUserGroupSearch';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     group: ResourceGroup;
@@ -491,13 +492,13 @@ const GroupMembersTab: React.FC<Props> = ({ group, onUpdate }) => {
                 </div>
                 <div className="flex items-center space-x-2">
                     {selectedMembers.size > 0 && (
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             onClick={asyncHandler(handleBulkRemove, 'click')}
                             className="px-4 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors flex items-center space-x-2"
                         >
                             <UserMinus className="w-4 h-4" />
                             <span>Remove ({selectedMembers.size})</span>
-                        </button>
+                        </RoleButton>
                     )}
                     {memberActions.map((action) => (
                         <action.Button
@@ -507,13 +508,13 @@ const GroupMembersTab: React.FC<Props> = ({ group, onUpdate }) => {
                             onOpen={() => setOpenMemberAction(action.id)}
                         />
                     ))}
-                    <button
+                    <RoleButton needs="resourcegroup:update"
                         onClick={handleOpenAddModal}
                         className="px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 transition-colors flex items-center space-x-2"
                     >
                         <UserPlus className="w-4 h-4" />
                         <span>Add Members</span>
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 
@@ -554,13 +555,13 @@ const GroupMembersTab: React.FC<Props> = ({ group, onUpdate }) => {
                             Bound User Groups ({boundUserGroups.length})
                         </h3>
                     </div>
-                    <button
+                    <RoleButton needs="resourcegroup:members:add"
                         onClick={openAddUserGroupModal}
                         className="px-3 py-1.5 border rounded-md text-sm flex items-center space-x-1 hover:bg-surface-raised"
                     >
                         <Plus className="w-4 h-4" />
                         <span>Bind User Group</span>
-                    </button>
+                    </RoleButton>
                 </div>
                 {loadingUserGroups ? (
                     <div className="text-sm text-muted">Loading…</div>
@@ -596,14 +597,14 @@ const GroupMembersTab: React.FC<Props> = ({ group, onUpdate }) => {
                                         </span>
                                     </div>
                                 </div>
-                                <button
+                                <RoleButton needs="resourcegroup:members:remove"
                                     onClick={asyncHandler(() => handleUnbindUserGroup(g.id, g.display_name || g.name), 'click')}
                                     className="p-1 text-muted hover:text-red-600"
                                     aria-label={`Unbind ${g.name}`}
                                     title="Unbind from this Resource Group"
                                 >
                                     <X className="w-4 h-4" />
-                                </button>
+                                </RoleButton>
                             </li>
                         ))}
                     </ul>
@@ -858,7 +859,7 @@ const GroupMembersTab: React.FC<Props> = ({ group, onUpdate }) => {
                             >
                                 Cancel
                             </button>
-                            <button
+                            <RoleButton needs="resourcegroup:update"
                                 onClick={asyncHandler(handleAddMembers, 'click')}
                                 disabled={selectedUsersToAdd.size === 0 || addingMembers}
                                 className="px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center space-x-2"
@@ -874,7 +875,7 @@ const GroupMembersTab: React.FC<Props> = ({ group, onUpdate }) => {
                                         <span>Add {selectedUsersToAdd.size > 0 ? `(${selectedUsersToAdd.size})` : 'Members'}</span>
                                     </>
                                 )}
-                            </button>
+                            </RoleButton>
                         </div>
                     </div>
                 </div>
@@ -1005,13 +1006,13 @@ const GroupMembersTab: React.FC<Props> = ({ group, onUpdate }) => {
                             >
                                 Cancel
                             </button>
-                            <button
+                            <RoleButton needs="resourcegroup:members:add"
                                 onClick={asyncHandler(handleBindUserGroups, 'click')}
                                 disabled={selectedUserGroupsToAdd.size === 0}
                                 className="px-3 py-2 bg-primary-600 hover:bg-primary-700 text-white rounded text-sm disabled:opacity-50"
                             >
                                 Bind {selectedUserGroupsToAdd.size || ''}
-                            </button>
+                            </RoleButton>
                         </div>
                     </div>
                 </div>

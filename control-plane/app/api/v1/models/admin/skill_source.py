@@ -24,6 +24,7 @@ from typing import List, Literal, Optional
 from pydantic import ConfigDict, Field, SecretStr, field_validator, model_validator
 from app.core.model_base import BrutorModel
 
+from app.api.v1.models.admin.agent_skill import SkillBlockMark
 from app.database.models.skill_source import (
     ALLOWED_SYNC_STATUSES,
     DEFAULT_SYNC_INTERVAL_SECONDS,
@@ -238,6 +239,9 @@ class SkillSourceResponse(BrutorModel):
     last_sync_credential_ref: Optional[str] = None
     # Whether the operator lists this repository for the platform token.
     platform_token_allowed: bool = False
+    blocked: Optional[SkillBlockMark] = Field(
+        None, description="The entry of the block list that holds for this repository: the source is not "
+                          "synchronised until it is lifted")
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     created_by: Optional[str] = None
@@ -331,6 +335,26 @@ class SkillSourceIngestSummary(BrutorModel):
     # for each it did not (they stay validated; a person publishes them).
     auto_published: int = 0
     auto_publish_refused: List[str] = Field(default_factory=list)
+
+
+class SkillSourceVersionRequest(BrutorModel):
+    """Which skill to make a new version of."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    skill_id: str = Field(..., max_length=255, description="A published, deprecated, archived or revoked version "
+                                                           "that this source brought in.")
+
+
+class SkillSourceVersionResponse(BrutorModel):
+    """The new draft."""
+
+    skill_id: str
+    name: str = Field(description="The skill's name. Another one than before when the repository renamed the skill.")
+    version: str
+    commit_sha: str = Field(description="The commit it was read at.")
+    groups_carried: bool = Field(description="Whether it has the groups and switches of the version it follows. Not "
+                                             "for a renamed skill, nor when the source publishes automatically.")
 
 
 class SkillSourceSyncErrorRequest(BrutorModel):

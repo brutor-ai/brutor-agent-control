@@ -6,7 +6,8 @@
 //! conformance dry run), bring it in (`import`) and out (`export`), and
 //! run its lifecycle: `publish`, `versions`, `activate`, `pin`, `scan`,
 //! `scans`, `distribution`. The developer's side (`available`, `install`,
-//! `update`, `uninstall`, over the runtime key) is `skills_local`.
+//! `update`, `uninstall`, over the runtime key) is `skills_local`, and
+//! `check` is `skills_check`.
 //!
 //! A version is named `NAME@VERSION`, as `brutor.skill.yaml` writes it; the
 //! CLI finds its id through `GET /v1/admin/skill-versions/{name}`. Every rule
@@ -178,6 +179,11 @@ pub fn groups() -> Vec<CommandGroup> {
                 exit_codes: super::skills_local::RUNTIME,
             },
             CommandOutput {
+                path: "check",
+                kind: "SkillCheck",
+                exit_codes: super::skills_check::CHECK,
+            },
+            CommandOutput {
                 path: "install",
                 kind: "SkillInstall",
                 exit_codes: super::skills_local::RUNTIME,
@@ -284,6 +290,7 @@ fn command() -> clap::Command {
                 .arg(Arg::new("switch").value_name("on|off").value_parser(["on", "off"]).help("Switch it (default: show it)")),
         )
         .subcommand(super::skills_local::available_command())
+        .subcommand(super::skills_check::command())
         .subcommand(super::skills_local::install_command())
         .subcommand(super::skills_local::update_command())
         .subcommand(super::skills_local::uninstall_command())
@@ -303,6 +310,7 @@ fn run(m: &ArgMatches, ctx: &mut Context<'_>) -> Result<(), CommandError> {
         Some(("scans", m)) => scans(m, ctx),
         Some(("distribution", m)) => distribution(m, ctx),
         Some(("available", m)) => super::skills_local::available(m, ctx),
+        Some(("check", m)) => super::skills_check::check(m, ctx),
         Some(("install", m)) => super::skills_local::install(m, ctx),
         Some(("update", m)) => super::skills_local::update(m, ctx),
         Some(("uninstall", m)) => super::skills_local::uninstall(m, ctx),

@@ -24,8 +24,11 @@
 //!   or reach another tenant's tree.
 //! * Every seeded file (asset / resource / script) is written under its path
 //!   (normal form, `paths.rs`) without following a link ([`write_file`]).
-//! * Workspaces older than a TTL are garbage-collected (best-effort, at run
-//!   entry) and a per-tenant session cap bounds growth within the TTL; what
+//! * Workspaces older than a TTL are garbage-collected (best-effort): the
+//!   tenant's own at each of its runs, and every tenant's every
+//!   [`GC_INTERVAL`], so the files of a tenant that never runs a skill again
+//!   (one that was deleted, say) go too. A per-tenant session cap bounds
+//!   growth within the TTL; what
 //!   a run and a tenant may hold at once is bounded by the workspace limits
 //!   (`quota.rs`), and a `run_script` works on a copy of its session folder
 //!   that replaces it only within them.
@@ -331,14 +334,24 @@ pub fn list_files(dir: &Path) -> Vec<String> {
     names
 }
 
-/// GC every tenant's expired sessions under `root` (best-effort).
+/// How often every tenant's expired sessions are removed.
+pub const GC_INTERVAL: Duration = Duration::from_secs(600);
+
+/// GC every tenant's expired sessions under `root` (best-effort), and the
+/// folder of a tenant that has none left: its name is the tenant's id. The
+/// runner's own folders (runs in progress) are not looked into.
 pub fn gc_all(root: &Path, ttl_secs: u64) {
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for e in entries.flatten() {
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                gc_tenant(&e.path(), ttl_secs);
-            }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let is_folder = e.file_type().is_ok_and(|t| t.is_dir());
+        if !is_folder || is_runner_folder(&e.file_name().to_string_lossy()) {
+            continue;
         }
+        gc_tenant(&e.path(), ttl_secs);
+        // Removes an empty folder only. A run that starts now makes it anew.
+        let _ = std::fs::remove_dir(e.path());
     }
 }
 
@@ -399,6 +412,35 @@ pub fn set_private_perms(_dir: &Path) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_files_of_a_tenant_that_never_runs_again_go_after_the_ttl() {
+        let root = std::env::temp_dir().join(format!("brutor-ws-gc-{}", ulid::Ulid::new()));
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        for (tenant, last_used) in [("ten-gone", old), ("ten-here", SystemTime::now())] {
+            let session = ensure_session(&root, tenant, "ws-1", 3600).unwrap();
+            write_file(&session, "skill/data.csv", b"a customer's data").unwrap();
+            std::fs::File::open(&session)
+                .and_then(|f| f.set_modified(last_used))
+                .unwrap();
+        }
+        let running = RunDir::create(&root).unwrap();
+        std::fs::File::open(running.code.parent().unwrap())
+            .and_then(|f| f.set_modified(old))
+            .unwrap();
+
+        gc_all(&root, 3600);
+
+        assert!(!root.join("ten-gone").exists(), "nobody ran it again");
+        assert!(
+            session_dir(&root, "ten-here", "ws-1")
+                .join("skill/data.csv")
+                .exists()
+        );
+        assert!(running.code.exists(), "a run in progress is not a session");
+        drop(running);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

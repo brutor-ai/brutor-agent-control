@@ -14,7 +14,8 @@ guarantee behind it (a direct statement, or two admin calls racing):
   - a `REVOKED` row stays revoked: its status and its revocation (reason,
     who, when) never change again;
   - a `REVOKED` row is not deleted while its tenant exists (the revocation is
-    audit history); deleting the whole tenant still removes it;
+    audit history); deleting the whole tenant still removes it, also row by
+    row (`DELETING_TENANT`);
   - a `PUBLISHED` row that a group pins, or that is the tenant's active
     version of its name, is not deprecated or archived
     (`skill_version_in_use`): the pin or the selection is moved first.
@@ -50,6 +51,9 @@ from __future__ import annotations
 from sqlalchemy import MetaData, event, text
 
 REFUSED_SQLSTATE = "55000"
+#: The setting that names the tenant a transaction deletes: the deletion of a
+#: tenant takes its rows away before the tenant itself.
+DELETING_TENANT = "brutor.deleting_tenant"
 
 #: The statuses a version is revoked from (the ones it was served in).
 _REVOCABLE_SQL = "('PUBLISHED', 'DEPRECATED', 'ARCHIVED')"
@@ -60,7 +64,8 @@ LANGUAGE plpgsql AS $lifecycle$
 BEGIN
     IF TG_OP = 'DELETE' THEN
         IF OLD.status::text = 'REVOKED'
-           AND EXISTS (SELECT 1 FROM tenants WHERE id = OLD.tenant_id) THEN
+           AND EXISTS (SELECT 1 FROM tenants WHERE id = OLD.tenant_id)
+           AND current_setting('{DELETING_TENANT}', true) IS DISTINCT FROM OLD.tenant_id THEN
             RAISE EXCEPTION 'skill_revoked_retained: skill % version % is revoked; its record is kept',
                 OLD.name, OLD.version USING ERRCODE = '{REFUSED_SQLSTATE}';
         END IF;

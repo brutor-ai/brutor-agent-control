@@ -43,7 +43,7 @@ describe('StageDiagram', () => {
         expect(screen.getByText('intended use')).toBeInTheDocument();
         expect(screen.getByText('approver recorded')).toBeInTheDocument();
         expect(screen.getByText('liveness set')).toBeInTheDocument();
-        expect(screen.getByText('REPLAY PASSED')).toBeInTheDocument();
+        expect(screen.getByText('replay')).toBeInTheDocument();
         expect(screen.getByText('successor named')).toBeInTheDocument();
         expect(screen.getByText('no recent runs')).toBeInTheDocument();
     });
@@ -71,7 +71,7 @@ describe('StageDiagram', () => {
             key: 'workload_identity_enforced',
             label,
             satisfied: false,
-            detail: '2 credential(s) reached this system below workload in the last 7 days',
+            detail: '2 credentials reached this system below workload in the last 7 days',
             offending_credentials: [
                 { credential_ref: 'api_key:k-1', credential_kind: 'api_key', credential_assurance: 'key', calls: 40, last_seen: '2026-11-17T08:00:00Z' },
             ],

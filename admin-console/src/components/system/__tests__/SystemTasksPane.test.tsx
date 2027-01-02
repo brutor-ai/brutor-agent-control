@@ -320,21 +320,17 @@ describe('SystemTasksPane', () => {
         expect(screen.getByTestId('system-tasks-confirm-modal')).toBeDefined();
     });
 
-    it('where the installation has a system administrator, a tenant administrator is offered no action, whatever its role holds', async () => {
+    it.each([
+        ['where the installation has a system administrator', { is_installation_operator: false, installation_has_system_admin: true }],
+        ['when the session does not say who operates the installation', {}],
+    ])('%s, a tenant administrator is told whose the tasks are, and nothing is asked', async (_when, user) => {
         grant(['system:read', 'system:operate']);
-        mockUser = { is_installation_operator: false, installation_has_system_admin: true };
+        mockUser = user;
         render(<SystemTasksPane />);
-        await waitFor(() =>
-            expect(screen.getByTestId('system-tasks-table')).toBeDefined(),
-        );
-        for (const id of ['system-tasks-action-trigger-audit_export', 'system-tasks-action-pause-audit_export', 'system-tasks-action-resume-kb_uploader']) {
-            const button = screen.getByTestId(id);
-            expect(button.hasAttribute('disabled')).toBe(true);
-            expect(button.getAttribute('title')).toBe('For the system administrator: a scheduler runs once for the whole installation');
-        }
-        expect(screen.getByTestId('system-tasks-operator-note').textContent).toBe(
-            'A scheduler runs once for the whole installation, so triggering, pausing and resuming one is for the system administrator.',
-        );
+        expect(screen.getByTestId('system-tasks-operator-only')).toHaveTextContent('for the system administrator');
+        await new Promise((done) => { setTimeout(done, 0); });
+        expect(screen.queryByTestId('system-tasks-table')).toBeNull();
+        expect(mockListSystemTasks).not.toHaveBeenCalled();
     });
 
     it('the system administrator is offered the actions', async () => {
@@ -345,7 +341,7 @@ describe('SystemTasksPane', () => {
             expect(screen.getByTestId('system-tasks-table')).toBeDefined(),
         );
         expect(screen.getByTestId('system-tasks-action-trigger-audit_export').hasAttribute('disabled')).toBe(false);
-        expect(screen.queryByTestId('system-tasks-operator-note')).toBeNull();
+        expect(screen.queryByTestId('system-tasks-operator-only')).toBeNull();
     });
 
     it('in an installation with no system administrator, the tenant administrator who holds system:operate is offered the actions', async () => {
@@ -355,15 +351,7 @@ describe('SystemTasksPane', () => {
             expect(screen.getByTestId('system-tasks-table')).toBeDefined(),
         );
         expect(screen.getByTestId('system-tasks-action-trigger-audit_export').hasAttribute('disabled')).toBe(false);
-        expect(screen.queryByTestId('system-tasks-operator-note')).toBeNull();
-    });
-
-    it('says so when the session does not say who operates the installation, and offers no action', async () => {
-        grant(['system:read', 'system:operate']);
-        mockUser = {};
-        render(<SystemTasksPane />);
-        await waitFor(() => expect(screen.getByTestId('system-tasks-table')).toBeDefined());
-        expect(screen.getByTestId('system-tasks-action-trigger-audit_export').hasAttribute('disabled')).toBe(true);
+        expect(screen.queryByTestId('system-tasks-operator-only')).toBeNull();
     });
 
     it('the refusal of an administrator who is not the installation\'s operator is shown as the Control Plane words it', async () => {

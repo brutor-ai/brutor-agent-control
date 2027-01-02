@@ -21,7 +21,7 @@ with its own session; a crashing tick never kills the loop.
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from sqlalchemy.orm import Session
 from ulid import ULID
@@ -36,7 +36,9 @@ from app.database.models.assurance_check import (
 )
 from app.services.assurance_checks.judge import JudgeExecutor, _value_breached
 from app.services.assurance_inbox import AssuranceInboxService
+from app.services.concurrency.tenant_lanes import TenantLanes
 from app.services.scheduler_leader import run_as_leader
+from app.services.tenant import plan_pause, standing
 from app.services.tenant.tenant_work import held_tenants
 
 log = logging.getLogger("brutor.assurance-checks")
@@ -50,7 +52,7 @@ def evaluate_rate_windows(db: Session, inbox: AssuranceInboxService) -> int:
     """Evaluate every enabled deterministic check with a rate_over
     threshold. Returns the number of breaches raised."""
     checks = (
-        db.query(AssuranceCheck)
+        standing.working(db.query(AssuranceCheck), AssuranceCheck.tenant_id, standing.START_WORK)
         .filter(
             AssuranceCheck.enabled.is_(True),
             AssuranceCheck.tier == CHECK_TIER_DETERMINISTIC,
@@ -63,6 +65,8 @@ def evaluate_rate_windows(db: Session, inbox: AssuranceInboxService) -> int:
         threshold = check.threshold or {}
         if threshold.get("kind") != THRESHOLD_KIND_RATE_OVER:
             continue
+        if plan_pause.all_held(db, (check.scope or {}).get("ai_system_ids") or ()):
+            continue  # about paused systems only
         window_hours = int(threshold.get("window_hours") or 24)
         window_start = now - timedelta(hours=window_hours)
 
@@ -133,8 +137,9 @@ def evaluate_rate_windows(db: Session, inbox: AssuranceInboxService) -> int:
     return breaches
 
 
-def run_once() -> Dict[str, int]:
-    """One tick. Returns counters for tests and the log line."""
+def run_once(lanes: Optional[TenantLanes] = None) -> Dict[str, int]:
+    """One tick. Returns counters for tests and the log line; with `lanes` the
+    judging goes on in them, uncounted here."""
     stats = {
         "rate_breaches": 0, "judged": 0, "judge_failed": 0, "judge_pending_seal": 0,
         "composition_raised": 0, "composition_resolved": 0,
@@ -172,32 +177,61 @@ def run_once() -> Dict[str, int]:
             db.rollback()
             log.exception("assurance checks: agent checks crashed")
 
-        if _executor is not None:
-            semantic = (
-                db.query(AssuranceCheck)
-                .filter(
-                    AssuranceCheck.enabled.is_(True),
-                    AssuranceCheck.tier == CHECK_TIER_SEMANTIC,
-                )
-                .all()
-            )
-            # The judge is a model call of the tenant's.
-            held = held_tenants(db, (check.tenant_id for check in semantic))
-            for check in semantic:
-                if check.tenant_id in held:
-                    continue
-                try:
-                    check_stats = _executor.run_check(db, check)
-                    stats["judged"] += check_stats.get("judged", 0)
-                    stats["judge_failed"] += check_stats.get("failed", 0)
-                    stats["judge_pending_seal"] += check_stats.get("pending_seal", 0)
-                except Exception:  # noqa: BLE001 — one check must not stop the rest
-                    log.exception(
-                        "assurance checks: judge batch crashed for %s", check.id
-                    )
+        if lanes is not None:
+            lanes.drive([check.tenant_id for check in _to_judge(db)], judge_tenant)
+        else:
+            judge_tenant(None, stats)
     finally:
         db.close()
     return stats
+
+
+#: A model that takes a minute for each answer holds up its own tenant's checks.
+LANES = TenantLanes("assurance_checks", places=4)
+
+
+def tick() -> Dict[str, int]:
+    """`run_once`, with the judging of each tenant in a lane of its own."""
+    return run_once(lanes=LANES)
+
+
+def _to_judge(db: Session) -> List[AssuranceCheck]:
+    if _executor is None:
+        return []
+    semantic = (
+        standing.working(db.query(AssuranceCheck), AssuranceCheck.tenant_id, standing.START_WORK)
+        .filter(
+            AssuranceCheck.enabled.is_(True),
+            AssuranceCheck.tier == CHECK_TIER_SEMANTIC,
+        )
+        .all()
+    )
+    # The judge is a model call of the tenant's.
+    held = held_tenants(db, (check.tenant_id for check in semantic))
+    return [check for check in semantic if check.tenant_id not in held]
+
+
+def judge_tenant(tenant_id: Optional[str], stats: Optional[Dict[str, int]] = None) -> None:
+    """Run the judged checks of `tenant_id` (of everybody, for None)."""
+    counted = stats if stats is not None else {"judged": 0, "judge_failed": 0, "judge_pending_seal": 0}
+    db = SessionLocal()
+    try:
+        for check in _to_judge(db):
+            if tenant_id not in (None, check.tenant_id):
+                continue
+            check_id = check.id
+            try:
+                check_stats = _executor.run_check(db, check)
+                counted["judged"] += check_stats.get("judged", 0)
+                counted["judge_failed"] += check_stats.get("failed", 0)
+                counted["judge_pending_seal"] += check_stats.get("pending_seal", 0)
+            except Exception:  # noqa: BLE001 — one check must not stop the rest
+                db.rollback()
+                log.exception("assurance checks: judge batch crashed for %s", check_id)
+    finally:
+        db.close()
+    if stats is None and any(counted.values()):
+        log.info("assurance checks judged for %s: %s", tenant_id, counted)
 
 
 async def assurance_checks_loop() -> None:
@@ -207,7 +241,7 @@ async def assurance_checks_loop() -> None:
             # records a check result per run; a duplicate tick bills the
             # tenant twice for the same evidence.
             stats = await asyncio.to_thread(
-                run_as_leader, "assurance_checks", run_once
+                run_as_leader, "assurance_checks", tick
             )
             if stats and any(stats.values()):
                 log.info("assurance checks tick: %s", stats)

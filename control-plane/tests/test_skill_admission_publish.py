@@ -245,6 +245,15 @@ def test_a_required_scanners_failure_blocks(h, scanner, status, code):
     assert _refused(_publish(h, skill["id"])) == {"scanner:cisco-skill-scanner": status.value}
 
 
+def test_a_scanner_that_does_not_work_here_blocks_and_is_named_as_the_cause(h, scanner):
+    skill = _validated_zip(h)
+    scanner.outcome = Outcome.failure(ScanStatus.ERROR, "scanner_broken")
+    _scan(h, skill["id"])
+    r = _publish(h, skill["id"])
+    assert _refused(r) == {"scanner:cisco-skill-scanner": "error"}
+    assert "does not work on the machine the skill runner is on" in r.text
+
+
 def test_the_newest_scan_counts_and_a_rescan_needs_no_content_change(h, scanner):
     skill = _validated_zip(h)
     scanner.outcome = Outcome.failure(ScanStatus.TIMEOUT, "timeout")

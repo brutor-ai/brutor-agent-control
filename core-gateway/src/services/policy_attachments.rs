@@ -114,7 +114,7 @@ pub trait PolicyAttachments: Send + Sync {
     /// Whether a streamed model response of this step is held whole until
     /// it is judged, and within which bounds. A lookup only (no I/O on the
     /// stream's path).
-    fn response_hold(&self, _q: &ResponseScope<'_>) -> Option<ResponseHold> {
+    fn response_hold(&self, _state: &AppState, _q: &ResponseScope<'_>) -> Option<ResponseHold> {
         None
     }
 
@@ -749,12 +749,15 @@ pub async fn judge_response(
 /// is refused rather than released unjudged (fail closed).
 pub fn response_hold(state: &AppState, scope: Option<&StepScope>) -> Option<ResponseHold> {
     let scope = scope?;
-    let hold = state.policy_attachments.response_hold(&ResponseScope {
-        tenant_id: &scope.tenant_id,
-        ai_system_id: &scope.ai_system_id,
-        surface: scope.surface,
-        point: ResponsePoint::PostModelCall,
-    })?;
+    let hold = state.policy_attachments.response_hold(
+        state,
+        &ResponseScope {
+            tenant_id: &scope.tenant_id,
+            ai_system_id: &scope.ai_system_id,
+            surface: scope.surface,
+            point: ResponsePoint::PostModelCall,
+        },
+    )?;
     if AttachmentRefusal::code_ok(hold.exceeded_code)
         && AttachmentRefusal::code_ok(hold.unavailable_code)
         && AttachmentRefusal::code_ok(hold.tenant_code)
@@ -991,16 +994,29 @@ mod tests {
         assert_eq!(empty.custom_metadata, None);
     }
 
-    #[test]
-    fn the_default_asks_nothing() {
+    #[tokio::test]
+    async fn the_default_asks_nothing() {
         assert!(!NoPolicyAttachments.asks());
+        let state = AppState::new(
+            crate::config::AppConfig::for_test(String::new()),
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgresql://nobody@127.0.0.1:1/nothing")
+                .expect("a lazy pool"),
+            None,
+            reqwest::Client::new(),
+            crate::services::upstream_send::ProviderClient::for_local_upstreams()
+                .expect("a provider client"),
+            crate::services::telemetry::TelemetryState {
+                prometheus_handle: None,
+            },
+        );
         let scope = ResponseScope {
             tenant_id: "t",
             ai_system_id: "s",
             surface: GateSurface::Mcp,
             point: ResponsePoint::PostModelCall,
         };
-        assert!(NoPolicyAttachments.response_hold(&scope).is_none());
+        assert!(NoPolicyAttachments.response_hold(&state, &scope).is_none());
     }
 
     #[test]

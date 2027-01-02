@@ -264,7 +264,7 @@ def _mcp_servers(db: Session, chain: List[ResourceGroup]) -> List[Dict[str, Any]
         )
     }
     rows = [r for r in rows if r.server_config_id in configs]
-    prices = _server_prices(db, configs.values())
+    prices = _server_prices(db, chain[0].tenant_id, configs.values())
     out = []
     for r in rows:
         cfg = configs.get(r.server_config_id)
@@ -283,11 +283,11 @@ def _mcp_servers(db: Session, chain: List[ResourceGroup]) -> List[Dict[str, Any]
             }
         )
     out = _dedupe_nearest_first(out, chain)
-    _mark_server_fact_trust(db, out)
+    _mark_server_fact_trust(db, chain[0].tenant_id, out)
     return out
 
 
-def _mark_server_fact_trust(db: Session, entries: List[Dict[str, Any]]) -> None:
+def _mark_server_fact_trust(db: Session, tenant_id: str, entries: List[Dict[str, Any]]) -> None:
     """Whether run policies may rely on each server's results, on its entry.
 
     Only when it says something: `trusted_fact_source` when the server is a
@@ -302,12 +302,13 @@ def _mark_server_fact_trust(db: Session, entries: List[Dict[str, Any]]) -> None:
     if not ids:
         return
     servers = {
-        s.id: s for s in db.query(MCPServer).filter(MCPServer.id.in_(ids))
+        s.id: s for s in db.query(MCPServer).filter(
+            MCPServer.tenant_id == tenant_id, MCPServer.id.in_(ids))
     }
     overrides: Dict[str, List[Dict[str, Any]]] = {}
     for row in (
         db.query(MCPServerToolFactTrust)
-        .filter(MCPServerToolFactTrust.mcp_server_id.in_(ids))
+        .filter(MCPServerToolFactTrust.tenant_id == tenant_id, MCPServerToolFactTrust.mcp_server_id.in_(ids))
         .all()
     ):
         overrides.setdefault(row.mcp_server_id, []).append(
@@ -327,7 +328,7 @@ def _mark_server_fact_trust(db: Session, entries: List[Dict[str, Any]]) -> None:
             entry["tool_fact_trust"] = tools
 
 
-def _server_prices(db: Session, configs) -> Dict[str, Dict[str, Any]]:
+def _server_prices(db: Session, tenant_id: str, configs) -> Dict[str, Dict[str, Any]]:
     """`{server config id: its price terms}`, only for configs that have any.
 
     A declared price is a contract term: lowering one lets more calls fit
@@ -345,7 +346,8 @@ def _server_prices(db: Session, configs) -> Dict[str, Dict[str, Any]]:
     configs = list(configs)
     virtual_ids = {c.virtual_server_id for c in configs if getattr(c, "virtual_server_id", None)}
     virtuals = (
-        {v.id: v for v in db.query(VirtualServer).filter(VirtualServer.id.in_(virtual_ids))}
+        {v.id: v for v in db.query(VirtualServer).filter(
+            VirtualServer.tenant_id == tenant_id, VirtualServer.id.in_(virtual_ids))}
         if virtual_ids else {}
     )
     # What each virtual server maps, per backing server and kind.
@@ -367,7 +369,7 @@ def _server_prices(db: Session, configs) -> Dict[str, Dict[str, Any]]:
         {
             sid: table
             for sid, table in db.query(MCPServer.id, MCPServer.tool_pricing).filter(
-                MCPServer.id.in_(server_ids)
+                MCPServer.tenant_id == tenant_id, MCPServer.id.in_(server_ids)
             )
         }
         if server_ids else {}
@@ -477,7 +479,8 @@ def _mcp_capability_gates(db: Session, system: ResourceGroup) -> List[Dict[str, 
     groups = [system, *system.get_ancestors()]
     rows = (
         db.query(resource_group_mcp_capabilities)
-        .filter(resource_group_mcp_capabilities.c.resource_group_id.in_([g.id for g in groups]))
+        .filter(resource_group_mcp_capabilities.c.tenant_id == system.tenant_id,
+                resource_group_mcp_capabilities.c.resource_group_id.in_([g.id for g in groups]))
         .all()
     )
     strictness = {"enabled": 0, "approval_required": 1, "disabled": 2}
@@ -556,7 +559,7 @@ def _agent_identities(db: Session, system: ResourceGroup) -> List[Dict[str, Any]
     agents = {
         a.id: a
         for a in db.query(AgentIdentity).filter(
-            AgentIdentity.id.in_({r.agent_id for r in rows})
+            AgentIdentity.tenant_id == system.tenant_id, AgentIdentity.id.in_({r.agent_id for r in rows})
         )
     }
     return [_agent_entry(r, agents.get(r.agent_id)) for r in rows]
@@ -659,7 +662,8 @@ def agent_grants_for_systems(
         systems_of.setdefault(agent_id, []).append(group_id)
     names = {
         a.id: a.name
-        for a in db.query(AgentIdentity).filter(AgentIdentity.id.in_(list(systems_of)))
+        for a in db.query(AgentIdentity).filter(
+            AgentIdentity.tenant_id == tenant_id, AgentIdentity.id.in_(list(systems_of)))
     }
     grants = (
         db.query(AgentGrant)

@@ -48,6 +48,7 @@ surfaces:
       - {op: "GET /version", command: version, not_a_list: "what the control plane is: its version, edition, API and capabilities"}
       - {op: "POST /v1/admin/auth/device", command: login}
       - {op: "POST /v1/admin/auth/device/token", command: login}
+      - {prefix: "/v1/admin/allowed-addresses/**", excluded: "an Admin Console screen that asks for a fresh proof, not in the CLI's command tree, as the keyring's; revisit on request"}
       - {prefix: "/v1/admin/auth/device/*/**", excluded: "the Admin Console's device sign-in page: a person looks the code up and approves or denies it there, signed in to the Console; a CLI session is refused (console_session_required)"}
       - {op: "GET /v1/admin/auth/device/{user_code}", excluded: "the Admin Console's device sign-in page: a person looks the code up there, signed in to the Console; a CLI session is refused (console_session_required)"}
       - {op: "POST /v1/admin/users/tenant/login", command: login}
@@ -240,6 +241,7 @@ surfaces:
       - {op: "POST /v1/runs/{root_task_id}/end", command: runs end}
       - {op: "GET /v1/proxy/llm/models", command: models available}
       - {op: "GET /v1/proxy/mcp", command: mcp available}
+      - {op: "POST /v1/proxy/skills/check", command: skills check}
       # Excluded, with the reason.
       - {prefix: "/.well-known/**", excluded: "a public endpoint for browsers and relying parties, not part of the administration"}
       - {prefix: "/v1/auth/token", excluded: "the workload token exchange: called by workloads and the SDKs, not by an administrator"}

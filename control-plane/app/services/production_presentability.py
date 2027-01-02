@@ -44,6 +44,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from app.constants.identity import PRODUCTION_STAGES
 from app.services import credential_forms as forms
+from app.services.tenant import plan_pause, standing
 
 log = logging.getLogger("brutor-production-presentability")
 
@@ -583,7 +584,8 @@ def sweep(db: Any, *, now: Optional[datetime] = None) -> Dict[str, int]:
     inbox = AssuranceInboxService()
     totals = {"raised": 0, "cleared": 0, "failed": 0}
     serving = (
-        db.query(ResourceGroup)
+        plan_pause.running(
+            standing.working(db.query(ResourceGroup), ResourceGroup.tenant_id, standing.START_WORK), ResourceGroup.id)
         .filter(ResourceGroup.group_type == GroupType.AI_SYSTEM, ResourceGroup.lifecycle_stage.in_(SERVING_STAGES))
         .order_by(ResourceGroup.tenant_id, ResourceGroup.id)
         .all()
@@ -601,7 +603,10 @@ def sweep(db: Any, *, now: Optional[datetime] = None) -> Dict[str, int]:
             log.exception("production presentability: %s could not be evaluated", system.id)
 
     open_items = (
-        db.query(AssuranceInboxItem.tenant_id, AssuranceInboxItem.ai_system_id)
+        # A paused system is in service still: its finding stays as it is.
+        plan_pause.running(standing.working(
+            db.query(AssuranceInboxItem.tenant_id, AssuranceInboxItem.ai_system_id), AssuranceInboxItem.tenant_id,
+            standing.START_WORK), AssuranceInboxItem.ai_system_id)
         .filter(
             AssuranceInboxItem.fingerprint.like(f"{FINGERPRINT_PREFIX}%"),
             AssuranceInboxItem.state != INBOX_STATE_RESOLVED,

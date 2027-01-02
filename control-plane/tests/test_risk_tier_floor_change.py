@@ -148,6 +148,7 @@ def _items(h, sid):
 
 
 def _audits(h):
+    h.headers()  # signed in: the first sign-in of a run is in the audit log too
     return _count(h, TenantAdminAuditLog, TenantAdminAuditLog.tenant_id == "t1")
 
 

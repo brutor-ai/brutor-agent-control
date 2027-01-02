@@ -26,6 +26,7 @@ use crate::services::drift::{
     metric::REACH_PREFIX,
     sweeper::{self, DriftCandidate, Finding, SweepOutcome},
 };
+use crate::services::tenant_gate::{TenantGate, Work, held_by_gate_sql};
 
 /// Accesses older than this are pruned. The longest window is 30 days.
 pub const RETENTION_DAYS: i64 = 35;
@@ -215,8 +216,16 @@ const RULES_SQL: &str = "SELECT r.id, r.tenant_id, r.ai_system_id, \
   WHERE r.enabled AND g.is_active";
 
 /// One sweep over every enabled rule. Returns (rules checked, findings).
-pub async fn sweep(db: &PgPool, now: UtcDateTime) -> (usize, usize) {
-    let rules: Vec<ReachRule> = match sqlx::query_as(RULES_SQL).fetch_all(db).await {
+pub async fn sweep(db: &PgPool, gate: &dyn TenantGate, now: UtcDateTime) -> (usize, usize) {
+    // Without those of a tenant whose work the gate holds, and of a system a
+    // plan holds back.
+    let sql = format!(
+        "SELECT * FROM ({RULES_SQL}) rules WHERE NOT ({} OR {})",
+        held_by_gate_sql(gate, Work::Start, "rules.tenant_id"),
+        crate::services::plan_pause::held_sql("rules.ai_system_id", None)
+    );
+    // The text is built from constants only.
+    let rules: Vec<ReachRule> = match sqlx::query_as(sqlx::AssertSqlSafe(sql)).fetch_all(db).await {
         Ok(r) => r,
         Err(e) => {
             crate::services::db_errors::record(&e);

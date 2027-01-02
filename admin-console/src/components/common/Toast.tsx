@@ -101,8 +101,9 @@ interface ToastContainerProps {
 }
 
 const ToastContainer: React.FC<ToastContainerProps> = ({ toasts, onRemove }) => {
+    // In the middle, as the other messages (`app/mount.tsx`): the buttons of a page's head stand at its right.
     return (
-        <div className="fixed top-4 right-4 z-[9999] space-y-2 pointer-events-none">
+        <div className="fixed top-4 inset-x-4 z-[9999] flex flex-col items-center gap-2 pointer-events-none">
             {toasts.map((toast) => (
                 <ToastItem key={toast.id} toast={toast} onRemove={onRemove} />
             ))}
@@ -145,11 +146,10 @@ const ToastItem: React.FC<ToastItemProps> = ({ toast, onRemove }) => {
     return (
         <div
             className={`
-                pointer-events-auto
-                min-w-[320px] max-w-md
+                ${toast.type === 'success' || toast.type === 'info' ? '' : 'pointer-events-auto'}
+                min-w-[min(320px,100%)] max-w-md
                 rounded-lg border shadow-lg
                 p-4
-                animate-slide-in-right
                 ${getStyles()}
             `}
         >
@@ -169,7 +169,8 @@ const ToastItem: React.FC<ToastItemProps> = ({ toast, onRemove }) => {
                 </div>
                 <button
                     onClick={() => onRemove(toast.id)}
-                    className="flex-shrink-0 p-1 hover:bg-black hover:bg-opacity-5 rounded transition-colors"
+                    aria-label="Close message"
+                    className="pointer-events-auto flex-shrink-0 p-1 hover:bg-black hover:bg-opacity-5 rounded transition-colors"
                 >
                     <X className="w-4 h-4" />
                 </button>

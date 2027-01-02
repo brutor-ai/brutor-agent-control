@@ -120,13 +120,19 @@ describe('sub-tab structure', () => {
         expect(screen.getByTestId('general-subtab-identity')).toHaveAttribute('aria-selected', 'true');
     });
 
+    it.each([[true, 'Switched on'], [false, 'Switched off']])('says of an AI System that it is switched on or off, never "Active", a stage: %s', (is_active, words) => {
+        renderTab(group({ group_type: GroupType.AI_SYSTEM, is_active }));
+        expect(screen.getByText(words)).toBeInTheDocument();
+        expect(screen.queryByText(/^(Active|Inactive)$/)).not.toBeInTheDocument();
+    });
+
     it('Identity carries id, type, kind, name and status', () => {
         renderTab();
         expect(screen.getByDisplayValue('group-1')).toBeInTheDocument();
         expect(screen.getByText('AI System')).toBeInTheDocument();
         expect(screen.getByTestId('system-kind-field')).toBeInTheDocument();
         expect(screen.getByText('acme-revenue-copilot')).toBeInTheDocument();
-        expect(screen.getByText('Active')).toBeInTheDocument();
+        expect(screen.getByText('Switched on')).toBeInTheDocument();
         // Ownership fields do NOT bleed into Identity.
         expect(screen.queryByText('Maria Lindqvist')).toBeNull();
     });

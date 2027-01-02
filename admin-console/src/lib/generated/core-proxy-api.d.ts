@@ -1115,6 +1115,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/proxy/skills/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check copies of skills on the caller's computer
+         * @description Says for each copy whether it is a version approved for this caller, by the digest of its files. Send names and digests only, never content or paths. A skill this caller's group does not have is `unknown`, whether it exists or not; a blocked one is `blocked` for everybody, and its reason is told only to a caller whose group has it. Nothing is changed or recorded.
+         */
+        post: operations["check_copies"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/proxy/skills/execute": {
         parameters: {
             query?: never;
@@ -1853,6 +1873,55 @@ export interface components {
             tags: string[];
             version: string;
         };
+        /** @description The copies to check. */
+        SkillCheckRequest: {
+            /** @description At most 100. */
+            skills: components["schemas"]["SkillCopy"][];
+        };
+        /** @description The answers. */
+        SkillCheckResponse: {
+            /** @description One per copy, in the order they were sent. */
+            skills: components["schemas"]["SkillCopyState"][];
+        };
+        /**
+         * @description A copy of a skill on the caller's computer: a name and digests, never
+         *     content or a path.
+         */
+        SkillCopy: {
+            /** @description The portable bundle digest of its files: `sha256:<hex>`. */
+            digest: string;
+            /** @description The skill's name. Left out where the copy states no valid one. */
+            name?: string | null;
+            /**
+             * @description The SHA-256 of its `brutor.skill.yaml`, which the bundle digest does
+             *     not cover, when it has one: `sha256:<hex>`.
+             */
+            settings_digest?: string | null;
+        };
+        /** @description What a copy is to this caller. */
+        SkillCopyState: {
+            /** @description The version the name reaches for this caller's group. */
+            current_version?: string | null;
+            /**
+             * @description `changed`: the current version's files, where this caller may be
+             *     handed them.
+             */
+            files?: components["schemas"]["SkillFileDigest"][] | null;
+            /**
+             * @description Why it is blocked or revoked. Null where this caller's group does not
+             *     have the skill.
+             */
+            reason?: string | null;
+            /** @description `changed`: the files are a version's own, and `brutor.skill.yaml` is not. */
+            settings_changed: boolean;
+            /**
+             * @description `approved`, `older`, `changed`, `blocked`, `revoked`, `not_cleared` or
+             *     `unknown` (not approved for this caller).
+             */
+            state: string;
+            /** @description The version whose files these are. */
+            version?: string | null;
+        };
         SkillExecuteRequest: {
             /**
              * @description The skill activation handle the call presents (`activation`, as on
@@ -1910,6 +1979,18 @@ export interface components {
              */
             skill_prompt?: string | null;
             skill_version: string;
+        };
+        /** @description A file of a skill version. */
+        SkillFileDigest: {
+            /** @description `sha256:<hex>` of its bytes. */
+            digest: string;
+            /** @description Its path in the skill's directory. */
+            path: string;
+            /**
+             * Format: int64
+             * @description Its size in bytes.
+             */
+            size: number;
         };
         /**
          * @description What a skill's invocation is charged in, when it was declared in another
@@ -3835,6 +3916,58 @@ export interface operations {
             };
             /** @description `limit` outside 1 to 1000 or `offset` below 0 */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    check_copies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SkillCheckRequest"];
+            };
+        };
+        responses: {
+            /** @description One answer per copy, in order */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillCheckResponse"];
+                };
+            };
+            /** @description More than 100 copies, or a name or digest that is not one */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Agent Skills or skill discovery is off for this caller */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The approved skills could not be read */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

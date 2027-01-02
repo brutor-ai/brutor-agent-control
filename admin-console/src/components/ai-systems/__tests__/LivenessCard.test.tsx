@@ -106,7 +106,7 @@ describe('LivenessCard', () => {
         ['alive', 'Alive', '4 run(s) in the window.'],
         ['silent', 'Silent', 'No activity for 25.0 hours after running before.'],
         ['idle', 'Idle', 'No inbound calls in the window — on-demand, so not a fault.'],
-        ['unstarted', 'Unstarted', 'Has never run.'],
+        ['unstarted', 'Unstarted', 'No run has finished yet.'],
         ['not_configured', 'Not configured', 'The liveness expectation is disabled.'],
     ] as const)('renders state %s as "%s" with its reason', async (state, label, reason) => {
         mockFetch.mockResolvedValue(status({ state, reason }));
@@ -131,7 +131,7 @@ describe('LivenessCard', () => {
 
     it('a never-run system is unstarted, never silent or alive', async () => {
         mockFetch.mockResolvedValue(
-            status({ state: 'unstarted', reason: 'Has never run.', has_ever_run: false, last_run_at: null })
+            status({ state: 'unstarted', reason: 'No run has finished yet.', has_ever_run: false, last_run_at: null })
         );
         render(<LivenessCard aiSystemId="sys-1" />);
         expect(await screen.findByTestId('pill-unstarted')).toHaveAttribute('data-tone', 'neutral');
@@ -148,6 +148,13 @@ describe('LivenessCard', () => {
         render(<LivenessCard aiSystemId="sys-1" />);
         const note = await screen.findByTestId('never-checked');
         expect(note).toHaveTextContent('not a health verdict');
+    });
+
+    it('saves the default as it stands', async () => {
+        mockFetch.mockResolvedValue(status({ configured: false }));
+        render(<LivenessCard aiSystemId="sys-1" />);
+        fireEvent.click(await screen.findByTestId('liveness-save-default'));
+        await waitFor(() => expect(mockUpdate).toHaveBeenCalledWith('sys-1', { mode: status().expectation.mode }));
     });
 
     it('says when it is showing a default rather than a saved expectation', async () => {

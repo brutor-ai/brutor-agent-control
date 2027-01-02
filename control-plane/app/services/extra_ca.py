@@ -74,6 +74,14 @@ def trust_context() -> ssl.SSLContext:
     return context
 
 
+def trust_context_with(authorities: str) -> ssl.SSLContext:
+    """`trust_context()` and the certificate authorities (PEM) of one private
+    network of a tenant: for connections into that network and no others."""
+    context = trust_context()
+    context.load_verify_locations(cadata=authorities)
+    return context
+
+
 _PEM_CERTIFICATE = re.compile(rb"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----\s*", re.S)
 
 

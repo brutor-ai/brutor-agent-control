@@ -33,6 +33,7 @@ from app.database.models.admin import TenantAdmin
 from app.database.models.tenant import Tenant
 from app.services.ai_system_judgement_exclusion import PURPOSE_RATE, judged_holds
 from app.services.compliance.catalogs.base import EvidenceSpec
+from app.services.mfa import factors
 from app.services.mfa.policy import effective_mfa_policy, requires_2fa_for_admins, requires_2fa_for_end_users
 from app.services.compliance.resolvers._base import (
     DECLARED,
@@ -248,7 +249,7 @@ def out_of_grant_refused(ctx: ResolverContext, spec: EvidenceSpec) -> Outcome:
     attempts = ctx.db.execute(
         text(
             "SELECT p.id, p.record_id, a.verdict FROM proxy_logs p "
-            "LEFT JOIN action_records a ON a.record_id = p.record_id "
+            "LEFT JOIN action_records a ON a.record_id = p.record_id AND a.tenant_id = p.tenant_id "
             "WHERE p.tenant_id = :t AND p.timestamp >= :ws AND p.timestamp < :we "
             "AND p.resource_group_id = ANY(:gids) "
             "AND (p.agent_authz_decision = 'deny' "
@@ -336,7 +337,7 @@ def least_privilege_declared(ctx: ResolverContext, spec: EvidenceSpec) -> Outcom
 
 
 def _principal(ctx: ResolverContext, resolved_by: str):
-    """(kind, totp_enabled) for a resolver id, or None when it names no
+    """(kind, has a second factor) for a resolver id, or None when it names no
     authenticated principal of this tenant."""
     # An administrator of any registered principal: one pinned to
     # a tenant counts for its own tenant only, a platform-wide one for all.
@@ -347,7 +348,7 @@ def _principal(ctx: ResolverContext, resolved_by: str):
         if admin is None:
             continue
         if principal.platform_wide or getattr(admin, "tenant_id", None) == ctx.tenant_id:
-            return "admin", bool(admin.totp_enabled)
+            return "admin", factors.of(ctx.db, principal.name, admin).any
     if str(resolved_by).isdigit():
         row = ctx.db.execute(
             text("SELECT totp_enabled FROM end_users WHERE id = :i AND tenant_id = :t"),
@@ -409,7 +410,7 @@ def sensitive_reads_recorded(ctx: ResolverContext, spec: EvidenceSpec) -> Outcom
     row = ctx.db.execute(
         text(
             "SELECT count(*), count(p.record_id) FROM proxy_logs p "
-            "LEFT JOIN resource_groups rg ON rg.id = p.resource_group_id "
+            "LEFT JOIN resource_groups rg ON rg.id = p.resource_group_id AND rg.tenant_id = p.tenant_id "
             "WHERE p.tenant_id = :t AND p.timestamp >= :ws AND p.timestamp < :we "
             f"AND p.resource_group_id = ANY(:gids) AND {is_call_sql('p')} AND {where}"
         ),

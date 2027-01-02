@@ -923,7 +923,7 @@ async fn the_caller_is_the_immediate_system_not_the_runs_root(pool: PgPool) {
     // The new-caller cause names the immediate caller too.
     let t2 = "t-sb-immediate-new";
     common::seed_tenant(&pool, t2).await;
-    for s in ["sys-a", "sys-b", "sys-c", "sys-old"] {
+    for s in ["new-a", "new-b", "new-c", "new-old"] {
         seed_system(&pool, t2, s, "agent").await;
     }
     for i in 0..10 {
@@ -931,8 +931,8 @@ async fn the_caller_is_the_immediate_system_not_the_runs_root(pool: PgPool) {
             &pool,
             t2,
             &format!("o-{i}"),
-            "sys-c",
-            "sys-old",
+            "new-c",
+            "new-old",
             now - brutor_time::days(i + 1),
             3,
             None,
@@ -940,15 +940,15 @@ async fn the_caller_is_the_immediate_system_not_the_runs_root(pool: PgPool) {
         .await;
     }
     let cp = now - SignedDuration::from_hours(4);
-    // sys-a has been the ROOT of old runs too — only B is new as a caller.
+    // new-a has been the ROOT of old runs too — only B is new as a caller.
     for i in 0..3 {
         seed_chain_call(
             &pool,
             t2,
             &format!("r-{i}"),
-            "sys-c",
-            "sys-a",
-            Some("sys-old"),
+            "new-c",
+            "new-a",
+            Some("new-old"),
             now - brutor_time::days(i + 2),
             3,
             None,
@@ -959,19 +959,19 @@ async fn the_caller_is_the_immediate_system_not_the_runs_root(pool: PgPool) {
         &pool,
         t2,
         "n-0",
-        "sys-c",
-        "sys-a",
-        Some("sys-b"),
+        "new-c",
+        "new-a",
+        Some("new-b"),
         cp + SignedDuration::from_mins(30),
         3,
         None,
     )
     .await;
     assert_eq!(
-        cause::find_new_caller(&pool, t2, "sys-c", from, cp)
+        cause::find_new_caller(&pool, t2, "new-c", from, cp)
             .await
             .unwrap()
             .as_deref(),
-        Some("sys-b")
+        Some("new-b")
     );
 }

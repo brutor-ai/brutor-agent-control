@@ -87,6 +87,15 @@ describe('SystemOverviewPane', () => {
         expect(infra.getByText('primary')).toBeInTheDocument();
     });
 
+    it('has no section of the installation where the Control Plane sends none', async () => {
+        const own = RESPONSE.cards.filter((one) => ['llm_upstream', 'mcp_server'].includes(one.kind));
+        gatewayClient.getSystemOverview.mockResolvedValue({ ...RESPONSE, cards: own, counters: { healthy: 0, degraded: 1, down: 0, unknown: 0, disabled: 1 } });
+        await open();
+        expect(screen.queryByRole('heading', { name: 'Infrastructure' })).toBeNull();
+        expect(document.body.textContent).not.toMatch(/Postgres|Redis|Qdrant/);
+        expect(within(sectionOf('LLM Upstreams')).getByText('llm_upstream-m1')).toBeInTheDocument();
+    });
+
     it('explains an empty section instead of showing a blank box', async () => {
         gatewayClient.getSystemOverview.mockResolvedValue({ ...RESPONSE, cards: [] });
         await open();
@@ -96,7 +105,6 @@ describe('SystemOverviewPane', () => {
         expect(screen.getByTestId('system-overview-group-empty-mcp-servers')).toHaveTextContent(
             'No MCP servers registered for this tenant.',
         );
-        expect(screen.getByTestId('system-overview-group-empty-infrastructure')).toBeInTheDocument();
     });
 
     it('a card with a route deep-links; one without is inert', async () => {

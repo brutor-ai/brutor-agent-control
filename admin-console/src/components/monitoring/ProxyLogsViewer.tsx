@@ -103,6 +103,13 @@ interface ProxyLogsViewerProps {
     onDownload?: () => void;
 }
 
+/** A model takes seconds to answer, and that is no sign of trouble; a tool that does is slow. */
+const durationTone = (proxyType: string | undefined, ms: number | null | undefined): string => {
+    const [slow, verySlow] = proxyType === 'llm' ? [15_000, 60_000] : [500, 1000];
+    if (!ms || ms <= slow) return 'text-secondary';
+    return ms > verySlow ? 'text-orange-600' : 'text-yellow-600';
+};
+
 const ProxyLogsViewer: React.FC<ProxyLogsViewerProps> = ({
                                                              onRefresh,
                                                              onDownload
@@ -1081,9 +1088,7 @@ const ProxyLogsViewer: React.FC<ProxyLogsViewerProps> = ({
                     {/* Duration */}
                     <td className="px-2 py-1.5 whitespace-nowrap text-right">
                         <span className={`font-medium ${
-                            log.response?.duration_ms && log.response?.duration_ms > 1000 ? 'text-orange-600' :
-                                log.response?.duration_ms && log.response?.duration_ms > 500 ? 'text-yellow-600' :
-                                    'text-secondary'
+                            durationTone(log.proxy_type, log.response?.duration_ms)
                         }`}>
                             {formatDuration(log.response?.duration_ms)}
                         </span>
@@ -1116,7 +1121,10 @@ const ProxyLogsViewer: React.FC<ProxyLogsViewerProps> = ({
                 {/* Expanded Row Details */}
                 {isExpanded && (
                     <tr className="bg-surface-alt border-b border-default">
-                        <td colSpan={11} className="px-4 py-3">
+                        <td colSpan={11} className="p-0">
+                            {/* As wide as what is on screen, not as the table: the columns are
+                                wider than most screens, and the details stay beside them. */}
+                            <div className="sticky left-0 box-border w-[100cqw] px-4 py-3" data-testid="proxy-log-details">
                             {/* Toolbar — quick actions for the expanded row.
                                 "View" opens the full-data audit modal with
                                 every field on UnifiedProxyLogEntry pretty-
@@ -1621,6 +1629,7 @@ const ProxyLogsViewer: React.FC<ProxyLogsViewerProps> = ({
                                     )}
                                 </div>
                             </div>
+                            </div>
                         </td>
                     </tr>
                 )}
@@ -1806,7 +1815,7 @@ const ProxyLogsViewer: React.FC<ProxyLogsViewerProps> = ({
             )}
 
             {logs.length > 0 && (
-                <div className="flex-1 overflow-auto min-h-0 min-w-0">
+                <div className="flex-1 overflow-auto min-h-0 min-w-0" style={{ containerType: 'inline-size' }}>
                     <table className="text-xs table-fixed" style={{ width: colWidths.reduce((a, b) => a + b, 0) }}>
                         {/* colgroup drives the fixed column widths for both
                             header and body; the per-header drag handles below

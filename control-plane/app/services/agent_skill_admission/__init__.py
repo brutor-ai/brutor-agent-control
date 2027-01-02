@@ -10,8 +10,13 @@
   only) and records the normalised, redacted result as evidence bound to
   that content hash. The Control Plane never calls the runner.
 * `policy`: the tenant's admission policy, versioned and audited.
+* `content_check`: Brutor's own check of a version's files, in the Control
+  Plane: commands a host would run on load, and shells `allowed-tools`
+  pre-approves without limits.
 * `decision`: the decision for one version (content identity, trusted
-  origin, each required scanner, separation of duties).
+  origin, each required scanner, the content check, separation of duties).
+* `rescan`: when a published version is scanned again, and what a new result
+  means for it (`app/services/agent_skill_rescan_sweep.py` asks and commits).
 * `authorship`: who wrote a version (`agent_skills.content_authors`).
 * `service`: queue scans, decide, publish through admission, exceptions.
 

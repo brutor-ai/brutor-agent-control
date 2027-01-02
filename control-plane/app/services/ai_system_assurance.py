@@ -2378,7 +2378,7 @@ def _retention_gaps(db: Session, tenant_id: str) -> List[str]:
     from app.services.data_retention.policy import retention_disclosure
 
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    return retention_disclosure(tenant) if tenant is not None else []
+    return retention_disclosure(db, tenant) if tenant is not None else []
 
 
 def excluded_period(exclusions: Dict[str, Any]) -> Dict[str, Any]:

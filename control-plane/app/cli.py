@@ -12,6 +12,8 @@ The command line of the control plane.
                              inventory before it, the comparison after it
     <entry> admin-2fa-reset  break glass: remove an administrator's second factor
                              (USERNAME --reason TEXT --witness NAME)
+    <entry> automation-token NAME --reason TEXT
+                             a short-lived admin API token for a script on this host
     <entry> rotate-token-keys (--tenant ID ... | --all)
                              rotate the keys that sign Brutor tokens, and retire
                              the retiring keys whose window has passed
@@ -77,7 +79,7 @@ def check_environment(enterprise: bool) -> None:
 def require_environment() -> None:
     """For a command that runs or installs the control plane: refuse it
     (exit status 1) when a required variable is not set. `edition-reset`,
-    `admin-2fa-reset` and `--help` serve nothing and ask for nothing here.
+    `admin-2fa-reset`, `automation-token` and `--help` serve nothing and ask for nothing here.
 
     The required variables of the Enterprise Edition are its own to ask
     for: its licence check, which runs before this, says more than a line
@@ -85,7 +87,7 @@ def require_environment() -> None:
     from app import env_registry
 
     arguments = sys.argv[1:]
-    if arguments[:1] in (["edition-reset"], ["admin-2fa-reset"]) or "--help" in arguments or "--show-config" in arguments:
+    if arguments[:1] in (["edition-reset"], ["admin-2fa-reset"], ["automation-token"]) or "--help" in arguments or "--show-config" in arguments:
         return
     enterprise = env_registry.REGISTRY.holds_enterprise_variables()
     view = env_registry.REGISTRY.view(enterprise)
@@ -178,6 +180,12 @@ def dispatch() -> None:
         from app.services.mfa import break_glass
 
         break_glass.admin_2fa_reset()
+    elif len(sys.argv) > 1 and sys.argv[1] == 'automation-token':
+        # A script's way in, where administrators have a second factor.
+        sys.argv.pop(1)
+        from app.services.automation_token import automation_token
+
+        automation_token()
     elif len(sys.argv) > 1 and sys.argv[1] == 'rotate-token-keys':
         sys.exit(rotate_token_keys(sys.argv[2:]))
     elif len(sys.argv) > 1 and sys.argv[1] == 'edition-upgrade':

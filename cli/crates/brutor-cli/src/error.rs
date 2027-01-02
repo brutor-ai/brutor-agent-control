@@ -51,6 +51,8 @@ pub enum CliCode {
     GateFailed,
     /// Accepted, not complete.
     Pending,
+    /// A check could not look at everything.
+    Incomplete,
     /// The request's time budget (`--timeout`) ran out.
     Timeout,
     /// `--wait` ran out before the server completed.
@@ -99,7 +101,7 @@ pub enum CliCode {
 
 impl CliCode {
     /// Every CLI code.
-    pub const ALL: [CliCode; 38] = [
+    pub const ALL: [CliCode; 39] = [
         CliCode::Unexpected,
         CliCode::InvalidResponse,
         CliCode::OutputFailed,
@@ -116,6 +118,7 @@ impl CliCode {
         CliCode::ChangesPresent,
         CliCode::GateFailed,
         CliCode::Pending,
+        CliCode::Incomplete,
         CliCode::Timeout,
         CliCode::WaitTimeout,
         CliCode::Network,
@@ -159,6 +162,7 @@ impl CliCode {
             CliCode::ChangesPresent => "changes_present",
             CliCode::GateFailed => "gate_failed",
             CliCode::Pending => "pending",
+            CliCode::Incomplete => "incomplete",
             CliCode::Timeout => "timeout",
             CliCode::WaitTimeout => "wait_timeout",
             CliCode::Network => "network",
@@ -201,6 +205,7 @@ impl CliCode {
             CliCode::Invalid => Exit::Refused,
             CliCode::ChangesPresent => Exit::Changes,
             CliCode::GateFailed => Exit::GateFailed,
+            CliCode::Incomplete => Exit::Incomplete,
             CliCode::Pending | CliCode::WaitTimeout => Exit::Pending,
             CliCode::Timeout
             | CliCode::Network
@@ -251,6 +256,7 @@ impl CliCode {
             CliCode::ChangesPresent => "`diff --exit-code` found changes",
             CliCode::GateFailed => "A gate failed",
             CliCode::Pending => "Accepted, not complete yet",
+            CliCode::Incomplete => "A check could not look at everything",
             CliCode::Timeout => "The request's time budget (`--timeout`) ran out before an answer",
             CliCode::WaitTimeout => "`--wait` ran out before the server completed",
             CliCode::Network => "The server could not be reached",

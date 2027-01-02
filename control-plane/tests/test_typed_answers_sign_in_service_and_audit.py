@@ -203,6 +203,7 @@ def test_a_sign_in_answer_has_no_member_that_is_null_for_being_absent(h):
     body = h.client.post(LOGIN, json=CREDENTIALS).json()
     assert set(body) == {
         "requires_2fa", "temp_token", "admin_type", "tenant_id", "tenant_display_name", "admin",
+        "second_factors", "passkeys_at", "passkeys_only",
     }
     assert secret  # the answer carries no secret of the second factor
 

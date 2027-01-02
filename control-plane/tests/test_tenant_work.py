@@ -67,9 +67,9 @@ def test_a_skill_source_is_read_when_its_tenant_may_work(h, monkeypatch, hold, r
         s.commit()
     monkeypatch.setattr(sources, "SessionLocal", h.Factory)
     _set(h, "t1", hold)
-    assert sources._fetch_due_source_ids() == ["src-t2"]
+    assert [source for source, _ in sources._fetch_due_sources()] == ["src-t2"]
     _set(h, "t1", release)
-    assert sorted(sources._fetch_due_source_ids()) == ["src-t1", "src-t2"]
+    assert sorted(source for source, _ in sources._fetch_due_sources()) == ["src-t1", "src-t2"]
 
 
 @pytest.mark.parametrize("hold,release", HOLDS)

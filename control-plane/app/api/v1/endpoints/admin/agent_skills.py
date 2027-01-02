@@ -31,10 +31,10 @@ from app.constants import agent_skill as skill_constants
 import hashlib
 from ulid import ULID
 from datetime import datetime, timezone
-from typing import Union, Optional, List
+from typing import Any, Dict, List, Optional, Union
 
 from fastapi import APIRouter, HTTPException, Depends, Query, Request, UploadFile, File, Form
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from app.core.sync_bridge import block_on
 from app.constants.agent_skill import SkillStatus, SkillResourceType, ScriptLanguage, ScriptExecutionMode, AssetType, SkillDisclosureMode
@@ -48,7 +48,8 @@ from app.core.refusal import Refusal
 from app.services.agent_skill_format import archive as skill_archive
 from app.services.agent_skill_format import report as skill_report
 from app.services.agent_skill_format.diagnostics import BRUTOR, Diagnostic
-from app.database import skill_version_lock
+from app.constants.agent_skill_block_list import BLOCKED_CODE
+from app.database import skill_block_list_ddl, skill_version_lock
 from app.database import get_db
 from app.database.models.agent_skill import AgentSkill, resource_group_agent_skills
 from app.database.models.agent_skill_execution import AgentSkillExecution
@@ -114,6 +115,9 @@ from app.middleware.trusted_proxies import client_ip
 from app.services import agent_skill_groups as skill_groups  # noqa: E402
 from app.services.agent_skill_groups import _assign_skill_to_groups  # noqa: E402
 from app.services import agent_skill_admin as skill_admin  # noqa: E402
+from app.services.agent_skill_admission import policy as admission_policy  # noqa: E402
+from app.services.agent_skill_admission import rescan  # noqa: E402
+from app.services import agent_skill_block_list, agent_skill_upstream  # noqa: E402
 
 # =============================================================================
 # Serialization Helpers
@@ -129,16 +133,49 @@ _set_skill_trust = skill_admin.set_skill_trust
 SKILL_LIST_LIMIT_MAX = 500
 
 
+def _rescan_marks(db: Optional[Session], skills: List[AgentSkill]) -> Dict[str, Dict[str, Any]]:
+    """The marks of one tenant's skills (`agent_skill_admission/rescan.py`)."""
+    if db is None or not skills:
+        return {}
+    return rescan.marks(db, skills, admission_policy.current(db, skills[0].tenant_id).policy)
+
+
+def _block_marks(db: Optional[Session], skills: List[AgentSkill]) -> Dict[str, Dict[str, Any]]:
+    """The entries of the block list for one tenant's skills."""
+    if db is None or not skills:
+        return {}
+    return agent_skill_block_list.marks(db, skills[0].tenant_id, skills)
+
+
+def _repository_marks(db: Optional[Session], skills: List[AgentSkill]) -> Dict[str, Dict[str, Any]]:
+    """Whether the repositories of one tenant's skills still hold their files."""
+    if db is None or not skills:
+        return {}
+    return agent_skill_upstream.marks(db, skills[0].tenant_id, skills)
+
+
 def _skill_to_response(
     skill: AgentSkill,
     include_content: bool = False,
     include_groups: bool = False,
+    rescan_marks: Optional[Dict[str, Dict[str, Any]]] = None,
+    block_marks: Optional[Dict[str, Dict[str, Any]]] = None,
+    repository_marks: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> dict:
     """
     Convert AgentSkill ORM model to API response dict.
-    Mirrors LLModelsManager.to_response() pattern.
+    Mirrors LLModelsManager.to_response() pattern. `rescan_marks`: the marks
+    of the page the skill is on (`_rescan_marks`), `block_marks` the entries of
+    the block list for that page, `repository_marks` what is known of its repositories;
+    without them, its own are read.
     """
     data = skill.to_dict(include_content=include_content)
+    marks = rescan_marks if rescan_marks is not None else _rescan_marks(object_session(skill), [skill])
+    data["rescan_finding"] = marks.get(skill.id)
+    blocks = block_marks if block_marks is not None else _block_marks(object_session(skill), [skill])
+    data["blocked"] = blocks.get(skill.id)
+    repositories = repository_marks if repository_marks is not None else _repository_marks(object_session(skill), [skill])
+    data["repository"] = repositories.get(skill.id)
 
     # Group assignments via resource_group_agent_skills
     try:
@@ -212,6 +249,9 @@ def _raise_if_locked(exc: BaseException, db: Session, skill_id: str) -> None:
     """The database refused a write to a version that is not a draft (a
     write that raced its validate or publish): the same `409` the route
     gives when it sees the status first."""
+    if skill_block_list_ddl.is_blocked_error(exc):
+        db.rollback()
+        raise Refusal(409, BLOCKED_CODE, str(getattr(exc, "orig", exc)).split("\n", 1)[0]) from None
     if not skill_version_lock.is_locked_error(exc):
         return
     db.rollback()
@@ -316,13 +356,19 @@ def create_agent_skills_admin_router(
             # The handler's own dict: the response model filters it (an
             # answer built as the model would drop undeclared members
             # before anything could notice).
+            marks = _rescan_marks(db, skills)
+            blocks = _block_marks(db, skills)
+            repositories = _repository_marks(db, skills)
             return {
                 "limits": skill_admin.skill_limits(),
                 "skills": {
                     skill.id: _skill_to_response(
                         skill,
                         include_content=include_content,
-                        include_groups=include_groups
+                        include_groups=include_groups,
+                        rescan_marks=marks,
+                        block_marks=blocks,
+                        repository_marks=repositories,
                     )
                     for skill in skills
                 },
@@ -352,8 +398,9 @@ def create_agent_skills_admin_router(
         `not_configured`; `unknown` when the gateway does not answer), why,
         and what it means. `unavailable` is a runner whose sandbox self-test
         fails (a kernel without Landlock, for one): every script is refused
-        (`sandbox_unavailable`) and the detail names the remedy. Kept for
-        ten seconds.
+        (`sandbox_unavailable`) and the detail names the remedy. `scanners`
+        says of each skill scanner whether it works there. Kept for ten
+        seconds.
         """,
     )
     def get_runner_status(
@@ -944,6 +991,7 @@ def create_agent_skills_admin_router(
             # Locked for the transition: a concurrent edit of the same
             # version waits, so the content validated is the content
             # published.
+            agent_skill_block_list.lock(db, tenant_id)
             skill = db.query(AgentSkill).filter(
                 AgentSkill.id == skill_id,
                 AgentSkill.tenant_id == tenant_id
@@ -1334,8 +1382,12 @@ def create_agent_skills_admin_router(
                 skills = [s for s in skills if any(t in s.get_tags() for t in search.tags)]
                 total = len(skills)
 
+            marks = _rescan_marks(db, skills)
+            blocks = _block_marks(db, skills)
+            repositories = _repository_marks(db, skills)
             return AgentSkillSearchResponse(
-                skills=[_skill_to_response(s, include_groups=True) for s in skills],
+                skills=[_skill_to_response(s, include_groups=True, rescan_marks=marks, block_marks=blocks,
+                                           repository_marks=repositories) for s in skills],
                 total=total,
                 offset=search.offset,
                 limit=search.limit

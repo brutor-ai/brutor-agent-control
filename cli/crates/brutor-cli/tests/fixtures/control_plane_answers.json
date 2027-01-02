@@ -273,6 +273,10 @@
       "status": 200,
       "response": {
         "requires_2fa_enrollment": true,
+        "enroll_with": [
+          "passkey",
+          "totp"
+        ],
         "temp_token": "{{temp_token}}",
         "admin_type": "tenant",
         "tenant_id": "t1",
@@ -297,6 +301,11 @@
       "status": 200,
       "response": {
         "requires_2fa": true,
+        "second_factors": [
+          "totp"
+        ],
+        "passkeys_at": [],
+        "passkeys_only": false,
         "temp_token": "{{temp_token}}",
         "admin_type": "tenant",
         "tenant_id": "t1",

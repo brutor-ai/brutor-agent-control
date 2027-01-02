@@ -3,273 +3,313 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState } from 'react';
-import { Shield, ShieldCheck, ShieldOff, Loader, AlertTriangle, KeyRound } from 'lucide-react';
-import { useGateway } from '../../hooks/useGateway';
-import { errorMessage, errorStatus } from '../../lib/narrow';
+/**
+ * How the signed-in administrator signs in: their passkeys, an authenticator
+ * app, and the recovery codes. Every change asks for a proof of now first
+ * (./ProveItIsYou.tsx), and one thing is open at a time.
+ */
+
+import React, { useCallback, useEffect, useState } from 'react';
+import { AlertTriangle, KeyRound, Loader, Pencil, ShieldCheck, Smartphone, Trash2 } from 'lucide-react';
+import { useAuth } from '../../hooks/useAuth';
+import { errorMessage } from '../../lib/narrow';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
+import { createPasskey, whyNoPasskeysHere } from '../../lib/passkey';
+import type { FreshProof } from '../../lib/freshProof';
+import type { Passkey, PasskeyList, TwoFactorSetupSecret, TwoFactorStatus } from '../../lib/gatewayApi/auth';
+import { HelpTip } from '../ui/HelpTip';
+import { AboutPasskeys, AddPasskeyForm, FIELD, MAIN, Note, PLAIN, Problem } from './PasskeyPieces';
+import { ProveItIsYou } from './ProveItIsYou';
 import { RecoveryCodesPanel, TwoFactorQrStep } from './TwoFactorPieces';
-import type { TwoFactorStatus } from '../../lib/gatewayApi/auth';
 
 interface TwoFactorSetupProps {
     onStatusChange?: (enabled: boolean) => void;
 }
 
-export function TwoFactorSetup({ onStatusChange }: TwoFactorSetupProps) {
-    const { gatewayClient } = useGateway();
-    const [status, setStatus] = useState<TwoFactorStatus | null>(null);
-    const [loading, setLoading] = useState(false);
-    const [step, setStep] = useState<'idle' | 'qr' | 'codes' | 'disable' | 'regenerate'>('idle');
-    const [qrData, setQrData] = useState<{ qr_code: string; secret: string } | null>(null);
-    const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
-    const [code, setCode] = useState('');
-    const [error, setError] = useState('');
-    const [statusFailed, setStatusFailed] = useState(false);
+/** What is open. A question the browser was asked for a new passkey waits in `make`. */
+type Open =
+    | { is: 'nothing' }
+    | { is: 'prove-add' }
+    | { is: 'make'; options: unknown }
+    | { is: 'remove'; passkey: Passkey }
+    | { is: 'rename'; passkey: Passkey }
+    | { is: 'prove-app' }
+    | { is: 'scan'; qr: TwoFactorSetupSecret }
+    | { is: 'remove-app' }
+    | { is: 'new-codes' }
+    | { is: 'codes'; codes: string[] };
 
-    const loadStatus = async () => {
-        try {
-            setStatus((await gatewayClient?.getTwoFactorStatus()) ?? null);
-        } catch (e) {
-            // Must stop the guard below from re-firing: with `status` still null
-            // and `loading` back to false, a failed read re-requested forever.
-            setStatusFailed(true);
-            setError(errorMessage(e, 'Failed to load 2FA status'));
-        }
-    };
+const NOTHING: Open = { is: 'nothing' };
+const day = (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleDateString(undefined, { dateStyle: 'medium' }) : null);
 
-    // Load status on mount
-    if (status === null && !loading && !statusFailed) {
-        setLoading(true);
-        runBackground(loadStatus().finally(() => setLoading(false)), 'status');
-    }
-
-    const startSetup = async () => {
-        setError('');
-        setLoading(true);
-        try {
-            setQrData((await gatewayClient?.startTwoFactorSetup()) ?? null);
-            setStep('qr');
-        } catch (e) {
-            setError(errorMessage(e, 'Failed to start 2FA setup'));
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    const verifyCode = async () => {
-        setError('');
-        if (code.length < 6) { setError('Enter a 6-digit code'); return; }
-        setLoading(true);
-        try {
-            const resp = await gatewayClient?.verifyTwoFactorSetup(code);
-            const codes = resp?.recovery_codes ?? [];
-            setRecoveryCodes(codes);
-            setStep('codes');
-            setStatus({ enabled: true, recovery_codes_remaining: codes.length });
-            onStatusChange?.(true);
-        } catch (e) {
-            setError(errorMessage(e, 'Invalid code. Try again.'));
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    // New recovery codes replace every old one; a current code from the
-    // authenticator app is what makes them.
-    const regenerate = async () => {
-        setError('');
-        if (code.length < 6) { setError('Enter your current 6-digit code'); return; }
-        setLoading(true);
-        try {
-            const codes = (await gatewayClient?.regenerateRecoveryCodes(code))?.recovery_codes ?? [];
-            setRecoveryCodes(codes);
-            setStatus((prev) => ({ enabled: prev?.enabled ?? true, verified_at: prev?.verified_at, recovery_codes_remaining: codes.length }));
-            setStep('codes');
-        } catch (e) {
-            setError(errorMessage(e, 'Invalid code'));
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    const disable2FA = async () => {
-        setError('');
-        if (code.length < 6) { setError('Enter your current 6-digit code'); return; }
-        setLoading(true);
-        try {
-            await gatewayClient?.disableTwoFactor(code);
-            setStatus({ enabled: false });
-            setStep('idle');
-            setCode('');
-            onStatusChange?.(false);
-        } catch (e) {
-            setError(errorMessage(e, 'Invalid code'));
-            // 409: the tenant's two-factor policy requires 2FA of its
-            // administrators, so it cannot be switched off. The message is
-            // the control plane's; another code would not change the answer,
-            // so the code entry is closed rather than left inviting a retry.
-            if (errorStatus(e) === 409) {
-                setStep('idle');
-                setCode('');
-            }
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    if (loading && status === null) {
-        return (
-            <div className="flex items-center gap-2 text-muted">
-                <Loader className="w-4 h-4 animate-spin" /> Loading 2FA status...
+const Group: React.FC<{ icon: React.ReactNode; title: string; help: string; state: string; children: React.ReactNode }> = ({
+    icon, title, help, state, children,
+}) => (
+    <section aria-label={title} className="bg-surface border border-default rounded-lg p-5 space-y-4">
+        <div className="flex items-start gap-3">
+            {icon}
+            <div>
+                <div className="flex items-center gap-1">
+                    <h3 className="text-base font-semibold text-default">{title}</h3>
+                    <HelpTip text={help} ariaLabel={`Help: ${title}`} />
+                </div>
+                <p className="text-sm text-muted">{state}</p>
             </div>
-        );
-    }
+        </div>
+        {children}
+    </section>
+);
 
-    // Unknown is not "off": offering "Enable 2FA" here would misreport an account
-    // that may already be protected.
-    if (status === null && statusFailed) {
+export function TwoFactorSetup({ onStatusChange }: TwoFactorSetupProps) {
+    const { gatewayClient } = useAuth();
+    const [status, setStatus] = useState<TwoFactorStatus | null>(null);
+    const [list, setList] = useState<PasskeyList | null>(null);
+    const [failed, setFailed] = useState('');
+    const [open, setOpen] = useState<Open>(NOTHING);
+    const [done, setDone] = useState('');
+    const [code, setCode] = useState('');
+    const [name, setName] = useState('');
+    const [busy, setBusy] = useState(false);
+    const [problem, setProblem] = useState('');
+
+    const load = useCallback(
+        () => Promise.all([gatewayClient.getTwoFactorStatus(), gatewayClient.listPasskeys()]).then(
+            ([now, mine]) => {
+                setStatus(now);
+                setList(mine);
+                setFailed('');
+                return now;
+            },
+            // Unknown is not "off": nothing is offered that would misreport
+            // an account that may already be protected.
+            (error: unknown) => {
+                setFailed(errorMessage(error, 'How you sign in could not be read.'));
+                return null;
+            },
+        ),
+        [gatewayClient],
+    );
+    useEffect(() => runBackground(load(), 'read the second factors'), [load]);
+
+    const show = (next: Open) => {
+        setOpen(next);
+        setCode('');
+        setProblem('');
+        setDone('');
+    };
+    /** Something changed: read it all again, and say what happened. */
+    const changed = async (words: string, codes: string[] = []) => {
+        const now = await load();
+        if (now) onStatusChange?.(now.enabled || now.passkeys > 0);
+        show(codes.length > 0 ? { is: 'codes', codes } : NOTHING);
+        setDone(words);
+    };
+
+    const verify = async () => {
+        setBusy(true);
+        setProblem('');
+        try {
+            const answer = await gatewayClient.verifyTwoFactorSetup(code);
+            await changed('Your authenticator app is set up.', answer.recovery_codes ?? []);
+        } catch (error) {
+            setProblem(errorMessage(error, 'Invalid code. Try again.'));
+        } finally {
+            setBusy(false);
+        }
+    };
+    const rename = async (event: React.FormEvent, passkey: Passkey) => {
+        event.preventDefault();
+        setBusy(true);
+        try {
+            await gatewayClient.renamePasskey(passkey.id, name.trim());
+            await changed('The passkey has its new name.');
+        } catch (error) {
+            setProblem(errorMessage(error, 'The name was not changed.'));
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    if (failed) {
         return (
             <div className="bg-surface border border-default rounded-lg p-5 space-y-3">
-                <div className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg flex items-center gap-2">
-                    <AlertTriangle className="w-4 h-4 text-red-500" />
-                    <p className="text-sm text-red-700 dark:text-red-400">{error}</p>
-                </div>
-                <button
-                    onClick={() => { setError(''); setStatusFailed(false); }}
-                    className="px-4 py-2 border border-strong rounded-md hover:bg-surface-alt text-sm text-secondary"
-                >
-                    Retry
-                </button>
+                <Problem>{failed}</Problem>
+                <button type="button" onClick={asyncHandler(load, 'read the second factors')} className={PLAIN}>Retry</button>
+            </div>
+        );
+    }
+    if (status === null || list === null) {
+        return (
+            <div role="status" className="flex items-center gap-2 text-muted">
+                <Loader className="w-4 h-4 animate-spin" aria-hidden="true" /> Loading how you sign in...
             </div>
         );
     }
 
+    const here = window.location.hostname;
+    const idle = open.is === 'nothing';
+    const codesLeft = status.recovery_codes_remaining;
+    const main = list.console_address;
+    const moved = main && main !== here && !list.passkeys.some((one) => one.address === main);
+    const cancel = () => show(NOTHING);
+
     return (
-        <div className="bg-surface border border-default rounded-lg p-5">
-            <div className="flex items-center gap-3 mb-4">
-                {status?.enabled ? (
-                    <ShieldCheck className="w-6 h-6 text-green-500" />
-                ) : (
-                    <Shield className="w-6 h-6 text-muted" />
+        <div className="space-y-6">
+            <p role="status" className={done ? 'text-sm text-green-700 dark:text-green-400' : 'sr-only'}>{done}</p>
+
+            {!status.enabled && status.passkeys === 0 && (
+                <Note>Your password alone signs you in. Add a passkey: a stolen password is then worth nothing.</Note>
+            )}
+
+            {open.is === 'codes' && (
+                <section aria-label="New recovery codes" className="bg-surface border border-default rounded-lg p-5">
+                    <RecoveryCodesPanel codes={open.codes} onDone={cancel} />
+                </section>
+            )}
+
+            <Group
+                icon={<KeyRound className="w-6 h-6 text-primary-600" aria-hidden="true" />}
+                title="Passkeys"
+                help="A passkey signs you in by itself, with your fingerprint, your face or the PIN of your device. Nothing can be copied or typed into a false page. Add one on every device you use."
+                state={list.passkeys.length === 0 ? 'You have none yet.' : `You have ${list.passkeys.length} of at most ${list.most}.`}
+            >
+                {moved && (
+                    <Note>
+                        Your organization&rsquo;s console has a new address: <strong className="break-all">{main}</strong>. Your passkeys work
+                        here, at the old one, and not there. While you can, set up an authenticator app or make new recovery codes below:
+                        with one of them you sign in at the new address, and add a passkey there.
+                    </Note>
                 )}
-                <div>
-                    <h3 className="text-base font-semibold text-default">Two-Factor Authentication</h3>
-                    <p className="text-sm text-muted">
-                        {status?.enabled
-                            ? 'Enabled — your account is protected with TOTP'
-                            : 'Add an extra layer of security to your account'}
-                    </p>
-                </div>
-            </div>
+                {list.passkeys.length > 0 && (
+                    <ul className="divide-y divide-default border border-default rounded-md">
+                        {list.passkeys.map((one) => (
+                            <li key={one.id} className="p-3 space-y-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="min-w-0">
+                                        <p className="text-sm font-medium text-default break-words">{one.name}</p>
+                                        <p className="text-xs text-muted">
+                                            Added {day(one.created_at)}{one.last_used_at ? `, last used ${day(one.last_used_at)}` : ', not used yet'}
+                                            {one.synced && ', kept by your device’s maker for your other devices too'}
+                                        </p>
+                                        {one.address !== here && (
+                                            <p className="mt-1 flex items-center gap-1 text-xs text-amber-700 dark:text-amber-400">
+                                                <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0" aria-hidden="true" /> Works at {one.address} only, not here.
+                                            </p>
+                                        )}
+                                    </div>
+                                    {idle && (
+                                        <div className="flex gap-2">
+                                            <button type="button" className={PLAIN} aria-label={`Rename the passkey ${one.name}`}
+                                                onClick={() => { show({ is: 'rename', passkey: one }); setName(one.name); }}>
+                                                <Pencil className="w-4 h-4" aria-hidden="true" /> Rename
+                                            </button>
+                                            <button type="button" className={PLAIN} aria-label={`Remove the passkey ${one.name}`} onClick={() => show({ is: 'remove', passkey: one })}>
+                                                <Trash2 className="w-4 h-4" aria-hidden="true" /> Remove
+                                            </button>
+                                        </div>
+                                    )}
+                                </div>
+                                {open.is === 'rename' && open.passkey.id === one.id && (
+                                    <form className="flex flex-wrap items-center gap-2" onSubmit={asyncHandler((e: React.FormEvent) => rename(e, one), 'rename a passkey')}>
+                                        <input aria-label="New name" className={`${FIELD} sm:w-64`} value={name} maxLength={60} autoFocus required onChange={(e) => setName(e.target.value)} />
+                                        <button type="submit" className={MAIN} disabled={busy || name.trim() === ''}>Save</button>
+                                        <button type="button" className={PLAIN} onClick={cancel}>Cancel</button>
+                                        {problem && <Problem>{problem}</Problem>}
+                                    </form>
+                                )}
+                                {open.is === 'remove' && open.passkey.id === one.id && (
+                                    <ProveItIsYou act="remove_passkey" button="Remove" danger onCancel={cancel}
+                                        onProved={async (proof: FreshProof) => {
+                                            await gatewayClient.removePasskey(one.id, proof);
+                                            await changed(`The passkey ${one.name} is removed. Your other sessions were signed out.`);
+                                        }}>
+                                        <p>
+                                            It stops working at once, and every other session of yours is signed out. Delete it on the device as
+                                            well, or the device goes on offering it.
+                                        </p>
+                                    </ProveItIsYou>
+                                )}
+                            </li>
+                        ))}
+                    </ul>
+                )}
+                {idle && (list.passkeys.length === 0 && <AboutPasskeys />)}
+                {idle && (whyNoPasskeysHere() !== null
+                    ? <Note>{whyNoPasskeysHere()}</Note>
+                    : list.passkeys.length < list.most && (
+                        <button type="button" className={MAIN} onClick={() => show({ is: 'prove-add' })}>
+                            <KeyRound className="w-4 h-4" aria-hidden="true" /> Add a passkey
+                        </button>
+                    ))}
+                {open.is === 'prove-add' && (
+                    <ProveItIsYou act="add_passkey" button="Go on" onCancel={cancel}
+                        onProved={async (proof) => show({ is: 'make', options: await gatewayClient.askToAddPasskey(proof) })} />
+                )}
+                {open.is === 'make' && (
+                    <AddPasskeyForm
+                        aside={<button type="button" className={PLAIN} onClick={cancel}>Cancel</button>}
+                        onAdd={async (called) => {
+                            const answer = await gatewayClient.addPasskey(called, await createPasskey(open.options));
+                            await changed(`The passkey ${called} is added. It signs you in from now on.`, answer.recovery_codes);
+                        }}
+                    />
+                )}
+            </Group>
 
-            {error && (
-                <div className="mb-4 p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg flex items-center gap-2">
-                    <AlertTriangle className="w-4 h-4 text-red-500" />
-                    <p className="text-sm text-red-700 dark:text-red-400">{error}</p>
-                </div>
-            )}
+            <Group
+                icon={<Smartphone className={`w-6 h-6 ${status.enabled ? 'text-green-500' : 'text-muted'}`} aria-hidden="true" />}
+                title="Authenticator app"
+                help="An app on your phone that shows a new code of six digits every half minute, such as Google Authenticator, Microsoft Authenticator or 1Password. You type the code after your password."
+                state={status.enabled ? 'On: after your password you can type a code of your app.' : status.passkeys_only ? 'Not used: your organization takes passkeys only.' : 'Off'}
+            >
+                {idle && !status.enabled && !status.passkeys_only && (
+                    <button type="button" className={status.passkeys > 0 ? PLAIN : MAIN} onClick={() => show({ is: 'prove-app' })}>Set up an app</button>
+                )}
+                {idle && status.enabled && (
+                    <button type="button" className={PLAIN} onClick={() => show({ is: 'remove-app' })}>
+                        <Trash2 className="w-4 h-4" aria-hidden="true" /> Remove the app
+                    </button>
+                )}
+                {open.is === 'prove-app' && (
+                    <ProveItIsYou act="set_up_app" button="Go on" onCancel={cancel}
+                        onProved={async (proof) => show({ is: 'scan', qr: await gatewayClient.startTwoFactorSetup(proof) })} />
+                )}
+                {open.is === 'scan' && (
+                    <>
+                        {problem && <Problem>{problem}</Problem>}
+                        <TwoFactorQrStep qr={open.qr} code={code} onCodeChange={setCode} onVerify={asyncHandler(verify, 'verify the app')} onCancel={cancel} loading={busy} />
+                    </>
+                )}
+                {open.is === 'remove-app' && (
+                    <ProveItIsYou act="remove_app" button="Remove the app" danger onCancel={cancel}
+                        onProved={async (proof) => {
+                            await gatewayClient.disableTwoFactor(proof);
+                            await changed('The authenticator app is removed. Your other sessions were signed out.');
+                        }}>
+                        <p>Its codes stop working at once, and every other session of yours is signed out.</p>
+                    </ProveItIsYou>
+                )}
+            </Group>
 
-            {/* Idle — show enable/disable button */}
-            {step === 'idle' && !status?.enabled && (
-                <button
-                    onClick={asyncHandler(startSetup, 'click')}
-                    disabled={loading}
-                    className="px-4 py-2 bg-primary-600 text-white rounded-md hover:bg-primary-700 disabled:opacity-50 text-sm"
+            {(status.enabled || status.passkeys > 0) && (
+                <Group
+                    icon={<ShieldCheck className="w-6 h-6 text-primary-600" aria-hidden="true" />}
+                    title="Recovery codes"
+                    help="For the day you lose your phone or computer. Each code signs you in once, after your password. Keep them where you do not keep the password."
+                    state={codesLeft === 1 ? '1 recovery code left' : `${codesLeft} recovery codes left`}
                 >
-                    {loading ? 'Setting up...' : 'Enable 2FA'}
-                </button>
-            )}
-
-            {step === 'idle' && status?.enabled && (
-                <div className="space-y-3">
-                    {typeof status.recovery_codes_remaining === 'number' && (
-                        <p className={`text-sm ${status.recovery_codes_remaining <= 2 ? 'text-amber-700 dark:text-amber-400' : 'text-muted'}`}>
-                            {status.recovery_codes_remaining === 1
-                                ? '1 recovery code left'
-                                : `${status.recovery_codes_remaining} recovery codes left`}
-                        </p>
+                    {codesLeft <= 2 && idle && <Note>You have few left. Make new ones now.</Note>}
+                    {idle && <button type="button" className={PLAIN} onClick={() => show({ is: 'new-codes' })}>Make new recovery codes</button>}
+                    {open.is === 'new-codes' && (
+                        <ProveItIsYou act="new_recovery_codes" button="Make new codes" onCancel={cancel}
+                            onProved={async (proof) => {
+                                const answer = await gatewayClient.regenerateRecoveryCodes(proof);
+                                await changed('You have new recovery codes. The old ones do not work any more.', answer.recovery_codes ?? []);
+                            }}>
+                            <p>Your old recovery codes, used or not, stop working.</p>
+                        </ProveItIsYou>
                     )}
-                    <div className="flex flex-wrap gap-2">
-                        <button
-                            onClick={() => { setStep('regenerate'); setCode(''); setError(''); }}
-                            className="px-4 py-2 border border-strong rounded-md hover:bg-surface-alt text-sm text-secondary flex items-center gap-2"
-                        >
-                            <KeyRound className="w-4 h-4" /> Make new recovery codes
-                        </button>
-                        <button
-                            onClick={() => { setStep('disable'); setCode(''); setError(''); }}
-                            className="px-4 py-2 bg-red-600 text-white rounded-md hover:bg-red-700 text-sm flex items-center gap-2"
-                        >
-                            <ShieldOff className="w-4 h-4" /> Disable 2FA
-                        </button>
-                    </div>
-                </div>
-            )}
-
-            {/* QR Code step */}
-            {step === 'qr' && qrData && (
-                <TwoFactorQrStep
-                    qr={qrData}
-                    code={code}
-                    onCodeChange={setCode}
-                    onVerify={asyncHandler(verifyCode, 'click')}
-                    onCancel={() => { setStep('idle'); setCode(''); setError(''); }}
-                    loading={loading}
-                />
-            )}
-
-            {/* Recovery codes, shown once */}
-            {step === 'codes' && recoveryCodes.length > 0 && (
-                <RecoveryCodesPanel
-                    codes={recoveryCodes}
-                    onDone={() => { setStep('idle'); setRecoveryCodes([]); setCode(''); }}
-                />
-            )}
-
-            {/* New recovery codes: a current code makes them */}
-            {step === 'regenerate' && (
-                <div className="space-y-3">
-                    <p className="text-sm text-secondary">
-                        Enter your current 6-digit code. Your old recovery codes, used or not, will stop working.
-                    </p>
-                    <div className="flex gap-2">
-                        <input
-                            type="text"
-                            value={code}
-                            onChange={e => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                            className="flex-1 px-3 py-2 bg-surface border border-strong rounded-md text-default text-center text-lg tracking-widest font-mono focus:ring-2 focus:ring-primary min-h-0 min-w-0"
-                            placeholder="000000"
-                            maxLength={6}
-                            autoFocus
-                        />
-                        <button onClick={asyncHandler(regenerate, 'click')} disabled={loading || code.length < 6} className="px-4 py-2 bg-primary-600 text-white rounded-md hover:bg-primary-700 disabled:opacity-50">
-                            {loading ? <Loader className="w-4 h-4 animate-spin" /> : 'Make new codes'}
-                        </button>
-                    </div>
-                    <button onClick={() => { setStep('idle'); setCode(''); setError(''); }} className="text-sm text-muted hover:text-default">Cancel</button>
-                </div>
-            )}
-
-            {/* Disable confirmation */}
-            {step === 'disable' && (
-                <div className="space-y-3">
-                    <p className="text-sm text-secondary">Enter your current 6-digit code to disable 2FA:</p>
-                    <div className="flex gap-2">
-                        <input
-                            type="text"
-                            value={code}
-                            onChange={e => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                            className="flex-1 px-3 py-2 bg-surface border border-strong rounded-md text-default text-center text-lg tracking-widest font-mono focus:ring-2 focus:ring-primary min-h-0 min-w-0"
-                            placeholder="000000"
-                            maxLength={6}
-                            autoFocus
-                        />
-                        <button onClick={asyncHandler(disable2FA, 'click')} disabled={loading || code.length < 6} className="px-4 py-2 bg-red-600 text-white rounded-md hover:bg-red-700 disabled:opacity-50">
-                            {loading ? <Loader className="w-4 h-4 animate-spin" /> : 'Disable'}
-                        </button>
-                    </div>
-                    <button onClick={() => { setStep('idle'); setCode(''); setError(''); }} className="text-sm text-muted hover:text-default">Cancel</button>
-                </div>
+                </Group>
             )}
         </div>
     );

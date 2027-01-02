@@ -1003,7 +1003,7 @@ dependencies = [
 
 [[package]]
 name = "brutor-gateway-core"
-version = "0.11.37"
+version = "0.11.38"
 dependencies = [
  "anyhow",
  "arc-swap",

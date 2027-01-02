@@ -50,14 +50,15 @@ use reqwest::Method;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::models::db::LlmModel;
+use crate::services::outbound_policy::PolicyClient;
 use crate::services::providers;
 
 /// The client of every send to an LLM provider, held in the application
 /// state (`AppState::provider_client`) and taken by [`send`] alone. It
 /// follows no redirect: there is no way to build one that does.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ProviderClient {
-    inner: reqwest::Client,
+    inner: std::sync::Arc<PolicyClient>,
 }
 
 impl ProviderClient {
@@ -84,11 +85,19 @@ impl ProviderClient {
     /// [`ProviderClient::under_process_policy`]; a test that routes the client through its
     /// own recorder uses this.
     pub fn from_policy_builder(builder: reqwest::ClientBuilder) -> Result<Self, reqwest::Error> {
+        // Last, so that nothing the builder was given replaces it.
+        let shared = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         Ok(Self {
-            // Last, so that nothing the builder was given replaces it.
-            inner: builder
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
+            inner: std::sync::Arc::new(PolicyClient::with_shared(
+                Some(crate::services::tenant_networks::Purpose::Models),
+                shared,
+                |builder| {
+                    crate::services::outbound_policy::with_gateway_settings(builder)
+                        .redirect(reqwest::redirect::Policy::none())
+                },
+            )),
         })
     }
 
@@ -108,8 +117,8 @@ impl ProviderClient {
     /// is minted from (Microsoft Entra ID: `providers::authorize`). Never for
     /// a send to the provider itself, which is [`send`]'s
     /// (`tests/upstream_send_guard.rs` names the callers).
-    pub fn token_client(&self) -> &reqwest::Client {
-        &self.inner
+    pub fn token_client(&self) -> reqwest::Client {
+        self.inner.now()
     }
 }
 
@@ -532,8 +541,10 @@ pub async fn send(
         return Err(UpstreamSendError::NotSent(reason));
     }
     let headers = request.header_map()?;
+    crate::services::governed_calls::passed_on();
     let mut builder = client
         .inner
+        .now()
         .request(request.method, &request.url)
         .headers(headers);
     if !request.query.is_empty() {
@@ -547,7 +558,9 @@ pub async fn send(
         Body::Bytes(bytes) => builder.body(bytes),
         Body::Multipart(form) => builder.multipart(form),
     };
-    let response = builder.send().await.map_err(UpstreamSendError::Transport)?;
+    let response = builder.send().await.map_err(|error| {
+        UpstreamSendError::Transport(crate::services::outbound_policy::told(error))
+    })?;
     crate::middleware::run_end::record_upstream_response(
         response.status().as_u16(),
         response.headers(),

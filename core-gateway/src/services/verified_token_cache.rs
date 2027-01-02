@@ -31,7 +31,7 @@ use dashmap::DashMap;
 use sha2::{Digest, Sha256};
 
 use crate::services::token_service::VerifiedBrutorToken;
-use crate::services::workload_identity::{Purpose, ResolvedAgent};
+use crate::services::workload_identity::{Purpose, ResolvedAgent, WorkloadKind};
 
 /// The most entries kept.
 pub const MAX_ENTRIES: u64 = 10_000;
@@ -43,8 +43,12 @@ pub const MAX_TTL_S: i64 = 60;
 pub enum Principal {
     /// A workload token of an identity provider of the tenant, naming an
     /// agent that stood (and whose pinned claims it fitted) when verified;
-    /// `exp` is the token's.
-    Workload { agent: ResolvedAgent, exp: i64 },
+    /// `exp` is the token's, `kind` its issuer's.
+    Workload {
+        agent: ResolvedAgent,
+        exp: i64,
+        kind: WorkloadKind,
+    },
     /// A Brutor token whose agent stood when verified, with the agent's
     /// name and credential binding as they were then.
     Brutor {
@@ -309,6 +313,7 @@ mod tests {
                 credential_binding: crate::models::auth::CredentialBinding::Any,
             },
             exp: now_s().unwrap() + 600,
+            kind: WorkloadKind::GenericOidc,
         }
     }
 
@@ -358,9 +363,13 @@ mod tests {
 
     fn workload(id: &str, idp: &str) -> Principal {
         match agent(id) {
-            Principal::Workload { mut agent, exp } => {
+            Principal::Workload {
+                mut agent,
+                exp,
+                kind,
+            } => {
                 agent.idp_server_id = idp.into();
-                Principal::Workload { agent, exp }
+                Principal::Workload { agent, exp, kind }
             }
             other => other,
         }

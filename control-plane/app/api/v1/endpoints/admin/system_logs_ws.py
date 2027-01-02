@@ -82,6 +82,7 @@ from app.constants.tenant import TenantResourceTypes
 from app.core.admin_user.dependencies import (
     get_auth_service,
     is_installation_operator,
+    is_platform_wide,
     require_installation_operator,
     require_permission,
     require_tenant_resource_access,
@@ -93,6 +94,7 @@ from app.database.models.admin_stream_ticket import (
     AdminStreamTicket,
 )
 from app.services import admin_audit
+from app.services.tenant import address
 
 
 # ---------------------------------------------------------------------------
@@ -522,6 +524,12 @@ def create_system_logs_ws_router(logger: BrutorLogger) -> APIRouter:
                 )
                 return
             admin, _session, _admin_type = verified
+            if not address.admits(
+                installation_wide=is_platform_wide(_admin_type), tenant_id=getattr(admin, "tenant_id", None)
+            ):
+                logger.warning("log-tail WS rejected: the ticket was minted at another address")
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="invalid or expired ticket")
+                return
 
             # The ticket is the administrator's and its tenant's who minted it.
             own_tenant = getattr(admin, "tenant_id", None)

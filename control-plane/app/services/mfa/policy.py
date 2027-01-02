@@ -14,6 +14,13 @@ Everything that asks "does this tenant require 2FA of X" goes through
 update and the compliance resolver. The core proxy reads the same column with
 the same rule for Portal sign-in.
 
+Where the installation demands a second factor of every tenant's
+administrators, whatever a tenant chose (the hook
+`TENANT_ADMINS_NEED_SECOND_FACTOR`), `optional` reads as `required_admins`,
+and cannot be written.
+
+What a second factor is, and passkeys only: `factors.py`.
+
 Reading is deliberately not symmetric with writing. A write accepts the three
 values and nothing else (`MfaPolicy` on the update model). A read has to
 answer for whatever is in the column: nothing stored means the default,
@@ -37,11 +44,21 @@ MfaPolicy = Literal["optional", "required_admins", "required_all"]
 _ORDER = (MFA_OPTIONAL, MFA_REQUIRED_ADMINS, MFA_REQUIRED_ALL)
 
 
+def always_required() -> bool:
+    """Whether this installation lets no tenant do without a second factor for
+    its administrators."""
+    from app.composition.hooks import HOOKS, TENANT_ADMINS_NEED_SECOND_FACTOR
+
+    hook = HOOKS.one(TENANT_ADMINS_NEED_SECOND_FACTOR)
+    return bool(hook()) if hook is not None else False
+
+
 def effective_mfa_policy(stored: Optional[str]) -> str:
     """The policy a stored value stands for: NULL / empty is `optional`, one of
-    the three values is itself, anything else is `required_all`."""
-    if stored is None or not str(stored).strip():
-        return MFA_OPTIONAL
+    the three values is itself, anything else is `required_all`; and never less
+    than what the installation demands (`always_required`)."""
+    if stored is None or not str(stored).strip() or stored == MFA_OPTIONAL:
+        return MFA_REQUIRED_ADMINS if always_required() else MFA_OPTIONAL
     if stored in _ORDER:
         return stored
     return MFA_REQUIRED_ALL
@@ -76,6 +93,7 @@ def tenant_mfa_policy(db: Session, tenant_id: Optional[str]) -> str:
 
 
 def has_2fa(account) -> bool:
-    """An account has 2FA once a code was verified: enabled, with a secret.
-    A secret alone is a setup that was started and never confirmed."""
+    """Whether an account has an authenticator app: once a code was verified,
+    enabled, with a secret. A secret alone is a setup that was started and never
+    confirmed. An administrator may have a passkey instead: `factors.of`."""
     return bool(getattr(account, "totp_enabled", False) and getattr(account, "totp_secret", None))

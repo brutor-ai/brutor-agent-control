@@ -243,12 +243,21 @@ describe('CreateGroupKeyModal', () => {
         expect(gateway.createGroupAPIKey).not.toHaveBeenCalled();
     });
 
+    it('asks for the name first, and compares a key with workload identity below it', () => {
+        renderModal();
+        const name = screen.getByLabelText(/^Key Name/);
+        expect(name).toHaveFocus();
+        const fields = [...document.querySelectorAll('form input, form textarea, form select, form [data-testid="trade-offs-keys"]')];
+        expect(fields[0]).toBe(name);
+        expect(fields[1]).toBe(screen.getByTestId('trade-offs-keys'));
+    });
+
     it('shows what an API key and workload identity prove, and what production needs, with the guide', () => {
         renderModal();
         const box = screen.getByTestId('trade-offs-keys');
         expect(box).toHaveTextContent(/API key/);
         expect(box).not.toHaveTextContent(/bound key/i);
-        expect(box).toHaveTextContent(/production requires workload identity/i);
+        expect(box).toHaveTextContent(/In production\s*Refused, unless/);
         expect(screen.getByRole('link', { name: /choosing how agents authenticate/i })).toHaveAttribute(
             'href',
             'https://docs.brutor.ai/build-demo-system-agent/identity/choosing/',

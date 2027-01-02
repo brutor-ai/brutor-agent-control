@@ -67,17 +67,35 @@ import {
 
 import MCPIcon from '../components/common/MCPIcon';
 import { COMPLIANCE_SECTIONS } from '../components/compliance/complianceSections';
+import type { RequiredPermission } from './access';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 export type IconProps = { className?: string; style?: React.CSSProperties };
 
-export interface NavLeaf {
+/** What an entry says beside its label of a feature the tenant's plan does not have, or has read-only. */
+export interface NavMark {
+    /** In a word, after the label of a tab. */
+    text: string;
+    /** In the sidebar, where a word would take the room of the label. */
+    icon: React.ComponentType<IconProps>;
+    /** The same as a whole, for whoever hears it or rests the pointer on it. */
+    says: string;
+}
+
+/** What the tenant's plan decides about an entry (`planView.ts`). */
+interface HeldToPlan {
+    /** Of the whole installation: there for who operates it (`access.ts`), and never for a tenant that has a plan. */
+    ofInstallation?: true;
+    mark?: NavMark;
+}
+
+export interface NavLeaf extends HeldToPlan {
     id: string;
     label: string;
     icon: React.ComponentType<IconProps>;
-    /** Optional permission gate, same semantics as NavChild's. */
-    requiresPermission?: string;
+    /** The permission its page asks for first, same semantics as NavItem's. */
+    requiresPermission?: RequiredPermission;
     /**
      * Optional 4th-level nesting. A leaf may itself be a collapsible
      * sub-group (Section → Group → Sub-group → Leaf). Used by
@@ -88,22 +106,18 @@ export interface NavLeaf {
     children?: NavLeaf[];
 }
 
-export interface NavChild {
+export interface NavChild extends HeldToPlan {
     id: string;
     label: string;
     icon: React.ComponentType<IconProps>;
     children?: NavLeaf[];
-    /**
-     * Optional permission-string gate (same semantics as NavItem). When
-     * set, the child leaf is hidden unless `hasPermission(permission)`
-     * is true. Used for Governance → AI Assets (`ai_asset:read`).
-     */
-    requiresPermission?: string;
+    /** The permission its page asks for first (same semantics as NavItem). */
+    requiresPermission?: RequiredPermission;
     /** Deployment gate — same semantics as NavItem.requiresGate. */
     requiresGate?: string;
 }
 
-export interface NavItem {
+export interface NavItem extends HeldToPlan {
     id: string;
     label: string;
     icon: React.ComponentType<IconProps>;
@@ -115,15 +129,15 @@ export interface NavItem {
      */
     requiresPrincipal?: string;
     /**
-     * Optional permission-string gate. When set, the nav item is
-     * hidden unless `hasPermission(permission)` returns true. Used
-     * for the System Operations Console (SYSTEM_READ)
-     * — sub-section items inherit the gate so an auditor with read-
-     * only access still sees the section but not destructive actions
-     * (the per-action buttons inside each page check SYSTEM_OPERATE
-     * separately).
+     * The permission without which the page shows nothing: what the Control
+     * Plane requires for its first read, not what its name suggests. The
+     * entry is hidden without it, and the page says so when it is opened by
+     * a link (`access.ts`). On a group it holds for everything under it.
+     * Every page has one, or a written reason for having none
+     * (`src/test/navigationAccess.ts`). Buttons inside a page check what
+     * they need themselves.
      */
-    requiresPermission?: string;
+    requiresPermission?: RequiredPermission;
     /**
      * Deployment gate: only show while the named gate is open. A gate is
      * contributed to the sidebar (slot `app.nav-gates`) and reports whether
@@ -155,22 +169,32 @@ export interface NavSection {
     items: NavItem[];
 }
 
+/** Each opens a tab of Settings (`ConfigurationTab.tsx`); one is enough for the page. */
+const SETTINGS_READ: readonly string[] = [
+    'ai:model:read',
+    'gateway:config:read',
+    'notification:read',
+    'integration_credentials:read',
+    'keyring:read',
+    'allowed_address:read',
+];
+
 export const NAV_SECTIONS: NavSection[] = [
     {
         label: 'Mission Control',
         items: [
             // The human loop first: findings awaiting a disposition, the checks
             // that raise them, the weekly summary that reports them.
-            { id: 'inbox', label: 'Inbox', icon: Inbox, requiresTenantAdmin: true },
+            { id: 'inbox', label: 'Inbox', icon: Inbox, requiresTenantAdmin: true, requiresPermission: 'assurance_inbox:read' },
             // Agent calls parked for a person. Gated on the
             // permission, not the role: an operator who may read the queue
             // sees it; deciding needs `tool_approval:manage` (checked on the page).
             { id: 'approvals', label: 'Approvals', icon: UserCheck, requiresPermission: 'tool_approval:read' },
             // The RG-card estate dashboard — the landing page.
-            { id: 'mission-control', label: 'Overview', icon: Network, requiresTenantAdmin: true },
+            { id: 'mission-control', label: 'Overview', icon: Network, requiresTenantAdmin: true, requiresPermission: 'resourcegroup:read' },
             // The tabbed drill-down view — the card dashboard above is the
             // landing page and deep-links here per group ("Metrics" on a card).
-            { id: 'mission-control-metrics', label: 'Analytics', icon: Gauge, requiresTenantAdmin: true },
+            { id: 'mission-control-metrics', label: 'Analytics', icon: Gauge, requiresTenantAdmin: true, requiresPermission: 'proxy:stats:read' },
         ],
     },
     {
@@ -185,6 +209,7 @@ export const NAV_SECTIONS: NavSection[] = [
                 label: 'Resource Groups',
                 icon: Boxes,
                 requiresTenantAdmin: true,
+                requiresPermission: 'resourcegroup:read',
                 // Children are rendered dynamically from the live group tree
                 children: [],
                 dynamicChildren: true,
@@ -200,30 +225,32 @@ export const NAV_SECTIONS: NavSection[] = [
                         label: 'AI Models',
                         icon: Brain,
                         children: [
-                            { id: 'llm-providers', label: 'Providers', icon: Globe },
-                            { id: 'llm-models', label: 'Configuration', icon: Settings },
-                            { id: 'llm-routing', label: 'Routing', icon: Share2 },
+                            { id: 'llm-providers', label: 'Providers', icon: Globe, requiresPermission: 'ai:model:read' },
+                            { id: 'llm-models', label: 'Configuration', icon: Settings, requiresPermission: 'ai:model:read' },
+                            // What prices declared in another currency are converted at: those of models, and of tools, skills and agents too.
+                            { id: 'exchange-rates', label: 'Exchange Rates', icon: ArrowLeftRight, requiresPermission: 'currency_rate:read' },
+                            { id: 'llm-routing', label: 'Routing', icon: Share2, requiresPermission: 'llm:router:read' },
                         ],
                     },
                     { id: 'server-management', label: 'MCP Servers', icon: MCPIcon,
                         children: [
-                            { id: 'mcp-config', label: 'Configuration', icon: Settings },
+                            { id: 'mcp-config', label: 'Configuration', icon: Settings, requiresPermission: 'mcp:server:read' },
                         ],
                     },
-                    { id: 'idp', label: 'Identity Providers', icon: Shield },
+                    { id: 'idp', label: 'Identity Providers', icon: Shield, requiresPermission: 'idp:server:read' },
                     { id: 'agent-skills-section', label: 'Skills', icon: Sparkles,
                         children: [
-                            { id: 'agent-skills', label: 'Configuration', icon: Settings },
-                            { id: 'agent-skill-sources', label: 'Sources', icon: GitBranch },
+                            { id: 'agent-skills', label: 'Configuration', icon: Settings, requiresPermission: 'agent_skill:read' },
+                            { id: 'agent-skill-sources', label: 'Sources', icon: GitBranch, requiresPermission: 'agent_skill:read' },
                         ],
                     },
                     { id: 'a2a', label: 'Agents', icon: Workflow,
                         children: [
-                            { id: 'a2a-agent-cards', label: 'Cards', icon: IdCard },
-                            { id: 'a2a-identities', label: 'Identities', icon: Bot },
-                            { id: 'a2a-tasks', label: 'Tasks', icon: ListChecks },
-                            { id: 'a2a-delegation-graphs', label: 'Delegation Graphs', icon: GitBranch },
-                            { id: 'a2a-tenant-key', label: 'Signing Keys', icon: KeyRound },
+                            { id: 'a2a-agent-cards', label: 'Cards', icon: IdCard, requiresPermission: 'a2a:card:read' },
+                            { id: 'a2a-identities', label: 'Identities', icon: Bot, requiresPermission: 'agent_identity:read' },
+                            { id: 'a2a-tasks', label: 'Tasks', icon: ListChecks, requiresPermission: 'a2a:task:read' },
+                            { id: 'a2a-delegation-graphs', label: 'Delegation Graphs', icon: GitBranch, requiresPermission: 'a2a:delegation:read' },
+                            { id: 'a2a-tenant-key', label: 'Signing Keys', icon: KeyRound, requiresPermission: 'a2a:tenant_key:read' },
                         ],
                     },
                 ],
@@ -243,18 +270,18 @@ export const NAV_SECTIONS: NavSection[] = [
                 icon: Scale,
                 requiresTenantAdmin: true,
                 children: [
-                    { id: 'guardrails', label: 'Guardrails', icon: ShieldCheck },
+                    { id: 'guardrails', label: 'Guardrails', icon: ShieldCheck, requiresPermission: 'guardrail:read' },
                     // UI-only grouping: the policy surfaces under one node.
                     // Child ids and routes unchanged.
                     { id: 'policy-section', label: 'Policies', icon: Files, children: [
                         { id: 'semantic-policies', label: 'Semantic Policies', icon: ScrollText, requiresPermission: 'semantic_policy:read' },
-                        { id: 'argument-policies', label: 'Argument Policies', icon: Braces },
+                        { id: 'argument-policies', label: 'Argument Policies', icon: Braces, requiresPermission: 'argument_policy:read' },
                         { id: 'agent-policies', label: 'Agent Policies', icon: Bot, requiresPermission: 'agent_identity:read' },
                     ] },
                     // Declared periods excluded from judgement
                     // (kept as evidence). A rule about what is graded, so it
                     // sits with the rules; each AI System lists its own too.
-                    { id: 'incident-windows', label: 'Incident Windows', icon: CalendarX },
+                    { id: 'incident-windows', label: 'Incident Windows', icon: CalendarX, requiresPermission: 'resourcegroup:read' },
                     // Compliance is its own top-level section — see the Compliance section below.
                     // A2A outbound policy lives on each Resource Group's A2A
                     // governance tab — child groups inherit restrictively from
@@ -278,7 +305,7 @@ export const NAV_SECTIONS: NavSection[] = [
                 icon: Scale,
                 requiresTenantAdmin: true,
                 requiresPermission: 'compliance:read',
-                children: COMPLIANCE_SECTIONS.map((s) => ({ id: s.routeId, label: s.label, icon: s.icon })),
+                children: COMPLIANCE_SECTIONS.map((s) => ({ id: s.routeId, label: s.label, icon: s.icon, requiresPermission: s.permission })),
             },
         ],
     },
@@ -287,16 +314,16 @@ export const NAV_SECTIONS: NavSection[] = [
         items: [
             { id: 'async-jobs', label: 'Async Jobs', icon: LayoutList, requiresTenantAdmin: true,
                 children: [
-                    { id: 'video-gen-jobs', label: 'Video Gen Jobs', icon: Film },
+                    { id: 'video-gen-jobs', label: 'Video Gen Jobs', icon: Film, requiresPermission: 'ai:model:read' },
                 ],
             },
             // Labelled "Logs & Audit", not "System Logs", so it cannot be
             // confused with System; the children say what they are.
             { id: 'monitoring', label: 'Logs & Audit', icon: ScrollText, requiresTenantAdmin: true,
                 children: [
-                    { id: 'monitoring-audit-logs', label: 'Admin Audit Logs', icon: ScrollText },
-                    { id: 'monitoring-proxy-logs', label: 'Proxy Logs', icon: ScrollText },
-                    { id: 'monitoring-audit-export', label: 'Audit Export', icon: Download },
+                    { id: 'monitoring-audit-logs', label: 'Admin Audit Logs', icon: ScrollText, requiresPermission: 'admin:audit:read' },
+                    { id: 'monitoring-proxy-logs', label: 'Proxy Logs', icon: ScrollText, requiresPermission: 'proxy:logs:read' },
+                    { id: 'monitoring-audit-export', label: 'Audit Export', icon: Download, requiresPermission: 'proxy:logs:read' },
                 ],
             },
         ],
@@ -304,16 +331,16 @@ export const NAV_SECTIONS: NavSection[] = [
     {
         label: 'Administration',
         items: [
+            // Everybody's: their own profile, password and second factor are here.
             { id: 'users', label: 'Users', icon: Users, requiresTenantAdmin: true },
             // Tenant gateway settings. Labelled "Settings" so that, next to the
             // System runtime console, the two cannot be confused.
-            { id: 'config', label: 'Settings', icon: Settings, requiresTenantAdmin: true },
-            // What prices declared in another currency are converted at.
-            { id: 'exchange-rates', label: 'Exchange rates', icon: ArrowLeftRight, requiresPermission: 'currency_rate:read' },
+            { id: 'config', label: 'Settings', icon: Settings, requiresTenantAdmin: true, requiresPermission: SETTINGS_READ },
             // System Operations Console. Gated on `system:read`.
             // The sub-section ids match the routes SystemConsoleTab
             // dispatches on. Nav gates visibility; pages gate destructive
-            // actions.
+            // actions. What is of the whole installation is only for who
+            // operates it (`ofInstallation`).
             {
                 id: 'system',
                 label: 'System',
@@ -323,12 +350,12 @@ export const NAV_SECTIONS: NavSection[] = [
                     { id: 'system-overview',    label: 'Overview',         icon: LayoutDashboard },
                     { id: 'system-counters',    label: 'Counters',         icon: Gauge },
                     { id: 'system-caches',      label: 'Caches',           icon: DatabaseZap },
-                    { id: 'system-chains',      label: 'Audit Chains',     icon: ShieldCheck },
+                    { id: 'system-chains',      label: 'Audit Chains',     icon: ShieldCheck, requiresPermission: 'evidence:read' },
                     { id: 'system-audit',       label: 'Audit',            icon: ScrollText },
-                    { id: 'system-connections', label: 'Connections',      icon: Plug },
-                    { id: 'system-tasks',       label: 'Background Tasks', icon: ListChecks },
+                    { id: 'system-connections', label: 'Connections',      icon: Plug, ofInstallation: true },
+                    { id: 'system-tasks',       label: 'Background Tasks', icon: ListChecks, ofInstallation: true },
                     { id: 'system-sessions',    label: 'Sessions',         icon: Users },
-                    { id: 'system-logs',        label: 'Logs',             icon: FileText },
+                    { id: 'system-logs',        label: 'Logs',             icon: FileText, ofInstallation: true },
                     { id: 'system-usage-dead-letters', label: 'Usage Dead Letters', icon: ArchiveRestore },
                     { id: 'system-maintenance', label: 'Maintenance',      icon: Wrench },
                 ],

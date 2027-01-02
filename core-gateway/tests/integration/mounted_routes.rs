@@ -282,6 +282,9 @@ pub(crate) const ENTERPRISE_ROUTE_PREFIXES: &[&str] = &[
     // The Control Plane's retrieval preview, mounted by the knowledge-base
     // extension under the Community `/v1/internal`.
     "/v1/internal/kb",
+    // What the control plane asks for when it deletes a tenant, mounted by the
+    // system administrators' extension.
+    "/v1/internal/tenant-data",
 ];
 
 /// Is the row (`METHOD /path`) a route under `prefix`: the prefix itself or

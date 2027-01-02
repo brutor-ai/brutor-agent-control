@@ -226,6 +226,7 @@ impl Dim {
             },
             measure: Measure::One,
             cooldown_on_refuse: None,
+            founded: false,
         }
     }
 }

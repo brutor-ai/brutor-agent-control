@@ -13,6 +13,7 @@
 
 import type React from 'react';
 
+import type { RequiredPermission } from '../app/access';
 import type { AdminComposition } from '../app/extensions';
 import { resolveScreen, type ScreenRoute } from '../app/screens';
 import type { GatewayApiBase } from '../lib/gatewayApi/base';
@@ -25,7 +26,7 @@ type Entry = {
     children?: readonly Entry[];
     requiresTenantAdmin?: boolean;
     requiresPrincipal?: string;
-    requiresPermission?: string;
+    requiresPermission?: RequiredPermission;
     requiresGate?: string;
     dynamicChildren?: boolean;
 };
@@ -36,7 +37,7 @@ export interface RecordedEntry {
     icon: string;
     requiresTenantAdmin?: boolean;
     requiresPrincipal?: string;
-    requiresPermission?: string;
+    requiresPermission?: RequiredPermission;
     requiresGate?: string;
     dynamicChildren?: boolean;
     children?: RecordedEntry[];

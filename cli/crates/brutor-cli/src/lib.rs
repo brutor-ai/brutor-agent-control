@@ -33,6 +33,7 @@ pub mod retry;
 pub mod session;
 pub mod setup;
 pub mod skill_archive;
+pub mod skill_files;
 pub mod step_up;
 pub mod tool_config;
 pub mod tree;

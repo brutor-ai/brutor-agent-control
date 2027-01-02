@@ -66,6 +66,7 @@ import ResolveDriftDialog from './ResolveDriftDialog';
 import { driftOutcomeBucket } from '../../lib/runOutcomes';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { RoleButton } from '../common/RoleButton';
 
 interface DriftPanelProps {
     aiSystemId: string;
@@ -646,7 +647,7 @@ function DriftRow({
                 <div className="flex flex-wrap gap-2 pt-1">
                     {/* Acknowledge never closes — it says someone is on it. */}
                     {event.status === 'active' && (
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             type="button"
                             disabled={busy}
                             onClick={onAcknowledge}
@@ -654,9 +655,9 @@ function DriftRow({
                             data-testid="ack-button"
                         >
                             Investigating
-                        </button>
+                        </RoleButton>
                     )}
-                    <button
+                    <RoleButton needs="resourcegroup:update"
                         type="button"
                         disabled={busy}
                         onClick={() => onClose(title)}
@@ -666,7 +667,7 @@ function DriftRow({
                     >
                         <CheckCircle2 className="w-3.5 h-3.5" />
                         Close…
-                    </button>
+                    </RoleButton>
                 </div>
             )}
 

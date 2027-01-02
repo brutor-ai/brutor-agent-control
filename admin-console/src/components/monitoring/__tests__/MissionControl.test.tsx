@@ -50,6 +50,7 @@ const autoStub = (overrides: Record<string, unknown>): Record<string, unknown> =
 const fetchAISystems = vi.fn();
 const stubClient = autoStub({ fetchAISystems });
 
+vi.mock('../../../hooks/useAuth', async () => (await import('../../../test/auth/everyPermission')).everyPermissionModule());
 vi.mock('../../../hooks/useGateway', () => ({
     useGateway: () =>
         autoStub({

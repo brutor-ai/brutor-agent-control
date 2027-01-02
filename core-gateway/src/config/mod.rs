@@ -565,6 +565,7 @@ pub fn check(env: &Env) -> Result<(), EnvError> {
         skill_runner_client::check(env),
         crate::services::token_service::aws_sts::check(env),
         crate::services::outbound_policy::OutboundPolicy::try_from_env(env).map(drop),
+        crate::services::outbound_policy::list_settings(env, &[]).map(drop),
         crate::services::outbound_policy::egress_from(env).map(drop),
         crate::services::telemetry::log_filter_from(env).map(drop),
     ])

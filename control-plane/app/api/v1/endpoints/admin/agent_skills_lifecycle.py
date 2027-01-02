@@ -35,16 +35,11 @@ from app.core.admin_user.admin_principal import AdminPrincipal
 from app.core.admin_user.dependencies import require_permission, require_tenant_resource_access
 from app.core.admin_user.permissions import Permission
 from app.core.logging_system import BrutorLogger
-from app.core.refusal import Refusal
-from app.core.sync_bridge import block_on
-from app.database import get_db, skill_lifecycle_ddl
+from app.database import get_db
 from app.database.models.agent_skill import AgentSkill
 from app.database.models.resource_group import ResourceGroup
-from app.database.models.resource_mixins import actor_name
-from app.services import admin_audit
 from app.services import agent_skill_admin as skill_admin
 from app.services import agent_skill_lifecycle as lifecycle
-from app.services.cache_invalidation import invalidate_proxy_cache
 
 SKILL_VERSION_RESOURCE = skill_admin.SKILL_VERSION_RESOURCE
 
@@ -95,21 +90,9 @@ class PinResponse(BrutorModel):
     previous_skill_id: Optional[str] = None
 
 
-def _database_refusal(exc: BaseException) -> Optional[Refusal]:
-    code = skill_lifecycle_ddl.refusal_code(exc)
-    if code is None:
-        return None
-    return Refusal(409, code, str(getattr(exc, "orig", exc)))
-
-
 def create_agent_skills_lifecycle_router(logger: BrutorLogger) -> APIRouter:
     router = APIRouter(prefix="/admin", tags=["Agent Skills Lifecycle"])
     access = require_tenant_resource_access(TenantResourceTypes.AGENT_SKILLS)
-
-    def _audit(request, db, admin, admin_type, tenant_id, action, resource_id, before, after, details):
-        admin_audit.record(request, db, admin, admin_type, action=action,
-                           resource_type=TenantResourceTypes.AGENT_SKILLS.value, resource_id=resource_id,
-                           tenant_id=tenant_id, before=before, after=after, details=details)
 
     def _group(db: Session, tenant_id: str, group_id: str) -> ResourceGroup:
         group = db.query(ResourceGroup).filter(ResourceGroup.id == group_id,
@@ -143,7 +126,6 @@ def create_agent_skills_lifecycle_router(logger: BrutorLogger) -> APIRouter:
         _perm: AdminPrincipal = Depends(require_permission(Permission.AGENT_SKILL_UPDATE)),
     ):
         from app.api.v1.endpoints.admin.agent_skills import _skill_to_response
-        from app.services.mcp.server.system_server_capability_sync import SystemServerCapabilitySync
 
         admin, tenant_id, admin_type = admin_and_tenant
         # Locked: a concurrent publish, deprecate, archive or edit of the
@@ -153,26 +135,7 @@ def create_agent_skills_lifecycle_router(logger: BrutorLogger) -> APIRouter:
                                             AgentSkill.tenant_id == tenant_id).with_for_update().first()
         if skill is None:
             raise HTTPException(status_code=404, detail=f"Agent Skill {skill_id} not found")
-        before = admin_audit.snapshot(skill)
-        try:
-            result = lifecycle.revoke(db, skill, body.reason, actor_name(admin))
-        except ValueError as ve:
-            raise Refusal(409, lifecycle.REVOKE_REFUSED_CODE, str(ve))
-        except Exception as exc:
-            refusal = _database_refusal(exc)
-            if refusal is not None:
-                raise refusal
-            raise
-        _audit(request, db, admin, admin_type, tenant_id, "agent_skill_revoke", skill_id, before, skill, {
-            "skill_name": skill.name, "version": skill.version, "content_hash": skill.content_hash,
-            "reason": skill.revocation_reason, **result.as_dict(),
-        })
-        logger.info("Agent Skill revoked", context={
-            "skill_id": skill_id, "skill_name": skill.name, "version": skill.version, "tenant_id": tenant_id,
-            "cancelled": len(result.cancelled_execution_ids), "voided": len(result.voided_approval_ids),
-        })
-        SystemServerCapabilitySync(logger=logger).sync_single_skill(db, tenant_id, skill)
-        block_on(invalidate_proxy_cache(request, "skill", tenant_id, skill_id, "revoke"))
+        result = skill_admin.revoke(request, db, admin, admin_type, tenant_id, skill, body.reason, logger)
         return SkillVersionRevokeResponse(skill=_skill_to_response(skill, include_content=False, include_groups=True),
                               revocation=result.as_dict())
 

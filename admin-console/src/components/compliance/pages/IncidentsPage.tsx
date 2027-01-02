@@ -52,12 +52,13 @@ import {
     LINK_BUTTON,
 } from '../complianceFormat';
 import type { CompliancePageProps } from '../complianceSections';
-import { fetchEveryAISystem } from '../../../lib/aiSystemList';
+import { useAISystemChoices } from '../useAISystemChoices';
+import { RoleButton } from '../../common/RoleButton';
 
 type Panel = { kind: 'none' } | { kind: 'create' } | { kind: 'detail'; id: string };
 
 export default function IncidentsPage({ framework, frameworks, setActiveTab }: CompliancePageProps) {
-    const { gatewayClient, fetchAISystems } = useGateway();
+    const { gatewayClient } = useGateway();
     const [status, setStatus] = useState('');
     const [onlyFramework, setOnlyFramework] = useState(false);
     const [panel, setPanel] = useState<Panel>({ kind: 'none' });
@@ -66,8 +67,7 @@ export default function IncidentsPage({ framework, frameworks, setActiveTab }: C
     const [createError, setCreateError] = useState('');
     const [lastChange, setLastChange] = useState<IncidentChangeResponse | null>(null);
 
-    const systemsLoader = useCallback(() => fetchEveryAISystem(fetchAISystems), [fetchAISystems]);
-    const systems = (useKeyedLoad('systems', systemsLoader).data?.systems ?? []).map((s) => ({ id: s.id, name: s.display_name || s.name }));
+    const systems = useAISystemChoices().map((s) => ({ id: s.id, name: s.display_name || s.name }));
     const systemName = (id: string | null | undefined) => (id ? (systems.find((s) => s.id === id)?.name ?? id) : '—');
 
     const loader = useCallback(
@@ -120,9 +120,9 @@ export default function IncidentsPage({ framework, frameworks, setActiveTab }: C
                     <button type="button" onClick={reload} disabled={loading} className={BUTTON_SECONDARY}>
                         <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
                     </button>
-                    <button type="button" onClick={() => setPanel({ kind: 'create' })} className={BUTTON_PRIMARY} data-testid="incidents-new">
+                    <RoleButton needs="compliance:manage" type="button" onClick={() => setPanel({ kind: 'create' })} className={BUTTON_PRIMARY} data-testid="incidents-new">
                         <Plus className="w-3.5 h-3.5" /> Open incident
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 
@@ -309,17 +309,17 @@ function IncidentDetail({
                 <>
                     {incident.status !== 'closed' && (
                         <>
-                            <button type="button" className={BUTTON_SECONDARY} onClick={() => setMode(mode === 'edit' ? 'view' : 'edit')} disabled={busy} data-testid="incident-edit">
+                            <RoleButton needs="compliance:manage" type="button" className={BUTTON_SECONDARY} onClick={() => setMode(mode === 'edit' ? 'view' : 'edit')} disabled={busy} data-testid="incident-edit">
                                 Edit
-                            </button>
+                            </RoleButton>
                             {incident.status === 'open' && (
-                                <button type="button" className={BUTTON_SECONDARY} onClick={() => setMode(mode === 'report' ? 'view' : 'report')} disabled={busy} data-testid="incident-report">
+                                <RoleButton needs="compliance:manage" type="button" className={BUTTON_SECONDARY} onClick={() => setMode(mode === 'report' ? 'view' : 'report')} disabled={busy} data-testid="incident-report">
                                     Record report
-                                </button>
+                                </RoleButton>
                             )}
-                            <button type="button" className={BUTTON_SECONDARY} onClick={() => setMode(mode === 'close' ? 'view' : 'close')} disabled={busy} data-testid="incident-close">
+                            <RoleButton needs="compliance:manage" type="button" className={BUTTON_SECONDARY} onClick={() => setMode(mode === 'close' ? 'view' : 'close')} disabled={busy} data-testid="incident-close">
                                 Close incident
-                            </button>
+                            </RoleButton>
                         </>
                     )}
                     <button type="button" className={LINK_BUTTON} onClick={onClose} data-testid="incident-detail-close">
@@ -396,9 +396,9 @@ function IncidentDetail({
                             <span className="text-muted uppercase tracking-wide">Closing note (optional)</span>
                             <textarea value={closeNote} onChange={(e) => setCloseNote(e.target.value)} className={`${INPUT_CLASS} block w-full mt-0.5 h-16`} data-testid="incident-close-note" />
                         </label>
-                        <button type="submit" className={BUTTON_PRIMARY} disabled={busy} data-testid="incident-close-submit">
+                        <RoleButton needs="compliance:manage" type="submit" className={BUTTON_PRIMARY} disabled={busy} data-testid="incident-close-submit">
                             Close incident
-                        </button>
+                        </RoleButton>
                     </form>
                 )}
 
@@ -475,7 +475,7 @@ function IncidentDetail({
                                                 {deadlineAnchorText(d)}
                                             </span>
                                             {canSubmit && submitting !== key && (
-                                                <button
+                                                <RoleButton needs="compliance:manage"
                                                     type="button"
                                                     className={LINK_BUTTON}
                                                     disabled={busy}
@@ -486,7 +486,7 @@ function IncidentDetail({
                                                     data-testid={`incident-submit-${d.framework_id}-${d.rule}`}
                                                 >
                                                     Record submission
-                                                </button>
+                                                </RoleButton>
                                             )}
                                         </div>
                                         {canSubmit && submitting === key && (
@@ -565,9 +565,9 @@ function IncidentDetail({
                                 <span className="text-muted uppercase tracking-wide">Add a note</span>
                                 <input type="text" value={note} onChange={(e) => setNote(e.target.value)} className={`${INPUT_CLASS} block w-full mt-0.5`} data-testid="incident-note" />
                             </label>
-                            <button type="submit" className={BUTTON_SECONDARY} disabled={busy || !note.trim()} data-testid="incident-note-submit">
+                            <RoleButton needs="compliance:manage" type="submit" className={BUTTON_SECONDARY} disabled={busy || !note.trim()} data-testid="incident-note-submit">
                                 Add note
-                            </button>
+                            </RoleButton>
                         </form>
                     )}
                 </div>

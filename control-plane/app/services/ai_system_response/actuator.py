@@ -58,6 +58,7 @@ from app.database.models.system_operation_log import (
 )
 from app.services.ai_system_response.evaluator import ActionPlan, plan_response
 from app.services.ai_system_response.reach import limitation_for
+from app.services.tenant import plan_pause, standing
 
 log = logging.getLogger("brutor-ai-system-response")
 
@@ -379,7 +380,9 @@ def pending_drift_events(
     being a trigger, even one closed before the loop reached it.
     """
     return (
-        db.query(AISystemDriftEvent)
+        plan_pause.running(
+            standing.working(db.query(AISystemDriftEvent), AISystemDriftEvent.tenant_id, standing.START_WORK),
+            AISystemDriftEvent.ai_system_id)
         .join(
             ResourceGroup,
             (ResourceGroup.id == AISystemDriftEvent.ai_system_id)

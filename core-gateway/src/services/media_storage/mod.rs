@@ -55,5 +55,5 @@ pub mod sweep;
 pub use filesystem::{FilesystemConfig, FilesystemStorage, LinkSigner};
 pub use path::{KeyError, MediaKind, ObjectKey};
 pub use s3::{S3Config, S3Credentials, S3Storage};
-pub use storage::{InMemoryStorage, ObjectMetadata, Storage, StorageError};
+pub use storage::{InMemoryStorage, ListedObject, ObjectMetadata, Storage, StorageError};
 pub use sweep::{SweepReport, run_once as run_sweep_once, spawn_loop as spawn_sweep_loop};

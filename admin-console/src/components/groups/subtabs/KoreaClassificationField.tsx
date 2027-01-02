@@ -28,6 +28,7 @@ import { errorMessage, getRecord, getString, isRecord } from '../../../lib/narro
 import { HIGH_RISK_CLASSIFICATIONS } from '../../../lib/aiAssetTypes';
 import { useIdentityFloorPreview } from '../../identity/useIdentityFloorPreview';
 import type { AISystemComplianceProfile } from '../../../lib/complianceEvidenceTypes';
+import { RoleButton } from '../../common/RoleButton';
 
 const KOREA = 'korea';
 const FIELD = HIGH_RISK_CLASSIFICATIONS[KOREA]?.field ?? 'classification';
@@ -134,7 +135,7 @@ const KoreaClassificationField: React.FC<Props> = ({ aiSystemId, declared }) => 
                         </p>
                     )}
                     <div className="flex justify-end">
-                        <button
+                        <RoleButton needs="compliance:manage"
                             type="button"
                             onClick={asyncHandler(save, 'save Korea classification')}
                             disabled={current === stored || saving || floorPreview.busy}
@@ -142,7 +143,7 @@ const KoreaClassificationField: React.FC<Props> = ({ aiSystemId, declared }) => 
                         >
                             {saving || floorPreview.busy ? <Loader className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
                             Save classification
-                        </button>
+                        </RoleButton>
                     </div>
                 </>
             )}

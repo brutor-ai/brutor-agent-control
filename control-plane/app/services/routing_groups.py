@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Union
 
 from fastapi import HTTPException
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.v1.models.admin.in_use import in_use
@@ -79,9 +80,49 @@ def members(db: Session, tenant_id: str, group_id: str) -> List[LLModel]:
             .order_by(LLModel.name).all())
 
 
-def virtual_model_id(group_id: str) -> str:
-    """The id of a routing group's virtual model."""
-    return f"rg-{group_id}"
+def virtual_model_id(db: Session, tenant_id: str, group_id: str) -> Optional[str]:
+    """The id of a routing group's virtual model. It is known by its group: a
+    model's id is one across all tenants, a group's within its own."""
+    return (db.query(LLModel.id)
+            .filter(LLModel.tenant_id == tenant_id, LLModel.routing_group_id == group_id,
+                    LLModel.mode == LLModelMode.ROUTING.value)
+            .order_by(LLModel.id).limit(1).scalar())
+
+
+def virtual_model_name(name: str) -> str:
+    """What the model list calls a routing group. A model's name is one within
+    the tenant (`uq_llm_model_tenant_name`), so a group's is too."""
+    return f"[Routing Group] {name}"
+
+
+def _require_free_name(db: Session, tenant_id: str, group_id: str, name: Optional[str]) -> None:
+    """409 when another group or model of the tenant has the name in the model
+    list that the group `group_id` would have."""
+    if name is None:
+        return
+    listed = virtual_model_name(name)
+    taken = (db.query(LLModel.mode, LLModel.routing_group_id)
+             .filter(LLModel.tenant_id == tenant_id, LLModel.name == listed).first())
+    if taken is None:
+        return
+    if taken.mode != LLModelMode.ROUTING.value:
+        raise HTTPException(status_code=409, detail=(
+            f"A model with the name {listed!r} already exists, and the routing group would have that name in the "
+            "model list. Choose another name."))
+    if taken.routing_group_id != group_id:
+        raise HTTPException(status_code=409, detail=(
+            f"A routing group with the name {name!r} already exists. Choose another name."))
+
+
+def _taken_meanwhile(error: IntegrityError, group_id: str, name: Optional[str]) -> Optional[HTTPException]:
+    """The 409 of a save that lost to another one at the same moment (both
+    looked before either wrote), or None for another violation."""
+    text = str(error.orig)
+    if "uq_llm_model_tenant_name" in text or "llm_model.tenant_id, llm_model.name" in text:
+        return HTTPException(status_code=409, detail=f"The name {name!r} is in use. Choose another name.")
+    if "llm_routing_group_pkey" in text or "llm_routing_group.tenant_id, llm_routing_group.id" in text:
+        return HTTPException(status_code=409, detail=f"Routing group {group_id} already exists")
+    return None
 
 
 def binding_groups(db: Session, tenant_id: str, group_id: str) -> List[Any]:
@@ -179,7 +220,8 @@ def tier_referrers(db: Session, tenant_id: str, model_id: str) -> List[LLMRoutin
     """The groups whose tier map names the model."""
     ids = sorted({gid for (gid,) in db.query(LLMRoutingGroupTier.routing_group_id).filter(
         LLMRoutingGroupTier.tenant_id == tenant_id, LLMRoutingGroupTier.llm_model_id == model_id).all()})
-    return db.query(LLMRoutingGroup).filter(LLMRoutingGroup.id.in_(ids)).order_by(LLMRoutingGroup.id).all() if ids else []
+    return db.query(LLMRoutingGroup).filter(
+        LLMRoutingGroup.tenant_id == tenant_id, LLMRoutingGroup.id.in_(ids)).order_by(LLMRoutingGroup.id).all() if ids else []
 
 
 def drop_member_tiers(db: Session, tenant_id: str, model_id: str, keep_group: Optional[str]) -> int:
@@ -205,7 +247,7 @@ def check_fallbacks(db: Session, tenant_id: str, group_id: str, data: Dict[str, 
     from app.services.llm import forward_candidates
 
     out = dict(data)
-    own = {group_id, f"rg-{group_id}"} | ({own_name} if own_name else set())
+    own = {group_id, virtual_model_id(db, tenant_id, group_id)} | ({own_name} if own_name else set())
     for field in FALLBACK_FIELDS:
         entries = data.get(field)
         if entries is None:
@@ -279,15 +321,19 @@ def _audit(request: Any, audit: Any, admin: Any, admin_type: Any, tenant_id: str
 def create(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: str, data: Dict[str, Any],
            audit: Any, logger: Any) -> Dict[str, Any]:
     """Create a group (and its virtual model) from a `RoutingGroupCreate`
-    dump. 409 when the id is taken (by any tenant: the id is the key)."""
+    dump. 409 when the tenant has a group of the id or of the name."""
     from app.services.tenant.tenant_service import TenantService
 
     TenantService.check_feature_access(db, tenant_id, 'model_routing')
     data = check_fallbacks(db, tenant_id, data["id"], data, data.get("name"))
+    if find(db, tenant_id, data["id"]) is None:  # a taken id is said first, below
+        _require_free_name(db, tenant_id, data["id"], data.get("name"))
     try:
         result = block_on(_service(logger).create_routing_group(db=db, tenant_id=tenant_id, group_data=data))
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
+    except IntegrityError as e:
+        raise _taken_meanwhile(e, data["id"], data.get("name")) or e
     _audit(request, audit, admin, admin_type, tenant_id, db, action="CREATE_ROUTING_GROUP",
            resource_type="llm_routing_group", resource_id=result["id"],
            details={"name": result["name"], "routing_strategy": result["routing_strategy"],
@@ -300,11 +346,13 @@ def update(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: st
            data: Dict[str, Any], audit: Any, logger: Any) -> Dict[str, Any]:
     """Update a group from a `RoutingGroupUpdate` dump of what the caller
     sent (an explicit null clears a clearable field). 404 for a group the
-    tenant does not have; 400 for a mode change while members are in it."""
+    tenant does not have; 400 for a mode change while members are in it; 409
+    for a name another group of the tenant has."""
     row = find(db, tenant_id, group_id)
     if row is None:
         raise HTTPException(status_code=404, detail=f"Routing group {group_id} not found")
     data = check_fallbacks(db, tenant_id, group_id, data, data.get("name") or row.name)
+    _require_free_name(db, tenant_id, group_id, data.get("name"))
     if data.get("required_capabilities"):
         _require_members_satisfy(db, tenant_id, group_id, data["required_capabilities"])
     try:
@@ -312,6 +360,8 @@ def update(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: st
                                                                 update_data=data))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except IntegrityError as e:
+        raise _taken_meanwhile(e, group_id, data.get("name")) or e
     _audit(request, audit, admin, admin_type, tenant_id, db, action="UPDATE_ROUTING_GROUP",
            resource_type="llm_routing_group", resource_id=group_id,
            details={"updates": sorted(data), "name": result["name"]})

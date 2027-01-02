@@ -22,7 +22,9 @@ past its deadline (`SCAN_REQUEST_DEADLINE_SECONDS`) is `timeout`, whatever
 the worker has done.
 
 At most one request per version, content hash and scanner is pending (the
-database's partial unique index): asking again returns it.
+database's partial unique index): asking again returns it. A scan that a
+person or a sync asks for takes the place of a scheduled one that has not
+begun; the worker also runs it first.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ from app.constants.agent_skill_admission import (
     PENDING_SCAN_STATUSES,
     SCAN_REQUEST_DEADLINE_SECONDS,
     SCANNER_VERSIONS,
+    SCHEDULED_SCAN_DEADLINE_SECONDS,
     ScanRequestStatus,
     ScanTrigger,
 )
@@ -65,16 +68,33 @@ def _pending(db: Session, skill, scanner_id: str) -> Optional[AgentSkillScanRequ
     )
 
 
+def _give_way(db: Session, row: AgentSkillScanRequest) -> bool:
+    """Take a scheduled scan that has not begun out of the queue, for one
+    that somebody asks for. False when a worker has it, or is taking it."""
+    waiting = (db.query(AgentSkillScanRequest)
+               .filter(AgentSkillScanRequest.tenant_id == row.tenant_id, AgentSkillScanRequest.id == row.id,
+                       AgentSkillScanRequest.status == ScanRequestStatus.QUEUED.value)
+               .populate_existing().with_for_update(skip_locked=True).one_or_none())
+    if waiting is None:
+        return False
+    db.delete(waiting)
+    db.flush()
+    return True
+
+
 def enqueue(db: Session, skill, scanner_ids: Sequence[str], *, requested_by: Optional[str],
             trigger: ScanTrigger, now: Optional[datetime] = None) -> List[AgentSkillScanRequest]:
     """Queue a scan of `skill`'s current content hash by each scanner, or
     return the one already pending. The caller has checked the version has a
     content hash and each scanner is known."""
     now = now or datetime.now(timezone.utc)
+    scheduled = trigger == ScanTrigger.SCHEDULED
+    deadline = SCHEDULED_SCAN_DEADLINE_SECONDS if scheduled else SCAN_REQUEST_DEADLINE_SECONDS
     rows: List[AgentSkillScanRequest] = []
     for scanner_id in scanner_ids:
         existing = _pending(db, skill, scanner_id)
-        if existing is not None:
+        if existing is not None and (scheduled or existing.trigger != ScanTrigger.SCHEDULED.value
+                                     or not _give_way(db, existing)):
             rows.append(existing)
             continue
         row = AgentSkillScanRequest(
@@ -89,7 +109,7 @@ def enqueue(db: Session, skill, scanner_ids: Sequence[str], *, requested_by: Opt
             requested_by=requested_by,
             attempts=0,
             next_attempt_at=now,
-            deadline_at=now + timedelta(seconds=SCAN_REQUEST_DEADLINE_SECONDS),
+            deadline_at=now + timedelta(seconds=deadline),
             created_at=now,
         )
         try:

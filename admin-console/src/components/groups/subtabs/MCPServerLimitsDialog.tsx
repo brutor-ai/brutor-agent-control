@@ -23,6 +23,7 @@ import UnavailableSettings from '../../common/UnavailableSettings';
 import { withoutRefused } from '../../../lib/refusedSettings';
 import { MCP_LIMITS_NOT_AVAILABLE } from './MCPLimitsForm';
 import { MCP_LIMIT_HELP, mcpExecutionLimitsProblem } from '../../../lib/mcpExecutionLimits';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     isOpen: boolean;
@@ -391,13 +392,13 @@ function MCPServerLimitsDialog({ isOpen, onClose, onSave, groupId, groupName, se
 
                 {/* Footer */}
                 <div className="flex items-center justify-between p-6 border-t border-default">
-                    <button
+                    <RoleButton needs="resourcegroup:update"
                         onClick={asyncHandler(handleClear, 'click')}
                         disabled={saving}
                         className="px-4 py-2 text-sm font-medium text-red-600 hover:text-red-700 border border-default rounded-lg hover:bg-surface-alt disabled:opacity-50"
                     >
                         Clear Limits
-                    </button>
+                    </RoleButton>
                     <div className="flex gap-3">
                         <button
                             onClick={onClose}
@@ -405,14 +406,14 @@ function MCPServerLimitsDialog({ isOpen, onClose, onSave, groupId, groupName, se
                         >
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             onClick={asyncHandler(handleSave, 'click')}
                             disabled={saving || problem !== null}
                             title={problem ?? undefined}
                             className="px-4 py-2 text-sm font-medium text-white bg-primary-600 hover:bg-primary-700 rounded-lg disabled:opacity-50"
                         >
                             {saving ? 'Saving...' : 'Save'}
-                        </button>
+                        </RoleButton>
                     </div>
                 </div>
             </div>

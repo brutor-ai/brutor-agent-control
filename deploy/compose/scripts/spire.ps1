@@ -13,7 +13,8 @@
 #   $WithSpire, $WithMtls, $PrintBundle   the three switches
 #
 # Each step is one the spire profile cannot do on its own; every one is safe
-# to run again. The join token is passed to Compose and never printed.
+# to run again. The join token is handed over in a file, for the agent's first
+# start alone, and never printed.
 
 $MtlsOverride = 'docker-compose.mtls.yml'
 $SpireNode = 'spiffe://brutor.local/node/package'
@@ -22,6 +23,8 @@ $SpireWorkloadUid = '10201'
 # The gateway's own identity (the mTLS override): its server certificate.
 $SpireCore = 'spiffe://brutor.local/brutor-core'
 $SpireCoreUid = '10202'
+# The SPIRE Agent's join token (docker-compose.yml, spire-join-token).
+$SpireTokenFile = 'spire\runtime\join-token'
 
 function SpireFail([string]$message) { Write-Host "ERROR: $message" -ForegroundColor Red; exit 1 }
 
@@ -107,6 +110,31 @@ function ResetSpireAgent {
         Write-Host "  the SPIRE Agent's identity had expired: it attests again"
     }
 }
+# SpireJoinToken <word>: into the file the SPIRE Agent reads at its start,
+# which must not be empty. Written in place: a running container has it mounted.
+function SpireJoinToken([string]$word) {
+    $file = Join-Path (Get-Location).ProviderPath $SpireTokenFile
+    [System.IO.File]::WriteAllText($file, "$word`n", (New-Object System.Text.UTF8Encoding $false))
+}
+# The gateway's certificate is renewed by spire-tls-helper, which stops with
+# the SPIRE Agent's container. Started here, before the gateway: a gateway
+# whose health check found the certificate not renewed is given the time to
+# find it renewed, and is no failed start.
+function StartSpireTlsHelper {
+    $id = SpireCompose --profile spire ps -a -q spire-tls-helper
+    if ($id -and (docker inspect -f '{{.State.Running}}' $id) -eq 'false') {
+        Write-Host "  spire-tls-helper had stopped, so nobody renewed the gateway's certificate: it starts again"
+    }
+    SpireCompose --profile spire up -d --wait spire-tls-helper
+    if ($LASTEXITCODE -ne 0) { SpireFail 'spire-tls-helper did not become healthy, so the gateway has no certificate. See: docker compose --profile spire logs spire-tls-helper' }
+    $id = SpireCompose --profile spire ps -q core
+    if (-not $id) { return }
+    for ($i = 0; $i -lt 90; $i++) {
+        if ((docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' $id) -ne 'unhealthy') { return }
+        if ($i -eq 0) { Write-Host '  waiting for the gateway to find its certificate renewed' }
+        Start-Sleep -Seconds 1
+    }
+}
 function StartSpireIdentity {
     # https only, under the installation's CA (docker-compose.yml, install-ca).
     Write-Host 'Starting SPIRE (trust domain brutor.local, issuer https://spire-oidc:8443, bundle https://spire-server:8444)'
@@ -115,6 +143,7 @@ function StartSpireIdentity {
     New-Item -ItemType Directory -Force -Path $runtime | Out-Null
     $utf8 = New-Object System.Text.UTF8Encoding $false
     if (-not (Test-Path $bundleFile)) { [System.IO.File]::WriteAllText($bundleFile, '', $utf8) }
+    if (-not (Test-Path $SpireTokenFile)) { SpireJoinToken 'used' }
     SpireCompose --profile spire up -d --wait spire-server spire-oidc
     if ($LASTEXITCODE -ne 0) { SpireFail 'The SPIRE Server did not become healthy. See: docker compose --profile spire logs spire-server' }
     $bundle = SpireServer bundle show
@@ -139,11 +168,12 @@ function StartSpireIdentity {
         # none), an hour's life, renewed at half of it.
         EntryOnce $SpireCore $SpireCoreUid @('-dns', 'core', '-dns', 'localhost', '-x509SVIDTTL', '3600')
     }
-    $env:SPIRE_JOIN_TOKEN = $token
-    try {
-        SpireCompose --profile spire up -d --wait spire-agent
-        if ($LASTEXITCODE -ne 0) { SpireFail 'The SPIRE Agent did not become healthy. See: docker compose --profile spire logs spire-agent' }
-    } finally { Remove-Item Env:SPIRE_JOIN_TOKEN -ErrorAction SilentlyContinue }
+    if ($token) { SpireJoinToken $token }
+    SpireCompose --profile spire up -d --wait spire-agent
+    $started = $LASTEXITCODE
+    SpireJoinToken 'used'
+    if ($started -ne 0) { SpireFail 'The SPIRE Agent did not become healthy. See: docker compose --profile spire logs spire-agent' }
+    if ($script:WithMtls) { StartSpireTlsHelper }
 }
 # The sample agent's exit 3 (sample_agent.py): the gateway accepted its
 # JWT-SVID, exchanged it, and lists no model for it. The state of every first
@@ -215,15 +245,13 @@ function Write-SpireSummary {
     if (-not $script:WithSpire) { return }
     Write-Host ''
     Write-Host 'SPIRE runs too (profile spire). The sample agent again:'
-    Write-Host '  docker compose --profile spire run --rm spire-sample-agent'
-    Write-Host 'Stop it with the rest:  docker compose --profile spire down'
+    Write-Host "  $(Get-TypedCompose) run --rm spire-sample-agent"
+    Write-Host "Stop it with the rest:  $(Get-TypedCompose) down"
     if (-not $script:WithMtls) { return }
-    if (@($script:SpireComposeFlags).Count -gt 0) { $files = @($script:SpireComposeFlags) -join ' ' }
-    else { $files = (@(Get-SpireComposeFileList) | ForEach-Object { "-f $_" }) -join ' ' }
     Write-Host ''
     Write-Host "The mTLS listener's certificate is the gateway's X.509-SVID, renewed by"
     Write-Host "SPIRE. SPIRE's trust bundle, to verify it with curl:"
     Write-Host "  $SpireScript -WithSpire -PrintBundle    (save what it prints as bundle.pem)"
-    Write-Host 'The commands above need the override too:'
-    Write-Host "  docker compose $files --profile spire ..."
+    Write-Host 'Every other docker compose command that is to reach SPIRE starts the same way:'
+    Write-Host "  $(Get-TypedCompose) ..."
 }

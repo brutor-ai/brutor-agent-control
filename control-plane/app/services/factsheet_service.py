@@ -92,6 +92,7 @@ from app.database.models.resource_group import (
     resource_group_server_configs,
 )
 from app.database.models.server_config import ServerConfig
+from app.database.tenant_rows import of_tenant
 
 
 # Default evidence window — 720h = 30 days. Mirrors the metrics
@@ -815,8 +816,8 @@ class FactsheetService:
         ref_id = asset.ref_id
 
         if kind == ASSET_KIND_LLM_MODEL:
-            m = db.get(LLModel, ref_id)
-            if not m or m.tenant_id != tenant_id:
+            m = of_tenant(db, LLModel, tenant_id, ref_id)
+            if not m:
                 return self._missing_config()
             return {
                 "name": m.name,
@@ -828,8 +829,8 @@ class FactsheetService:
             }
 
         if kind == ASSET_KIND_LLM_PROVIDER:
-            p = db.get(LlmProvider, ref_id)
-            if not p or p.tenant_id != tenant_id:
+            p = of_tenant(db, LlmProvider, tenant_id, ref_id)
+            if not p:
                 return self._missing_config()
             return {
                 "key": p.key,
@@ -841,8 +842,8 @@ class FactsheetService:
             }
 
         if kind == ASSET_KIND_ROUTING_GROUP:
-            rg = db.get(LLMRoutingGroup, ref_id)
-            if not rg or rg.tenant_id != tenant_id:
+            rg = of_tenant(db, LLMRoutingGroup, tenant_id, ref_id)
+            if not rg:
                 return self._missing_config()
             return {
                 "name": rg.name,
@@ -852,8 +853,8 @@ class FactsheetService:
             }
 
         if kind == ASSET_KIND_MCP_SERVER:
-            s = db.get(MCPServer, ref_id)
-            if not s or s.tenant_id != tenant_id:
+            s = of_tenant(db, MCPServer, tenant_id, ref_id)
+            if not s:
                 return self._missing_config()
             return {
                 "name": s.name,
@@ -864,8 +865,8 @@ class FactsheetService:
             }
 
         if kind == ASSET_KIND_SKILL:
-            sk = db.get(AgentSkill, ref_id)
-            if not sk or sk.tenant_id != tenant_id:
+            sk = of_tenant(db, AgentSkill, tenant_id, ref_id)
+            if not sk:
                 return self._missing_config()
             return {
                 "name": sk.name,
@@ -876,8 +877,8 @@ class FactsheetService:
             }
 
         if kind == ASSET_KIND_AGENT_CARD:
-            c = db.get(AgentCard, ref_id)
-            if not c or c.tenant_id != tenant_id:
+            c = of_tenant(db, AgentCard, tenant_id, ref_id)
+            if not c:
                 return self._missing_config()
             return {
                 "name": c.name,
@@ -889,8 +890,8 @@ class FactsheetService:
 
         if kind == ASSET_KIND_AI_SYSTEM:
             from app.database.models.resource_group import ResourceGroup
-            g = db.get(ResourceGroup, ref_id)
-            if not g or g.tenant_id != tenant_id:
+            g = of_tenant(db, ResourceGroup, tenant_id, ref_id)
+            if not g:
                 return self._missing_config()
             return {
                 "name": g.display_name or g.name,
@@ -901,8 +902,8 @@ class FactsheetService:
 
         if kind == ASSET_KIND_AGENT_IDENTITY:
             from app.database.models.agent_identity import AgentIdentity
-            a = db.get(AgentIdentity, ref_id)
-            if not a or a.tenant_id != tenant_id:
+            a = of_tenant(db, AgentIdentity, tenant_id, ref_id)
+            if not a:
                 return self._missing_config()
             return {
                 "name": a.name,

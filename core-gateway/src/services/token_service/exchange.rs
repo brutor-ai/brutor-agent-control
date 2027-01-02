@@ -38,6 +38,7 @@ use crate::services::AppState;
 use crate::services::auth::{AuthError, agent_acting_group};
 use crate::services::refused_agent_credential as refused;
 use crate::services::row_bound::{Admit, Limits, RowBound};
+use crate::services::tenant_gate;
 use crate::services::workload_identity::{self, Purpose, SubjectVerdict};
 
 use super::aws_sts::{self, Sts};
@@ -69,13 +70,17 @@ pub enum Refusal {
     AgentNotBound,
     ResourceGroupRequired,
     ResourceGroupNotMember,
+    /// The standing of the agent's tenant does not allow it a token. The
+    /// tenant layer answers it (`tenant_gate`).
+    TenantStanding,
     DpopProofRequired,
     CredentialBindingMtls,
     Unavailable,
 }
 
 impl Refusal {
-    /// Every refusal, once.
+    /// Every refusal a caller is answered, once. `TenantStanding` is not one:
+    /// it is in the audit row, and the tenant layer's answer takes its place.
     pub const ALL: [Refusal; 26] = [
         Refusal::RequestInvalid,
         Refusal::GrantTypeUnsupported,
@@ -131,6 +136,7 @@ impl Refusal {
             Refusal::AgentNotBound => "agent_not_bound",
             Refusal::ResourceGroupRequired => "resource_group_required",
             Refusal::ResourceGroupNotMember => "resource_group_not_member",
+            Refusal::TenantStanding => "tenant_standing",
             Refusal::DpopProofRequired => "dpop_proof_required",
             Refusal::CredentialBindingMtls => "credential_binding_mtls",
             Refusal::Unavailable => "token_service_unavailable",
@@ -146,7 +152,8 @@ impl Refusal {
         match self {
             Refusal::AgentNotBound
             | Refusal::ResourceGroupRequired
-            | Refusal::ResourceGroupNotMember => StatusCode::FORBIDDEN,
+            | Refusal::ResourceGroupNotMember
+            | Refusal::TenantStanding => StatusCode::FORBIDDEN,
             Refusal::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::BAD_REQUEST,
         }
@@ -160,7 +167,8 @@ impl Refusal {
             Refusal::ScopeUnsupported => "invalid_scope",
             Refusal::AgentNotBound
             | Refusal::ResourceGroupRequired
-            | Refusal::ResourceGroupNotMember => "access_denied",
+            | Refusal::ResourceGroupNotMember
+            | Refusal::TenantStanding => "access_denied",
             Refusal::Unavailable => "temporarily_unavailable",
             _ => "invalid_request",
         }
@@ -228,6 +236,9 @@ impl Refusal {
             }
             Refusal::ResourceGroupNotMember => {
                 "X-Resource-Group names a resource group the agent is not a member of"
+            }
+            Refusal::TenantStanding => {
+                "the standing of the agent's tenant does not allow it a token"
             }
             Refusal::DpopProofRequired => {
                 "the agent's credential binding requires proof of possession: send a DPoP proof \
@@ -486,8 +497,12 @@ async fn issue(
         policy_max_token_lifetime_s: policy_max,
     };
     let jti = brutor_token::new_jti();
-    let (mut claims, _reference) =
-        brutor_token::claims(&state.config.public_url, &grant, now, &jti)?;
+    let (mut claims, _reference) = brutor_token::claims(
+        &crate::services::address::gateway_url(&state.config.public_url),
+        &grant,
+        now,
+        &jti,
+    )?;
     claims.cnf = proof.map(|p| brutor_token::Confirmation { jkt: p.jkt.clone() });
     let key = signing_keys::signing_key(&state.db, &state.encryption, caller.tenant_id)
         .await
@@ -864,7 +879,9 @@ async fn aws_subject(
     let idp_server_id = aws_idp(&state.db, caller.tenant_id, request.server_id()).await?;
     established.idp_server_id = Some(idp_server_id.clone());
     request.check_fresh(brutor_time::UtcDateTime::now().unix_seconds())?;
+    let place = aws_sts::place_of(state, caller.tenant_id).await?;
     let identity = sts.get_caller_identity(&request).await?;
+    drop(place);
     // STS verified the signature: the endpoint is the issuer.
     established.issuer = Some(request.sts_url().to_owned());
     established.aws_partition = Some(request.partition().name());
@@ -903,6 +920,9 @@ async fn aws_subject(
 
 /// The enabled `aws_iam` identity provider of the tenant with this server id.
 async fn aws_idp(db: &sqlx::PgPool, tenant_id: &str, server_id: &str) -> Result<String, Refusal> {
+    if !crate::services::workload_audience::own_server_id(server_id) {
+        return Err(Refusal::AwsServerIdUnknown);
+    }
     let id: Option<String> = sqlx::query_scalar(
         "SELECT id FROM idp_servers \
           WHERE tenant_id = $1 AND aws_server_id = $2 AND enabled = true \
@@ -1042,7 +1062,18 @@ async fn acting_group(
     )
     .await
     {
-        Ok(group) => Ok(group),
+        // A token is the agent's as a call is: asked of the same gate.
+        Ok(group) => match tenant_gate::judge_caller(
+            &state.db,
+            caller.tenant_id,
+            tenant_gate::Caller::bound_to(&group),
+        )
+        .await
+        {
+            Ok(()) => Ok(group),
+            Err(AuthError::TenantStanding(_)) => Err(Refusal::TenantStanding),
+            Err(_) => Err(Refusal::Unavailable),
+        },
         Err(AuthError::AgentNotBound) => {
             refused::record(refused::Refused {
                 credential: refused::Credential::WorkloadToken,

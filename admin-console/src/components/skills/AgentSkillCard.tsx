@@ -23,6 +23,9 @@ import {
 } from 'lucide-react';
 import { AgentSkillConfig, splitAllowedTools, getSkillCategory, getSkillTags, SKILL_STATUS_CONFIG, isFixedSkillStatus } from '../../lib/agentSkillTypes';
 import SkillRevocationNotice from './SkillRevocationNotice';
+import SkillBlockNotice from './SkillBlockNotice';
+import SkillRepositoryNotice from './SkillRepositoryNotice';
+import SkillRescanNotice from './SkillRescanNotice';
 import { AgentSkillStatusBadge } from './AgentSkillStatusBadge';
 import { SkillPriceCell } from './AgentSkillListItem';
 import GroupTreeDisplay from '../common/GroupTreeDisplay';
@@ -200,6 +203,9 @@ const AgentSkillCard: React.FC<AgentSkillCardProps> = ({
             {/* Body */}
             <div className="p-4 space-y-3">
                 {skill.status === 'revoked' && <SkillRevocationNotice compact info={skill} />}
+                {skill.blocked && <SkillBlockNotice compact block={skill.blocked} />}
+                {skill.rescan_finding && <SkillRescanNotice compact finding={skill.rescan_finding} />}
+                {skill.repository && <SkillRepositoryNotice compact repository={skill.repository} />}
                 {/* Category */}
                 <div className="flex items-center space-x-2">
                     <Layers className="w-3.5 h-3.5 text-muted flex-shrink-0" />

@@ -17,6 +17,9 @@ from typing import Collection
 from sqlalchemy import exc as sa_exc
 from sqlalchemy.orm import Session
 
+#: The SQLSTATE of `skill_version_lock.py`'s refusal.
+_LOCKED_BY_ITS_PARENT = "55000"
+
 
 def purge_tenant_data(db: Session, tenant_id: str, keep_tables: Collection[str] = ()) -> None:
     """Delete every row carrying `tenant_id`, in the caller's transaction.
@@ -38,11 +41,17 @@ def purge_tenant_data(db: Session, tenant_id: str, keep_tables: Collection[str] 
     carrying a tenant_id column, children before parents (reverse
     topological order), each table in its own SAVEPOINT. Tables that still
     fail — the model/provider/routing-group FK cycle makes a perfect order
-    impossible — are retried on the next pass, which converges once their
+    impossible, and a published skill's files are locked while it is there —
+    are retried on the next pass, which converges once their
     dependants are gone.
+
+    The MCP Registry's tables are not this schema's (`registry_tables.py`),
+    so its rows are deleted by name.
     """
-    from app.database import Base
+    from app.database import Base, registry_tables
     from app.database.models.llm_model import LLModel
+
+    registry_tables.purge_tenant(db.connection(), tenant_id)
 
     # Break the one known FK cycle inside a tenant's data before ordering
     # matters: models point at routing groups and routing groups are
@@ -65,6 +74,12 @@ def purge_tenant_data(db: Session, tenant_id: str, keep_tables: Collection[str] 
                 with db.begin_nested():
                     db.execute(tbl.delete().where(tbl.c.tenant_id == tenant_id))
             except sa_exc.IntegrityError:
+                blocked.append(tbl)
+            except sa_exc.OperationalError as e:
+                # A published skill locks its files; they go with the skill,
+                # which is deleted later in this pass.
+                if getattr(e.orig, "pgcode", None) != _LOCKED_BY_ITS_PARENT:
+                    raise
                 blocked.append(tbl)
         if not blocked:
             break

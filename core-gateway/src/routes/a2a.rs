@@ -1546,7 +1546,7 @@ pub(crate) async fn outbound(
     // credential, the CSRF header, forwarding headers or Brutor's own. The
     // gateway's own headers follow.
     let mut req_builder = state
-        .http_client
+        .http_client(crate::services::tenant_networks::Purpose::A2a)
         .post(&final_url)
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .headers(crate::services::proxy_headers::caller_headers_for_upstream(
@@ -1865,7 +1865,12 @@ pub(crate) async fn outbound(
         hold.commit().await;
     }
 
-    let upstream = match req_builder.json(&outbound_body).send().await {
+    let upstream = match req_builder
+        .json(&outbound_body)
+        .send()
+        .await
+        .map_err(crate::services::outbound_policy::told)
+    {
         Ok(r) => r,
         Err(e) => {
             // Downstream failure — WARN per error-taxonomy memory, not ERROR.

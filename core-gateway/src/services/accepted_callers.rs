@@ -37,6 +37,7 @@
 //! | caller system is listed                              | accepted |
 //! | caller system is not listed                          | **refused** |
 //! | caller is in no AI System                            | **refused** — the service accepts only the systems it listed; an unattributed caller is by definition not one of them |
+//! | the service is held back (`TenantGate::holds_group`)  | **refused**, whoever calls and whether it enforces or not, with the gate's code |
 //! | the edge lookup failed                               | **unavailable** — the route fails closed (`engine_failure`) |
 //!
 //! A refusal is proxy subtype [`proxy_subtype::UNACCEPTED_CALLER`], HTTP 403,
@@ -54,11 +55,12 @@ pub struct Refusal {
     pub service_system_id: String,
     pub caller_system_id: Option<String>,
     pub message: String,
+    pub subtype: &'static str,
 }
 
 impl Refusal {
     pub fn subtype(&self) -> &'static str {
-        proxy_subtype::UNACCEPTED_CALLER
+        self.subtype
     }
 }
 
@@ -103,6 +105,7 @@ pub fn decide(
                 "unaccepted_caller: AI System '{c}' is not an accepted caller of the \
                  service '{service_system_id}'"
             ),
+            subtype: proxy_subtype::UNACCEPTED_CALLER,
         }),
         None => Verdict::Refused(Refusal {
             service_system_id: service_system_id.to_string(),
@@ -111,6 +114,7 @@ pub fn decide(
                 "unaccepted_caller: the caller belongs to no AI System, and the service \
                  '{service_system_id}' accepts only the AI Systems it lists"
             ),
+            subtype: proxy_subtype::UNACCEPTED_CALLER,
         }),
     }
 }
@@ -126,6 +130,11 @@ pub async fn check(
     caller_group_id: Option<&str>,
     card_id: &str,
 ) -> Verdict {
+    if state.tenant_gate.gates()
+        && let Some(verdict) = held_service(state, tenant_id, card_id).await
+    {
+        return verdict;
+    }
     check_with(
         &state.group_cache,
         &state.db,
@@ -134,6 +143,35 @@ pub async fn check(
         card_id,
     )
     .await
+}
+
+/// The refusal of a call to a service that may not act now; `None` when it
+/// may, and for a card that names none.
+async fn held_service(state: &SharedState, tenant_id: &str, card_id: &str) -> Option<Verdict> {
+    let service = match state
+        .group_cache
+        .card_service_system(tenant_id, card_id)
+        .await
+    {
+        Ok(service) => service?,
+        Err(e) => return Some(Verdict::Unavailable(e.to_string())),
+    };
+    match state
+        .tenant_gate
+        .holds_group(&state.db, tenant_id, &service)
+        .await
+    {
+        Ok(block) => block.map(|block| {
+            crate::services::tenant_gate::note_refusal(block.code);
+            Verdict::Refused(Refusal {
+                service_system_id: service,
+                caller_system_id: None,
+                message: format!("{}: {}", block.code, block.message),
+                subtype: block.code,
+            })
+        }),
+        Err(_) => Some(Verdict::Unavailable("the tenant's standing".to_string())),
+    }
 }
 
 pub async fn check_with(

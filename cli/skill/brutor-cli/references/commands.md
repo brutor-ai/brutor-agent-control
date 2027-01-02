@@ -709,6 +709,20 @@ Usage: `brutor skills available`
 Writes: `AvailableSkillList`.
 Exit codes: 0, 1, 2, 3, 4, 5, 6, 11, 12, 130.
 
+### brutor skills check
+
+Compare the skills on this computer with the approved versions (reads only; exit 9 when one is not approved)
+
+Usage: `brutor skills check [FLAGS]`
+
+| Flag | Meaning |
+|---|---|
+| `--tool TOOL` | Only the directories this tool reads (repeatable; default: every tool's) (one of: claude-code, codex, cursor, vscode, gemini, agents) (repeatable) |
+| `--dir DIR` | Look in DIR, a directory of skills or one skill (repeatable; without --tool, only there) (repeatable) |
+
+Writes: `SkillCheck`.
+Exit codes: 0, 1, 2, 3, 4, 7, 9, 11, 12, 13, 130.
+
 ### brutor skills install
 
 Install a skill into a local tool's skills directory, as the gateway serves it to your runtime key

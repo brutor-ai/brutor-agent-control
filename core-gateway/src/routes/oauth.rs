@@ -109,7 +109,7 @@ use crate::models::db::{IdpServer, McpServer, OAuthAppClient};
 use crate::services::oauth_token_manager::{OAuthError, OAuthTokenManager};
 use crate::services::proxy_logger::{self, CredentialGrant};
 use crate::services::url_params::{Path, Query};
-use crate::services::{SharedState, auth, facade_grants, mcp_access_token};
+use crate::services::{SharedState, address, auth, facade_grants, mcp_access_token};
 
 pub fn router() -> Router<SharedState> {
     Router::new()
@@ -190,7 +190,7 @@ pub async fn protected_resource_metadata(
     Ok(json!({
         // The governed route, never the upstream: a token is issued for the
         // route the client calls (RFC 8707), and the upstream is not one.
-        "resource": mcp_access_token::resource(&state.config.public_url, "mcp", mcp_server_id),
+        "resource": mcp_access_token::resource(&gateway_base, "mcp", mcp_server_id),
         "authorization_servers": [
             format!("{gateway_base}/v1/proxy/oauth/{mcp_server_id}/{idp_server_id}")
         ],
@@ -289,8 +289,9 @@ pub(crate) async fn openid_configuration(
     config.insert(
         "jwks_uri".into(),
         Value::String(format!(
-            "{gateway_base}{}{tenant_id}",
-            crate::services::token_service::jwks::PATH_PREFIX
+            "{gateway_base}{}{}",
+            crate::services::token_service::jwks::PATH_PREFIX,
+            address::tenant_in_url(&tenant_id)
         )),
     );
     if let Some(ref userinfo) = idp.userinfo_endpoint {
@@ -1267,6 +1268,10 @@ async fn refuse_reused_code(state: &SharedState, code: &str) -> Response {
         Ok(Some(facade_grants::Redemption::Replayed) | None) => {}
         Err(e) => return grant_store_unavailable(&e),
     }
+    unknown_code()
+}
+
+fn unknown_code() -> Response {
     token_error(
         StatusCode::BAD_REQUEST,
         "invalid_grant",
@@ -1429,6 +1434,11 @@ async fn handle_authorization_code(
             || cs.bridge.idp_server_id != idp_server_id
         {
             cleanup_idempotency(state, &idempotency_key).await;
+            // At a tenant's own address, a code of another tenant is one that
+            // was never issued.
+            if cs.bridge.tenant_id != tenant_id && address::current().is_some() {
+                return unknown_code();
+            }
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "authorization code was not issued for this server",
@@ -1546,6 +1556,14 @@ async fn handle_authorization_code(
         client_id = cs.bridge.idp_client_id;
         redirect_uri = Some(cs.bridge.gateway_callback);
         code_verifier = Some(cs.bridge.gateway_verifier);
+    }
+
+    // The code was this client's: whether the tenant's standing allows it a
+    // token is asked now (`tenant_gate`), and the layer answers a refusal.
+    if let Err(refused) = judge_person(state, tenant_id).await {
+        cleanup_idempotency(state, &idempotency_key).await;
+        release_code(state, &facade_code, &redeemed).await;
+        return refused.into();
     }
 
     // The one governed route the access token will be a credential on.
@@ -1877,6 +1895,9 @@ async fn handle_refresh_token(
                  and the stored credential are revoked."
             ));
         }
+    }
+    if let Err(refused) = judge_person(state, tenant_id).await {
+        return refused.into();
     }
     // The resource it was issued for must still be one this facade serves.
     let audience = match token_audience(state, tenant_id, mcp_server_id, Some(&claims.aud)).await {
@@ -2633,6 +2654,15 @@ async fn cleanup_idempotency(state: &SharedState, key: &str) {
     }
 }
 
+/// Whether the tenant's standing allows the person a token, who is in no AI
+/// System (`tenant_gate::judge_caller`).
+async fn judge_person(state: &SharedState, tenant_id: &str) -> Result<(), ErrResponse> {
+    use crate::services::tenant_gate::{Caller, judge_caller};
+    judge_caller(&state.db, tenant_id, Caller::PERSON)
+        .await
+        .map_err(|refused| error_response(refused.status_code(), &refused.to_string()).into())
+}
+
 /// Extract tenant ID from middleware context, or fall back to looking up the
 /// MCP server's tenant_id in the database.  The fallback is needed because
 /// OAuth endpoints are exempt from the tenant middleware (discovery endpoints
@@ -2646,6 +2676,11 @@ async fn extract_tenant_id(
     // Prefer the middleware-resolved tenant if available
     if let Some(t) = tenant {
         return Ok(t.tenant_id.clone());
+    }
+    // At a tenant's own address it is that tenant: a server of another is
+    // then not found, as one that does not exist.
+    if let Some(tenant_id) = address::tenant() {
+        return Ok(tenant_id);
     }
 
     // Fallback: resolve tenant from the MCP server record
@@ -2663,7 +2698,8 @@ async fn extract_tenant_id(
 }
 
 /// The base of every URL the OAuth routes advertise (issuer, metadata,
-/// redirect URIs): `BRUTOR_GATEWAY_PUBLIC_URL`, always. Never a request
+/// redirect URIs): `BRUTOR_GATEWAY_PUBLIC_URL`, or the tenant's own address
+/// from the table where tenants have some (`services::address`). Never a request
 /// header: a caller must not choose the issuer or token endpoint a client is
 /// told to use. Behind a proxy, a public URL that is missing or says
 /// localhost is the operator's setting to fix (the gateway warns at start).
@@ -2677,7 +2713,7 @@ async fn facade_token(
 ) -> Result<mcp_access_token::McpTokenClaims, mcp_access_token::Invalid> {
     mcp_access_token::verify(
         state.oauth_token_manager.mcp_token_keys(),
-        &state.config.public_url,
+        &address::issuer_of(token, &state.config.public_url),
         tenant_id,
         token,
         usage,
@@ -2708,7 +2744,13 @@ async fn token_audience(
     mcp_server_id: &str,
     requested: Option<&str>,
 ) -> Result<Option<String>, ErrResponse> {
-    let public = &state.config.public_url;
+    // A resource is named by the address its client knows: any of the
+    // tenant's own, where tenants have addresses.
+    let public = match requested {
+        Some(requested) => address::own_in(requested, &state.config.public_url),
+        None => address::asked_url(&state.config.public_url),
+    };
+    let public = public.as_ref();
     let own = mcp_access_token::resource(public, "mcp", mcp_server_id);
     let Some(requested) = requested.map(|r| r.trim_end_matches('/')) else {
         return Ok(Some(own));
@@ -2775,7 +2817,7 @@ async fn issue_tokens(
     };
     mcp_access_token::issue(
         state.oauth_token_manager.mcp_token_keys(),
-        &state.config.public_url,
+        &address::asked_url(&state.config.public_url),
         &grant,
         brutor_time::UtcDateTime::now().unix_seconds(),
         state.config.jwt_expires_in,
@@ -2798,7 +2840,9 @@ fn invalid_target() -> Response {
 }
 
 fn gateway_base(state: &crate::services::AppState) -> String {
-    state.config.public_url.trim_end_matches('/').to_string()
+    address::asked_url(&state.config.public_url)
+        .trim_end_matches('/')
+        .to_string()
 }
 
 fn anonymous_auth(tenant_id: &str) -> crate::models::auth::AuthContext {
@@ -3100,7 +3144,7 @@ pub(crate) async fn discover_capabilities(
             }
         });
         match send_jsonrpc(
-            &state.http_client,
+            &state.http_client(crate::services::tenant_networks::Purpose::Mcp),
             &target_url,
             &probe,
             access_token,
@@ -3167,7 +3211,7 @@ pub(crate) async fn discover_capabilities(
         // (modern servers 405 it). Every list request carries `_meta`.
         let mv = Some(version.as_str());
         let tools = discover_list(
-            &state.http_client,
+            &state.http_client(crate::services::tenant_networks::Purpose::Mcp),
             &target_url,
             access_token,
             None,
@@ -3177,7 +3221,7 @@ pub(crate) async fn discover_capabilities(
         )
         .await;
         let resources = discover_list(
-            &state.http_client,
+            &state.http_client(crate::services::tenant_networks::Purpose::Mcp),
             &target_url,
             access_token,
             None,
@@ -3187,7 +3231,7 @@ pub(crate) async fn discover_capabilities(
         )
         .await;
         let prompts = discover_list(
-            &state.http_client,
+            &state.http_client(crate::services::tenant_networks::Purpose::Mcp),
             &target_url,
             access_token,
             None,
@@ -3197,7 +3241,7 @@ pub(crate) async fn discover_capabilities(
         )
         .await;
         let resource_templates = discover_list(
-            &state.http_client,
+            &state.http_client(crate::services::tenant_networks::Purpose::Mcp),
             &target_url,
             access_token,
             None,
@@ -3251,7 +3295,7 @@ pub(crate) async fn discover_capabilities(
     });
 
     let init_resp = send_jsonrpc(
-        &state.http_client,
+        &state.http_client(crate::services::tenant_networks::Purpose::Mcp),
         &target_url,
         &init_req,
         access_token,
@@ -3289,7 +3333,7 @@ pub(crate) async fn discover_capabilities(
     });
     // Fire-and-forget notification (no id = no response expected)
     let _ = send_jsonrpc(
-        &state.http_client,
+        &state.http_client(crate::services::tenant_networks::Purpose::Mcp),
         &target_url,
         &initialized_notif,
         access_token,
@@ -3300,7 +3344,7 @@ pub(crate) async fn discover_capabilities(
 
     // Step 3: Discover each capability type
     let tools = discover_list(
-        &state.http_client,
+        &state.http_client(crate::services::tenant_networks::Purpose::Mcp),
         &target_url,
         access_token,
         session_id.as_deref(),
@@ -3310,7 +3354,7 @@ pub(crate) async fn discover_capabilities(
     )
     .await;
     let resources = discover_list(
-        &state.http_client,
+        &state.http_client(crate::services::tenant_networks::Purpose::Mcp),
         &target_url,
         access_token,
         session_id.as_deref(),
@@ -3320,7 +3364,7 @@ pub(crate) async fn discover_capabilities(
     )
     .await;
     let prompts = discover_list(
-        &state.http_client,
+        &state.http_client(crate::services::tenant_networks::Purpose::Mcp),
         &target_url,
         access_token,
         session_id.as_deref(),
@@ -3330,7 +3374,7 @@ pub(crate) async fn discover_capabilities(
     )
     .await;
     let resource_templates = discover_list(
-        &state.http_client,
+        &state.http_client(crate::services::tenant_networks::Purpose::Mcp),
         &target_url,
         access_token,
         session_id.as_deref(),
@@ -3392,10 +3436,12 @@ async fn send_jsonrpc(
         }
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("HTTP request failed: {e}"))?;
+    let resp = req.send().await.map_err(|e| {
+        format!(
+            "HTTP request failed: {}",
+            crate::services::outbound_policy::told(e)
+        )
+    })?;
 
     let session_id = resp
         .headers()
@@ -3853,8 +3899,12 @@ pub(crate) async fn cimd_callback(
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
     };
 
-    // The state opened a flow for one server and IdP; it completes there.
-    if bridge.mcp_server_id != mcp_server_id || bridge.idp_server_id != idp_server_id {
+    // The state opened a flow for one server and IdP; it completes there, and
+    // at the address of the same tenant.
+    if bridge.mcp_server_id != mcp_server_id
+        || bridge.idp_server_id != idp_server_id
+        || address::tenant().is_some_and(|own| own != bridge.tenant_id)
+    {
         return error_response(
             StatusCode::BAD_REQUEST,
             "Unknown or expired authorization request",
@@ -4009,13 +4059,18 @@ async fn ensure_cimd_idp_client(
         "application_type": "web"
     });
     let resp = state
-        .http_client
+        .http_client(crate::services::tenant_networks::Purpose::Identity)
         .post(&registration_endpoint)
         .header("content-type", "application/json")
         .json(&registration)
         .send()
         .await
-        .map_err(|e| format!("IdP registration for CIMD bridge failed: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "IdP registration for CIMD bridge failed: {}",
+                crate::services::outbound_policy::told(e)
+            )
+        })?;
     if !resp.status().is_success() {
         return Err(format!(
             "IdP registration for CIMD bridge returned {}",
@@ -4285,12 +4340,13 @@ pub(crate) async fn register_client(
     reg.insert("redirect_uris".into(), json!([gateway_callback]));
 
     let resp = match state
-        .http_client
+        .http_client(crate::services::tenant_networks::Purpose::Identity)
         .post(&registration_endpoint)
         .header("content-type", "application/json")
         .json(&Value::Object(reg.clone()))
         .send()
         .await
+        .map_err(crate::services::outbound_policy::told)
     {
         Ok(r) => r,
         Err(e) => {

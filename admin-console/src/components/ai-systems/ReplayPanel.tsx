@@ -66,6 +66,7 @@ import {
     ReplayStatus,
 } from '../../lib/aiSystemTypes';
 import { REPLAY_VERDICTS, verdictHint } from '../../lib/replayVerdicts';
+import { RoleButton } from '../common/RoleButton';
 
 interface ReplayPanelProps {
     aiSystemId: string;
@@ -304,7 +305,7 @@ export function ReplayPanel({ aiSystemId, pollMs = POLL_MS }: ReplayPanelProps) 
                 </div>
                 <div className="flex items-center gap-2">
                     {activeSuiteId && (
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             type="button"
                             onClick={() => void onRun()}
                             disabled={busy || queued || status?.replayable === false}
@@ -313,7 +314,7 @@ export function ReplayPanel({ aiSystemId, pollMs = POLL_MS }: ReplayPanelProps) 
                         >
                             <Play className="w-4 h-4" />
                             {queued ? 'Running…' : 'Run replay'}
-                        </button>
+                        </RoleButton>
                     )}
                     <button
                         type="button"
@@ -505,7 +506,7 @@ export function ReplayPanel({ aiSystemId, pollMs = POLL_MS }: ReplayPanelProps) 
                             </span>
                         </span>
                     </label>
-                    <button
+                    <RoleButton needs="resourcegroup:update"
                         type="button"
                         onClick={() => void onBuild()}
                         disabled={busy}
@@ -513,7 +514,7 @@ export function ReplayPanel({ aiSystemId, pollMs = POLL_MS }: ReplayPanelProps) 
                         className="px-3 py-1.5 text-sm rounded-lg bg-primary-600 text-white hover:bg-primary-700 disabled:opacity-50"
                     >
                         {busy ? 'Building…' : 'Freeze suite'}
-                    </button>
+                    </RoleButton>
                 </div>
             )}
 

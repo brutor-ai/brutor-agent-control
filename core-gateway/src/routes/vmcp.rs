@@ -976,9 +976,12 @@ async fn forward_to_upstream(
     );
 
     let mut req = state
-        .http_client
+        .http_client(crate::services::tenant_networks::Purpose::Mcp)
         .request(LOOPBACK_METHOD, &source_url)
         .headers(forward_headers(headers));
+    if let Some((name, mark)) = crate::services::address::own_call() {
+        req = req.header(name, mark);
+    }
     // Emit the verified chain headers
     // when the parent VMCP route set them via task-local.
     if let Some(pairs) = crate::services::call_chain::current_outbound_headers() {

@@ -40,6 +40,7 @@ const ENTERPRISE_PATHS: &[&str] = &[
     "/v1/internal/runtime-hooks",
     "/v1/internal/prompt-cache",
     "/v1/internal/kb",
+    "/v1/internal/tenant-data",
 ];
 
 /// The one path the middleware may still name: it chooses the level of a

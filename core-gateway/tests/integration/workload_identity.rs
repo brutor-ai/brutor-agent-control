@@ -53,6 +53,12 @@ const TEST_JWK_N: &str = "nTMSxo_zfm8Ra5irQw7xyG6sINOtQBfSy59KcqvRmJunpY5IFYaEqm
 /// The audience `seed_idp` configures and `mint_token` puts in `aud`.
 pub(crate) const WL_AUDIENCE: &str = "brutor-gateway";
 
+thread_local! {
+    /// What `mint_token` makes this test's tokens for: another audience where
+    /// a tenant has an address of its own (each test has its thread).
+    pub(crate) static MADE_FOR: std::cell::RefCell<String> = WL_AUDIENCE.to_string().into();
+}
+
 #[derive(Serialize)]
 struct Claims {
     iss: String,
@@ -105,7 +111,7 @@ pub(crate) fn mint_token(issuer: &str, sub: &str, kid: &str, exp: usize) -> Stri
         sub,
         kid,
         exp,
-        Some(serde_json::json!(WL_AUDIENCE)),
+        Some(MADE_FOR.with_borrow(|made_for| serde_json::json!(made_for))),
     )
 }
 

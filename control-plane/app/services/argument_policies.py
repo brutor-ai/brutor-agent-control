@@ -30,6 +30,7 @@ from app.api.v1.models.admin.argument_policy import (
     refuse_surface_not_kept,
     validate_policy_as_stored,
 )
+from app.composition.edition import enterprise_values
 from app.constants.tenant import TenantResourceTypes
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.core.sync_bridge import block_on
@@ -39,6 +40,7 @@ from app.middleware.trusted_proxies import client_ip
 from app.services import mcp_targets, policy_revisions
 from app.services.cache_invalidation import invalidate_proxy_cache
 from app.services.policy_revisions import ARGUMENT_POLICY, StaleRevision
+from app.services.tenant import plan as tenant_plan
 
 #: The fields the presence guard reads. A PATCH touching none of them cannot
 #: change its verdict, so a policy can always be renamed, rebound or switched
@@ -176,6 +178,7 @@ def update(
 ) -> ArgumentPolicy:
     """Change the fields `body` sets, at the revision it states (409
     `stale_revision` otherwise)."""
+    _hold_to_the_plan(request, db, admin, admin_type, tenant_id, policy)
     refused = refuse_surface_not_kept(body.surface, policy.surface)
     if refused:
         raise HTTPException(422, refused)
@@ -266,6 +269,16 @@ def delete(
     block_on(invalidate_proxy_cache(request, "argument_policy", tenant_id, policy_id, "delete"))
 
 
+def _hold_to_the_plan(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: str, policy: ArgumentPolicy) -> None:
+    """A policy on an Enterprise feature's surface is that feature's: changed
+    here, or bound to other groups, only while the tenant's plan has it on
+    (deleting it needs no plan)."""
+    for subject, feature, surfaces in enterprise_values():
+        if subject == "argument_policies.surface" and policy.surface in surfaces:
+            tenant_plan.require(db, tenant_id, feature, what=f"the surface {policy.surface}", request=request,
+                                admin=admin, admin_type=admin_type)
+
+
 def set_groups(
     request: Any,
     db: Session,
@@ -278,6 +291,7 @@ def set_groups(
     audit: UnifiedAdminAuditLogger,
 ) -> ArgumentPolicy:
     """Replace the policy's resource groups, at the revision stated."""
+    _hold_to_the_plan(request, db, admin, admin_type, tenant_id, policy)
     try:
         policy_revisions.expect_revision(policy, revision, ARGUMENT_POLICY)
     except StaleRevision as e:

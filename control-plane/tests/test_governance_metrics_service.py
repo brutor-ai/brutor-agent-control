@@ -174,3 +174,13 @@ def test_shadow_ai_observed_and_unapproved(db, svc):
     assert s["unapproved_models"] == [
         {"model": "claude-opus-4-6", "cost": pytest.approx(15.0), "requests": 2}
     ]
+
+
+def test_a_call_is_not_judged_by_another_tenants_model(db, svc):
+    """The ledger names the model by a text without a foreign key: the row of
+    that id is asked for within the tenant."""
+    db.add(LLModel(id="m-other", tenant_id="t-other", name="Claude", provider_id="p",
+                   model_name="claude-opus-4-6", enabled=False, source="import"))
+    db.add(_ulog(resource_id="m-other", model_name="claude-opus-4-6", estimated_cost=5.0))
+    db.commit()
+    assert svc.posture(db, tenant_id=TENANT, period_hours=0)["shadow_ai"]["unapproved_models"] == []

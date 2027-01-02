@@ -23,12 +23,14 @@ vi.mock('../configuration/IntegrationSourcesPanel.tsx', () => ({ default: () => 
 vi.mock('../configuration/IntegrationCredentialsPanel.tsx', () => ({
     default: ({ focusCredentialId }: { focusCredentialId?: string }) => <div>panel: integration credentials {focusCredentialId ?? 'none'}</div>,
 }));
-// The Keys tab is shown to holders of `keyring:read`; the others are everyone's.
-const granted = new Set<string>();
+// What a role that reads the settings holds; the Keys and Integrations tabs are for one more permission each.
+const READS_SETTINGS = ['ai:model:read', 'gateway:config:read', 'notification:read'];
+const granted = new Set(READS_SETTINGS);
 vi.mock('../../hooks/useAuth', () => ({ useAuth: () => ({ hasPermission: (p: string) => granted.has(p) }) }));
 
 import ConfigurationTab from '../ConfigurationTab';
 import { WithBuiltinSlots } from '../../test/builtinSlots';
+import { PlanContext } from '../../app/plan';
 import { SlotProvider } from '../../app/SlotProvider';
 import type { TabSlotItem } from '../../app/slots';
 
@@ -38,6 +40,7 @@ describe('ConfigurationTab — the Keys tab', () => {
     afterEach(() => {
         cleanup();
         granted.clear();
+        READS_SETTINGS.forEach((permission) => granted.add(permission));
     });
 
     it('is shown, after Notifications, only to a holder of keyring:read', () => {
@@ -50,12 +53,50 @@ describe('ConfigurationTab — the Keys tab', () => {
         fireEvent.click(screen.getByRole('button', { name: 'Keys' }));
         expect(screen.getByText('panel: keys')).toBeInTheDocument();
     });
+
+    it('is not there for a tenant that has a plan, not by its address either: the keys are the installation\'s', () => {
+        granted.add('keyring:read');
+        const plan = { features: {}, plansUrl: null };
+        render(<PlanContext.Provider value={{ plan, pending: false }}><ConfigurationTab initialTab="keys" /></PlanContext.Provider>);
+        expect(tabLabels()).toEqual(['Tenant', 'Search Configuration', 'Notifications', 'Appearance']);
+        expect(screen.queryByText('panel: keys')).toBeNull();
+        expect(screen.getByText(/panel: tenant/)).toBeInTheDocument();
+    });
+});
+
+describe('ConfigurationTab — a role that reads less', () => {
+    afterEach(() => {
+        cleanup();
+        READS_SETTINGS.forEach((permission) => granted.add(permission));
+    });
+
+    it('has the tabs it may read, and opens on the first of them, by the address of another too', () => {
+        granted.delete('ai:model:read');
+        granted.delete('gateway:config:read');
+        render(<ConfigurationTab initialTab="search" />);
+        expect(tabLabels()).toEqual(['Notifications', 'Appearance']);
+        expect(screen.getByText('panel: notifications')).toBeInTheDocument();
+        expect(screen.queryByText(/panel: (tenant|search)/)).toBeNull();
+    });
+
+    it('has a contributed tab only with the permission the tab names', () => {
+        const tab = { id: 'extra', label: 'Extra', icon: () => null, requiresPermission: 'extra:read', render: () => <div>panel: extra</div> };
+        const show = () => render(<SlotProvider slots={{ 'settings.tabs': [tab] }}><ConfigurationTab initialTab="extra" /></SlotProvider>);
+        show();
+        expect(tabLabels()).not.toContain('Extra');
+        cleanup();
+        granted.add('extra:read');
+        show();
+        expect(screen.getByText('panel: extra')).toBeInTheDocument();
+        granted.delete('extra:read');
+    });
 });
 
 describe('ConfigurationTab — the Integrations tab', () => {
     afterEach(() => {
         cleanup();
         granted.clear();
+        READS_SETTINGS.forEach((permission) => granted.add(permission));
     });
 
     it('is shown, after Notifications, only to a holder of integration_credentials:read, with its sources and credentials', () => {

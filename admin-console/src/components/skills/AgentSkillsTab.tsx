@@ -7,6 +7,7 @@ import React, { useState, useEffect } from 'react';
 import { TABLE_TH_TYPE } from '../ui/tableStyles';
 import toast from 'react-hot-toast';
 import {
+    Ban,
     RefreshCw,
     AlertCircle,
     Plus,
@@ -40,6 +41,7 @@ import SkillRunnerBanner from './SkillRunnerBanner';
 import AgentSkillDetailPanel from './AgentSkillDetailPanel';
 import AgentSkillImportModal from './AgentSkillImportModal';
 import SkillAdmissionPolicyDialog from './SkillAdmissionPolicyDialog';
+import SkillBlockListDialog from './SkillBlockListDialog';
 import { asDecision, publishRefusalReasons } from '../../lib/skillAdmission';
 import { serverRefusal } from '../../lib/serverRefusal';
 import { lifecycleRefusalWords, SKILL_REVOKE, SKILL_VERSION_IN_USE } from '../../lib/skillLifecycle';
@@ -47,6 +49,7 @@ import GenericDeleteConfirmationModal from '../common/GenericDeleteConfirmationM
 import { failureSentence, errorKind, errorMessage } from '../../lib/narrow';
 import { saveFailure } from '../../lib/validationErrors';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
+import { RoleButton } from '../common/RoleButton';
 
 type SkillFormData = Partial<AgentSkillConfig> & {
     group_ids?: string[];
@@ -98,6 +101,7 @@ const AgentSkillsTab: React.FC = () => {
     const canManageAdmission = hasPermission('agent_skill:admission:manage');
     const canRevoke = hasPermission(SKILL_REVOKE);
     const [policyOpen, setPolicyOpen] = useState(false);
+    const [blocksOpen, setBlocksOpen] = useState(false);
 
     // Data state
     const [skills, setSkills] = useState<Record<string, AgentSkillConfig>>({});
@@ -400,6 +404,20 @@ const AgentSkillsTab: React.FC = () => {
         setDetailTab('overview');
     };
 
+    // The repository's files as a draft, which the panel then shows.
+    const handleImportFromRepository = async (skill: AgentSkillConfig) => {
+        if (!skill.repository) return;
+        try {
+            const created = await gatewayClient.createSkillVersionFromSource(skill.repository.source_id, skill.id);
+            toast.success(`Draft v${created.version} created from the repository; review it, then validate and publish`);
+            await loadSkills();
+            setDetailSkill(created);
+            setDetailTab('overview');
+        } catch (error) {
+            toast.error(errorMessage(error, 'The repository could not be imported'));
+        }
+    };
+
     const handleDeprecate = async (skillId: string, reason: string) => {
         try {
             await gatewayClient.deprecateAgentSkill(skillId, reason);
@@ -487,7 +505,7 @@ const AgentSkillsTab: React.FC = () => {
         <div className="app-column h-full bg-surface-alt">
             {/* Header */}
             <div className="bg-surface border-b border-default px-6 py-4">
-                <div className="flex items-center justify-between mb-4">
+                <div className="flex flex-wrap gap-3 items-center justify-between mb-4">
                     <div>
                         <h1 className="text-xl font-semibold text-default flex items-center space-x-2">
                             <Sparkles className="w-6 h-6 text-primary-600" />
@@ -499,7 +517,7 @@ const AgentSkillsTab: React.FC = () => {
                             {statusCounts.draft ? ` • ${statusCounts.draft} drafts` : ''}
                         </p>
                     </div>
-                    <div className="flex items-center space-x-3">
+                    <div className="flex flex-wrap items-center gap-3">
                         <button
                             onClick={asyncHandler(loadSkills, 'click')}
                             disabled={loading}
@@ -531,19 +549,28 @@ const AgentSkillsTab: React.FC = () => {
                             <span className="text-sm font-medium">Admission policy</span>
                         </button>
                         <button
+                            onClick={() => setBlocksOpen(true)}
+                            className="px-4 py-2 bg-surface text-secondary border border-strong rounded-lg hover:bg-surface-alt transition-colors flex items-center space-x-2"
+                            data-testid="skill-block-list-open"
+                            title="Skills and repositories nobody here may use"
+                        >
+                            <Ban className="w-4 h-4" />
+                            <span className="text-sm font-medium">Block list</span>
+                        </button>
+                        <RoleButton needs="agent_skill:create"
                             onClick={() => setIsImporting(true)}
                             className="px-4 py-2 bg-surface text-secondary border border-strong rounded-lg hover:bg-surface-alt transition-colors flex items-center space-x-2"
                         >
                             <Upload className="w-4 h-4" />
                             <span className="text-sm font-medium">Import</span>
-                        </button>
-                        <button
+                        </RoleButton>
+                        <RoleButton needs="agent_skill:create"
                             onClick={() => { setDetailSkill(newSkillStub()); setDetailTab('overview'); }}
                             className="px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 transition-colors flex items-center space-x-2"
                         >
                             <Plus className="w-4 h-4" />
                             <span className="text-sm font-medium">New Skill</span>
-                        </button>
+                        </RoleButton>
                     </div>
                 </div>
 
@@ -672,7 +699,7 @@ const AgentSkillsTab: React.FC = () => {
                             </button>
                         )}
                     </div>
-                    <button
+                    <RoleButton needs="agent_skill:delete"
                         onClick={() => { setBulkError(null); setBulkConfirmOpen(true); }}
                         disabled={selectedIds.size === 0}
                         className="px-4 py-1.5 bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors flex items-center space-x-2 disabled:opacity-40 disabled:cursor-not-allowed"
@@ -681,7 +708,7 @@ const AgentSkillsTab: React.FC = () => {
                         <span className="text-sm font-medium">
                             Delete{selectedIds.size > 0 ? ` (${selectedIds.size})` : ''}
                         </span>
-                    </button>
+                    </RoleButton>
                 </div>
             )}
 
@@ -704,13 +731,13 @@ const AgentSkillsTab: React.FC = () => {
                                     <p className="text-secondary mb-4">
                                         Create your first skill to define agent capabilities following the agentskills.io spec.
                                     </p>
-                                    <button
+                                    <RoleButton needs="agent_skill:create"
                                         onClick={() => { setDetailSkill(newSkillStub()); setDetailTab('overview'); }}
                                         className="inline-flex items-center space-x-2 px-6 py-3 bg-primary-600 text-white rounded-lg hover:bg-primary-700 transition-colors shadow-sm"
                                     >
                                         <Plus className="w-5 h-5" />
                                         <span>Create Your First Skill</span>
-                                    </button>
+                                    </RoleButton>
                                 </>
                             ) : (
                                 <>
@@ -825,10 +852,15 @@ const AgentSkillsTab: React.FC = () => {
                         setDetailSkill({ ...detailSkill, ...result.skill });
                         runBackground(loadSkills(), 'skills');
                     }}
+                    onBlocked={() => {
+                        runBackground(gatewayClient.getAgentSkill(detailSkill.id).then((s) => setDetailSkill((shown) => (shown?.id === s.id ? { ...shown, ...s } : shown))), 'the skill');
+                        runBackground(loadSkills(), 'skills');
+                    }}
                     onValidate={asyncHandler(() => handleValidate(detailSkill.id), 'validate')}
                     onDeprecate={asyncHandler((reason) => handleDeprecate(detailSkill.id, reason), 'deprecate')}
                     onArchive={asyncHandler(() => handleArchive(detailSkill.id), 'archive')}
                     onNewVersion={(version) => handleNewVersion(detailSkill.id, version)}
+                    onImportFromRepository={() => handleImportFromRepository(detailSkill)}
                     loadExecutions={async (skillId, offset, limit) => {
                         const result = await gatewayClient.listAgentSkillExecutions(skillId, { offset, limit });
                         return result;
@@ -873,6 +905,7 @@ const AgentSkillsTab: React.FC = () => {
                 />
             )}
 
+            {blocksOpen && <SkillBlockListDialog onClose={() => setBlocksOpen(false)} onChanged={() => runBackground(loadSkills(), 'skills')} />}
             {policyOpen && <SkillAdmissionPolicyDialog canManage={canManageAdmission} onClose={() => setPolicyOpen(false)} />}
 
             {/* Import Skills Modal */}

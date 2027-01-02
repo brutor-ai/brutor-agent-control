@@ -21,7 +21,7 @@ from app.constants.endpoints import EndpointUrls
 from app.database.models.mcp_server import MCPServer
 from app.core.logging_system import BrutorLogger
 from app.services.outbound_http import OutboundRefused, outbound_async_client
-from app.services.outbound_policy import refusal_message
+from app.services.outbound_policy import as_tenant_of, refusal_message
 
 
 class IconManager:
@@ -140,7 +140,8 @@ class IconManager:
         server_id: str,
         url: str,
         db: Session,
-        optimize: bool = True
+        optimize: bool = True,
+        server: Optional[MCPServer] = None
     ) -> Dict[str, Any]:
         """
         Download and save icon from URL
@@ -150,12 +151,14 @@ class IconManager:
             url: Icon URL
             db: Database session
             optimize: Whether to optimize the image
+            server: The server; without it no private network is entered
 
         Returns:
             Icon metadata dict
         """
         try:
-            icon_data, mime_type = await self._download(url)
+            with as_tenant_of(server):
+                icon_data, mime_type = await self._download(url, server.base_url if server is not None else "")
             # Process and save
             if optimize:
                 icon_data, mime_type = self._optimize_image(icon_data, mime_type)
@@ -194,11 +197,12 @@ class IconManager:
             }, exc_info=True)
             raise
 
-    async def _download(self, url: str) -> Tuple[bytes, str]:
+    async def _download(self, url: str, server_url: str = "") -> Tuple[bytes, str]:
         """The icon's bytes and declared type, through the outbound policy's
         client (every address it connects to is judged), read up to
-        MAX_FILE_SIZE and no further."""
-        async with outbound_async_client(timeout=30.0) as client:
+        MAX_FILE_SIZE and no further. In a private network it is fetched only
+        from the server that it belongs to, at `server_url`."""
+        async with outbound_async_client(timeout=30.0, purpose="mcp", beside=server_url) as client:
             async with client.stream("GET", url) as response:
                 response.raise_for_status()
                 declared = response.headers.get("content-length", "")

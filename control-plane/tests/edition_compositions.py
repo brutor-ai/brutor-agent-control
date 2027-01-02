@@ -169,6 +169,12 @@ _ROW_VALUES = {
         "expires_at": datetime(2026, 1, 2, tzinfo=timezone.utc),
     },
     "portal_email_outbox": {"kind": "account_exists"},
+    "tenant_addresses": {"role": "main"},
+    "cloud_jobs": {"kind": "export"},
+    "tenant_call_counts": {"kind": "governed"},
+    "admin_invitations": {"kind": "first", "email": "ada@example.test", "job_id": None, "sealed_name": None, "ended_at": None, "end_reason": None},
+    "support_grants": {"mode": "read", "area": "all", "ended_at": None, "ended_by": None,
+                       "starts_at": datetime(2026, 1, 1, tzinfo=timezone.utc), "ends_at": datetime(2026, 1, 2, tzinfo=timezone.utc)},
     # A Portal end user's second-factor reset, waiting for its second approver.
     "end_user_mfa_resets": {"status": "pending", "reason": "lost the phone, checked by phone call"},
     "policy_templates": {"category": "compliance"},
@@ -180,6 +186,10 @@ _ROW_VALUES = {
     # A claimed segment: the check has not finished, so it holds no result yet.
     "hook_run_coverage": {"mode": "observe", "status": "checking", "algorithm": "coverage/1"},
     # A validated manifest: a known specification version, a hash, its JSON shapes.
+    # Closed, so it needs no network; a bridge that works; a token with its public half.
+    "private_network_addresses": {"state": "closed", "ports": [443]},
+    "network_bridges": {"state": "active"},
+    "network_bridge_enrolments": {"public_key": "A" * 43},
     "acs_policy_attachments": {
         "spec_version": "0.5.0-alpha.1",
         "manifest_sha256": "0" * 64,

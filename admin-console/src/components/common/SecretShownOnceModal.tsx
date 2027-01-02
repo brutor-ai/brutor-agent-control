@@ -14,10 +14,11 @@
  * shows (`SecretShownOnce` is the body, for a dialog that has its own frame).
  */
 
-import React, { useEffect, useRef, useState } from 'react';
+import React from 'react';
 import { AlertTriangle, Check, CheckCircle, Copy, X } from 'lucide-react';
 
-import { runUserAction } from '../../lib/asyncSafe';
+import { useCopy } from '../../hooks/useCopy';
+import { CopyRefused } from './CopyRefused';
 
 interface SecretProps {
     /** The secret. */
@@ -32,17 +33,8 @@ interface SecretProps {
 
 /** The warning, the secret and its copy button. */
 export const SecretShownOnce: React.FC<SecretProps> = ({ secret, label, warning, testId = 'secret-shown-once' }) => {
-    const [copied, setCopied] = useState(false);
-    const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-    useEffect(() => () => {
-        if (timer.current) clearTimeout(timer.current);
-    }, []);
-    const copy = () => {
-        runUserAction(navigator.clipboard.writeText(secret), 'copy secret');
-        setCopied(true);
-        if (timer.current) clearTimeout(timer.current);
-        timer.current = setTimeout(() => setCopied(false), 2000);
-    };
+    const { said, copy } = useCopy();
+    const copied = said === 'copied';
     return (
         <div className="space-y-4">
             <div className="flex items-start space-x-3 p-4 bg-surface-alt border border-default rounded-lg" role="alert">
@@ -56,21 +48,22 @@ export const SecretShownOnce: React.FC<SecretProps> = ({ secret, label, warning,
             </div>
             <div>
                 <p className="block text-sm font-medium text-secondary mb-2">{label}</p>
-                <div className="flex items-center space-x-2">
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2">
                     <div className="flex-1 px-4 py-3 bg-surface-alt border border-strong rounded-lg min-h-0 min-w-0">
-                        <code className="text-sm text-default font-mono break-all" data-testid={testId}>
+                        <code className="text-sm text-default font-mono break-all select-all" data-testid={testId}>
                             {secret}
                         </code>
                     </div>
                     <button
                         type="button"
-                        onClick={copy}
-                        className="px-4 py-3 bg-green-600 text-white rounded-lg hover:bg-green-700 transition-colors flex items-center space-x-2 flex-shrink-0"
+                        onClick={() => copy(secret)}
+                        className="px-4 py-3 bg-green-600 text-white rounded-lg hover:bg-green-700 transition-colors flex items-center justify-center space-x-2 flex-shrink-0"
                     >
                         {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
                         <span className="text-sm font-medium">{copied ? 'Copied' : 'Copy'}</span>
                     </button>
                 </div>
+                <div className="mt-2"><CopyRefused said={said} what="it" /></div>
             </div>
         </div>
     );

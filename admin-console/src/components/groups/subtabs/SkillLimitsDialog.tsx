@@ -10,6 +10,7 @@ import { useToast } from '../../common/Toast';
 import type { AgentSkillInfo, PerSkillCapacityInfo } from '../../../lib/groupTypes';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import { errorMessage } from '../../../lib/narrow';
+import { RoleButton } from '../../common/RoleButton';
 
 interface Props {
     isOpen: boolean;
@@ -284,13 +285,13 @@ function SkillLimitsDialog({ isOpen, onClose, onSave, groupId, groupName, skill 
 
                 {/* Footer */}
                 <div className="flex items-center justify-between p-6 border-t border-default">
-                    <button
+                    <RoleButton needs="resourcegroup:update"
                         onClick={asyncHandler(handleClear, 'click')}
                         disabled={saving}
                         className="px-4 py-2 text-sm font-medium text-red-600 hover:text-red-700 border border-default rounded-lg hover:bg-surface-alt disabled:opacity-50"
                     >
                         Clear Limits
-                    </button>
+                    </RoleButton>
                     <div className="flex gap-3">
                         <button
                             onClick={onClose}
@@ -298,13 +299,13 @@ function SkillLimitsDialog({ isOpen, onClose, onSave, groupId, groupName, skill 
                         >
                             Cancel
                         </button>
-                        <button
+                        <RoleButton needs="resourcegroup:update"
                             onClick={asyncHandler(handleSave, 'click')}
                             disabled={saving}
                             className="px-4 py-2 text-sm font-medium text-white bg-primary-600 hover:bg-primary-700 rounded-lg disabled:opacity-50"
                         >
                             {saving ? 'Saving...' : 'Save'}
-                        </button>
+                        </RoleButton>
                     </div>
                 </div>
             </div>

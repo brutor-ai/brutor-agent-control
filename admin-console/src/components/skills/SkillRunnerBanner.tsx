@@ -29,6 +29,8 @@ function formatChecked(iso: string): string {
 /**
  * The skill runner's state on the Agent Skills screen, shown only when it is not
  * `ready`: which state, what it means for skills, why and what to do about it.
+ * A runner that is ready with a scanner that does not work there is a warning:
+ * scripts run, and versions that need the scanner cannot be published.
  *
  * The status is advisory, so a failed read never breaks the page: it says so in
  * a quiet warning, with what the other side said, and the skills load as
@@ -73,7 +75,31 @@ const SkillRunnerBanner: React.FC = () => {
         );
     }
 
-    if (!status || status.state === 'ready') return null;
+    const broken = (status?.scanners ?? []).filter((s) => s.state === 'broken');
+    if (!status || (status.state === 'ready' && broken.length === 0)) return null;
+
+    if (status.state === 'ready') {
+        return (
+            <div
+                role="alert"
+                data-testid="skill-runner-banner-scanners"
+                className="mb-4 rounded-lg border px-4 py-3 text-sm flex items-start space-x-3 bg-amber-50 border-amber-200 text-amber-800"
+            >
+                <AlertTriangle className="w-5 h-5 mt-0.5 flex-shrink-0" />
+                <div className="min-w-0 space-y-1">
+                    <div className="font-semibold">
+                        {broken.length === 1 ? 'A skill scanner does not work here' : 'Skill scanners do not work here'}
+                    </div>
+                    {broken.map((s) => (
+                        <p key={s.id} className="break-words">
+                            <span className="font-mono">{s.id}</span>: {s.detail}
+                            {s.checked_at ? ` Checked ${formatChecked(s.checked_at)}.` : ''}
+                        </p>
+                    ))}
+                </div>
+            </div>
+        );
+    }
 
     const error = isError(status.state);
     const Icon = error ? XCircle : AlertTriangle;

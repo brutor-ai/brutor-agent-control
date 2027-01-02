@@ -1183,6 +1183,126 @@
         ],
         "type": "object"
       },
+      "SkillCheckRequest": {
+        "additionalProperties": false,
+        "description": "The copies to check.",
+        "properties": {
+          "skills": {
+            "description": "At most 100.",
+            "items": {
+              "$ref": "#/components/schemas/SkillCopy"
+            },
+            "maxItems": 100,
+            "type": "array"
+          }
+        },
+        "required": [
+          "skills"
+        ],
+        "type": "object"
+      },
+      "SkillCheckResponse": {
+        "description": "The answers.",
+        "properties": {
+          "skills": {
+            "description": "One per copy, in the order they were sent.",
+            "items": {
+              "$ref": "#/components/schemas/SkillCopyState"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "skills"
+        ],
+        "type": "object"
+      },
+      "SkillCopy": {
+        "additionalProperties": false,
+        "description": "A copy of a skill on the caller's computer: a name and digests, never\ncontent or a path.",
+        "properties": {
+          "digest": {
+            "description": "The portable bundle digest of its files: `sha256:<hex>`.",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "name": {
+            "description": "The skill's name. Left out where the copy states no valid one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "settings_digest": {
+            "description": "The SHA-256 of its `brutor.skill.yaml`, which the bundle digest does\nnot cover, when it has one: `sha256:<hex>`.",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "digest"
+        ],
+        "type": "object"
+      },
+      "SkillCopyState": {
+        "description": "What a copy is to this caller.",
+        "properties": {
+          "current_version": {
+            "description": "The version the name reaches for this caller's group.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "files": {
+            "description": "`changed`: the current version's files, where this caller may be\nhanded them.",
+            "items": {
+              "$ref": "#/components/schemas/SkillFileDigest"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "original_of": {
+            "description": "The version that was imported from exactly these files. The import\nwrites the frontmatter of SKILL.md anew, so they are not the version's\nown: what is approved is the version.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Why it is blocked or revoked. Null where this caller's group does not\nhave the skill.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "settings_changed": {
+            "description": "`changed`: the files are a version's own, and `brutor.skill.yaml` is not.",
+            "type": "boolean"
+          },
+          "state": {
+            "description": "`approved`, `older`, `changed`, `blocked`, `revoked`, `not_cleared` or\n`unknown` (not approved for this caller).",
+            "type": "string"
+          },
+          "version": {
+            "description": "The version whose files these are.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "state",
+          "settings_changed"
+        ],
+        "type": "object"
+      },
       "SkillExecuteRequest": {
         "properties": {
           "activation": {
@@ -1319,6 +1439,31 @@
           "message",
           "group_id",
           "group_name"
+        ],
+        "type": "object"
+      },
+      "SkillFileDigest": {
+        "description": "A file of a skill version.",
+        "properties": {
+          "digest": {
+            "description": "`sha256:<hex>` of its bytes.",
+            "type": "string"
+          },
+          "path": {
+            "description": "Its path in the skill's directory.",
+            "type": "string"
+          },
+          "size": {
+            "description": "Its size in bytes.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "digest",
+          "size"
         ],
         "type": "object"
       },
@@ -3601,6 +3746,59 @@
           "limit_max": 1000,
           "style": "offset"
         }
+      }
+    },
+    "/v1/proxy/skills/check": {
+      "post": {
+        "description": "Says for each copy whether it is a version approved for this caller, by the digest of its files. Send names and digests only, never content or paths. A skill this caller's group does not have is `unknown`, whether it exists or not; a blocked one is `blocked` for everybody, and its reason is told only to a caller whose group has it. Nothing is changed or recorded.",
+        "operationId": "check_copies",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SkillCheckRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillCheckResponse"
+                }
+              }
+            },
+            "description": "One answer per copy, in order"
+          },
+          "400": {
+            "description": "More than 100 copies, or a name or digest that is not one"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Agent Skills or skill discovery is off for this caller"
+          },
+          "503": {
+            "description": "The approved skills could not be read"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Check copies of skills on the caller's computer",
+        "tags": [
+          "Skills"
+        ],
+        "x-brutor-idempotent": true
       }
     },
     "/v1/proxy/skills/execute": {

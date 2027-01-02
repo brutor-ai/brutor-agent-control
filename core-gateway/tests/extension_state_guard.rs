@@ -57,6 +57,9 @@ const EXTENSION_MODULES: &[&str] = &[
     // `extensions_built.runtime_hooks.module`); its other modules reach
     // them through this one.
     "enterprise/src/runtime_hooks/mod.rs",
+    // The gate of the installation whose tenants are customers with a
+    // document (`enterprise/src/cloud`, which reaches it through this one).
+    "enterprise/src/system_admin.rs",
 ];
 
 // (The system administrators' session verifier is an extension that keeps

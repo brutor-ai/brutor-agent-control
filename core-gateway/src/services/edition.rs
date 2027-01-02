@@ -39,6 +39,7 @@ pub const ENTERPRISE_FEATURES: &[&str] = &[
     "multi_tenant",
     "policy_as_code",
     "portal",
+    "private_networks",
     "prompt_cache",
     "response_cache",
     "runtime_hooks",

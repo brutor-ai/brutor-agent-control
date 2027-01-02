@@ -26,6 +26,7 @@ from app.core.sync_bridge import block_on
 from app.constants.tenant import TenantResourceTypes
 from app.core.admin_user.dependencies import (
     require_installation_operator,
+    sees_installation,
     require_permission,
     require_tenant_resource_access,
     resolve_tenant_id,
@@ -151,7 +152,6 @@ from app.api.v1.models.admin.system_ops_usage_dead_letters import (
     UsageDeadLetterReinsertRequest,
     UsageDeadLetterReinsertResponse,
 )
-from app.core.admin_user.dependencies import is_installation_operator
 from app.services.system_ops import usage_dead_letters as udl
 
 
@@ -161,6 +161,14 @@ INSTALLATION_WHO = (
     "This belongs to the installation, not to a tenant: it is the system "
     "administrator's where the installation has one, and in a single-tenant "
     "installation the tenant administrator's."
+)
+
+# What a tenant's administrator gets of an answer that has the installation's
+# part in it too (`sees_installation`).
+OWN_PART = (
+    " Where the installation has a system administrator, a tenant's administrator "
+    "gets the tenant's own part only: nothing of the installation is shown, named "
+    "or counted."
 )
 
 SCHEDULER_ACTION_WHO = (
@@ -195,8 +203,8 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             "upstreams / configured MCP servers), plus aggregate counters "
             "and the current maintenance mode. Infrastructure probes run "
             "live with a 1.5s cap; LLM and MCP card status reads from the "
-            "system_alerts table to stay consistent with Mission Control. "
-            "Requires the `system:read` permission."
+            "system_alerts table to stay consistent with Mission Control."
+            + OWN_PART + " Requires the `system:read` permission."
         ),
     )
     def get_overview(
@@ -209,11 +217,12 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             require_permission(Permission.SYSTEM_READ)
         ),
     ) -> OverviewResponse:
-        admin, tenant_id, _admin_type = admin_and_tenant
+        admin, tenant_id, admin_type = admin_and_tenant
 
         try:
             payload = block_on(build_overview(
-                db=db, tenant_id=tenant_id, logger=logger
+                db=db, tenant_id=tenant_id, logger=logger,
+                installation=sees_installation(request, admin_type),
             ))
             # Validate via the response model — catches any drift
             # between probe-builder dict shape and the wire schema
@@ -323,11 +332,13 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         body_payload: dict,
         channel: str,
         wire: dict,
+        installation: bool = True,
     ) -> dict:
         """Send an action every live gateway replica must carry out, collect
         their acknowledgements, and only then write the audit row, with the
         count. Nothing could be sent: 503 and no audit row (nothing
-        happened)."""
+        happened). The answer names the replicas to who operates the
+        installation (`installation`); the row always does."""
         try:
             result = replica_ack.collect_sync(channel, wire)
         except replica_ack.AcknowledgementUnavailable as exc:
@@ -350,7 +361,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             payload={**body_payload, "acknowledgement": summary},
             request=request,
         )
-        return summary
+        return summary if installation else replica_ack.without_names(summary)
 
     ack_description = (
         " Every live gateway replica carries the action out and acknowledges it: "
@@ -362,6 +373,8 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         "not answer, `failed` those that answered without carrying it out), "
         "`not_applied` when none did. 404 for a subject that is not the caller's "
         "tenant's; 503, and no audit row, when the action could not be sent. "
+        "To a tenant's administrator, where the installation has a system administrator, "
+        "the replicas are `instance-1`, `instance-2`: their names are the operator's. "
         "Requires `system:operate`."
     )
 
@@ -409,6 +422,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
                 "id": body.id,
                 "limit_types": body.limit_types,
             },
+            installation=sees_installation(request, admin_type),
         )
         return {"status": summary["outcome"], "acknowledgement": summary}
 
@@ -456,6 +470,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
                 "id": body.id,
                 "release_cooldown": True,
             },
+            installation=sees_installation(request, admin_type),
         )
         return {"status": summary["outcome"], "acknowledgement": summary}
 
@@ -474,7 +489,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             "zero-valued counters with a truthful `detail` string until the "
             "fan-out reply round-trip ships. `last_flushed_at` is read from "
             "the system_operation_log so the Caches and Audit tabs stay "
-            "consistent. Requires the `system:read` permission."
+            "consistent." + OWN_PART + " Requires the `system:read` permission."
         ),
     )
     def list_caches_endpoint(
@@ -487,9 +502,10 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             require_permission(Permission.SYSTEM_READ)
         ),
     ) -> CacheStatsResponse:
-        admin, tenant_id, _admin_type = admin_and_tenant
+        admin, tenant_id, admin_type = admin_and_tenant
         try:
-            rows = block_on(list_cache_stats(db=db, tenant_id=tenant_id))
+            rows = block_on(list_cache_stats(
+                db=db, tenant_id=tenant_id, installation=sees_installation(request, admin_type)))
             return CacheStatsResponse(
                 tenant_id=tenant_id,
                 generated_at=datetime.now(timezone.utc).isoformat(),
@@ -611,8 +627,8 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         description=(
             "Faceted search across `system_operation_log`. Every filter is "
             "AND-across, multi-value OR-within. `q` searches the JSONB "
-            "payload + before/after state + scope_id via ILIKE. Requires "
-            "`system:read`."
+            "payload + before/after state + scope_id via ILIKE." + OWN_PART
+            + " Requires `system:read`."
         ),
     )
     def list_audit_endpoint(
@@ -635,7 +651,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             require_permission(Permission.SYSTEM_READ)
         ),
     ) -> SystemOperationLogListResponse:
-        admin, tenant_id, _ = admin_and_tenant
+        admin, tenant_id, admin_type = admin_and_tenant
         try:
             rows, total = list_audit(
                 db=db,
@@ -647,6 +663,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
                 start=_parse_iso(start),
                 end=_parse_iso(end),
                 q=q,
+                installation=sees_installation(request, admin_type),
                 limit=limit,
                 offset=offset,
                 sort_order=sort_order,
@@ -678,7 +695,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             "(action / scope_kind / actor_admin_id / actor_type), scoped to "
             "the same filter envelope the list endpoint sees. Shared scope "
             "is the contract that keeps the FacetSidebar's counts in lock-"
-            "step with the table. Requires `system:read`."
+            "step with the table." + OWN_PART + " Requires `system:read`."
         ),
     )
     def list_audit_facets_endpoint(
@@ -699,7 +716,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             require_permission(Permission.SYSTEM_READ)
         ),
     ) -> AuditFacetsResponse:
-        admin, tenant_id, _ = admin_and_tenant
+        admin, tenant_id, admin_type = admin_and_tenant
         try:
             raw = audit_facets(
                 db=db,
@@ -711,6 +728,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
                 start=_parse_iso(start),
                 end=_parse_iso(end),
                 q=q,
+                installation=sees_installation(request, admin_type),
                 per_field_limit=per_field_limit,
             )
             return AuditFacetsResponse(
@@ -745,7 +763,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             "Auditors with wide windows can hit hundreds of thousands of "
             "rows; the response is generator-streamed so worker memory "
             "stays flat. Schema-versioned meta-comment header on top of "
-            "the CSV for downstream tooling. Requires `system:read`."
+            "the CSV for downstream tooling." + OWN_PART + " Requires `system:read`."
         ),
     )
     def export_audit_csv_endpoint(
@@ -765,7 +783,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             require_permission(Permission.SYSTEM_READ)
         ),
     ):
-        admin, tenant_id, _ = admin_and_tenant
+        admin, tenant_id, admin_type = admin_and_tenant
         try:
             start_dt = _parse_iso(start)
             end_dt = _parse_iso(end)
@@ -780,6 +798,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
                 start=start_dt,
                 end=end_dt,
                 q=q,
+                installation=sees_installation(request, admin_type),
             )
 
             # The audit-row counter for the export self-describing
@@ -851,7 +870,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             "(single client per request — most-recent latency comes from "
             "`system_alerts`), and one entry per configured LLM provider "
             "with a pointer to the Rust proxy's /metrics for the actual "
-            "pool numbers. Requires `system:read`."
+            "pool numbers. " + INSTALLATION_WHO + " Requires `system:read`."
         ),
     )
     def list_connections_endpoint(
@@ -859,6 +878,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         admin_and_tenant: tuple = Depends(
             require_tenant_resource_access(TenantResourceTypes.SYSTEM_OPS)
         ),
+        _operator: AdminPrincipal = Depends(require_installation_operator),
         db: Session = Depends(get_db),
         _perm: AdminPrincipal = Depends(
             require_permission(Permission.SYSTEM_READ)
@@ -1001,7 +1021,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             "Returns one entry per KNOWN_SCHEDULERS constant. Rows that "
             "have never been paused appear with default state (paused=False, "
             "state='unknown' / 'running' based on recent audit activity). "
-            "Requires `system:read`."
+            + INSTALLATION_WHO + " Requires `system:read`."
         ),
     )
     def list_tasks_endpoint(
@@ -1009,6 +1029,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         admin_and_tenant: tuple = Depends(
             require_tenant_resource_access(TenantResourceTypes.SYSTEM_OPS)
         ),
+        _operator: AdminPrincipal = Depends(require_installation_operator),
         db: Session = Depends(get_db),
         _perm: AdminPrincipal = Depends(
             require_permission(Permission.SYSTEM_READ)
@@ -1200,7 +1221,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
                 rows, total = list_portal_sessions(db, tenant_id, **page)
             else:
                 rows, total = list_api_keys(
-                    db, tenant_id, operator=is_installation_operator(admin_type), **page
+                    db, tenant_id, operator=sees_installation(request, admin_type), **page
                 )
             return SessionListResponse(
                 tenant_id=tenant_id,
@@ -1263,7 +1284,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
                 id=body.id,
                 revoked_by=getattr(admin, "id", None),
                 reason=body.reason,
-                operator=is_installation_operator(admin_type),
+                operator=sees_installation(request, admin_type),
             )
             # Audit AFTER the service call so the row reflects what
             # actually happened (force_logout never fires for a not-found id).
@@ -1655,8 +1676,8 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
     # Usage dead letters
     # =========================================================================
 
-    def _unattributed_allowed(admin_type, unattributed: bool) -> None:
-        if unattributed and not is_installation_operator(admin_type):
+    def _unattributed_allowed(request: Request, admin_type, unattributed: bool) -> None:
+        if unattributed and not sees_installation(request, admin_type):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Records of no known tenant are the installation operator's",
@@ -1674,6 +1695,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         ),
     )
     def list_usage_dead_letters(
+        request: Request,
         status_filter: str = Query(default="open", alias="status", pattern="^(open|resolved|all)$"),
         unattributed: bool = Query(default=False),
         limit: int = Query(default=50, ge=1, le=500),
@@ -1685,7 +1707,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         _perm: AdminPrincipal = Depends(require_permission(Permission.SYSTEM_READ)),
     ) -> UsageDeadLetterListResponse:
         _admin, tenant_id, admin_type = admin_and_tenant
-        _unattributed_allowed(admin_type, unattributed)
+        _unattributed_allowed(request, admin_type, unattributed)
         return UsageDeadLetterListResponse(**udl.list_dead_letters(
             db, tenant_id=tenant_id, unattributed=unattributed,
             status=status_filter, limit=limit, offset=offset,
@@ -1701,6 +1723,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         ),
     )
     def get_usage_dead_letter(
+        request: Request,
         dead_letter_id: str,
         admin_and_tenant: tuple = Depends(
             require_tenant_resource_access(TenantResourceTypes.SYSTEM_OPS)
@@ -1712,7 +1735,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         try:
             dl = udl.get_dead_letter(
                 db, dead_letter_id, tenant_id=tenant_id,
-                operator=is_installation_operator(admin_type),
+                operator=sees_installation(request, admin_type),
             )
         except udl.DeadLetterNotFound:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No such usage dead letter")
@@ -1747,7 +1770,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             result = udl.reinsert(
                 db, dead_letter_id,
                 tenant_id=tenant_id,
-                operator=is_installation_operator(admin_type),
+                operator=sees_installation(request, admin_type),
                 actor=admin,
                 corrections=body.corrections,
                 reason=body.reason,

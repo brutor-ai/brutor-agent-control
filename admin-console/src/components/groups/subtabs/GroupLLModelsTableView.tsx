@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { LLModelInfo } from '../../../lib/groupTypes';
 import { ProviderLogo } from '@/components/llm/config/providerLogos';
+import { RoleButton } from '../../common/RoleButton';
 
 /** A column the caller adds to the table. */
 export interface ModelTableColumn {
@@ -300,7 +301,7 @@ const GroupLLModelsTableView: React.FC<GroupLLModelsTableViewProps> = ({
                                             )}
                                         </button>
                                         {!isInherited && (
-                                            <button
+                                            <RoleButton needs="resourcegroup:update"
                                                 onClick={() => onRemove(model.id, model.name)}
                                                 disabled={isRemoving}
                                                 className="p-1.5 text-red-600 hover:text-red-700 hover:bg-surface-alt rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
@@ -311,7 +312,7 @@ const GroupLLModelsTableView: React.FC<GroupLLModelsTableViewProps> = ({
                                                 ) : (
                                                     <Trash2 className="w-4 h-4" />
                                                 )}
-                                            </button>
+                                            </RoleButton>
                                         )}
                                     </div>
                                     )}

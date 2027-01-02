@@ -66,6 +66,23 @@ const openMenu = () => {
 };
 
 describe('AgentSkillListItem — the row', () => {
+    it('marks a version that a new scan would no longer admit', () => {
+        setup();
+        expect(screen.queryByTestId('skill-rescan-finding')).toBeNull();
+        setup({
+            status: 'published', enabled: false,
+            rescan_finding: { scanner_id: 'cisco-skill-scanner', evidence_id: 'e', findings_count: 1, scanned_at: '2026-12-29T10:00:00Z', switched_off: true },
+        });
+        expect(screen.getByTestId('skill-rescan-finding')).toHaveTextContent('Switched off: a new scan has findings');
+    });
+
+    it('marks a version the block list holds for', () => {
+        setup();
+        expect(screen.queryByTestId('skill-blocked')).toBeNull();
+        setup({ blocked: { id: 'skb-1', kind: 'content_hash', matched_by: 'content_hash', value: 'a'.repeat(64), reason: 'steals keys', created_by: 'rosie', created_at: '2026-12-29T10:00:00Z' } });
+        expect(screen.getByTestId('skill-blocked')).toHaveTextContent('Blocked: steals keys');
+    });
+
     it('identifies the skill by name, id and version', () => {
         setup();
         expect(screen.getByText('Invoice Extractor')).toBeInTheDocument();

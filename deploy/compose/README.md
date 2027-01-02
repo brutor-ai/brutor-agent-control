@@ -55,7 +55,7 @@ Measured on an Apple silicon Mac with Docker Desktop.
 
 ```bash
 ./docker-start.sh           # macOS, Linux
-.\docker-start.ps1          # Windows (or docker-start.bat)
+.\docker-start.bat          # Windows
 ```
 
 It fills in any secret still empty in `.env` (a downloaded package has them
@@ -131,7 +131,7 @@ workload it runs as, instead of holding an API key. The `spire` profile of
 `docker-compose.yml` shows that on this machine:
 
 ```bash
-./docker-start.sh --with-spire          # .\docker-start.ps1 -WithSpire on Windows
+./docker-start.sh --with-spire          # .\docker-start.bat -WithSpire on Windows
 ```
 
 It starts the seven services as usual, then four more:
@@ -149,7 +149,9 @@ safe to run again:
 1. It generates a single-use join token on the SPIRE Server for the SPIRE
    Agent's first start (again only when no agent holds a valid identity, for
    example after the stack was stopped for more than 12 hours, when it also
-   lets the SPIRE Agent start afresh), and writes the server's CA bundle to
+   lets the SPIRE Agent start afresh). It hands the token over in the file
+   `spire/runtime/join-token`, never on a command line, and clears the file
+   once the agent runs. It also writes the server's CA bundle to
    `spire/runtime/bundle.pem` for that first connection.
 2. It creates the registration entry `spiffe://brutor.local/sample-agent`
    for user id 10201, the user the sample agent runs as. The SPIRE Agent
@@ -229,7 +231,11 @@ says how to build one in a clone; it is the same file). The SPIRE images are
 pulled, pinned by version and digest.
 
 Without the switch none of this exists and the package is the seven services.
-`docker compose --profile spire down` stops the profile with the rest. A stack
+`docker compose --profile spire down` stops the profile with the rest (a plain
+`docker compose down` leaves SPIRE running); after a start with the mTLS
+listener as well, the command names its file too:
+`docker compose -f docker-compose.yml -f docker-compose.mtls.yml --profile spire down`.
+The start script prints the right one at its end. A stack
 stopped for longer than the SPIRE CA's life (three days) needs nothing either:
 at its next start SPIRE makes a new CA, the start script lets the SPIRE Agent
 attest again, the gateway fetches the new bundle at its next refresh, and the
@@ -243,7 +249,7 @@ certificate's key is proven in the TLS handshake, so a copied credential is
 of no use. The override `docker-compose.mtls.yml` adds it:
 
 ```bash
-./docker-start.sh --with-spire --with-mtls      # .\docker-start.ps1 -WithSpire -WithMtls on Windows
+./docker-start.sh --with-spire --with-mtls      # .\docker-start.bat -WithSpire -WithMtls on Windows
 ```
 
 The start script refuses the override without `--with-spire` (it needs the
@@ -253,8 +259,17 @@ SPIRE Agent). With it:
 |---|---|
 | The listener | `https://localhost:8443` on this host (`BRUTOR_GATEWAY_MTLS_PORT`; `BIND_ADDRESS` as for the other ports), `https://core:8443` in the Docker network; TLS 1.3, a client certificate required |
 | Its server certificate | The gateway's own X.509-SVID, `spiffe://brutor.local/brutor-core`, with the DNS names `core` and `localhost` (no IP address: use `localhost`, not `127.0.0.1`), issued by the package's SPIRE for one hour and renewed at half of it. The gateway reads each renewal by itself within a minute: no restart, no long-lived certificate, no CA file to hand to agents |
-| `spire-tls-helper` | spiffe-helper (spire/README.md names its version and digest): fetches that SVID from the SPIRE Agent's Workload API, attested by its user id 10202 as the sample agent is, and writes it to the volume `brutor-mtls-server`, which the gateway mounts without write access. The gateway waits for it to be healthy (the certificate written and valid) |
+| `spire-tls-helper` | spiffe-helper (spire/README.md names its version and digest): fetches that SVID from the SPIRE Agent's Workload API, attested by its user id 10202 as the sample agent is, and writes it to the volume `brutor-mtls-server`, which the gateway mounts without write access. The gateway waits for it to be healthy (the certificate written, valid and renewed in time) |
 | The sample agent | Makes a second call over mTLS with its X.509-SVID and no token, verifying the gateway's certificate against the trust bundle its own Workload API gives it and the SPIFFE ID `spiffe://brutor.local/brutor-core`; the script prints that run's level too (`workload_pop`) |
+
+`spire-tls-helper` runs in the process namespace of `spire-agent` and stops with
+that container. `docker compose restart spire-agent` brings it back too; after a
+crash, a plain `docker restart` or an `up` of `spire-agent` alone it may stay
+stopped, and then nobody renews the gateway's certificate. At the latest a
+quarter of an hour before the certificate ends, `core` becomes `unhealthy` in `docker compose ps` and
+writes the reason into its log (`WARNING: the mutual-TLS listener: ...`). Run the
+start command above again: it starts the helper and waits until the gateway has
+the new certificate. Port 8100 is not affected.
 
 For `curl`, the bundle that verifies the gateway's certificate (valid until
 SPIRE's next CA rotation; print it again then), with an X.509-SVID of the
@@ -283,7 +298,7 @@ used from, or from two networks at once); it is never used to allow or refuse
 a call.
 
 No range file is in this package or in any Brutor image, and no IP database
-(ASN or country) either. `./docker-start.sh` (`.\docker-start.ps1`) downloads the ranges
+(ASN or country) either. `./docker-start.sh` (`.\docker-start.bat`) downloads the ranges
 before each start, after naming the sources, with the gateway's own fetch (the
 one-shot service `cloud-ip-ranges`), into the folder `cloud-ip-ranges/` beside
 `docker-compose.yml`:
@@ -309,8 +324,8 @@ ten minutes of a change, without a restart.
 ./docker-start.sh --refresh-cloud-ranges     # download again and start nothing
 ```
 
-On Windows: `.\docker-start.ps1 -NoCloudRanges`, `.\docker-start.ps1 -AzureFile <path>`,
-`.\docker-start.ps1 -RefreshCloudRanges`. A download that fails does not stop the
+On Windows: `.\docker-start.bat -NoCloudRanges`, `.\docker-start.bat -AzureFile <path>`,
+`.\docker-start.bat -RefreshCloudRanges`. A download that fails does not stop the
 start: the gateway starts with the files already in the folder, or without
 the cloud label when there are none. `docker compose up -d` on its own
 downloads nothing; the same download by hand, as the folder's owner:
@@ -382,10 +397,17 @@ password. Both values are read once, when the database is created. To change
 the password afterwards, change it in the Admin Console. This administrator is
 the only account the installation starts with.
 
+At the first sign-in the console asks you for a second factor, once: a passkey
+(your fingerprint, your face or the PIN of your computer), or an authenticator
+app if you prefer one. Then it shows ten recovery codes: keep them. Browsers have
+passkeys at https:// addresses and at `localhost`, so open the console at
+http://localhost:3002, not at a numeric address. Administrators can switch the
+second factor off under Settings, Tenant, Security; we advise against it.
+
 Wrong passwords never lock the account: after a few in a row the sign-in
 waits, and then asks the console for a second or two of proof of work. An
 administrator can clear an account's failed sign-ins in the Admin Console. If
-the only administrator loses the second factor and its recovery codes, the
+the only administrator loses the second factor and the recovery codes, the
 operator's break glass `python main.py admin-2fa-reset USERNAME --reason TEXT --witness NAME`,
 run where the Control Plane runs, removes it: see
 [Administrator sign-in protection](https://docs.brutor.ai/installation/administrator-sign-in-lock/).
@@ -400,9 +422,10 @@ address from inside the `core` container, where `localhost` is the container
 itself, not your machine. This package has no Ollama service. For a model
 server on your own machine, Docker Desktop (macOS, Windows) gives containers
 the name `host.docker.internal`: an Ollama on its default port is
-`http://host.docker.internal:11434`, once `host.docker.internal` is added to
-`BRUTOR_OUTBOUND_ALLOW_HOSTS` in `.env` (the gateway refuses a private address
-that is not listed). On Linux this compose file does not map
+`http://host.docker.internal:11434`, once `host.docker.internal` is allowed (the
+gateway refuses a private address that is not): in the Admin Console, under
+Settings > Private addresses, with no restart, or in `BRUTOR_OUTBOUND_ALLOW_HOSTS`
+in `.env`. On Linux this compose file does not map
 that name; use an address of your machine that containers can reach.
 
 The
@@ -438,7 +461,7 @@ data first (see below).
 gateway with. To replace it, after a leak for example:
 
 1. In `.env`, delete the value and leave the line `BRUTOR_GATEWAY_SERVICE_API_KEY=`.
-2. Run `./docker-start.sh` (`.\docker-start.ps1`) with the options you always start with.
+2. Run `./docker-start.sh` (`.\docker-start.bat`) with the options you always start with.
    It generates a new key and restarts the services that use it. Both keys work now.
 3. In the Admin Console, open System, Sessions, API keys
    and revoke `system-health-check (registered <date>)`. The old key stops working at once.
@@ -514,7 +537,7 @@ To move an installation to a newer release, download the newer package,
 unpack it in a folder of its own beside this one, and from that new folder:
 
 ```bash
-./docker-start.sh --upgrade-from /path/to/this/folder        # .\docker-start.ps1 -UpgradeFrom C:\path\to\this\folder
+./docker-start.sh --upgrade-from /path/to/this/folder        # .\docker-start.bat -UpgradeFrom C:\path\to\this\folder
 ```
 
 It changes nothing until its checks pass, and then:
@@ -577,7 +600,7 @@ The move is made from the Enterprise package's folder, with a licence key in
 its `.env`, by its start script:
 
 ```bash
-./docker-start.sh --upgrade-from /path/to/this/folder        # .\docker-start.ps1 -UpgradeFrom C:\path\to\this\folder
+./docker-start.sh --upgrade-from /path/to/this/folder        # .\docker-start.bat -UpgradeFrom C:\path\to\this\folder
 ```
 
 It checks that both packages are the same release (the move keeps the
@@ -602,8 +625,14 @@ data when you do want to go back on that database.
 
 ```bash
 docker compose down                  # stop; data is kept
-./docker-cleanup.sh                  # remove the installation (.\docker-cleanup.ps1 on Windows)
+docker compose --profile spire down  # the same, after a start with --with-spire
+docker compose -f docker-compose.yml -f docker-compose.mtls.yml --profile spire down  # and with --with-mtls
+./docker-cleanup.sh                  # remove the installation (.\docker-cleanup.bat on Windows)
 ```
+
+Compose stops only what the command names: SPIRE is in a profile and its TLS
+helper in a second file, so the plain command leaves them running, and the
+Docker network with them.
 
 `docker compose down` waits for the calls in progress: up to 90 seconds, then the core
 gateway writes the audit records it holds in memory and stops. With nothing in progress
@@ -637,7 +666,7 @@ release it was first started with (`INSTALLATION_EDITION`,
 `INSTALLATION_VERSION`) and a fingerprint of `DB_PASSWORD` and
 `ENCRYPTION_KEY` (`INSTALLATION_SECRETS_FINGERPRINT`, their SHA-256, from
 which neither can be recovered). Before it starts anything, `./docker-start.sh` (and
-`.\docker-start.ps1`) reads the labels of every volume of the package on this machine.
+`.\docker-start.bat`) reads the labels of every volume of the package on this machine.
 The same installation starts without a word. Otherwise it starts nothing,
 changes nothing, says what it found (edition, release, installation id,
 the date the volumes were made, their names) and the choices:

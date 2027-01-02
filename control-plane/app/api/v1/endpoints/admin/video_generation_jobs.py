@@ -60,14 +60,14 @@ from app.middleware.trusted_proxies import client_ip
 _ERROR_PREVIEW_CHARS = 160
 
 
-def _resolve_model_name(db: Session, model_id: Optional[str]) -> Optional[str]:
+def _resolve_model_name(db: Session, tenant_id: str, model_id: Optional[str]) -> Optional[str]:
     """Cheap denormalisation — list rows want the model display
     name without a per-row JOIN. Cached at request scope by the
     caller via a dict.
     """
     if not model_id:
         return None
-    row = db.query(LLModel.name).filter(LLModel.id == model_id).first()
+    row = db.query(LLModel.name).filter(LLModel.tenant_id == tenant_id, LLModel.id == model_id).first()
     return row[0] if row else None
 
 
@@ -77,7 +77,7 @@ def _row_to_summary(
     db: Session,
 ) -> VideoJobSummary:
     if row.model_id and row.model_id not in model_name_cache:
-        model_name_cache[row.model_id] = _resolve_model_name(db, row.model_id)
+        model_name_cache[row.model_id] = _resolve_model_name(db, row.tenant_id, row.model_id)
     err = row.error or None
     err_preview = None
     if err:
@@ -202,7 +202,7 @@ def create_video_generation_jobs_admin_router(logger: BrutorLogger) -> APIRouter
         model_name_cache: dict = {}
         if model_ids:
             for mid, mname in db.query(LLModel.id, LLModel.name).filter(
-                LLModel.id.in_(model_ids)
+                LLModel.id.in_(model_ids), LLModel.tenant_id.in_({r.tenant_id for r in rows})
             ).all():
                 model_name_cache[mid] = mname
 

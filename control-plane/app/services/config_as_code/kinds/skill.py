@@ -57,7 +57,7 @@ from app.core.admin_user.permissions import Permission
 from app.database.models.agent_skill import AgentSkill, resource_group_agent_skills
 from app.database.models.resource_group import GroupType, ResourceGroup
 from app.services import agent_skill_admin as skill_admin
-from app.services import agent_skill_provenance
+from app.services import agent_skill_block_list, agent_skill_provenance
 from app.services.agent_skill_format import archive as skill_archive
 from app.services.agent_skill_format.sidecar import version_problem
 from app.services.agent_skill_versions import semver_key
@@ -518,6 +518,7 @@ class SkillKind(KindHandler):
         from app.api.v1.models.admin.agent_skill import AgentSkillUpdate
 
         delivery: Delivery = ctx.planned[("skill_delivery", name)]
+        agent_skill_block_list.lock(ctx.db, ctx.tenant_id)
         args = (ctx.request, ctx.db, ctx.admin, ctx.admin_type, ctx.tenant_id)
         skill = row.version(delivery.version)
         assert skill is not None

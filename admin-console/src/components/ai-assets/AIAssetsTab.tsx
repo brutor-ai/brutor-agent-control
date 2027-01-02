@@ -69,6 +69,7 @@ import {
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { RoleButton } from '../common/RoleButton';
 
 const PAGE_LIMIT = 100;
 
@@ -400,7 +401,7 @@ const AIAssetsTab: React.FC = () => {
                         <span>Guide for operators &amp; auditors</span>
                     </button>
 
-                    <button
+                    <RoleButton needs="ai_asset:write"
                         onClick={asyncHandler(handleSync, 'click')}
                         disabled={syncing}
                         className="flex items-center space-x-2 px-4 py-2 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
@@ -411,7 +412,7 @@ const AIAssetsTab: React.FC = () => {
                             <RefreshCw className="w-4 h-4" />
                         )}
                         <span>{syncing ? 'Syncing…' : 'Sync now'}</span>
-                    </button>
+                    </RoleButton>
                 </div>
             </div>
 
@@ -538,13 +539,13 @@ const AIAssetsTab: React.FC = () => {
                     Reset
                 </button>
 
-                <button
+                <RoleButton needs="ai_asset:write"
                     onClick={() => setCreating(true)}
                     className="flex items-center space-x-2 px-4 py-2 text-sm font-medium text-secondary border border-strong rounded-lg hover:bg-surface-alt transition-colors"
                 >
                     <Plus className="w-4 h-4" />
                     <span>Add asset</span>
-                </button>
+                </RoleButton>
             </div>
 
             {error && (
@@ -741,7 +742,7 @@ const AIAssetsTab: React.FC = () => {
                                                 >
                                                     <Pencil className="w-4 h-4" />
                                                 </button>
-                                                <button
+                                                <RoleButton needs="ai_asset:write"
                                                     onClick={() =>
                                                         managed.guard(ownership.ownerOf(a.id), 'delete', asyncHandler(() => handleDelete(a), 'click'))
                                                     }
@@ -750,7 +751,7 @@ const AIAssetsTab: React.FC = () => {
                                                     aria-label={`Delete ${a.display_name || a.ref_id}`}
                                                 >
                                                     <Trash2 className="w-4 h-4" />
-                                                </button>
+                                                </RoleButton>
                                             </div>
                                         </td>
                                     </tr>

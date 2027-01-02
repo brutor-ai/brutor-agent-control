@@ -383,9 +383,9 @@ async fn submit_job_in_run(
         INSERT INTO video_generation_jobs (
             id, tenant_id, model_id, actor_id, prompt,
             resolution, duration_seconds, chat_id,
-            status, created_at, updated_at
+            status, created_at, updated_at, resource_group_id
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, $9)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, $9, $10)
         "#,
     )
     .bind(&job_id)
@@ -397,6 +397,7 @@ async fn submit_job_in_run(
     .bind(duration)
     .bind(&req.chat_id)
     .bind(now)
+    .bind(pre.target_group.as_ref().map(|group| &group.id))
     .execute(&state.db)
     .await;
     if let Err(err) = res {
@@ -428,6 +429,8 @@ async fn submit_job_in_run(
         return error_resp(StatusCode::INTERNAL_SERVER_ERROR, "could not enqueue job");
     }
 
+    // Accepted: the worker sends it (`services::video_pipeline`).
+    crate::services::governed_calls::passed_on();
     let elapsed_ms = started.elapsed().as_millis() as i64;
     tracing::debug!(
         tenant_id = %tenant_id,
